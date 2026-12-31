@@ -27,6 +27,9 @@ priv struct PendingJob {
     payload: Vec<u8>,
     square_id: i32,
     request_id: i32,
+    /// A `runAll` job: one completion, delivered to every worker by the
+    /// host (see `host.Jobs.post_all`).
+    broadcast: bool,
 }
 
 priv struct CompletedJob {
@@ -51,11 +54,12 @@ pub enum NpcPoseBegin {
 /// `job_done` (called from `game.App.job_done`) stores each completion under
 /// its job id for the `take_*` methods.
 ///
-/// Broadcast caveat: init and custom-content updates must reach every
-/// worker. The host `Jobs` service posts to one worker, so this pool
-/// posts them `size` times (idle workers take them round-robin in
-/// practice) — see the report for the host broadcast change that makes
-/// this exact.
+/// Broadcast jobs (init and every other `runAll` in the TS) go through
+/// `host.Jobs.post_all`: the host delivers one copy to every worker, in
+/// per-worker post order ahead of any other job that worker takes, and
+/// replays the retained chain to a respawned worker before reuse. One
+/// completion arrives per broadcast job, once every worker's copy has
+/// replied (the TS `Promise.all` over `runAll`).
 pub struct RenderDataWorkerPool {
     pub size: i32,
     pub npc_pose_generation: i32 = 0,
@@ -120,8 +124,16 @@ priv fn alloc_job_id(mut pool: RenderDataWorkerPool) -> i32 {
 }
 
 priv fn enqueue(mut pool: RenderDataWorkerPool, kind: PendingKind, priority: i32, move payload: Vec<u8>, square_id: i32, request_id: i32) -> i32 needs { host.Jobs } {
+    enqueue_broadcast(mut pool, kind, priority, payload, square_id, request_id, false)
+}
+
+priv fn enqueue_all(mut pool: RenderDataWorkerPool, kind: PendingKind, priority: i32, move payload: Vec<u8>) -> i32 needs { host.Jobs } {
+    enqueue_broadcast(mut pool, kind, priority, payload, -1, 0, true)
+}
+
+priv fn enqueue_broadcast(mut pool: RenderDataWorkerPool, kind: PendingKind, priority: i32, move payload: Vec<u8>, square_id: i32, request_id: i32, broadcast: bool) -> i32 needs { host.Jobs } {
     let job_id: i32 = alloc_job_id(mut pool)
-    let job = PendingJob { job_id, kind: kind.clone(), priority, payload, square_id, request_id }
+    let job = PendingJob { job_id, kind: kind.clone(), priority, payload, square_id, request_id, broadcast }
     pool.queue.push(job)
     pump(mut pool)
     job_id
@@ -165,7 +177,11 @@ priv fn pump(mut pool: RenderDataWorkerPool) needs { host.Jobs } {
             std.NotFound { .. } => return,
         }
         let kind_value: i32 = pending_kind_value(job.kind.clone())
-        host.Jobs.post(job.job_id, kind_value, job.priority, job.payload.view_of())
+        if job.broadcast {
+            host.Jobs.post_all(job.job_id, kind_value, job.priority, job.payload.view_of())
+        } else {
+            host.Jobs.post(job.job_id, kind_value, job.priority, job.payload.view_of())
+        }
         if job.square_id >= 0 {
             pool.square_active.insert(job.square_id, job.job_id)
         }
@@ -199,9 +215,13 @@ priv fn pack_payload<T: bind.Pack>(payload: T) -> Vec<u8> {
     out
 }
 
-/// Starts workers on a cache: posts the init job (and the performance
-/// policy and palette when set) to every slot. Prior pose work is
-/// invalidated by the generation bump.
+/// Starts workers on a cache (`initCache`'s `runAll`): one broadcast
+/// apiece for init, the performance policy, the palette (when set),
+/// custom content and sampled animations. The TS runs perf and palette
+/// before init on each worker because they are module globals there;
+/// here the setters act on the worker state `init_worker` builds, so
+/// init goes first and the setters follow — same end state on every
+/// worker. Prior pose work is invalidated by the generation bump.
 pub fn RenderDataWorkerPool.init_cache(mut pool: RenderDataWorkerPool, payload: InitCachePayload, performance: SetPerformancePayload) needs { host.Jobs } {
     pool.npc_pose_generation += 1
     pool.npc_pose_models_revision = "-1"
@@ -210,25 +230,11 @@ pub fn RenderDataWorkerPool.init_cache(mut pool: RenderDataWorkerPool, payload: 
     pool.sampled_content_job = -1
     let packed: Vec<u8> = pack_payload(payload.clone())
     pool.init_payload_packed = packed.clone()
-    let worker_i: i32 = 0
-    while worker_i < pool.size {
-        enqueue(mut pool, .InitCache, JOB_PRIORITY_BACKGROUND, packed.clone(), -1, 0)
-        worker_i += 1
-    }
-    let packed_perf: Vec<u8> = pack_payload(performance.clone())
-    let j: i32 = 0
-    while j < pool.size {
-        enqueue(mut pool, .SetPerformance, JOB_PRIORITY_BACKGROUND, packed_perf.clone(), -1, 0)
-        j += 1
-    }
+    enqueue_all(mut pool, .InitCache, JOB_PRIORITY_BACKGROUND, packed)
+    enqueue_all(mut pool, .SetPerformance, JOB_PRIORITY_BACKGROUND, pack_payload(performance.clone()))
     match pool.palette_brightness.clone() {
         .Some(gamma) => {
-            let packed_palette: Vec<u8> = pack_payload(SetPalettePayload { gamma })
-            let k: i32 = 0
-            while k < pool.size {
-                enqueue(mut pool, .SetPalette, JOB_PRIORITY_BACKGROUND, packed_palette.clone(), -1, 0)
-                k += 1
-            }
+            enqueue_all(mut pool, .SetPalette, JOB_PRIORITY_BACKGROUND, pack_payload(SetPalettePayload { gamma }))
         }
         .None => {}
     }
@@ -290,8 +296,7 @@ priv fn build_content_payload(custom_items: custom.items.CustomItemRegistry, cus
 
 priv fn enqueue_custom_content(mut pool: RenderDataWorkerPool, payload: CustomContentPayload) -> i32 needs { host.Jobs } {
     let packed: Vec<u8> = pack_payload(payload.clone())
-    let job_id: i32 = enqueue(mut pool, .SetCustomContent, JOB_PRIORITY_BACKGROUND, packed, -1, 0)
-    job_id
+    enqueue_all(mut pool, .SetCustomContent, JOB_PRIORITY_BACKGROUND, packed)
 }
 
 /// Posts completed sampled-animation clips when the revision moved;
@@ -338,38 +343,24 @@ priv fn enqueue_sampled_content(mut pool: RenderDataWorkerPool) -> i32 needs { h
     job_id
 }
 
-/// Re-posts the performance policy to every worker slot (the main-thread
+/// Re-posts the performance policy to every worker (the main-thread
 /// path for `set_map_square_cache_limit`: the limit lives in each
 /// worker's SquareSaves, reached only via `JOB_SET_PERFORMANCE`).
 pub fn RenderDataWorkerPool.set_performance_policy(mut pool: RenderDataWorkerPool, performance: SetPerformancePayload) -> i32 needs { host.Jobs } {
-    let packed: Vec<u8> = pack_payload(performance.clone())
-    let last: i32 = -1
-    let i: i32 = 0
-    while i < pool.size {
-        last = enqueue(mut pool, .SetPerformance, JOB_PRIORITY_BACKGROUND, packed.clone(), -1, 0)
-        i += 1
-    }
-    last
+    enqueue_all(mut pool, .SetPerformance, JOB_PRIORITY_BACKGROUND, pack_payload(performance.clone()))
 }
 
 pub fn RenderDataWorkerPool.set_vars(mut pool: RenderDataWorkerPool, values: Vec<i32>) -> i32 needs { host.Jobs } {
-    enqueue(mut pool, .SetVars, JOB_PRIORITY_BACKGROUND, pack_payload(SetVarsPayload { values: values.clone() }), -1, 0)
+    enqueue_all(mut pool, .SetVars, JOB_PRIORITY_BACKGROUND, pack_payload(SetVarsPayload { values: values.clone() }))
 }
 
 pub fn RenderDataWorkerPool.set_npc_instances(mut pool: RenderDataWorkerPool, instances: Vec<render.npc.NpcInstance>) -> i32 needs { host.Jobs } {
-    enqueue(mut pool, .SetNpcInstances, JOB_PRIORITY_BACKGROUND, pack_payload(SetNpcInstancesPayload { instances: instances.clone() }), -1, 0)
+    enqueue_all(mut pool, .SetNpcInstances, JOB_PRIORITY_BACKGROUND, pack_payload(SetNpcInstancesPayload { instances: instances.clone() }))
 }
 
 pub fn RenderDataWorkerPool.set_palette_brightness(mut pool: RenderDataWorkerPool, gamma: f64) -> i32 needs { host.Jobs } {
     pool.palette_brightness = .Some(gamma)
-    let packed: Vec<u8> = pack_payload(SetPalettePayload { gamma })
-    let last: i32 = -1
-    let i: i32 = 0
-    while i < pool.size {
-        last = enqueue(mut pool, .SetPalette, JOB_PRIORITY_BACKGROUND, packed.clone(), -1, 0)
-        i += 1
-    }
-    last
+    enqueue_all(mut pool, .SetPalette, JOB_PRIORITY_BACKGROUND, pack_payload(SetPalettePayload { gamma }))
 }
 
 pub fn RenderDataWorkerPool.cancel_world_map_tiles(mut pool: RenderDataWorkerPool, epoch: i32, clear_cache: bool) -> i32 needs { host.Jobs } {
@@ -530,6 +521,7 @@ pub fn RenderDataWorkerPool.begin_npc_pose(mut pool: RenderDataWorkerPool, input
         payload: [],
         square_id: -1,
         request_id: 0,
+        broadcast: false,
     })
     .Started(job_id)
 }
@@ -622,6 +614,27 @@ pub fn RenderDataWorkerPool.take_square(mut pool: RenderDataWorkerPool, job_id: 
         }
         .None => .None,
     }
+}
+
+/// Header-only square take for the streaming continuations: the sections
+/// stay in the blob the decoded header points at, so no copy is made.
+pub fn RenderDataWorkerPool.take_square_data(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<render.loader.SdMapData, str>> {
+    match take_completed(mut pool, job_id) {
+        .Some(done) => {
+            if !done.ok { return .Some(.Err(failure_message(done.header.view_of()))) }
+            match try render.loader.SdMapData.decode(done.header.view_of(), done.blob_id) {
+                .Ok(data) => .Some(.Ok(data)),
+                .Err(_) => .Some(.Err("square result decode failed")),
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Drops a stored completion nobody takes by value (an ack, or a result
+/// its owner decoded straight from the job-done header).
+pub fn RenderDataWorkerPool.discard_completed(mut pool: RenderDataWorkerPool, job_id: i32) {
+    let _ = pool.completed.remove(job_id)
 }
 
 pub fn RenderDataWorkerPool.take_minimap(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<MinimapData, str>> needs { host.Jobs } {

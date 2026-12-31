@@ -1,7 +1,20 @@
-// The worker pool behind `job_post` / `job_cancel`. Workers run
-// `worker.wasm`; replies carry `header` (to Blood) and `sections` (kept as a
-// blob). A trapped worker is terminated and replaced, its job rerun once on a
-// fresh worker, and only then reported failed — per the port plan.
+// The worker pool behind `job_post` / `job_cancel` / `job_post_all`.
+// Workers run `worker.wasm`; replies carry `header` (to Blood) and
+// `sections` (kept as a blob). A trapped worker is terminated and
+// replaced, its single job rerun once on a fresh worker, and only then
+// reported failed — per the port plan.
+//
+// Broadcast jobs (the TS pool's `runAll`: init, performance, palette,
+// vars, npc instances, custom content) follow the TS semantics: every
+// worker receives every broadcast, in post order, ahead of any other
+// job that worker takes, and the Blood job completes once every
+// worker's copy has replied. The pool retains the broadcast chain
+// (a new INIT_CACHE broadcast starts a new chain; scalar setters
+// supersede their earlier entry) so a respawned worker replays it
+// before reuse. Until a worker has seen INIT_CACHE it takes no single
+// job once an init broadcast exists — before the first init, single
+// jobs flow as before (the stage-0 checksum), matching the TS worker,
+// which answers them without state.
 import { copyBytes, empty, type WasmEnv } from "./bridge";
 import type { BlobStore } from "./jobs";
 import type { CacheSnapshot } from "./cache";
@@ -14,13 +27,52 @@ const START_LIMIT_MS = 60_000;
 const RETRY_DELAY_MS = 1_000;
 const MAX_RETRY_DELAY_MS = 10_000;
 
+/** `game.worker.JOB_INIT_CACHE`. */
+const KIND_INIT_CACHE = 9;
+/** Scalar setters whose latest posting supersedes earlier ones in the retained chain. */
+const SUPERSEDING_KINDS = new Set([10, 11, 13, 16]); // set-vars, set-npc-instances, set-palette, set-performance
+
 interface PendingJob {
     kind: number;
     payload: Uint8Array;
     priority: number;
     rerun: boolean;
     cancelled: boolean;
-    worker: Worker | null;
+    rec: WorkerRec | null;
+}
+
+/** One broadcast posting: delivered once to every worker alive at post time, replayed to later spawns. */
+interface BroadcastEntry {
+    seq: number;
+    kind: number;
+    /** Retained for replay; the in-flight copy is transferred per worker. */
+    payload: Uint8Array;
+    group: BroadcastGroup;
+}
+
+/** Completion of one `post_all`: settles when every owing worker's copy replied (or died/was superseded). */
+interface BroadcastGroup {
+    job: number;
+    ok: boolean;
+    cancelled: boolean;
+    /** Workers alive at post time that still owe an ack for this entry. */
+    pending: Set<WorkerRec>;
+    /** Blob/header of the most recent acking copy, for the Blood completion. */
+    blobId: number;
+    header: Uint8Array;
+}
+
+interface WorkerRec {
+    worker: Worker;
+    ready: boolean;
+    busy: boolean;
+    /** Seq of the last broadcast entry sent to this worker. */
+    cursor: number;
+    seenInit: boolean;
+    current:
+        | { type: "single"; job: number }
+        | { type: "broadcast"; entry: BroadcastEntry }
+        | null;
 }
 
 export interface WorkerPoolOptions {
@@ -33,10 +85,16 @@ export interface WorkerPoolOptions {
 }
 
 export class WorkerPool {
-    private readonly workers = new Set<Worker>();
-    private readonly idle: Worker[] = [];
+    private readonly recs = new Set<WorkerRec>();
     private readonly pending = new Map<number, PendingJob>();
     private readonly queue: number[] = [];
+    /** Retained broadcast chain, in post order (seq ascending). */
+    private chain: BroadcastEntry[] = [];
+    private readonly groups = new Map<number, BroadcastGroup>();
+    private nextSeq = 0;
+    private nextInternalJob = -1;
+    /** An INIT_CACHE broadcast has been posted at least once. */
+    private hasInit = false;
 
     constructor(private readonly opts: WorkerPoolOptions) {}
 
@@ -50,21 +108,65 @@ export class WorkerPool {
             job_post: (job: number, kind: number, priority: number, ptr: number, len: number) => {
                 this.post(job, kind, priority, copyBytes(env, ptr, len));
             },
+            job_post_all: (job: number, kind: number, priority: number, ptr: number, len: number) => {
+                this.postAll(job, kind, copyBytes(env, ptr, len));
+            },
             job_cancel: (job: number) => this.cancel(job),
         };
     }
 
     post(job: number, kind: number, priority: number, payload: Uint8Array): void {
-        this.pending.set(job, { kind, payload, priority, rerun: false, cancelled: false, worker: null });
+        this.pending.set(job, { kind, payload, priority, rerun: false, cancelled: false, rec: null });
         this.queue.push(job);
         this.pump();
     }
 
+    /**
+     * Broadcasts one job to every worker (the TS `runAll`). The entry joins
+     * the retained chain: INIT_CACHE starts a new chain, scalar setters
+     * supersede their earlier entry. Workers alive now owe an ack each;
+     * workers spawned later replay the chain without acking this group.
+     */
+    postAll(job: number, kind: number, payload: Uint8Array): void {
+        if (kind === KIND_INIT_CACHE) {
+            this.hasInit = true;
+            this.discardChain();
+        } else if (SUPERSEDING_KINDS.has(kind)) {
+            this.discardKind(kind);
+        }
+        const group: BroadcastGroup = {
+            job,
+            ok: true,
+            cancelled: false,
+            pending: new Set(this.recs),
+            blobId: -1,
+            header: empty(),
+        };
+        this.groups.set(job, group);
+        this.chain.push({ seq: ++this.nextSeq, kind, payload, group });
+        if (group.pending.size === 0) this.settleGroup(group);
+        this.pump();
+    }
+
     cancel(job: number): void {
+        const group = this.groups.get(job);
+        if (group) {
+            group.cancelled = true;
+            this.groups.delete(job);
+            // Copies still in flight drop their acks; queued chain entries
+            // stay for replay (a respawned worker must still see them),
+            // but no completion is reported for this job.
+            for (const rec of this.recs) {
+                if (rec.current?.type === "broadcast" && rec.current.entry.group === group) {
+                    group.pending.delete(rec);
+                }
+            }
+            return;
+        }
         const pending = this.pending.get(job);
         if (!pending) return;
         pending.cancelled = true;
-        if (!pending.worker) {
+        if (!pending.rec) {
             this.pending.delete(job);
             const at = this.queue.indexOf(job);
             if (at >= 0) this.queue.splice(at, 1);
@@ -74,21 +176,60 @@ export class WorkerPool {
     }
 
     /**
+     * Drops every retained chain entry. Workers that never received an
+     * entry stop owing its group an ack (the group settles with what it
+     * has); a worker running the entry keeps owing it.
+     */
+    private discardChain(): void {
+        for (const entry of this.chain) this.releaseEntry(entry);
+        this.chain = [];
+    }
+
+    private discardKind(kind: number): void {
+        const kept: BroadcastEntry[] = [];
+        for (const entry of this.chain) {
+            if (entry.kind === kind) this.releaseEntry(entry);
+            else kept.push(entry);
+        }
+        this.chain = kept;
+    }
+
+    private releaseEntry(entry: BroadcastEntry): void {
+        const group = entry.group;
+        for (const rec of [...group.pending]) {
+            if (rec.current?.type === "broadcast" && rec.current.entry === entry) continue;
+            group.pending.delete(rec);
+        }
+        if (group.pending.size === 0) this.settleGroup(group);
+    }
+
+    private settleGroup(group: BroadcastGroup): void {
+        if (this.groups.get(group.job) !== group) return;
+        this.groups.delete(group.job);
+        if (group.cancelled) return;
+        this.opts.onDone(group.job, group.ok, group.blobId, group.header);
+    }
+
+    /**
      * Starts one worker, retrying a failed start with backoff (1 s doubling
      * to 10 s, indefinitely) — mirroring the original client's
      * `game/worker/WorkerStarter.ts`: a worker that never reports ready
      * must never be handed a job, and a script that fails to load must not
      * spin. Each attempt may take `START_LIMIT_MS * attempt` to report ready.
+     * A successful spawn replays the retained broadcast chain before the
+     * worker takes single jobs.
      */
     private spawn(attempt = 1): void {
         const worker = new Worker(this.opts.url, { type: "module" });
-        this.workers.add(worker);
+        const rec: WorkerRec = { worker, ready: false, busy: false, cursor: 0, seenInit: false, current: null };
+        this.recs.add(rec);
         let settled = false;
         const fail = (error: unknown): void => {
             if (settled) return;
             settled = true;
             clearTimeout(startTimer);
-            this.workers.delete(worker);
+            this.recs.delete(rec);
+            this.releaseRec(rec);
             worker.terminate();
             const delay = Math.min(MAX_RETRY_DELAY_MS, RETRY_DELAY_MS * 2 ** (attempt - 1));
             console.warn(`[tsps] worker start ${attempt} failed, trying again in ${delay / 1000} s`, error);
@@ -102,12 +243,13 @@ export class WorkerPool {
             if (!settled && (event.data as { type?: string } | null)?.type === "ready") {
                 settled = true;
                 clearTimeout(startTimer);
+                rec.ready = true;
             }
-            this.onMessage(worker, event.data);
+            this.onMessage(rec, event.data);
         });
         worker.addEventListener("error", (event: ErrorEvent) => {
             if (!settled) fail(event.message || "its script did not load");
-            else this.onWorkerTrap(worker, undefined);
+            else this.onWorkerTrap(rec, undefined);
         });
         const snapshot = this.opts.cacheSnapshot?.();
         if (snapshot) worker.postMessage({ type: "cache", snapshot });
@@ -120,28 +262,58 @@ export class WorkerPool {
 
     /** Sends a fresh cache snapshot to every live worker, naming the group that just landed. */
     pushCacheAll(snapshot: CacheSnapshot, readyIndex?: number, readyArchive?: number): void {
-        for (const worker of this.workers) this.pushCache(worker, snapshot, readyIndex, readyArchive);
+        for (const rec of this.recs) this.pushCache(rec.worker, snapshot, readyIndex, readyArchive);
     }
 
-    private pump(): void {
-        while (this.idle.length > 0 && this.queue.length > 0) {
-            const job = this.queue.shift()!;
-            const pending = this.pending.get(job);
-            if (!pending) continue;
-            const worker = this.idle.pop()!;
-            pending.worker = worker;
-            const payload = pending.payload.buffer.slice(
-                pending.payload.byteOffset,
-                pending.payload.byteOffset + pending.payload.byteLength,
-            ) as ArrayBuffer;
-            worker.postMessage({ type: "job", job, kind: pending.kind, payload }, [payload]);
+    /** A worker that will never ack (died or failed to start) stops owing every group. */
+    private releaseRec(rec: WorkerRec): void {
+        for (const group of this.groups.values()) {
+            if (group.pending.delete(rec) && group.pending.size === 0) this.settleGroup(group);
         }
     }
 
-    private release(worker: Worker): void {
-        if (!this.workers.has(worker)) return;
-        if (!this.idle.includes(worker)) this.idle.push(worker);
-        this.pump();
+    private sendToWorker(rec: WorkerRec, job: number, kind: number, payload: Uint8Array): void {
+        const copy = payload.buffer.slice(
+            payload.byteOffset,
+            payload.byteOffset + payload.byteLength,
+        ) as ArrayBuffer;
+        rec.busy = true;
+        rec.worker.postMessage({ type: "job", job, kind, payload: copy }, [copy]);
+    }
+
+    private pump(): void {
+        let progressed = true;
+        while (progressed) {
+            progressed = false;
+            for (const rec of this.recs) {
+                if (rec.busy || !rec.ready) continue;
+                // The broadcast chain goes first, in post order, always.
+                const entry = this.chain.find((e) => e.seq > rec.cursor);
+                if (entry) {
+                    rec.cursor = entry.seq;
+                    if (entry.kind === KIND_INIT_CACHE) rec.seenInit = true;
+                    rec.current = { type: "broadcast", entry };
+                    this.sendToWorker(rec, this.nextInternalJob--, entry.kind, entry.payload);
+                    progressed = true;
+                    continue;
+                }
+                // Once an init broadcast exists, a worker that has not seen
+                // it takes no single job (jobs issued before initCache
+                // wait for the chain rather than failing uninitialized).
+                if (this.hasInit && !rec.seenInit) continue;
+                if (this.queue.length === 0) continue;
+                const job = this.queue.shift()!;
+                const pending = this.pending.get(job);
+                if (!pending) {
+                    progressed = true;
+                    continue;
+                }
+                pending.rec = rec;
+                rec.current = { type: "single", job };
+                this.sendToWorker(rec, job, pending.kind, pending.payload);
+                progressed = true;
+            }
+        }
     }
 
     private finish(job: number, ok: boolean, blobId: number, header: Uint8Array): void {
@@ -149,55 +321,85 @@ export class WorkerPool {
         this.opts.onDone(job, ok, blobId, header);
     }
 
-    private onMessage(worker: Worker, data: unknown): void {
+    private onMessage(rec: WorkerRec, data: unknown): void {
         if (!data || typeof data !== "object") return;
         const msg = data as Record<string, unknown>;
         if (msg.type === "ready") {
-            this.release(worker);
+            this.pump();
             return;
         }
         if (msg.type === "cache-request") {
-            this.opts.onCacheRequest(worker, msg.index as number, msg.archive as number);
+            this.opts.onCacheRequest(rec.worker, msg.index as number, msg.archive as number);
             return;
         }
         if (msg.type === "trap") {
-            this.onWorkerTrap(worker, msg.job as number);
+            console.error(`[worker-pool] worker trapped on job ${msg.job}: ${msg.message}`);
+            this.onWorkerTrap(rec, msg.job as number);
             return;
         }
         if (msg.type !== "reply") return;
-        const job = msg.job as number;
-        const pending = this.pending.get(job);
-        this.release(worker);
-        if (!pending) return;
-        this.pending.delete(job);
-        if (pending.cancelled) {
-            // Cancelled while running: drop the result silently.
+        const current = rec.current;
+        rec.current = null;
+        rec.busy = false;
+        if (!current) {
+            this.pump();
             return;
         }
-        pending.worker = null;
+        const ok = msg.ok === true;
+        if (current.type === "broadcast") {
+            const group = current.entry.group;
+            if (group.pending.delete(rec)) {
+                // An acking copy: keep its blob/header for the completion.
+                const sections = new Uint8Array((msg.sections as ArrayBuffer) ?? new ArrayBuffer(0));
+                group.blobId = this.opts.blobs.put(sections);
+                group.header = new Uint8Array((msg.header as ArrayBuffer) ?? new ArrayBuffer(0));
+                group.ok = group.ok && ok;
+                if (group.pending.size === 0) this.settleGroup(group);
+            }
+            // A replay copy (this worker did not owe the group an ack) is
+            // dropped silently; its sections are not retained.
+            this.pump();
+            return;
+        }
+        const job = current.job;
+        const pending = this.pending.get(job);
+        if (!pending) {
+            this.pump();
+            return;
+        }
+        this.pending.delete(job);
+        pending.rec = null;
+        if (pending.cancelled) {
+            // Cancelled while running: drop the result silently.
+            this.pump();
+            return;
+        }
         const sections = new Uint8Array((msg.sections as ArrayBuffer) ?? new ArrayBuffer(0));
         const header = new Uint8Array((msg.header as ArrayBuffer) ?? new ArrayBuffer(0));
         const blobId = this.opts.blobs.put(sections);
-        this.opts.onDone(job, msg.ok === true, blobId, header);
+        this.opts.onDone(job, ok, blobId, header);
+        this.pump();
     }
 
-    private onWorkerTrap(worker: Worker, jobId: number | undefined): void {
-        if (!this.workers.has(worker)) return;
-        this.workers.delete(worker);
-        const idleAt = this.idle.indexOf(worker);
-        if (idleAt >= 0) this.idle.splice(idleAt, 1);
-        worker.terminate();
+    private onWorkerTrap(rec: WorkerRec, jobId: number | undefined): void {
+        if (!this.recs.has(rec)) return;
+        this.recs.delete(rec);
+        rec.worker.terminate();
         this.spawn();
+        // The dead worker's broadcast copies will never ack; the
+        // replacement replays the chain, but the groups settle now —
+        // single jobs stay gated until the replacement's chain lands.
+        this.releaseRec(rec);
         const affected: number[] = [];
         for (const [job, pending] of this.pending) {
-            if (pending.worker === worker) affected.push(job);
+            if (pending.rec === rec) affected.push(job);
         }
-        if (jobId !== undefined && !affected.includes(jobId) && this.pending.has(jobId)) {
+        if (jobId !== undefined && jobId >= 0 && !affected.includes(jobId) && this.pending.has(jobId)) {
             affected.push(jobId);
         }
         for (const job of affected) {
             const pending = this.pending.get(job)!;
-            pending.worker = null;
+            pending.rec = null;
             if (pending.rerun) {
                 this.finish(job, false, -1, empty());
             } else {

@@ -41,6 +41,23 @@ pub fn App.drain_host_completions(mut app: game.App, now_ms: f64) needs { host.L
     drain_http(mut app)
     drain_images(mut app)
     drain_jobs(mut app)
+    // The world-texture preload's `.then` (render/render/textures/array.ts):
+    // apply it as soon as the pool has the result.
+    match move app.renderer {
+        .Some(r) => {
+            let r = r
+            app.renderer = .None
+            r.poll_texture_preload(mut app)
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move r)
+                },
+                .None => .Some(move r),
+            }
+        },
+        .None => { app.renderer = .None },
+    }
     drain_cache_ready(mut app)
     drain_audio_ended(mut app)
     poll_worker_palette(mut app, now_ms)
@@ -113,6 +130,15 @@ fn route_http(mut app: game.App, req: i32, status: i32, body: [u8]) -> bool need
     }
     if req == app.login_renderer.server_list_request {
         game.login.renderer.complete_fetch_server_list(mut app.login_renderer, req, status, body)
+        // The fetch continuations: the world switcher's refreshList().then
+        // and the login screen's open_server_list fetch.then(refresh).
+        let login_refresh_pending: bool = app.login_renderer.server_list_refresh_pending
+        app.login_renderer.server_list_refresh_pending = false
+        if app.world_switcher.refresh_pending {
+            app.on_server_list_fetched()
+        } else if login_refresh_pending {
+            app.login_renderer.refresh_server_list()
+        }
         return true
     }
     if req == app.login_renderer.relay_request {
@@ -129,13 +155,14 @@ fn route_http(mut app: game.App, req: i32, status: i32, body: [u8]) -> bool need
     false
 }
 
-fn route_http_to_renderer(mut app: game.App, req: i32, status: i32, body: [u8]) -> bool needs { host.Log, host.Images, gl.Gl } {
+fn route_http_to_renderer(mut app: game.App, req: i32, status: i32, body: [u8]) -> bool needs { host.Log, host.Images, host.Cache, host.Clock, gl.Gl } {
     match move app.renderer {
         .Some(r) => {
             let r = r
+            app.renderer = .None
             let claimed: bool = false
             if r.water_texture_pending.get_cloned(req).is_some() {
-                r.water_http_done(req, status, body)
+                r.water_http_done(mut app, req, status, body)
                 claimed = true
             } else {
                 match move r.overlay_manager {
@@ -146,7 +173,13 @@ fn route_http_to_renderer(mut app: game.App, req: i32, status: i32, body: [u8]) 
                     .None => { r.overlay_manager = .None }
                 }
             }
-            app.renderer = .Some(move r)
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move r)
+                },
+                .None => .Some(move r),
+            }
             claimed
         }
         .None => {
@@ -171,7 +204,7 @@ fn drain_images(mut app: game.App) needs { host.Log, host.Clock, host.Cache, hos
 
 /// Offer one decoded-image completion to its owner. Returns true when claimed.
 /// (The world-map composite decode is claimed earlier, in `App.image_done`.)
-fn route_image(mut app: game.App, req: i32, width: i32, height: i32, rgba: [u8]) -> bool needs { host.Log, host.Cache, host.Canvas2d, gl.Gl } {
+fn route_image(mut app: game.App, req: i32, width: i32, height: i32, rgba: [u8]) -> bool needs { host.Log, host.Cache, host.Clock, host.Canvas2d, gl.Gl } {
     if app.sprite_overrides.complete_image(req, width, height, rgba) {
         return true
     }
@@ -193,13 +226,14 @@ fn route_image(mut app: game.App, req: i32, width: i32, height: i32, rgba: [u8])
     false
 }
 
-fn route_image_to_renderer(mut app: game.App, req: i32, width: i32, height: i32, rgba: [u8]) -> bool needs { host.Log, gl.Gl, host.Canvas2d } {
+fn route_image_to_renderer(mut app: game.App, req: i32, width: i32, height: i32, rgba: [u8]) -> bool needs { host.Log, host.Cache, host.Clock, gl.Gl, host.Canvas2d } {
     match move app.renderer {
         .Some(r) => {
             let r = r
+            app.renderer = .None
             let claimed: bool = false
             if r.water_texture_pending.get_cloned(req).is_some() {
-                r.water_image_done(req, width, height, rgba)
+                r.water_image_done(mut app, req, width, height, rgba)
                 claimed = true
             } else {
                 match move r.overlay_manager {
@@ -210,7 +244,13 @@ fn route_image_to_renderer(mut app: game.App, req: i32, width: i32, height: i32,
                     .None => { r.overlay_manager = .None }
                 }
             }
-            app.renderer = .Some(move r)
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move r)
+                },
+                .None => .Some(move r),
+            }
             claimed
         }
         .None => {
@@ -220,7 +260,7 @@ fn route_image_to_renderer(mut app: game.App, req: i32, width: i32, height: i32,
     }
 }
 
-fn drain_jobs(mut app: game.App) needs { host.Log, host.Clock, host.Jobs, host.Dom, gl.Gl } {
+fn drain_jobs(mut app: game.App) needs { host.Log, host.Clock, host.Jobs, host.Dom, host.Cache, host.Random, gl.Gl } {
     let done: Vec<(i32, bool, i32, Vec<u8>)> = app.jobs.done.clone()
     app.jobs.done = []
     for (job, ok, blob_id, header) in done.view_of() {
@@ -228,8 +268,11 @@ fn drain_jobs(mut app: game.App) needs { host.Log, host.Clock, host.Jobs, host.D
         if job == game.CHECKSUM_JOB_ID {
             continue
         }
-        // The pool stores the result first; the renderer then finishes the
-        // jobs it owns (minimap floors read the stored result back).
+        // The pool stores the result first; the owners then finish their
+        // jobs (minimap floors and the NPC flush read the stored result
+        // back). The NPC instance flush continuations (the original's
+        // awaited set-instances ack and per-map geometry builds) claim
+        // their jobs here, before the renderer's square routing.
         match move app.worker_pool {
             .Some(pool) => {
                 let pool = pool
@@ -239,6 +282,53 @@ fn drain_jobs(mut app: game.App) needs { host.Log, host.Clock, host.Jobs, host.D
             .None => {
                 app.worker_pool = .None
             }
+        }
+        let npc_claimed: bool = false
+        if app.npc_instances.set_instances_job != 0 && app.npc_instances.set_instances_job == job {
+            match move app.worker_pool {
+                .Some(pool) => {
+                    let pool = pool
+                    pool.discard_completed(job)
+                    app.worker_pool = .Some(move pool)
+                }
+                .None => {
+                    app.worker_pool = .None
+                }
+            }
+            app.on_npc_instances_set_done(ok)
+            npc_claimed = true
+        } else {
+            let is_geometry: bool = false
+            let gi: i32 = 0
+            while gi < app.npc_instances.geometry_jobs.len().to_i32() {
+                if app.npc_instances.geometry_jobs[gi.to_u64()].0 == job {
+                    is_geometry = true
+                }
+                gi = gi + 1
+            }
+            if is_geometry {
+                let taken: Option<Result<render.loader.NpcGeometryData, str>> = match move app.worker_pool {
+                    .Some(pool) => {
+                        let pool = pool
+                        let result: Option<Result<render.loader.NpcGeometryData, str>> = pool.take_npc_geometry(job)
+                        app.worker_pool = .Some(move pool)
+                        result
+                    }
+                    .None => {
+                        app.worker_pool = .None
+                        .None
+                    }
+                }
+                let geometry: Option<render.loader.NpcGeometryData> = match taken {
+                    .Some(.Ok(g)) => .Some(move g),
+                    _ => .None,
+                }
+                app.on_npc_flush_geometry_done(job, geometry)
+                npc_claimed = true
+            }
+        }
+        if npc_claimed {
+            continue
         }
         match move app.renderer {
             .Some(r) => {
@@ -265,7 +355,7 @@ fn drain_cache_ready(mut app: game.App) needs { host.Log, host.Clock, host.Cache
     app.cache.ready = []
     for (index, archive) in ready.view_of() {
         if app.music_system.take() is .Some(music) {
-            music.on_cache_ready(index, archive)
+            music.on_cache_ready(app.cache_system, index, archive)
             app.music_system = .Some(move music)
         }
         if app.sound_effect_system.take() is .Some(sound) {

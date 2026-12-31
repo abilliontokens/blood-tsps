@@ -10,15 +10,18 @@ const root = path.resolve(import.meta.dir, "..");
 const dist = path.join(root, "dist");
 fs.mkdirSync(dist, { recursive: true });
 
-const shells: [string, string][] = [
-    ["main_wasm", "main.wasm"],
-    ["worker_wasm", "worker.wasm"],
-    ["synth_wasm", "synth.wasm"],
+// Shadow-stack bytes per shell. The default (1 MiB) is too small for main and
+// worker: export frames reach hundreds of KiB (large by-value structs), and a
+// stack overflow surfaces as "memory access out of bounds" at boot.
+const shells: [string, string, number][] = [
+    ["main_wasm", "main.wasm", 16 << 20],
+    ["worker_wasm", "worker.wasm", 16 << 20],
+    ["synth_wasm", "synth.wasm", 1 << 20],
 ];
-for (const [pkg, out] of shells) {
+for (const [pkg, out, stack] of shells) {
     console.log(`[tsps] blood build pkg/${pkg} -> dist/${out}`);
     const run = Bun.spawnSync(
-        [bloodBin, "build", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", path.join("pkg", pkg), "-o", path.join("dist", out)],
+        [bloodBin, "build", "--target", "wasm32-unknown-unknown", "--wasm-stack-size", String(stack), "--emit", "cdylib", path.join("pkg", pkg), "-o", path.join("dist", out)],
         { cwd: root, env: bloodEnv, stdio: ["inherit", "inherit", "inherit"] },
     );
     if (run.exitCode !== 0) {
@@ -28,6 +31,11 @@ for (const [pkg, out] of shells) {
 }
 
 await buildAssets(path.join(dist, "assets.pak"));
+// The TS client's public/ files (login art, water textures, runelite icons,
+// server list) are fetched by URL at runtime, as in the original build.
+const publicDir = path.join(process.env.TSPS_DIR ?? "D:/blood-tsps/tsps", "client", "public");
+const skip: Record<string, true> = { "index.html": true, "service-worker.js": true, ".htaccess": true };
+fs.cpSync(publicDir, dist, { recursive: true, filter: (src) => !Object.hasOwn(skip, path.basename(src)) });
 fs.copyFileSync(path.join(root, "host/index.html"), path.join(dist, "index.html"));
 
 // The copied cache/clientEnv sources read CRA-style env vars; in the browser
