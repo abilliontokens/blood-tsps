@@ -1,0 +1,236 @@
+namespace rs.cache
+
+/// `Archive` from `rs/cache/Archive.ts`, js5 `decode` path only (the pre-OSRS
+/// `decodeOld` multi-file format is dropped with the dat loaders). Single-chunk
+/// archives stay packed: file bytes are sliced from the shared buffer on
+/// demand and materialized into `files` on first `get_file`, as the original.
+pub struct Archive {
+    pub id: i32,
+    pub last_file_id: i32,
+    pub file_count: i32,
+    pub file_ids: Vec<i32>,
+    pub file_name_hashes: Vec<i32>,
+    priv files: std.OrderedMap<i32, ArchiveFile>,
+    priv packed_data: Vec<u8>,
+    priv packed_offsets: Vec<i32>,
+    priv packed: bool,
+    priv name_hash_to_id: std.Map<i32, i32>,
+    priv old_hash: bool
+}
+
+fn archive_new(id: i32, last_file_id: i32, file_count: i32, move file_ids: Vec<i32>, move file_name_hashes: Vec<i32>, move files: std.OrderedMap<i32, ArchiveFile>, move packed_data: Vec<u8>, move packed_offsets: Vec<i32>, packed: bool, old_hash: bool) -> Archive {
+    let name_hash_to_id: std.Map<i32, i32> = std.Map.new()
+    if file_name_hashes.len() == file_count.to_u64() {
+        let i: u64 = 0
+        while i < file_ids.len() {
+            name_hash_to_id.insert(file_name_hashes[i], file_ids[i])
+            i += 1
+        }
+    }
+    Archive { id, last_file_id, file_count, file_ids, file_name_hashes, files, packed_data, packed_offsets, packed, name_hash_to_id, old_hash }
+}
+
+/// One file holding all of `data` (the original's `Archive.create`).
+pub fn Archive.create(id: i32, data: [u8]) -> Archive {
+    let files: std.OrderedMap<i32, ArchiveFile> = std.OrderedMap.new()
+    files.insert(0, ArchiveFile { id: 0, archive_id: id, data: data.to_vec() })
+    archive_new(id, 0, 1, [0], [0], move files, [], [], false, true)
+}
+
+/// Splits a decompressed archive payload into files per the js5 chunk table.
+/// `file_name_hashes` may be empty (unnamed archives). Malformed tables fail
+/// instead of reading past the payload.
+pub fn Archive.decode(id: i32, last_file_id: i32, file_count: i32, file_ids: [i32], file_name_hashes: [i32], data: [u8]) -> Archive fails { rs.io.DataError } {
+    if file_count < 1 { fail .BadFormat }
+    if file_ids.len() != file_count.to_u64() { fail .BadFormat }
+    if file_name_hashes.len() != 0 && file_name_hashes.len() != file_count.to_u64() { fail .BadFormat }
+    let owned_ids: Vec<i32> = file_ids.to_vec()
+    let owned_hashes: Vec<i32> = file_name_hashes.to_vec()
+    if file_count == 1 {
+        let files: std.OrderedMap<i32, ArchiveFile> = std.OrderedMap.new()
+        files.insert(last_file_id, ArchiveFile { id: last_file_id, archive_id: id, data: data.to_vec() })
+        return archive_new(id, last_file_id, file_count, move owned_ids, move owned_hashes, move files, [], [], false, false)
+    }
+    let buf = rs.io.ByteBuffer.of(data)
+    let total = buf.data.len()
+    if total == 0 { fail .BadFormat }
+    let chunks = buf.get_unsigned_byte(total - 1u64)?.to_i64()
+    if chunks < 1 { fail .BadFormat }
+    let table_len = chunks * file_count.to_i64() * 4
+    if table_len > (total - 1u64).to_i64() { fail .BadFormat }
+    let table_start = total - 1u64 - table_len.to_u64()
+    if chunks == 1 {
+        let offsets: Vec<i32> = Vec.filled(file_count.to_u64() + 1u64, 0)
+        let mut_cursor: u64 = table_start
+        let file_size: i64 = 0
+        let i: i32 = 0
+        while i < file_count {
+            file_size += buf.get_int(mut_cursor)?.to_i64()
+            let end = offsets[i.to_u64()].to_i64() + file_size
+            if file_size < 0 || end > table_start.to_i64() { fail .BadFormat }
+            offsets[(i + 1).to_u64()] = end.to_i32()
+            mut_cursor += 4
+            i += 1
+        }
+        if offsets[file_count.to_u64()].to_u64() != table_start { fail .BadFormat }
+        let files: std.OrderedMap<i32, ArchiveFile> = std.OrderedMap.new()
+        return archive_new(id, last_file_id, file_count, move owned_ids, move owned_hashes, move files, buf.data.clone(), move offsets, true, false)
+    }
+    let chunk_sizes: Vec<i64> = Vec.filled((chunks * file_count.to_i64()).to_u64(), 0i64)
+    let file_sizes: Vec<i64> = Vec.filled(file_count.to_u64(), 0i64)
+    let cursor: u64 = table_start
+    let chunk: i64 = 0
+    while chunk < chunks {
+        let last_size: i64 = 0
+        let idx: i32 = 0
+        while idx < file_count {
+            last_size += buf.get_int(cursor)?.to_i64()
+            chunk_sizes[(chunk * file_count.to_i64() + idx.to_i64()).to_u64()] = last_size
+            file_sizes[idx.to_u64()] = file_sizes[idx.to_u64()] + last_size
+            cursor += 4
+            idx += 1
+        }
+        chunk += 1
+    }
+    let s_i: i32 = 0
+    while s_i < file_count {
+        let sz = file_sizes[s_i.to_u64()]
+        if sz < 0 || sz > table_start.to_i64() { fail .BadFormat }
+        s_i += 1
+    }
+    let acc: std.OrderedMap<i32, Vec<u8>> = std.OrderedMap.new()
+    let data_cursor: u64 = 0
+    let c2: i64 = 0
+    while c2 < chunks {
+        let f2: i32 = 0
+        while f2 < file_count {
+            let cs = chunk_sizes[(c2 * file_count.to_i64() + f2.to_i64()).to_u64()]
+            if cs < 0 { fail .BadFormat }
+            if cs.to_u64() > table_start - data_cursor { fail .BadFormat }
+            let fid0 = owned_ids[f2.to_u64()]
+            let cur: Vec<u8> = match acc.remove(fid0) {
+                .Some(v) => v,
+                .None => [],
+            }
+            cur.push_bytes(buf.data[data_cursor..data_cursor + cs.to_u64()])
+            acc.insert(fid0, move cur)
+            data_cursor += cs.to_u64()
+            f2 += 1
+        }
+        c2 += 1
+    }
+    let files: std.OrderedMap<i32, ArchiveFile> = std.OrderedMap.new()
+    let m_i: i32 = 0
+    while m_i < file_count {
+        let fid = owned_ids[m_i.to_u64()]
+        let bytes: Vec<u8> = match acc.remove(fid) {
+            .Some(v) => v,
+            .None => [],
+        }
+        files.insert(fid, ArchiveFile { id: fid, archive_id: id, data: bytes })
+        m_i += 1
+    }
+    archive_new(id, last_file_id, file_count, move owned_ids, move owned_hashes, move files, [], [], false, false)
+}
+
+fn packed_index(a: Archive, id: i32) -> Option<u64> {
+    let low: i64 = 0
+    let high: i64 = a.file_ids.len().to_i64() - 1
+    while low <= high {
+        let mid = (low + high) / 2
+        let fid = a.file_ids[mid.to_u64()]
+        if fid == id { return .Some(mid.to_u64()) }
+        if fid < id {
+            low = mid + 1
+        } else {
+            high = mid - 1
+        }
+    }
+    .None
+}
+
+/// The file's bytes, sliced from the packed buffer when not yet materialized
+/// (no copy), or lent from the materialized file.
+pub fn Archive.file_data(a: Archive, id: i32) -> Option<[u8]> from { a } {
+    match a.files.get_view(id) {
+        .Some(f) => .Some(f.data.view_of()),
+        .None => {
+            if a.packed {
+                match packed_index(a, id) {
+                    .Some(mid) => .Some(a.packed_data[a.packed_offsets[mid].to_u64()..a.packed_offsets[mid + 1u64].to_u64()]),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// The file lent from the archive; packed files are copied out and cached on
+/// first access, as the original.
+pub fn Archive.get_file(mut a: Archive, id: i32) -> Option<view ArchiveFile> from { a } {
+    match a.files.get_view(id) {
+        .Some(f) => .Some(f),
+        .None => {
+            if a.packed {
+                match packed_index(a, id) {
+                    .Some(mid) => {
+                        let s = a.packed_offsets[mid].to_u64()
+                        let e = a.packed_offsets[mid + 1u64].to_u64()
+                        let bytes: Vec<u8> = std.slice.to_vec(a.packed_data[s..e])
+                        a.files.insert(id, ArchiveFile { id, archive_id: a.id, data: bytes })
+                        a.files.get_view(id)
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// A cursor over a copy of the file's bytes, or `None` when absent.
+pub fn Archive.get_data_as_buffer(a: Archive, id: i32) -> Option<rs.io.ByteBuffer> {
+    match a.file_data(id) {
+        .Some(bytes) => .Some(rs.io.ByteBuffer.of(bytes)),
+        .None => .None,
+    }
+}
+
+/// The id registered under `name`'s hash, or -1.
+pub fn Archive.get_file_id(a: Archive, name: str) -> i32 {
+    let hash = if a.old_hash { rs.util.StringUtil.hash_old(name) } else { rs.util.StringUtil.hash_djb2(name) }
+    match a.name_hash_to_id.get_cloned(hash) {
+        .Some(v) => v,
+        .None => -1,
+    }
+}
+
+pub fn Archive.get_file_named(mut a: Archive, name: str) -> Option<view ArchiveFile> from { a } {
+    let id = a.get_file_id(name)
+    if id == -1 { return .None }
+    a.get_file(id)
+}
+
+/// Every file, in `file_ids` order for packed archives and insertion order
+/// otherwise (the original's `files` getter). Copies packed files out.
+pub fn Archive.files(mut a: Archive) -> Vec<ArchiveFile> {
+    let out: Vec<ArchiveFile> = []
+    if a.packed {
+        let ids = a.file_ids.clone()
+        for fid in ids.view_of() {
+            match a.get_file(fid) {
+                .Some(f) => out.push(f.to_owned()),
+                .None => {},
+            }
+        }
+        out
+    } else {
+        for (_, f) in a.files.entries() {
+            out.push(f.clone())
+        }
+        out
+    }
+}

@@ -1,0 +1,419 @@
+namespace rs.config
+
+/// How long the decode-failure summary waits after the last failure before
+/// it is logged (the original's debounce timer, driven by `flush_due`).
+pub const DECODE_FAILURE_SUMMARY_DELAY_MS: f64 = 2000.0
+
+/// The original's LRU-bounded definition cache bound.
+pub const DEFAULT_MAX_CACHE_SIZE: i64 = 4096
+
+/// Distinct types that threw while decoding, counted once per (label, id),
+/// as the original's static `BaseTypeLoader.decodeFailures`. Per-loader
+/// here (there is no global mutable state): each loader owns one registry,
+/// labelled by its archive/index. A failed type is still cached
+/// half-decoded; the count makes that visible.
+pub struct DecodeFailures {
+    priv counts: std.OrderedMap<str, i32>,
+    priv seen: Vec<(str, i32)>,
+    priv deadline_ms: f64 = -1.0
+}
+
+pub fn DecodeFailures.new() -> DecodeFailures {
+    DecodeFailures { counts: std.OrderedMap.new(), seen: [] }
+}
+
+/// Records a failure once per (label, id); re-recording the same id (after
+/// a cache clear or eviction) does not count again and does not re-arm the
+/// summary timer.
+pub fn DecodeFailures.record(mut f: DecodeFailures, label: str, id: i32, now_ms: f64) {
+    for (seen_label, seen_id) in f.seen.view_of() {
+        if seen_label == label && seen_id == id { return }
+    }
+    f.seen.push((label.clone(), id))
+    let n: i32 = match f.counts.get_cloned(label.clone()) {
+        .Some(v) => v + 1,
+        .None => 1,
+    }
+    f.counts.insert(label.clone(), n)
+    f.deadline_ms = now_ms + DECODE_FAILURE_SUMMARY_DELAY_MS
+}
+
+pub fn DecodeFailures.count(f: DecodeFailures, label: str) -> i32 {
+    match f.counts.get_cloned(label.clone()) {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+pub fn DecodeFailures.total(f: DecodeFailures) -> u64 {
+    f.seen.len()
+}
+
+/// `"type decode failures: locs=2, objs=1"` in first-failure label order.
+pub fn DecodeFailures.summary(f: DecodeFailures) -> str {
+    let out: str = "type decode failures: "
+    let first: bool = true
+    for (label, n) in f.counts.entries() {
+        if !first { out = "${out}, " }
+        first = false
+        out = "${out}${label}=${n}"
+    }
+    out
+}
+
+pub fn DecodeFailures.clear(mut f: DecodeFailures) {
+    f.counts.clear()
+    f.seen.clear()
+    f.deadline_ms = -1.0
+}
+
+/// Logs the summary once the debounce deadline passes (the original's
+/// 2-second timer, driven by the caller's tick/clock).
+pub fn DecodeFailures.flush_due(mut f: DecodeFailures, now_ms: f64) needs { host.Log } {
+    if f.deadline_ms >= 0.0 && now_ms >= f.deadline_ms {
+        f.deadline_ms = -1.0
+        host.Log.line(f.summary())
+    }
+}
+
+/// Insertion-ordered definition cache with the original's approximate LRU:
+/// a hit only reorders (touch) once the cache is in its last quarter, and
+/// inserts evict oldest-first past `max_size`.
+pub struct TypeCache<T> {
+    priv cache: std.OrderedMap<i32, T>,
+    priv max_size: i64 = DEFAULT_MAX_CACHE_SIZE
+}
+
+pub fn TypeCache.new<T>() -> TypeCache<T> {
+    TypeCache<T> { cache: std.OrderedMap.new(), max_size: DEFAULT_MAX_CACHE_SIZE }
+}
+
+pub fn TypeCache.with_capacity<T>(max_size: i64) -> TypeCache<T> {
+    let cap: i64 = if max_size < 1 { 1 } else { max_size }
+    TypeCache<T> { cache: std.OrderedMap.new(), max_size: cap }
+}
+
+pub fn TypeCache.len<T>(c: TypeCache<T>) -> u64 {
+    c.cache.len()
+}
+
+pub fn TypeCache.contains<T>(c: TypeCache<T>, id: i32) -> bool {
+    c.cache.contains(id)
+}
+
+pub fn TypeCache.get_view<T>(c: TypeCache<T>, id: i32) -> Option<view T> {
+    c.cache.get_view(id)
+}
+
+pub fn TypeCache.clear<T>(mut c: TypeCache<T>) {
+    c.cache.clear()
+}
+
+pub fn TypeCache.touch_if_near_full<T>(mut c: TypeCache<T>, id: i32) {
+    let size = c.cache.len().to_i64()
+    if size > c.max_size - (c.max_size >> 2) {
+        match c.cache.remove(id) {
+            .Some(v) => c.cache.insert(id, move v),
+            .None => {},
+        }
+    }
+}
+
+pub fn TypeCache.evict_if_needed<T>(mut c: TypeCache<T>) {
+    loop () {
+        if c.cache.len().to_i64() <= c.max_size { break }
+        match try c.cache.key_at(0u64) {
+            .Ok(k) => {
+                let _ = c.cache.remove(k)
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+pub fn TypeCache.insert<T>(mut c: TypeCache<T>, id: i32, move v: T) {
+    c.cache.insert(id, move v)
+    c.evict_if_needed()
+}
+
+/// Shared miss path: decode `data` into the blank type (keeping it
+/// half-decoded on failure), count/log the failure, cache the result.
+fn finish_load<T: Definition + std.Storable>(mut cache: TypeCache<T>, mut failures: DecodeFailures, label: str, id: i32, move t: T, move data: Option<rs.io.ByteBuffer>, record_failure: bool) -> () needs { host.Log, host.Clock } {
+    let failed: bool = record_failure
+    match move data {
+        .Some(buf) => {
+            let b2 = buf
+            match try decode_into(mut t, mut b2) {
+                .Ok(_) => {},
+                .Err(_) => failed = true,
+            }
+        },
+        .None => {},
+    }
+    if failed {
+        host.Log.line("Failed loading type $id")
+        failures.record(label, id, host.Clock.now_ms())
+    }
+    cache.insert(id, move t)
+}
+
+/// Definitions decoded from one owned archive (`ArchiveTypeLoader`).
+pub struct ArchiveTypeLoader<T> {
+    pub archive: rs.cache.Archive,
+    priv cache: TypeCache<T>,
+    priv failures: DecodeFailures,
+    priv label: str
+}
+
+pub fn ArchiveTypeLoader.new<T>(move archive: rs.cache.Archive) -> ArchiveTypeLoader<T> {
+    let label = rs.cache.config_archive_label(archive.id)
+    ArchiveTypeLoader<T> { archive, cache: TypeCache.new(), failures: DecodeFailures.new(), label }
+}
+
+pub fn ArchiveTypeLoader.with_capacity<T>(move archive: rs.cache.Archive, max_size: i64) -> ArchiveTypeLoader<T> {
+    let label = rs.cache.config_archive_label(archive.id)
+    ArchiveTypeLoader<T> { archive, cache: TypeCache.with_capacity(max_size), failures: DecodeFailures.new(), label }
+}
+
+/// The definition for `id`, decoded on first load and lent from the cache.
+/// Decode failures keep the half-decoded entry (and are counted); missing
+/// files cache a blank entry, both as the original.
+pub fn ArchiveTypeLoader.load<T: Definition + std.Storable>(mut l: ArchiveTypeLoader<T>, id: i32) -> view T from { l } needs { host.Log, host.Clock } fails { rs.cache.CacheError } {
+    if l.cache.contains(id) {
+        l.cache.touch_if_near_full(id)
+    } else {
+        let t: T = Definition.blank<T>(id)
+        let data: Option<rs.io.ByteBuffer> = l.archive.get_data_as_buffer(id)
+        finish_load(mut l.cache, mut l.failures, l.label, id, move t, move data, false)
+    }
+    match l.cache.get_view(id) {
+        .Some(v) => v,
+        .None => fail .ArchiveNotFound { index: l.archive.id, archive: id },
+    }
+}
+
+/// The definition owned (cloned out of the cache), for callers that mutate
+/// the result; `replace` writes the mutated value back.
+pub fn ArchiveTypeLoader.load_cloned<T: Definition + std.Storable + std.Clone>(mut l: ArchiveTypeLoader<T>, id: i32) -> T needs { host.Log, host.Clock } fails { rs.cache.CacheError } {
+    l.load(id)?.to_owned()
+}
+
+pub fn ArchiveTypeLoader.replace<T>(mut l: ArchiveTypeLoader<T>, id: i32, move v: T) {
+    l.cache.insert(id, move v)
+}
+
+pub fn ArchiveTypeLoader.get_count<T>(l: ArchiveTypeLoader<T>) -> i32 {
+    l.archive.file_count
+}
+
+pub fn ArchiveTypeLoader.clear_cache<T>(mut l: ArchiveTypeLoader<T>) {
+    l.cache.clear()
+}
+
+pub fn ArchiveTypeLoader.cache_size<T>(l: ArchiveTypeLoader<T>) -> u64 {
+    l.cache.len()
+}
+
+pub fn ArchiveTypeLoader.contains<T>(l: ArchiveTypeLoader<T>, id: i32) -> bool {
+    l.cache.contains(id)
+}
+
+pub fn ArchiveTypeLoader.failure_count<T>(l: ArchiveTypeLoader<T>, label: str) -> i32 {
+    l.failures.count(label)
+}
+
+pub fn ArchiveTypeLoader.failure_summary<T>(l: ArchiveTypeLoader<T>) -> str {
+    l.failures.summary()
+}
+
+pub fn ArchiveTypeLoader.flush_decode_failures<T>(mut l: ArchiveTypeLoader<T>, now_ms: f64) needs { host.Log } {
+    l.failures.flush_due(now_ms)
+}
+
+pub fn ArchiveTypeLoader.clear_decode_failures<T>(mut l: ArchiveTypeLoader<T>) {
+    l.failures.clear()
+}
+
+/// Definitions spread over an index's archives (`IndexTypeLoader`): the id
+/// packs archive (high bits) and file (low `file_id_bits`), archives are
+/// decoded on demand through `host.Cache` and kept in a 256-entry LRU.
+pub struct IndexTypeLoader<T> {
+    pub index: rs.cache.CacheIndex,
+    pub file_id_bits: i32,
+    pub count: i32,
+    priv cache: TypeCache<T>,
+    priv failures: DecodeFailures,
+    priv label: str,
+    priv archives: std.OrderedMap<i32, rs.cache.Archive>,
+    priv max_archive_cache_size: i64 = 256
+}
+
+pub fn IndexTypeLoader.new<T>(move index: rs.cache.CacheIndex) -> IndexTypeLoader<T> {
+    IndexTypeLoader.with_bits(move index, 8)
+}
+
+pub fn IndexTypeLoader.with_bits<T>(move index: rs.cache.CacheIndex, file_id_bits: i32) -> IndexTypeLoader<T> {
+    let bits: i32 = if file_id_bits < 0 { 0 } else if file_id_bits > 31 { 31 } else { file_id_bits }
+    let files_per_archive: i64 = 1
+    let bi: i32 = 0
+    while bi < bits {
+        files_per_archive *= 2
+        bi += 1
+    }
+    let head = (index.get_archive_count().to_i64() - 1) * files_per_archive
+    let safe_head: i64 = if head < 0 { 0 } else { head }
+    let count = (safe_head + index.get_file_count(index.get_last_archive_id()).to_i64()).to_i32()
+    let label: str = "index-${index.id}"
+    IndexTypeLoader<T> {
+        index,
+        file_id_bits: bits,
+        count,
+        cache: TypeCache.new(),
+        failures: DecodeFailures.new(),
+        label,
+        archives: std.OrderedMap.new(),
+        max_archive_cache_size: 256
+    }
+}
+
+fn file_mask(bits: i32) -> i32 {
+    if bits <= 0 { return 0 }
+    if bits >= 31 { return -1 }
+    let m: i64 = 1
+    let i: i32 = 0
+    while i < bits {
+        m *= 2
+        i += 1
+    }
+    (m - 1).to_i32()
+}
+
+fn evict_archives<T>(mut l: IndexTypeLoader<T>) {
+    loop () {
+        if l.archives.len().to_i64() <= l.max_archive_cache_size { break }
+        match try l.archives.key_at(0u64) {
+            .Ok(k) => {
+                let _ = l.archives.remove(k)
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+/// The file's buffer, decoding (and LRU-caching) its archive on demand.
+pub fn IndexTypeLoader.get_data_buffer<T>(mut l: IndexTypeLoader<T>, id: i32) -> Option<rs.io.ByteBuffer> needs { host.Cache } fails { rs.cache.CacheError } {
+    let archive_id = js.sar(id, l.file_id_bits)
+    let file_id = id & file_mask(l.file_id_bits)
+    match l.archives.remove(archive_id) {
+        .Some(archive) => {
+            l.archives.insert(archive_id, move archive)
+        },
+        .None => {
+            let archive = l.index.get_archive(archive_id, [])?
+            l.archives.insert(archive_id, move archive)
+            evict_archives(mut l)
+        },
+    }
+    match l.archives.get_view(archive_id) {
+        .Some(archive) => archive.get_data_as_buffer(file_id),
+        .None => .None,
+    }
+}
+
+/// The definition for `id` (see `ArchiveTypeLoader.load`); a group that has
+/// not landed yet fails `GroupMissing` and is not cached, so the caller can
+/// retry when the page reports it arrived. Other read/decode errors cache a
+/// blank (or half-decoded) entry and are counted, as the original.
+pub fn IndexTypeLoader.load<T: Definition + std.Storable>(mut l: IndexTypeLoader<T>, id: i32) -> view T from { l } needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    if l.cache.contains(id) {
+        l.cache.touch_if_near_full(id)
+    } else {
+        let t: T = Definition.blank<T>(id)
+        let record_failure: bool = false
+        let data: Option<rs.io.ByteBuffer> = l.get_data_buffer(id) catch {
+            rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+            rs.cache.CacheError.ArchiveNotFound { index, archive } => {
+                record_failure = true
+                .None
+            },
+            rs.cache.CacheError.IndexNotFound { index } => {
+                record_failure = true
+                .None
+            },
+            rs.cache.CacheError.Data(e) => {
+                record_failure = true
+                .None
+            },
+        }
+        finish_load(mut l.cache, mut l.failures, l.label, id, move t, move data, record_failure)
+    }
+    match l.cache.get_view(id) {
+        .Some(v) => v,
+        .None => fail .ArchiveNotFound { index: l.index.id, archive: id },
+    }
+}
+
+pub fn IndexTypeLoader.load_cloned<T: Definition + std.Storable + std.Clone>(mut l: IndexTypeLoader<T>, id: i32) -> T needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    l.load(id)?.to_owned()
+}
+
+pub fn IndexTypeLoader.replace<T>(mut l: IndexTypeLoader<T>, id: i32, move v: T) {
+    l.cache.insert(id, move v)
+}
+
+pub fn IndexTypeLoader.get_count<T>(l: IndexTypeLoader<T>) -> i32 {
+    l.count
+}
+
+pub fn IndexTypeLoader.clear_cache<T>(mut l: IndexTypeLoader<T>) {
+    l.cache.clear()
+    l.archives.clear()
+}
+
+pub fn IndexTypeLoader.cache_size<T>(l: IndexTypeLoader<T>) -> u64 {
+    l.cache.len()
+}
+
+pub fn IndexTypeLoader.archive_cache_size<T>(l: IndexTypeLoader<T>) -> u64 {
+    l.archives.len()
+}
+
+pub fn IndexTypeLoader.contains<T>(l: IndexTypeLoader<T>, id: i32) -> bool {
+    l.cache.contains(id)
+}
+
+pub fn IndexTypeLoader.failure_count<T>(l: IndexTypeLoader<T>, label: str) -> i32 {
+    l.failures.count(label)
+}
+
+pub fn IndexTypeLoader.failure_summary<T>(l: IndexTypeLoader<T>) -> str {
+    l.failures.summary()
+}
+
+pub fn IndexTypeLoader.flush_decode_failures<T>(mut l: IndexTypeLoader<T>, now_ms: f64) needs { host.Log } {
+    l.failures.flush_due(now_ms)
+}
+
+pub fn IndexTypeLoader.clear_decode_failures<T>(mut l: IndexTypeLoader<T>) {
+    l.failures.clear()
+}
+
+/// `DummyTypeLoader`: a fresh blank definition per load, nothing cached
+/// (the original's constructor-only loader).
+pub struct DummyTypeLoader<T> {
+    priv marker: i32 = 0
+}
+
+pub fn DummyTypeLoader.new<T>() -> DummyTypeLoader<T> {
+    DummyTypeLoader<T> {}
+}
+
+pub fn DummyTypeLoader.load<T: Definition>(l: DummyTypeLoader<T>, id: i32) -> T {
+    Definition.blank<T>(id)
+}
+
+pub fn DummyTypeLoader.get_count<T>(l: DummyTypeLoader<T>) -> i32 {
+    0
+}
+
+pub fn DummyTypeLoader.clear_cache<T>(mut l: DummyTypeLoader<T>) {}

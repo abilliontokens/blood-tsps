@@ -1,0 +1,81 @@
+namespace golden.tests
+
+// Golden "containers": every index's reference table and every archive's
+// decoded files (ids, lengths, CRC32), mirroring tools/golden/containers.ts
+// field for field. Opens go through rs.cache.CacheIndex over the disk
+// host.Cache layer; a meta group that has not landed emits the invalid
+// table fields, as the original's empty-meta path does.
+
+fn open_or_invalid(id: i32) -> rs.cache.CacheIndex needs { host.Cache } fails { rs.cache.CacheError } {
+    rs.cache.CacheIndex.open(id) catch {
+        rs.cache.CacheError.GroupMissing { index: _, archive: _ } => rs.cache.CacheIndex.with_table(id, rs.cache.ref.ReferenceTable.invalid()),
+        rs.cache.CacheError.Data(d) => fail .Data(d),
+        _ => fail .Data(.BadFormat),
+    }
+}
+
+// This case decodes the whole cache, not a sampled set of groups.
+@timeout(secs: 90)
+test "containers golden matches the original decode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = cache_dir()
+        let disk = CacheDisk.open(dir)?
+        let indices = disk.index_ids()
+        let actual: Vec<golden.Actual> = []
+        provide { host.Cache.Disk(disk) } {
+            for index in indices {
+                if index == 255 { continue }
+                let ci = open_or_invalid(index)?
+                let w = golden.Writer.new()
+                w.i32("index", index)
+                w.i32("protocol", ci.table.protocol)
+                w.i32("revision", ci.table.revision)
+                w.i32("named", if ci.table.named { 1 } else { 0 })
+                w.i32("usesWhirlpool", if ci.table.uses_whirlpool { 1 } else { 0 })
+                w.i32("archiveCount", ci.table.archive_count)
+                w.i32("lastArchiveId", ci.table.last_archive_id)
+                let archive_ids = ci.get_archive_ids()
+                w.i32s("archiveIds", archive_ids)
+                for archive_id in archive_ids {
+                    let .Some(aref) = ci.get_archive_reference(archive_id) else { assert false; return }
+                    w.i32("archiveId", archive_id)
+                    w.i32("nameHash", aref.name_hash)
+                    w.i32("crc", aref.crc)
+                    w.i32("revision", aref.revision)
+                    w.i32("fileCount", aref.file_count)
+                    w.i32("lastFileId", aref.last_file_id)
+                    w.i32s("fileIds", aref.file_ids.view_of())
+                    w.i32s("fileNameHashes", aref.file_name_hashes.view_of())
+                    w.bytes("whirlpool", aref.whirlpool.view_of())
+                    let size = host.Cache.size(index, archive_id)
+                    if size <= 0 {
+                        w.i32("groupLen", -1)
+                        w.i32("compression", -1)
+                        w.i32("decodedFileCount", 0)
+                        continue
+                    }
+                    let raw: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+                    host.Cache.read(index, archive_id, mut raw)
+                    let decoded = rs.cache.Container.decode(raw.view_of(), [])?
+                    let archive = rs.cache.Archive.decode(
+                        archive_id, aref.last_file_id, aref.file_count,
+                        aref.file_ids.view_of(), aref.file_name_hashes.view_of(), decoded.data.view_of(),
+                    )?
+                    w.i32("groupLen", size)
+                    w.i32("compression", decoded.compression.value())
+                    w.i32("decodedFileCount", archive.file_ids.len().to_i32())
+                    for file_id in archive.file_ids.view_of() {
+                        let .Some(bytes) = archive.file_data(file_id) else { assert false; return }
+                        w.i32("fileId", file_id)
+                        w.i32("len", bytes.len().to_i32())
+                        w.i32("crc32", rs.util.crc32(bytes))
+                    }
+                }
+                actual.push(golden.Actual { id: "$index", writer: w })
+            }
+        }
+        let report = compare("containers", actual)?
+        assert report.mismatches == []
+        assert report.checked > 0
+    }
+}

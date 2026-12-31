@@ -1,0 +1,147 @@
+namespace rs.cache.tests
+
+test "container none round trip" {
+    let data: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 3u8, 65u8, 66u8, 67u8]
+    let c = rs.cache.Container.decode(data.view_of(), [])?
+    assert c.compression == .None
+    assert c.data == [65u8, 66u8, 67u8]
+}
+
+test "container empty and truncated fail" {
+    let empty: Vec<u8> = []
+    assert (try rs.cache.Container.decode(empty.view_of(), [])) is .Err(.BadFormat)
+    let short: Vec<u8> = [0u8, 0u8, 0u8]
+    assert (try rs.cache.Container.decode(short.view_of(), [])) is .Err(.Truncated)
+}
+
+test "container unsupported compression fails" {
+    let data: Vec<u8> = [9u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try rs.cache.Container.decode(data.view_of(), [])) is .Err(.UnsupportedCompression { value: 9 })
+}
+
+test "container gzip round trip" {
+    let gz: Vec<u8> = [
+        2u8, 0u8, 0u8, 0u8, 41u8, 0u8, 0u8, 0u8, 28u8,
+        31u8, 139u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 203u8, 72u8, 205u8, 201u8, 201u8, 87u8,
+        40u8, 41u8, 46u8, 40u8, 86u8, 72u8, 78u8, 76u8, 206u8, 72u8, 85u8, 200u8, 0u8, 11u8, 128u8, 217u8,
+        0u8, 200u8, 7u8, 172u8, 246u8, 28u8, 0u8, 0u8, 0u8
+    ]
+    let c = rs.cache.Container.decode(gz.view_of(), [])?
+    assert c.compression == .Gzip
+    let expected: [u8] = "hello tsps cache hello cache"
+    assert std.bytes.eq(c.data.view_of(), expected)
+}
+
+test "reference table minimal decode" {
+    let bytes: Vec<u8> = [5u8, 0u8, 0u8, 0u8]
+    let t = rs.cache.ref.ReferenceTable.decode(bytes.view_of())?
+    assert t.protocol == 5
+    assert t.archive_count == 0
+    assert !t.archive_exists(0)
+    assert t.get_archive_id("anything") == .None
+}
+
+test "reference table bad protocol and truncation fail" {
+    let bad: Vec<u8> = [4u8, 0u8, 0u8, 0u8]
+    assert (try rs.cache.ref.ReferenceTable.decode(bad.view_of())) is .Err(.BadFormat)
+    let short: Vec<u8> = [5u8]
+    assert (try rs.cache.ref.ReferenceTable.decode(short.view_of())) is .Err(.Truncated)
+}
+
+test "archive multi-chunk split" {
+    // chunk0: file100 "A", file200 "CD"; chunk1: file100 "B", file200 "E".
+    // Table entries are delta-encoded across files within each chunk row:
+    // chunk0 sizes 1,2 -> entries 1,1. chunk1 sizes 1,1 -> entries 1,0.
+    let data: Vec<u8> = [
+        65u8, 67u8, 68u8, 66u8, 69u8,
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+        2u8
+    ]
+    let a = rs.cache.Archive.decode(9, 200, 2, [100i32, 200], [], data.view_of())?
+    assert a.file_count == 2
+    let b0 = a.get_data_as_buffer(100)
+    let .Some(buf0) = b0 else { assert false; return }
+    assert buf0.data == [65u8, 66u8]
+    let b1 = a.get_data_as_buffer(200)
+    let .Some(buf1) = b1 else { assert false; return }
+    assert buf1.data == [67u8, 68u8, 69u8]
+    match a.get_data_as_buffer(300) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+test "archive single chunk packed split" {
+    // file5 "he" (2), file7 "llo" (3): entries 2, 1 (delta across files).
+    let data: Vec<u8> = [
+        104u8, 101u8, 108u8, 108u8, 111u8,
+        0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8,
+        1u8
+    ]
+    let a = rs.cache.Archive.decode(3, 7, 2, [5i32, 7], [], data.view_of())?
+    match a.file_data(5) {
+        .Some(bytes) => assert bytes.len() == 2u64 && bytes[0u64] == 104u8 && bytes[1u64] == 101u8,
+        .None => assert false,
+    }
+    match a.file_data(7) {
+        .Some(bytes) => assert bytes == [108u8, 108u8, 111u8],
+        .None => assert false,
+    }
+    match a.get_file(5) {
+        .Some(file) => {
+            assert file.id == 5
+            assert file.archive_id == 3
+            assert file.data == [104u8, 101u8]
+        },
+        .None => assert false,
+    }
+    assert a.get_file_id("missing") == -1
+}
+
+test "archive malformed table fails" {
+    let data: Vec<u8> = [65u8, 66u8, 2u8]
+    assert (try rs.cache.Archive.decode(1, 1, 2, [0i32, 1], [], data.view_of())) is .Err(.BadFormat)
+}
+
+test "index group missing fails and records" {
+    provide { host.Cache.Record } {
+        let meta_bytes: Vec<u8> = [5u8, 0u8, 0u8, 0u8]
+        let table = rs.cache.ref.ReferenceTable.decode(meta_bytes.view_of())?
+        let ci = rs.cache.CacheIndex.with_table(2, move table)
+        match try rs.cache.read_group(2, 6) {
+            .Err(.GroupMissing { index, archive }) => {
+                assert index == 2
+                assert archive == 6
+            },
+            _ => assert false,
+        }
+        assert host.CacheControl.requested() == [8589934598i64]
+        match try ci.get_archive(0, []) {
+            .Err(.ArchiveNotFound { index, archive }) => {
+                assert index == 2
+                assert archive == 0
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "crc32 matches known vector" {
+    // CRC-32 of "123456789" is 0xCBF43926.
+    let data: [u8] = "123456789"
+    assert rs.util.crc32(data) == -873187034
+}
+
+test "cache system opens and finds indexes" {
+    provide { host.Cache.Record } {
+        // Index 4 with an empty (invalid) reference table: protocol 5, no archives.
+        host.CacheControl.put(255, 4, [0u8, 0u8, 0u8, 0u8, 4u8, 5u8, 0u8, 0u8, 0u8])
+        let sys = rs.cache.CacheSystem.new([], .None)
+        assert sys.open_index(4)?
+        assert sys.index_exists(4)
+        assert !sys.index_exists(5)
+        assert sys.index_ids() == [4]
+        assert sys.get_index(4).is_some()
+    }
+}

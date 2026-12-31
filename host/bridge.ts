@@ -35,6 +35,13 @@ export function copyBytes(env: WasmEnv, ptr: number, len: number): Uint8Array {
     return bytes(env, ptr, len).slice();
 }
 
+/** Writes f64 values into wasm memory; returns the full count (two-pass reads). */
+export function writeDoubles(env: WasmEnv, ptr: number, len: number, values: number[]): number {
+    const out = new Float64Array(env.memory(), ptr >>> 0, len >>> 0);
+    out.set(values.slice(0, len));
+    return values.length;
+}
+
 export function empty(): Uint8Array {
     return new Uint8Array(0);
 }

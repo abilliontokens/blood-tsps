@@ -1,0 +1,328 @@
+namespace rs.compression
+
+/// `Bzip2` from `rs/compression/Bzip2.ts`: a pure-Blood bzip2 decoder (the
+/// original's wasm/JS libraries). The cache strips the `BZh1` stream header,
+/// so `decompress` puts it back before decoding, exactly as the original
+/// does. Block CRCs are not verified (the JS fallback ignores them too);
+/// the container's decompressed-size check is the integrity gate. Malformed
+/// input fails `BadFormat`/`Truncated`, never traps.
+pub struct Bzip2 {}
+
+const BUF_SIZE: u64 = 900000
+const MAX_OUT_GUARD: u64 = 2147483648u64
+
+priv struct Bits {
+    data: Vec<u8>,
+    bit: u64,
+    byte: u64
+}
+
+fn bit_mask(n: u64) -> u32 {
+    (1u32 << n.to_u32()) - 1u32
+}
+
+fn Bits.read(mut r: Bits, n: u64) -> u32 fails { rs.io.DataError } {
+    let result: u32 = 0
+    let remaining: u64 = n
+    while remaining > 0 {
+        let left = 8 - r.bit
+        if remaining >= left {
+            if r.byte >= r.data.len() { fail .Truncated }
+            result = (result << left.to_u32()) | (r.data[r.byte].to_u32() & bit_mask(left))
+            r.byte += 1
+            r.bit = 0
+            remaining -= left
+        } else {
+            if r.byte >= r.data.len() { fail .Truncated }
+            let shift = 8 - remaining - r.bit
+            result = (result << remaining.to_u32()) | ((r.data[r.byte].to_u32() >> shift.to_u32()) & bit_mask(remaining))
+            r.bit += remaining
+            remaining = 0
+        }
+    }
+    result
+}
+
+priv struct HuffGroup {
+    min_len: i32,
+    max_len: i32,
+    permute: Vec<i32>,
+    limit: Vec<i32>,
+    base: Vec<i32>
+}
+
+fn mtf_front(mut v: Vec<i32>, idx: u64) -> i32 {
+    let val = v[idx]
+    let i: u64 = idx
+    while i > 0 {
+        v[i] = v[i - 1u64]
+        i -= 1
+    }
+    v[0u64] = val
+    val
+}
+
+fn decode_block(mut bits: Bits, mut out: Vec<u8>, cap: i64) -> () fails { rs.io.DataError } {
+    let _ = bits.read(32)?
+    if bits.read(1)? != 0u32 { fail .BadFormat }
+    let orig_ptr = bits.read(24)?.to_i32()
+    let sym_to_byte: Vec<i32> = Vec.filled(256, 0)
+    let sym_total: i32 = 0
+    let t16 = bits.read(16)?
+    let gi: u64 = 0
+    while gi < 16 {
+        if (t16 >> (15u32 - gi.to_u32())) & 1u32 != 0u32 {
+            let k = bits.read(16)?
+            let gj: u64 = 0
+            while gj < 16 {
+                if (k >> (15u32 - gj.to_u32())) & 1u32 != 0u32 {
+                    sym_to_byte[sym_total.to_u64()] = (16 * gi + gj).to_i32()
+                    sym_total += 1
+                }
+                gj += 1
+            }
+        }
+        gi += 1
+    }
+    let group_count = bits.read(3)?.to_i32()
+    if group_count < 2 || group_count > 6 { fail .BadFormat }
+    let n_selectors = bits.read(15)?.to_i32()
+    if n_selectors == 0 { fail .BadFormat }
+    let mtf_sel: Vec<i32> = []
+    let si: i32 = 0
+    while si < group_count {
+        mtf_sel.push(si)
+        si += 1
+    }
+    let selectors: Vec<i32> = Vec.filled(n_selectors.to_u64(), 0)
+    let sel_i: i32 = 0
+    while sel_i < n_selectors {
+        let j: i32 = 0
+        loop () {
+            if bits.read(1)? == 0u32 { break }
+            if j >= group_count { fail .BadFormat }
+            j += 1
+        }
+        selectors[sel_i.to_u64()] = mtf_front(mut mtf_sel, j.to_u64())
+        sel_i += 1
+    }
+    let sym_count = sym_total + 2
+    let groups: Vec<HuffGroup> = []
+    let g_i: i32 = 0
+    while g_i < group_count {
+        let lengths: Vec<i32> = Vec.filled(258, 0)
+        let cur: i32 = bits.read(5)?.to_i32()
+        let s_i: i32 = 0
+        while s_i < sym_count {
+            loop () {
+                if cur < 1 || cur > 20 { fail .BadFormat }
+                if bits.read(1)? == 0u32 { break }
+                if bits.read(1)? == 0u32 {
+                    cur += 1
+                } else {
+                    cur -= 1
+                }
+            }
+            lengths[s_i.to_u64()] = cur
+            s_i += 1
+        }
+        let min_len: i32 = lengths[0u64]
+        let max_len: i32 = lengths[0u64]
+        let m_i: i32 = 1
+        while m_i < sym_count {
+            let v = lengths[m_i.to_u64()]
+            if v > max_len {
+                max_len = v
+            } else if v < min_len {
+                min_len = v
+            }
+            m_i += 1
+        }
+        let permute: Vec<i32> = Vec.filled(258, 0)
+        let limit: Vec<i32> = Vec.filled(21, 0)
+        let base: Vec<i32> = Vec.filled(21, 0)
+        let temp: Vec<i32> = Vec.filled(21, 0)
+        let pp: i32 = 0
+        let len_i: i32 = min_len
+        while len_i <= max_len {
+            let t_i: i32 = 0
+            while t_i < sym_count {
+                if lengths[t_i.to_u64()] == len_i {
+                    permute[pp.to_u64()] = t_i
+                    pp += 1
+                }
+                t_i += 1
+            }
+            len_i += 1
+        }
+        let c_i: i32 = 0
+        while c_i < sym_count {
+            let tk = lengths[c_i.to_u64()].to_u64()
+            temp[tk] = temp[tk] + 1
+            c_i += 1
+        }
+        let run_pp: i32 = 0
+        let run_t: i32 = 0
+        let l_i: i32 = min_len
+        while l_i < max_len {
+            run_pp += temp[l_i.to_u64()]
+            limit[l_i.to_u64()] = run_pp - 1
+            run_pp <<= 1
+            run_t += temp[l_i.to_u64()]
+            base[(l_i + 1).to_u64()] = run_pp - run_t
+            l_i += 1
+        }
+        limit[max_len.to_u64()] = run_pp + temp[max_len.to_u64()] - 1
+        base[min_len.to_u64()] = 0
+        groups.push(HuffGroup { min_len, max_len, permute, limit, base })
+        g_i += 1
+    }
+    let mtf_bytes: Vec<i32> = []
+    let b_i: i32 = 0
+    while b_i < 256 {
+        mtf_bytes.push(b_i)
+        b_i += 1
+    }
+    let byte_count: Vec<i32> = Vec.filled(256, 0)
+    let buf: Vec<u32> = Vec.filled(BUF_SIZE, 0u32)
+    let count: i64 = 0
+    let run_pos: i64 = 0
+    let run_len: i64 = 0
+    let sym_left: i64 = 0
+    let selector: i64 = 0
+    loop () {
+        if sym_left == 0 {
+            sym_left = 49
+            if selector >= n_selectors.to_i64() { fail .BadFormat }
+            selector += 1
+        } else {
+            sym_left -= 1
+        }
+        let group_idx = selectors[(selector - 1).to_u64()]
+        let .Some(group) = groups.get_view(group_idx.to_u64()) else { fail .BadFormat }
+        let code_len: i32 = group.min_len
+        let code: i32 = bits.read(code_len.to_u64())?.to_i32()
+        loop () {
+            if code_len > group.max_len { fail .BadFormat }
+            if code <= group.limit[code_len.to_u64()] { break }
+            code_len += 1
+            code = (code << 1) | bits.read(1)?.to_i32()
+        }
+        let sym_index = code - group.base[code_len.to_u64()]
+        if sym_index < 0 || sym_index >= 258 { fail .BadFormat }
+        let next_sym = group.permute[sym_index.to_u64()]
+        if next_sym == 0 || next_sym == 1 {
+            if run_pos == 0 {
+                run_pos = 1
+                run_len = 0
+            }
+            if next_sym == 0 {
+                run_len += run_pos
+            } else {
+                run_len += 2 * run_pos
+            }
+            run_pos *= 2
+        } else {
+            if run_pos != 0 {
+                run_pos = 0
+                if count + run_len > BUF_SIZE.to_i64() { fail .BadFormat }
+                let uc = sym_to_byte[mtf_bytes[0u64].to_u64()].to_u64()
+                byte_count[uc] = (byte_count[uc].to_i64() + run_len).to_i32()
+                let t: i64 = run_len
+                while t > 0 {
+                    buf[count.to_u64()] = uc.to_u32()
+                    count += 1
+                    t -= 1
+                }
+            }
+            if next_sym > sym_total { break }
+            if count >= BUF_SIZE.to_i64() { fail .BadFormat }
+            let uc0 = mtf_front(mut mtf_bytes, (next_sym - 1).to_u64())
+            let uc = sym_to_byte[uc0.to_u64()].to_u64()
+            byte_count[uc] = byte_count[uc] + 1
+            buf[count.to_u64()] = uc.to_u32()
+            count += 1
+        }
+    }
+    if count > 0 && (orig_ptr < 0 || orig_ptr.to_i64() >= count) { fail .BadFormat }
+    let j_pos: i64 = 0
+    let p_i: u64 = 0
+    while p_i < 256 {
+        let k = j_pos + byte_count[p_i].to_i64()
+        byte_count[p_i] = j_pos.to_i32()
+        j_pos = k
+        p_i += 1
+    }
+    let w_i: i64 = 0
+    while w_i < count {
+        let uc = (buf[w_i.to_u64()] & 255u32).to_i32()
+        let at = byte_count[uc.to_u64()]
+        buf[at.to_u64()] = buf[at.to_u64()] | (w_i.to_u32() << 8u32)
+        byte_count[uc.to_u64()] = byte_count[uc.to_u64()] + 1
+        w_i += 1
+    }
+    let pos: i32 = 0
+    let current: i32 = 0
+    let run: i32 = 0
+    if count > 0 {
+        let p0 = buf[orig_ptr.to_u64()]
+        current = (p0 & 255u32).to_i32()
+        pos = (p0 >> 8u32).to_i32()
+        run = -1
+    }
+    let remaining = count
+    while remaining > 0 {
+        remaining -= 1
+        let previous = current
+        if pos < 0 || pos.to_u64() >= BUF_SIZE { fail .BadFormat }
+        let p = buf[pos.to_u64()]
+        current = (p & 255u32).to_i32()
+        pos = (p >> 8u32).to_i32()
+        let copies: i32 = 0
+        let outbyte: i32 = 0
+        if run == 3 {
+            copies = current
+            outbyte = previous
+            current = -1
+        } else {
+            copies = 1
+            outbyte = current
+        }
+        run += 1
+        let cp = copies
+        while cp > 0 {
+            if cap >= 0 && out.len().to_i64() + 1 > cap { fail .SizeMismatch }
+            if out.len() >= MAX_OUT_GUARD { fail .BadFormat }
+            out.push(outbyte.to_u8())
+            cp -= 1
+        }
+        if current != previous { run = 0 }
+    }
+}
+
+/// Decompresses cache bzip2 `data` (stream header stripped, as stored)
+/// whose decompressed size is `actual_size` (negative: unknown).
+pub fn Bzip2.decompress(data: [u8], actual_size: i32) -> Vec<u8> fails { rs.io.DataError } {
+    let bytes: Vec<u8> = [66u8, 90u8, 104u8, 49u8]
+    bytes.push_bytes(data)
+    let bits = Bits { data: bytes, bit: 0, byte: 0 }
+    if bits.read(24)? != 4348520u32 { fail .BadFormat }
+    let digit = bits.read(8)?.to_i32() - 48
+    if digit < 1 || digit > 9 { fail .BadFormat }
+    let cap: i64 = if actual_size >= 0 { actual_size.to_i64() } else { -1 }
+    let out: Vec<u8> = []
+    loop () {
+        let m0 = bits.read(8)?
+        let m1 = bits.read(8)?
+        let m2 = bits.read(8)?
+        let m3 = bits.read(8)?
+        let m4 = bits.read(8)?
+        let m5 = bits.read(8)?
+        let is_eos = m0 == 23u32 && m1 == 114u32 && m2 == 69u32 && m3 == 56u32 && m4 == 80u32 && m5 == 144u32
+        if is_eos { break }
+        let is_block = m0 == 49u32 && m1 == 65u32 && m2 == 89u32 && m3 == 38u32 && m4 == 83u32 && m5 == 89u32
+        if !is_block { fail .BadFormat }
+        decode_block(mut bits, mut out, cap)?
+    }
+    out
+}

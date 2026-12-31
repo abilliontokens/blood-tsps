@@ -11,6 +11,7 @@ import { WorkerPool } from "./worker-pool";
 import { storageImports } from "./storage";
 import { AudioHost } from "./audio";
 import { domImports } from "./dom";
+import { ManifestHost } from "./manifest";
 import { miscImports } from "./misc";
 import { buildConfigJson } from "./config";
 import { formatTrap, showTrapScreen } from "./trap";
@@ -112,18 +113,25 @@ async function boot(): Promise<void> {
     });
     poolRef.pool = pool;
     const audioHost = new AudioHost(bridge);
+    const manifestHost = new ManifestHost();
+    await manifestHost.ready();
+    const canvasElements = new Map<number, HTMLCanvasElement>();
 
     const importMap = {
         ...glImports({ canvases: { scene, ui }, memory: env.memory, blob: (id) => blobs.get(id) }),
-        ...canvasImports({ memory: env.memory }),
+        ...canvasImports({
+            memory: env.memory,
+            onCreate: (id, canvas) => canvasElements.set(id, canvas),
+        }),
         ...cacheHost.imports,
         ...netImports(env, bridge),
         ...httpImports(env, bridge),
         ...blobs.imports(env),
         ...pool.imports(env),
         ...storageImports(env),
+        ...manifestHost.imports(env),
         ...audioHost.imports(env),
-        ...domImports({ ...env, canvas: scene }),
+        ...domImports({ ...env, canvas: scene, canvasById: (id) => canvasElements.get(id) }),
         ...miscImports(env),
     };
 

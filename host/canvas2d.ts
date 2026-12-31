@@ -7,6 +7,8 @@ import { bytes, copyBytes, text, type WasmEnv } from "./bridge";
 
 export interface CanvasEnv {
     uploadTexture?: (canvas: HTMLCanvasElement, textureId: number) => void;
+    /** Notified with each created canvas, by service id (for `dom_canvas_css_size`). */
+    onCreate?: (id: number, canvas: HTMLCanvasElement) => void;
 }
 
 const TEXT_ALIGNS = ["left", "center", "right", "start", "end"];
@@ -35,7 +37,9 @@ export function canvasImports(env: WasmEnv & CanvasEnv) {
             const context = canvas.getContext("2d");
             if (!context) throw new Error("2d context unavailable");
             entries.push({ canvas, ctx: context });
-            return entries.length - 1;
+            const id = entries.length - 1;
+            env.onCreate?.(id, canvas);
+            return id;
         },
         canvas_resize: (id: number, w: number, h: number) => {
             const canvas = entry(id).canvas;
