@@ -1,0 +1,144 @@
+// `canvas_*` imports: the page's 2D contexts, by id (0 is none). Canvases are
+// created offscreen with `canvas_create`; sizes, styles, paths, text and raw
+// RGBA pixels map 1:1 onto CanvasRenderingContext2D.
+// `canvas_upload_texture` draws a canvas into a WebGL texture: the GL layer
+// owns texture objects, so the page supplies `uploadTexture` (see `main.ts`).
+import { bytes, copyBytes, text, type WasmEnv } from "./bridge";
+
+export interface CanvasEnv {
+    uploadTexture?: (canvas: HTMLCanvasElement, textureId: number) => void;
+}
+
+const TEXT_ALIGNS = ["left", "center", "right", "start", "end"];
+const TEXT_BASELINES = ["alphabetic", "top", "middle", "bottom", "hanging", "ideographic"];
+
+interface CanvasEntry {
+    canvas: HTMLCanvasElement;
+    ctx: CanvasRenderingContext2D;
+}
+
+export function canvasImports(env: WasmEnv & CanvasEnv) {
+    const entries: (CanvasEntry | null)[] = [null];
+    let warnedUpload = false;
+    const entry = (id: number): CanvasEntry => {
+        const found = entries[id];
+        if (!found) throw new Error(`unknown canvas id ${id}`);
+        return found;
+    };
+    const ctx = (id: number): CanvasRenderingContext2D => entry(id).ctx;
+
+    return {
+        canvas_create: (w: number, h: number): number => {
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.max(0, w);
+            canvas.height = Math.max(0, h);
+            const context = canvas.getContext("2d");
+            if (!context) throw new Error("2d context unavailable");
+            entries.push({ canvas, ctx: context });
+            return entries.length - 1;
+        },
+        canvas_resize: (id: number, w: number, h: number) => {
+            const canvas = entry(id).canvas;
+            canvas.width = Math.max(0, w);
+            canvas.height = Math.max(0, h);
+        },
+        canvas_width: (id: number) => entry(id).canvas.width,
+        canvas_height: (id: number) => entry(id).canvas.height,
+        canvas_set_fill_style: (id: number, ptr: number, len: number) => {
+            ctx(id).fillStyle = text(env, ptr, len);
+        },
+        canvas_set_stroke_style: (id: number, ptr: number, len: number) => {
+            ctx(id).strokeStyle = text(env, ptr, len);
+        },
+        canvas_set_font: (id: number, ptr: number, len: number) => {
+            ctx(id).font = text(env, ptr, len);
+        },
+        canvas_set_text_align: (id: number, align: number) => {
+            ctx(id).textAlign = (TEXT_ALIGNS[align] as CanvasTextAlign) ?? "left";
+        },
+        canvas_set_text_baseline: (id: number, baseline: number) => {
+            ctx(id).textBaseline = (TEXT_BASELINES[baseline] as CanvasTextBaseline) ?? "alphabetic";
+        },
+        canvas_set_line_width: (id: number, width: number) => {
+            ctx(id).lineWidth = width;
+        },
+        canvas_set_global_alpha: (id: number, alpha: number) => {
+            ctx(id).globalAlpha = alpha;
+        },
+        canvas_set_global_composite_operation: (id: number, ptr: number, len: number) => {
+            ctx(id).globalCompositeOperation = text(env, ptr, len);
+        },
+        canvas_set_image_smoothing: (id: number, on: number) => {
+            ctx(id).imageSmoothingEnabled = on !== 0;
+        },
+        canvas_set_line_dash: (id: number, ptr: number, len: number) => {
+            const dash = new Float64Array(env.memory(), ptr >>> 0, len >>> 0);
+            ctx(id).setLineDash(Array.from(dash));
+        },
+        canvas_save: (id: number) => ctx(id).save(),
+        canvas_restore: (id: number) => ctx(id).restore(),
+        canvas_translate: (id: number, x: number, y: number) => ctx(id).translate(x, y),
+        canvas_rotate: (id: number, radians: number) => ctx(id).rotate(radians),
+        canvas_scale: (id: number, x: number, y: number) => ctx(id).scale(x, y),
+        canvas_set_transform: (id: number, a: number, b: number, c: number, d: number, e: number, f: number) =>
+            ctx(id).setTransform(a, b, c, d, e, f),
+        canvas_begin_path: (id: number) => ctx(id).beginPath(),
+        canvas_move_to: (id: number, x: number, y: number) => ctx(id).moveTo(x, y),
+        canvas_line_to: (id: number, x: number, y: number) => ctx(id).lineTo(x, y),
+        canvas_close_path: (id: number) => ctx(id).closePath(),
+        canvas_path_rect: (id: number, x: number, y: number, w: number, h: number) => ctx(id).rect(x, y, w, h),
+        canvas_path_arc: (id: number, x: number, y: number, r: number, start: number, end: number) =>
+            ctx(id).arc(x, y, r, start, end),
+        canvas_fill_path: (id: number) => ctx(id).fill(),
+        canvas_stroke_path: (id: number) => ctx(id).stroke(),
+        canvas_clip: (id: number) => ctx(id).clip(),
+        canvas_fill_rect: (id: number, x: number, y: number, w: number, h: number) => ctx(id).fillRect(x, y, w, h),
+        canvas_clear_rect: (id: number, x: number, y: number, w: number, h: number) => ctx(id).clearRect(x, y, w, h),
+        canvas_stroke_rect: (id: number, x: number, y: number, w: number, h: number) => ctx(id).strokeRect(x, y, w, h),
+        canvas_fill_text: (id: number, ptr: number, len: number, x: number, y: number) =>
+            ctx(id).fillText(text(env, ptr, len), x, y),
+        canvas_stroke_text: (id: number, ptr: number, len: number, x: number, y: number) =>
+            ctx(id).strokeText(text(env, ptr, len), x, y),
+        canvas_measure_text: (id: number, ptr: number, len: number) =>
+            ctx(id).measureText(text(env, ptr, len)).width,
+        canvas_draw_image: (
+            id: number, src: number,
+            sx: number, sy: number, sw: number, sh: number,
+            dx: number, dy: number, dw: number, dh: number,
+        ) => ctx(id).drawImage(entry(src).canvas, sx, sy, sw, sh, dx, dy, dw, dh),
+        canvas_create_image_data: (id: number, w: number, h: number, outPtr: number, outLen: number) => {
+            const out = bytes(env, outPtr, outLen);
+            out.fill(0);
+            try {
+                const data = ctx(id).createImageData(Math.max(0, w), Math.max(0, h));
+                out.set(data.data.subarray(0, outLen));
+            } catch {
+                // Caller asked for a size the context rejects; zeros stand.
+            }
+        },
+        canvas_get_image_data: (id: number, x: number, y: number, w: number, h: number, outPtr: number, outLen: number) => {
+            const out = bytes(env, outPtr, outLen);
+            out.fill(0);
+            try {
+                const data = ctx(id).getImageData(x, y, w, h);
+                out.set(data.data.subarray(0, outLen));
+            } catch {
+                // Out-of-bounds reads return zeros, like a cleared region.
+            }
+        },
+        canvas_put_image_data: (id: number, w: number, h: number, ptr: number, len: number, dx: number, dy: number) => {
+            const rgba = copyBytes(env, ptr, len);
+            const clamped = new Uint8ClampedArray(Math.max(0, w) * Math.max(0, h) * 4);
+            clamped.set(rgba.subarray(0, clamped.length));
+            ctx(id).putImageData(new ImageData(clamped, Math.max(0, w), Math.max(0, h)), dx, dy);
+        },
+        canvas_upload_texture: (canvasId: number, textureId: number) => {
+            if (env.uploadTexture) {
+                env.uploadTexture(entry(canvasId).canvas, textureId);
+            } else if (!warnedUpload) {
+                warnedUpload = true;
+                console.warn("[tsps] canvas_upload_texture: no GL texture hook wired");
+            }
+        },
+    };
+}

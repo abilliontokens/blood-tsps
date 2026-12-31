@@ -1,0 +1,262 @@
+namespace golden.tests
+
+// Native test support: the disk host.Cache layer and the golden comparer.
+// Everything here touches std.sys.Fs, so it lives in a *_tests.blood file
+// (tsps has no Fs capability outside tests).
+
+/// The server cache dir: $TSPS_CACHE, else $TSPS_DIR/server/caches/osrs-243_2026-12-09.
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    let .Some(dir) = std.sys.Env.var("TSPS_CACHE") else {
+        let base: str = match std.sys.Env.var("TSPS_DIR") {
+            std.Option.Some(d) => d,
+            std.Option.None => "D:/blood-tsps/tsps",
+        }
+        return "${base}/server/caches/osrs-243_2026-12-09"
+    }
+    dir
+}
+
+/// Mirror of outFileName in tools/golden/lib.ts: anything outside
+/// [A-Za-z0-9._-] becomes '_'.
+pub fn out_name(id: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        let keep = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 95u8 || b == 45u8
+        out.push(if keep { b } else { 95u8 })
+    }
+    match try std.bytes.to_str(out.view_of()) {
+        Result.Ok(s) => s,
+        Result.Err(_) => "",
+    }
+}
+
+// The disk cache: main_file_cache.dat2 plus main_file_cache.idx* read whole,
+// sector reassembly exactly as the original MemoryStore.read (normal and
+// extended sector headers, validation only on non-final sectors).
+pub struct CacheDisk {
+    priv dat2: Vec<u8>,
+    priv idx: std.Map<i32, Vec<u8>>,
+    priv has_meta: bool,
+}
+
+fn parse_index_id(name: str) -> Option<i32> {
+    let prefix = "main_file_cache.idx"
+    if name.len() <= prefix.len() { return .None }
+    if name[0u64..prefix.len()] != prefix { return .None }
+    let value: i32 = 0
+    for i in prefix.len()..name.len() {
+        let b = name.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        if value > 100000000 { return .None }
+        value = value * 10 + (b - 48u8).to_i32()
+    }
+    .Some(value)
+}
+
+pub fn CacheDisk.open(dir: str) -> CacheDisk needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dat2_name = if std.sys.Fs.exists("${dir}/main_file_cache.dat2")? { "main_file_cache.dat2" } else { "main_file_cache.dat" }
+    let dat2: Vec<u8> = std.sys.Fs.read("${dir}/${dat2_name}")?
+    let idx: std.Map<i32, Vec<u8>> = std.Map.new()
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    for e in entries {
+        let .Some(index_id) = parse_index_id(e.name.clone()) else { continue }
+        let bytes: Vec<u8> = std.sys.Fs.read("${dir}/${e.name}")?
+        idx.insert(index_id, bytes)
+    }
+    let has_meta = idx.get_cloned(255).is_some()
+    CacheDisk { dat2, idx, has_meta }
+}
+
+/// Sector-header indexId byte: the index id itself when the meta file (idx255)
+/// is present, else index id + 1 (MemoryStore.getSectorIndexId).
+fn CacheDisk.sector_index(disk: CacheDisk, index: i32) -> i32 {
+    if disk.has_meta { index } else { index + 1 }
+}
+
+pub fn CacheDisk.index_ids(disk: CacheDisk) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    for (key, _) in disk.idx.entries() { ids.push(key) }
+    ids.sort()
+    ids
+}
+
+/// Number of 6-byte clusters in the index file, or -1 when the index is absent.
+pub fn CacheDisk.archive_count(disk: CacheDisk, index: i32) -> i32 {
+    match disk.idx.get_cloned(index) {
+        .Some(bytes) => (bytes.len() / 6).to_i32(),
+        .None => -1,
+    }
+}
+
+fn cluster_at(bytes: [u8], archive: i32) -> (i32, i32) {
+    let at: u64 = archive.to_u64() * 6
+    let size = (bytes[at].to_i32() << 16) | (bytes[at + 1u64].to_i32() << 8) | bytes[at + 2u64].to_i32()
+    let sector = (bytes[at + 3u64].to_i32() << 16) | (bytes[at + 4u64].to_i32() << 8) | bytes[at + 5u64].to_i32()
+    (size, sector)
+}
+
+/// Raw group length from the cluster, or -1 when the group is missing
+/// (no index file, cluster past the end, or a zero-size cluster).
+pub fn CacheDisk.group_size(disk: CacheDisk, index: i32, archive: i32) -> i32 {
+    if index < 0 || archive < 0 { return -1 }
+    let .Some(bytes) = disk.idx.get_cloned(index) else { return -1 }
+    if archive.to_u64() * 6 + 6 > bytes.len() { return -1 }
+    let (size, _) = cluster_at(bytes.view_of(), archive)
+    if size <= 0 { -1 } else { size }
+}
+
+/// Copies the raw group bytes into `out` (sized by group_size), sector by
+/// sector. Corrupt-cache contradictions assert: this is a test layer over a
+/// known-good fixture, and the service has no error channel.
+pub fn CacheDisk.read_into(disk: CacheDisk, index: i32, archive: i32, mut out: [u8]) {
+    let size = disk.group_size(index, archive)
+    assert size > 0 && out.len() >= size.to_u64()
+    let .Some(idx_bytes) = disk.idx.get_cloned(index) else { assert false; return }
+    let (_, first_sector) = cluster_at(idx_bytes.view_of(), archive)
+    let extended = archive > 65535
+    let header_size: u64 = if extended { 10 } else { 8 }
+    let data_size: u64 = if extended { 510 } else { 512 }
+    let sector_index = disk.sector_index(index)
+    let remaining: u64 = size.to_u64()
+    let pos: u64 = 0
+    let chunk: i32 = 0
+    let sector_ptr: u64 = first_sector.to_u64() * 520
+    while remaining > 0 {
+        let take: u64 = if remaining < data_size { remaining } else { data_size }
+        assert sector_ptr + header_size + take <= disk.dat2.len()
+        let (head_archive, head_chunk, head_next, head_index) = if extended {
+            (
+                std.bytes.load_u32_be(disk.dat2, sector_ptr).to_i32(),
+                std.bytes.load_u16_be(disk.dat2, sector_ptr + 4).to_i32(),
+                (disk.dat2[sector_ptr + 6u64].to_i32() << 16) | (disk.dat2[sector_ptr + 7u64].to_i32() << 8) | disk.dat2[sector_ptr + 8u64].to_i32(),
+                disk.dat2[sector_ptr + 9u64].to_i32(),
+            )
+        } else {
+            (
+                std.bytes.load_u16_be(disk.dat2, sector_ptr).to_i32(),
+                std.bytes.load_u16_be(disk.dat2, sector_ptr + 2).to_i32(),
+                (disk.dat2[sector_ptr + 4u64].to_i32() << 16) | (disk.dat2[sector_ptr + 5u64].to_i32() << 8) | disk.dat2[sector_ptr + 6u64].to_i32(),
+                disk.dat2[sector_ptr + 7u64].to_i32(),
+            )
+        }
+        let data_at = sector_ptr + header_size
+        for i in 0u64..take { out[pos + i] = disk.dat2[data_at + i] }
+        if remaining > data_size {
+            assert head_index == sector_index && head_archive == archive && head_chunk == chunk
+            chunk += 1
+            sector_ptr = head_next.to_u64() * 520
+        }
+        pos += data_size
+        // MemoryStore lets remaining go negative on the last partial sector;
+        // u64 would trap, so clamp to 0 (the loop condition ends the same way).
+        if remaining > data_size { remaining -= data_size } else { remaining = 0 }
+    }
+}
+
+/// host.Cache over a CacheDisk. request() is a no-op: the fixture is complete.
+pub layer host.Cache.Disk(disk: CacheDisk): host.Cache {
+    fn size(index: i32, archive: i32) -> i32 { disk.group_size(index, archive) }
+    fn read(index: i32, archive: i32, mut out: [u8]) { disk.read_into(index, archive, mut out) }
+    fn request(index: i32, archive: i32) { }
+}
+
+// The golden comparer.
+
+pub struct Report { pub mismatches: Vec<str>, pub checked: u64 }
+
+fn ordered_key(bits: u64) -> u64 {
+    if bits >> 63 == 1u64 { bits ^ std.u64.MAX } else { bits | (1u64 << 63) }
+}
+
+fn f64_close(a: [u8], b: [u8]) -> bool {
+    let ka = ordered_key(std.bytes.load_u64_le(a, 0u64))
+    let kb = ordered_key(std.bytes.load_u64_le(b, 0u64))
+    let d = if ka >= kb { ka - kb } else { kb - ka }
+    d <= 1u64
+}
+
+fn segment_len(kind: str, bytes: [u8], at: u64) -> u64 {
+    if at + 4 > bytes.len() && kind != "u8" { return std.u64.MAX }
+    if kind == "u8" { 1 }
+    else if kind == "i32" || kind == "f32" { 4 }
+    else if kind == "i64" || kind == "f64" { 8 }
+    else if kind == "str" || kind == "bytes" { 4 + std.bytes.load_u32_le(bytes, at).to_u64() }
+    else if kind == "i32[]" || kind == "f32[]" { 4 + std.bytes.load_u32_le(bytes, at).to_u64() * 4 }
+    else if kind == "f64[]" { 4 + std.bytes.load_u32_le(bytes, at).to_u64() * 8 }
+    else { 0 }
+}
+
+/// Field-by-field equality under the writer schema: exact, except f64
+/// segments (and f64[] elements) may differ by 1 ulp.
+fn fields_equal(kinds: [str], expected: [u8], actual: [u8]) -> bool {
+    let ea: u64 = 0
+    let aa: u64 = 0
+    for kind in kinds {
+        if ea >= expected.len() || aa >= actual.len() { return false }
+        let elen = segment_len(kind.clone(), expected, ea)
+        let alen = segment_len(kind.clone(), actual, aa)
+        if elen == std.u64.MAX || alen == std.u64.MAX { return false }
+        if elen != alen { return false }
+        if ea + elen > expected.len() { return false }
+        if kind == "f64" {
+            if !f64_close(expected[ea..ea + elen], actual[aa..aa + alen]) { return false }
+        } else if kind == "f64[]" {
+            let count = (elen - 4) / 8
+            for i in 0u64..count {
+                let at = 4 + i * 8
+                if !f64_close(expected[ea + at..ea + at + 8], actual[aa + at..aa + at + 8]) { return false }
+            }
+        } else if !std.bytes.eq(expected[ea..ea + elen], actual[aa..aa + alen]) {
+            return false
+        }
+        ea += elen
+        aa += alen
+    }
+    ea == expected.len() && aa == actual.len()
+}
+
+/// Compares generated records against golden/<name>.bin by sha256 of the
+/// payload, falling back to the field-wise comparison (1-ulp f64 tolerance)
+/// when hashes differ. The first real mismatch's Blood bytes are written to
+/// golden/out/<id>.bin for `run.ts <name> --full <id>`. Returns the
+/// mismatching, missing and extra ids.
+pub fn compare(name: str, actual: Vec<golden.Actual>) -> Report needs { std.sys.Fs } fails { std.sys.IoError, golden.Error } {
+    let file_bytes: Vec<u8> = std.sys.Fs.read("golden/${name}.bin")?
+    let expected: Vec<golden.Record> = golden.parse(file_bytes.view_of())?
+    let by_id: std.Map<str, golden.Record> = std.Map.new()
+    for r in move expected { by_id.insert(r.id.clone(), move r) }
+    let mismatches: Vec<str> = []
+    let seen: std.Map<str, bool> = std.Map.new()
+    let first_out: Option<Vec<u8>> = .None
+    let first_id: str = ""
+    for a in actual {
+        let id = a.id.clone()
+        seen.insert(id.clone(), true)
+        let payload = a.writer.payload()
+        match by_id.get_cloned_str(id.clone()) {
+            .None => mismatches.push(id),
+            .Some(exp) => {
+                let same = std.bytes.eq(golden.hash_of(payload.view_of()), golden.hash_of(exp.payload.view_of())) || fields_equal(a.writer.kinds().view_of(), exp.payload.view_of(), payload.view_of())
+                if !same {
+                    if first_out.is_none() {
+                        first_out = .Some(payload.clone())
+                        first_id = id.clone()
+                    }
+                    mismatches.push(id)
+                }
+            },
+        }
+    }
+    for (key, _) in by_id.entries() {
+        if !seen.get_cloned_str(key.clone()).is_some() { mismatches.push(key.clone()) }
+    }
+    match first_out {
+        .Some(bytes) => {
+            let _ = (try std.sys.Fs.create_dir("golden/out")).ok()
+            let _ = (try std.sys.Fs.write("golden/out/${out_name(first_id)}.bin", bytes)).ok()
+        },
+        .None => {},
+    }
+    Report { mismatches, checked: by_id.len() }
+}

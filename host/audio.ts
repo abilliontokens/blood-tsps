@@ -1,0 +1,141 @@
+// `audio_*` imports: an AudioContext graph (buffers, voices with gain/pan/
+// rate/loop) plus the music synth node in an AudioWorklet. The context and
+// worklet are created lazily on first use; `unlock` resumes after a gesture.
+import { copyBytes, type HostBridge, type WasmEnv } from "./bridge";
+
+interface Voice {
+    source: AudioBufferSourceNode;
+    gain: GainNode;
+    pan: StereoPannerNode;
+    manualStop: boolean;
+}
+
+const SYNTH_BYTES_PER_FRAME = 4;
+
+export class AudioHost {
+    private ctx: AudioContext | null = null;
+    private synthNode: AudioWorkletNode | null = null;
+    private synthQueue: ArrayBuffer[] = [];
+    private readonly buffers = new Map<number, AudioBuffer>();
+    private readonly voices = new Map<number, Voice>();
+
+    constructor(private readonly bridge: HostBridge) {}
+
+    private ensureGraph(): AudioContext | null {
+        if (this.ctx) return this.ctx;
+        // Safari still exposes the prefixed constructor name.
+        const globalWithWebkit = globalThis as { webkitAudioContext?: typeof AudioContext };
+        const AC = globalThis.AudioContext ?? globalWithWebkit.webkitAudioContext;
+        if (!AC) return null;
+        const ctx = new AC();
+        this.ctx = ctx;
+        ctx.addEventListener("statechange", () => this.reportState());
+        this.reportState();
+        void this.loadSynth(ctx);
+        return ctx;
+    }
+
+    private reportState(): void {
+        if (!this.ctx) return;
+        const state = this.ctx.state === "running" ? 1 : this.ctx.state === "interrupted" ? 2 : 0;
+        this.bridge.audioState(state);
+    }
+
+    private async loadSynth(ctx: AudioContext): Promise<void> {
+        try {
+            const moduleUrl = new URL("./synth-worklet.js", import.meta.url).href;
+            const wasmUrl = new URL("./synth.wasm", import.meta.url).href;
+            // The worklet scope has no fetch: pull the bytes here and hand
+            // them to the processor in processorOptions.
+            const wasmBytes = await (await fetch(wasmUrl)).arrayBuffer();
+            await ctx.audioWorklet.addModule(moduleUrl);
+            const node = new AudioWorkletNode(ctx, "tsps-synth", {
+                processorOptions: { wasmBytes, sampleRate: ctx.sampleRate },
+                numberOfInputs: 0,
+                numberOfOutputs: 1,
+                outputChannelCount: [2],
+            });
+            node.connect(ctx.destination);
+            this.synthNode = node;
+            for (const data of this.synthQueue) node.port.postMessage({ type: "synth", data }, [data]);
+            this.synthQueue = [];
+        } catch (error) {
+            console.warn("[tsps] synth worklet failed to load", error);
+        }
+    }
+
+    imports(env: WasmEnv) {
+        return {
+            audio_unlock: () => {
+                const ctx = this.ensureGraph();
+                if (ctx?.state === "suspended") void ctx.resume().catch(() => {});
+                this.reportState();
+            },
+            audio_upload_buffer: (buffer: number, channels: number, sampleRate: number, ptr: number, len: number) => {
+                const ctx = this.ensureGraph();
+                if (!ctx || channels <= 0) return;
+                const frames = copyBytes(env, ptr, len);
+                const perChannel = Math.floor(frames.length / SYNTH_BYTES_PER_FRAME / channels);
+                const audioBuffer = ctx.createBuffer(channels, perChannel, sampleRate);
+                const view = new DataView(frames.buffer, frames.byteOffset, frames.byteLength);
+                for (let ch = 0; ch < channels; ch++) {
+                    const data = audioBuffer.getChannelData(ch);
+                    for (let i = 0; i < perChannel; i++) {
+                        data[i] = view.getFloat32((i * channels + ch) * SYNTH_BYTES_PER_FRAME, true);
+                    }
+                }
+                this.buffers.set(buffer, audioBuffer);
+            },
+            audio_play: (voice: number, buffer: number, gain: number, pan: number, rate: number, loopOn: number) => {
+                const ctx = this.ensureGraph();
+                const audioBuffer = this.buffers.get(buffer);
+                if (!ctx || !audioBuffer) return;
+                this.stopVoice(voice);
+                const source = ctx.createBufferSource();
+                source.buffer = audioBuffer;
+                source.loop = loopOn !== 0;
+                source.playbackRate.value = rate;
+                const gainNode = ctx.createGain();
+                gainNode.gain.value = gain;
+                const panNode = ctx.createStereoPanner();
+                panNode.pan.value = Math.max(-1, Math.min(1, pan));
+                source.connect(gainNode).connect(panNode).connect(ctx.destination);
+                const entry: Voice = { source, gain: gainNode, pan: panNode, manualStop: false };
+                source.onended = () => {
+                    if (this.voices.get(voice) === entry) this.voices.delete(voice);
+                    if (!entry.manualStop) this.bridge.audioEnded(voice);
+                };
+                this.voices.set(voice, entry);
+                source.start();
+            },
+            audio_set: (voice: number, gain: number, pan: number, rate: number, loopOn: number) => {
+                const entry = this.voices.get(voice);
+                if (!entry) return;
+                entry.gain.gain.value = gain;
+                entry.pan.pan.value = Math.max(-1, Math.min(1, pan));
+                entry.source.playbackRate.value = rate;
+                entry.source.loop = loopOn !== 0;
+            },
+            audio_stop: (voice: number) => this.stopVoice(voice),
+            audio_synth_send: (ptr: number, len: number) => {
+                this.ensureGraph();
+                const data = copyBytes(env, ptr, len).buffer as ArrayBuffer;
+                if (this.synthNode) this.synthNode.port.postMessage({ type: "synth", data }, [data]);
+                else this.synthQueue.push(data);
+            },
+        };
+    }
+
+    private stopVoice(voice: number): void {
+        const entry = this.voices.get(voice);
+        if (!entry) return;
+        this.voices.delete(voice);
+        entry.manualStop = true;
+        try {
+            entry.source.stop();
+        } catch {
+            // Already ended.
+        }
+        entry.source.disconnect();
+    }
+}
