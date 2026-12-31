@@ -46,6 +46,71 @@ priv fn set_temp(mut f: AudioFilter, idx: i32, value: f64) {
     }
 }
 
+/// fdlibm `__kernel_sin` with the tail form (iy=1): the V8 `Math.sin`
+/// kernel, needed bit-exactly by `cos_v8` below.
+priv fn kernel_sin_v8(x: f64, y: f64) -> f64 {
+    let ix: u64 = (x.to_bits() >> 32u64) & 0x7fffffffu64
+    if ix < 0x3e400000u64 { return x }
+    let z: f64 = x * x
+    let v: f64 = z * x
+    let r: f64 = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)))
+    x - ((z * (0.5 * y - v * r) - y) - v * -1.66666666666666324348e-01)
+}
+
+/// fdlibm `__kernel_cos`: the V8 `Math.cos` kernel.
+priv fn kernel_cos_v8(x: f64, y: f64) -> f64 {
+    let ix: u64 = (x.to_bits() >> 32u64) & 0x7fffffffu64
+    if ix < 0x3e400000u64 { return 1.0 }
+    let z: f64 = x * x
+    let r: f64 = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))))
+    if ix < 0x3fd33333u64 {
+        return 1.0 - (0.5 * z - (z * r - x * y))
+    }
+    let qx: f64 = if ix > 0x3fe90000u64 { 0.28125 } else { std.f64.from_bits((ix - 0x00200000u64) << 32u64) }
+    let hz: f64 = 0.5 * z - qx
+    let a: f64 = 1.0 - qx
+    a - (hz - (z * r - x * y))
+}
+
+/// The V8 `Math.cos` (fdlibm), bit-exact: `compute` truncates this cosine
+/// into fixed-point coefficients, and the platform libm cosine differs
+/// from V8's by 1 ulp on ~2% of pole frequencies, which flipped
+/// coefficients and left single-sample diffs in synthesized effects.
+/// Pole frequencies here are `normalize` of a 16-bit coefficient blend,
+/// always in [0, 2.39], so the fdlibm reduction needs only n = 0, 1, 2
+/// (the medium-size path's first iteration is exact in this range).
+priv fn cos_v8(x0: f64) -> f64 {
+    let x: f64 = if x0 < 0.0 { -x0 } else { x0 }
+    let ix: u64 = (x.to_bits() >> 32u64) & 0x7fffffffu64
+    if ix <= 0x3fe921fbu64 {
+        return kernel_cos_v8(x, 0.0)
+    }
+    if ix < 0x4002d97cu64 {
+        let z: f64 = x - 1.57079632673412561417
+        if ix != 0x3ff921fbu64 {
+            let y0: f64 = z - 6.07710050650619224932e-11
+            let y1: f64 = (z - y0) - 6.07710050650619224932e-11
+            return -kernel_sin_v8(y0, y1)
+        }
+        let z2: f64 = z - 6.07710050630396597660e-11
+        let y0: f64 = z2 - 2.02226624879595063154e-21
+        let y1: f64 = (z2 - y0) - 2.02226624879595063154e-21
+        return -kernel_sin_v8(y0, y1)
+    }
+    let n: i64 = (x * 6.36619772367581382433e-01 + 0.5).to_i64()
+    let fn_f: f64 = n.to_f64()
+    let r: f64 = x - fn_f * 1.57079632673412561417
+    let w: f64 = fn_f * 6.07710050650619224932e-11
+    let y0: f64 = r - w
+    let y1: f64 = (r - y0) - w
+    match n & 3i64 {
+        0i64 => kernel_cos_v8(y0, y1),
+        1i64 => -kernel_sin_v8(y0, y1),
+        2i64 => -kernel_cos_v8(y0, y1),
+        _ => kernel_sin_v8(y0, y1),
+    }
+}
+
 /// Computes fixed-point coefficients for `direction` at envelope `blend`
 /// (0..1 as a JS number). Returns the coefficient count (pairs*2), 0 when
 /// the direction has no pairs. The temp scratch is Float32Array storage:
@@ -61,13 +126,13 @@ pub fn AudioFilter.compute(mut f: AudioFilter, direction: i32, blend: f64) -> i3
     if f.pairs[direction.to_u64()] == 0 { return 0 }
     let base = direction * 8
     let var3 = f.get_zero_magnitude(direction, 0, blend) * 1.0
-    let pole_cos = f.get_pole_frequency(direction, 0, blend).cos()
+    let pole_cos = cos_v8(f.get_pole_frequency(direction, 0, blend))
     set_temp(mut f, base, -2.0 * var3 * pole_cos)
     set_temp(mut f, base + 1, var3 * var3)
     let pair: i32 = 1
     while pair < f.pairs[direction.to_u64()] {
         var3 = f.get_zero_magnitude(direction, pair, blend)
-        let var5 = -2.0 * var3 * f.get_pole_frequency(direction, pair, blend).cos()
+        let var5 = -2.0 * var3 * cos_v8(f.get_pole_frequency(direction, pair, blend))
         let var6 = var3 * var3
         let idx = pair * 2
         let temp_next = temp_at(f, base + idx - 1) * var6

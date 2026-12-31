@@ -36,6 +36,7 @@ interface MainExports {
     tsps_key: (handle: Handle, kind: number, codePtr: number, codeLen: number, textPtr: number, textLen: number, mods: number, repeat: number) => void;
     tsps_text_input: (handle: Handle, ptr: number, len: number) => void;
     tsps_focus: (handle: Handle, on: number) => void;
+    tsps_gamepad: (handle: Handle, connected: number, index: number) => void;
     tsps_net_open: (handle: Handle, conn: number) => void;
     tsps_net_message: (handle: Handle, conn: number, ptr: number, len: number) => void;
     tsps_net_closed: (handle: Handle, conn: number, code: number) => void;
@@ -76,6 +77,18 @@ function sendBytes(ex: MainExports, data: Uint8Array, call: (ptr: number, len: n
 function modifierBits(event: MouseEvent | KeyboardEvent | WheelEvent): number {
     return (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
 }
+
+// A lost WebGL context is never rebuilt, so the canvas goes blank while the
+// game keeps running. Say what happened instead (the original's banner).
+document.addEventListener(
+    "webglcontextlost",
+    (event) => {
+        if (event.target instanceof HTMLCanvasElement) {
+            showTrapScreen("The game's graphics stopped: the browser lost its WebGL context, usually because the GPU ran out of memory. Reload the page to continue.");
+        }
+    },
+    true,
+);
 
 async function boot(): Promise<void> {
     const scene = document.getElementById("scene") as HTMLCanvasElement;
@@ -289,8 +302,20 @@ async function boot(): Promise<void> {
 
     const sendPointer = (kind: number, id: number, type: number, x: number, y: number, button: number, buttons: number, mods: number) =>
         guarded(() => ex.tsps_pointer(handle, kind, id, type, x, y, button, buttons, mods));
-    const mouse = (event: MouseEvent, type: number) =>
-        sendPointer(0, 0, type, event.offsetX, event.offsetY, event.button, event.buttons, modifierBits(event));
+    // The TS InputManager works in canvas-buffer pixels: getMousePos scales
+    // CSS coordinates by canvas.width / rect.width. Mirror that here so the
+    // Blood input manager (a port of the same logic) receives buffer coords;
+    // raw CSS offsets are off by the DPR factor everywhere downstream.
+    const bufferPoint = (clientX: number, clientY: number) => {
+        const rect = scene.getBoundingClientRect();
+        const sx = rect.width > 0 ? scene.width / rect.width : 1;
+        const sy = rect.height > 0 ? scene.height / rect.height : 1;
+        return { x: (clientX - rect.left) * sx, y: (clientY - rect.top) * sy };
+    };
+    const mouse = (event: MouseEvent, type: number) => {
+        const p = bufferPoint(event.clientX, event.clientY);
+        sendPointer(0, 0, type, p.x, p.y, event.button, event.buttons, modifierBits(event));
+    };
     scene.addEventListener("mousedown", (event) => {
         scene.focus();
         mouse(event, 0);
@@ -308,19 +333,16 @@ async function boot(): Promise<void> {
         "wheel",
         (event) => {
             event.preventDefault();
-            guarded(() => ex.tsps_wheel(handle, event.offsetX, event.offsetY, event.deltaX, event.deltaY, event.deltaMode, (event as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY ?? 0, modifierBits(event)));
+            const p = bufferPoint(event.clientX, event.clientY);
+            guarded(() => ex.tsps_wheel(handle, p.x, p.y, event.deltaX, event.deltaY, event.deltaMode, (event as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY ?? 0, modifierBits(event)));
         },
         { passive: false },
     );
 
-    const touchPoint = (touch: Touch) => {
-        const rect = scene.getBoundingClientRect();
-        return { x: touch.clientX - rect.left, y: touch.clientY - rect.top };
-    };
     const touch = (event: TouchEvent, type: number) => {
         event.preventDefault();
         for (const changed of Array.from(event.changedTouches)) {
-            const { x, y } = touchPoint(changed);
+            const { x, y } = bufferPoint(changed.clientX, changed.clientY);
             sendPointer(1, changed.identifier, type, x, y, type === 0 ? 0 : -1, type === 0 ? 1 : 0, 0);
         }
     };
@@ -356,6 +378,8 @@ async function boot(): Promise<void> {
         sendKey(event, 0);
     });
     scene.addEventListener("keyup", (event) => sendKey(event, 1));
+    window.addEventListener("gamepadconnected", (event) => guarded(() => ex.tsps_gamepad(handle, 1, event.gamepad.index)));
+    window.addEventListener("gamepaddisconnected", (event) => guarded(() => ex.tsps_gamepad(handle, 0, event.gamepad.index)));
     scene.addEventListener("focus", () => guarded(() => ex.tsps_focus(handle, 1)));
     scene.addEventListener("focusout", () => guarded(() => ex.tsps_focus(handle, 0)));
 

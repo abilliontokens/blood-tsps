@@ -386,7 +386,7 @@ export function floatBits64(v: number): bigint {
 /** Distance in ulps between two f64 bit patterns (ordered-integer keys). */
 export function ulpDiff64(a: bigint, b: bigint): bigint {
     const key = (bits: bigint): bigint =>
-        bits & (1n << 63n) !== 0n ? ~bits : bits | (1n << 63n);
+        (bits & (1n << 63n)) !== 0n ? ~bits : bits | (1n << 63n);
     const d = key(a) - key(b);
     return d < 0n ? -d : d;
 }

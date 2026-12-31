@@ -427,7 +427,7 @@ async function generate(): Promise<GoldenEntry[]> {
         const rangeBuf = plain();
         rangeBuf.writeInt(555); rangeBuf.writeInt(666);
         rangeBuf.xteaEncrypt(key, 4, 20);
-        const rangeEnc = rangeBuf.toArray();
+        const rangeEnc = rangeBuf.toArray().slice(); // a view would show the decrypt below
         rangeBuf.xteaDecrypt(key, 4, 20);
         const w = new Writer();
         w.bytes("encAll", encBytes);

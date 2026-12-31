@@ -33,7 +33,9 @@ const i32 = (v: unknown, fallback: number): number => (typeof v === "number" ? v
 const bool8 = (v: unknown): number => (v ? 1 : 0);
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const numArr = (v: unknown): number[] =>
-    Array.isArray(v) ? v.map((x) => (typeof x === "number" ? x | 0 : 0)) : [];
+    Array.isArray(v) || ArrayBuffer.isView(v)
+        ? Array.from(v as ArrayLike<unknown>).map((x) => (typeof x === "number" ? x | 0 : 0))
+        : [];
 const joinArgs = (args: unknown): string => {
     if (!Array.isArray(args)) return "";
     return args

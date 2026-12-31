@@ -520,10 +520,11 @@ pub struct App {
     /// dispatch (the TS `scalePinch` scriptCallback listener); the CS2 VM's
     /// runelite_callback arm scales the increment while this is set.
     pub pinch_zoom_scaling: bool = false
-    /// Exact script FOV targets (CAMERA_ZOOM_SMALL/BIG varcs) reported by
-    /// get_viewport_fov_values while a pinch dispatch runs; native readback
-    /// rounds, so tiny pinch steps accumulate from these instead.
-    pub viewport_fov_override: Option<(i32, i32)> = .None
+    /// While a pinch dispatch runs, get_viewport_fov_values reads the
+    /// script's exact CAMERA_ZOOM_SMALL/BIG varc targets live (the TS
+    /// scoped replacement of vm.context.getViewportFovValues); native
+    /// readback rounds, so tiny pinch steps accumulate from these instead.
+    pub viewport_fov_override: bool = false
     pub camera: game.Camera = game.Camera.new(3242.0, -26.0, 3202.0, 245.0, 1862.0)
     pub renderer: Option<render.WebGLOsrsRenderer> = .None
     /// Pooled CS2 VMs (Cs2B run_cs2 pop pattern): scripts invoke scripts, so a
@@ -936,8 +937,6 @@ pub struct App {
     pub followed_place: Option<content.CameraTarget> = .None
     pub remote_views: content.RemoteViews = content.RemoteViews.new()
     pub remote_view: Option<content.RemoteView> = .None
-    pub ui_menu_open: bool = false
-    pub widget_menu_rt: Option<game.widgets.input.WidgetMenuRuntime> = .None
     pub widget_touch_scroll: game.widgets.input.WidgetTouchScrollState = game.widgets.input.WidgetTouchScrollState.new()
     pub quest_touch_drag: game.widgets.input.QuestTouchDragState = game.widgets.input.QuestTouchDragState {}
     pub scene_held: bool = false
@@ -1023,6 +1022,14 @@ pub fn App.release(move app: game.App) {
     custom.items.CustomModelRegistry.release(move app.custom_models)
     rs.texture.TextureLoader.release(move app.texture_loader)
     rs.config.vartype.VarManager.release(move app.var_manager)
+    app.seq_type_loader.release()
+    rs.cache.loader.FactorySpotAnimTypeLoader.release(move app.spot_anim_type_loader)
+    game.ecs.PlayerEcs.release(move app.player_ecs)
+    game.ecs.NpcEcs.release(move app.npc_ecs)
+    match move app.world_entity_type_loader {
+        .Some(l) => l.release(),
+        .None => {}
+    }
 }
 
 /// `tsps_start`: the client boot (game/OsrsClientApp.tsx's load(), adapted
@@ -1133,6 +1140,13 @@ pub fn App.start(mut app: game.App, config_bytes: [u8], assets_bytes: [u8]) need
 /// and the touch adapter's long-press timer is polled, as
 /// TouchInputAdapter.poll_long_press expects its caller to do.
 pub fn App.tick(mut app: game.App, now_ms: f64) needs { host.Log, host.Clock, host.Net, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Images, host.Canvas2d, host.Timer, gl.Gl } {
+    // A touch gesture cancelled since the last tick (pinch start or the
+    // browser taking the touch away): the original's onCanvasTouchCancel
+    // callback ends the widget drag in the VM.
+    if app.input_manager.pending_touch_cancel {
+        app.input_manager.pending_touch_cancel = false
+        app.on_canvas_touch_cancel()
+    }
     app.tick_count += 1
     app.last_frame_ms = now_ms
     app.step_client_tick_loop(now_ms)
@@ -1298,7 +1312,7 @@ pub fn App.set_hidden(mut app: game.App, hidden: bool) needs { host.Audio } {
 /// synchronously per DOM event, so the report goes straight to the input
 /// manager (with the touch adapter, for touch kinds) instead of waiting
 /// for a drain: the staged copy above is kept for mouse-position readers.
-pub fn App.pointer(mut app: game.App, kind: i32, id: i32, ptype: i32, x: f64, y: f64, button: i32, buttons: i32, mods: i32) needs { host.Clock, host.Dom, host.Net, host.Log } {
+pub fn App.pointer(mut app: game.App, kind: i32, id: i32, ptype: i32, x: f64, y: f64, button: i32, buttons: i32, mods: i32) needs { host.Clock, host.Dom, host.Net, host.Log, host.Cache } {
     app.input.pointer_kind = kind
     app.input.pointer_id = id
     app.input.pointer_type = ptype
@@ -1328,10 +1342,34 @@ pub fn App.pointer(mut app: game.App, kind: i32, id: i32, ptype: i32, x: f64, y:
         let _ = app.drain_input_sync()
         return
     }
+    // The touch callbacks the original's InputManager invokes on a lone
+    // finger going down (onCanvasTouchStart / onCanvasTapKeepsDefault),
+    // before the gesture adapter sees the finger: the widget drag kind
+    // and whether a keyboard tap keeps the browser default. A second
+    // finger (pinch) takes neither.
+    if kind == POINTER_KIND_TOUCH && ptype == POINTER_DOWN {
+        if app.input_manager.active_touches.is_empty() {
+            app.input_manager.next_touch_item_drag = app.on_canvas_touch_start(js.to_int32(x), js.to_int32(y))
+            app.input_manager.next_touch_tap_keeps_default = app.on_canvas_tap_keeps_default(js.to_int32(x), js.to_int32(y))
+        } else {
+            app.input_manager.next_touch_item_drag = .None
+            app.input_manager.next_touch_tap_keeps_default = false
+        }
+    }
     let adapter = move app.touch_adapter
     app.input_manager.on_pointer_event(mut adapter, kind, id, ptype, x, y, button, buttons, mods)
     app.touch_adapter = move adapter
     let _ = app.drain_input_sync()
+}
+
+/// A gamepad connected or disconnected (the page's gamepadconnected /
+/// gamepaddisconnected events): the input manager polls that pad.
+pub fn App.gamepad_event(mut app: game.App, connected: bool, index: i32) {
+    if connected {
+        app.input_manager.on_gamepad_connected(index)
+    } else {
+        app.input_manager.on_gamepad_disconnected()
+    }
 }
 
 pub fn App.wheel(mut app: game.App, x: f64, y: f64, dx: f64, dy: f64, delta_mode: i32, wheel_delta_y: f64, mods: i32) needs { host.Clock, host.Dom, host.Net, host.Log } {
@@ -1519,15 +1557,17 @@ pub fn App.set_pinch_zoom_scaling(mut app: game.App, enabled: bool) {
     app.pinch_zoom_scaling = enabled
 }
 
-/// Reports (low, high) from get_viewport_fov_values until cleared (the TS
-/// override of vm.context.getViewportFovValues during a pinch dispatch).
-pub fn App.set_viewport_fov_override(mut app: game.App, low: i32, high: i32) {
-    app.viewport_fov_override = .Some((low, high))
+/// Reports the CAMERA_ZOOM varc targets from get_viewport_fov_values
+/// until cleared (the TS override of vm.context.getViewportFovValues
+/// during a pinch dispatch; the getter reads the varcs live, as the
+/// TS closure does).
+pub fn App.set_viewport_fov_override(mut app: game.App) {
+    app.viewport_fov_override = true
 }
 
 /// Drops the FOV override (the TS restore of the original getViewportFovValues).
 pub fn App.clear_viewport_fov_override(mut app: game.App) {
-    app.viewport_fov_override = .None
+    app.viewport_fov_override = false
 }
 
 pub fn App.audio_state(mut app: game.App, state: i32) needs { host.Log } {

@@ -110,6 +110,7 @@ export function makeConfigDriver(name: string, archiveId: number, modulePath: st
             let failed = false;
             try {
                 obj.decode(file.getDataAsBuffer());
+                obj.post();
             } catch {
                 failed = true;
             }
