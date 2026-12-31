@@ -1,0 +1,228 @@
+namespace game.worker
+
+/// `ConfigType.OSRS.mapFunctions` / `ConfigType.RS2.mapFunctions` archive
+/// ids in the configs index (the committed `rs.cache` port resolves config
+/// archive names but exposes no consts for these two).
+pub const MAP_FUNCTIONS_OSRS: i32 = 35
+pub const MAP_FUNCTIONS_RS2: i32 = 36
+
+/// One world-map tile request (`WorldMapTileInput`).
+pub struct WorldMapTileInput {
+    pub area: rs.map.WorldMapRenderArea,
+    pub map_x: i32,
+    pub map_y: i32,
+    pub pixels_per_tile: i32,
+    pub epoch: i32,
+}
+
+/// One world-map tile reply (`WorldMapTileReply`): unsupported when the
+/// worker has no raster surface, otherwise the tile when this epoch is
+/// current.
+pub enum WorldMapTileReply {
+    Unsupported,
+    Tile(rs.map.WorldMapRenderedTile),
+    Stale,
+}
+
+/// Shares the existing worker cache; only decoded map data is retained
+/// here (`WorldMapTileJob`). The raster-support probe is the worker
+/// shell's: it reports whether its 2d canvas surface exists.
+pub struct WorldMapTileJob {
+    priv renderer: Option<rs.map.WorldMapArchiveRenderer>,
+    priv vars: rs.config.vartype.VarManager,
+    priv epoch: i32 = 0,
+    priv seen_cache_epoch: i32 = -1,
+    priv disposed: bool = false,
+    priv raster_supported: bool,
+}
+
+pub fn WorldMapTileJob.new(move var_manager: rs.config.vartype.VarManager, raster_supported: bool) -> WorldMapTileJob {
+    let vars: rs.config.vartype.VarManager = rs.config.vartype.VarManager.new()
+    vars.set(var_manager.values.clone())
+    rs.config.vartype.VarManager.release(move var_manager)
+    WorldMapTileJob {
+        renderer: .None,
+        vars,
+        raster_supported,
+    }
+}
+
+pub fn WorldMapTileJob.epoch(job: WorldMapTileJob) -> i32 {
+    job.epoch
+}
+
+/// The last cache epoch seen by the dispatch (WorldMapUi's
+/// `cache_epoch`): a change means cancel with a cleared renderer.
+pub fn WorldMapTileJob.cache_epoch(job: WorldMapTileJob) -> i32 {
+    job.seen_cache_epoch
+}
+
+pub fn WorldMapTileJob.set_cache_epoch(mut job: WorldMapTileJob, epoch: i32) {
+    job.seen_cache_epoch = epoch
+}
+
+pub fn WorldMapTileJob.set_vars(mut job: WorldMapTileJob, values: [i32]) {
+    job.vars.set(values)
+}
+
+pub fn WorldMapTileJob.invalidate(mut job: WorldMapTileJob) {
+    job.cancel(job.epoch, true)
+}
+
+pub fn WorldMapTileJob.cancel(mut job: WorldMapTileJob, epoch: i32, clear_cache: bool) {
+    job.epoch = epoch
+    match move job.renderer {
+        .Some(renderer) => {
+            let renderer = renderer
+            if clear_cache {
+                renderer.clear()
+            } else {
+                // The landed renderer loads synchronously, so there are
+                // no pending loads to cancel (the original's
+                // `cancelLoads` has no state to drop here).
+            }
+            job.renderer = .Some(renderer)
+        }
+        .None => {
+            job.renderer = .None
+        }
+    }
+}
+
+pub fn WorldMapTileJob.dispose(mut job: WorldMapTileJob) {
+    job.disposed = true
+    match move job.renderer {
+        .Some(renderer) => {
+            let renderer = renderer
+            renderer.clear()
+            job.renderer = .Some(renderer)
+        }
+        .None => {
+            job.renderer = .None
+        }
+    }
+}
+
+pub fn WorkerState.load_world_map_tile(mut state: WorkerState, input: WorldMapTileInput, cache_epoch: i32) -> WorldMapTileReply needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let job: WorldMapTileJob = match move state.world_map_tiles {
+        .Some(j) => j,
+        .None => WorldMapTileJob.new(state.var_manager.duplicate(), state.raster_supported),
+    }
+    if cache_epoch != job.cache_epoch() {
+        job.cancel(input.epoch, true)
+        job.set_cache_epoch(cache_epoch)
+    } else if input.epoch != job.epoch() {
+        job.cancel(input.epoch, false)
+    }
+    if !job.raster_supported {
+        state.world_map_tiles = .Some(job)
+        return .Unsupported
+    }
+    if job.disposed || input.epoch != job.epoch {
+        state.world_map_tiles = .Some(job)
+        return .Stale
+    }
+    match try job.get_renderer(mut state.cache_system, state.cache_info, state.loc_type_loader, state.texture_loader, state.minimap_image_renderer.map_scenes, state.palette) {
+        .Ok(()) => {}
+        .Err(e) => {
+            state.world_map_tiles = .Some(job)
+            fail e
+        }
+    }
+    if job.disposed {
+        state.world_map_tiles = .Some(job)
+        return .Stale
+    }
+    let renderer: rs.map.WorldMapArchiveRenderer = match move job.renderer {
+        .Some(r) => r,
+        .None => {
+            job.renderer = .None
+            state.world_map_tiles = .Some(job)
+            return .Stale
+        }
+    }
+    let tile: Option<rs.map.WorldMapRenderedTile> = match try renderer.load_tile(.Some(input.area.clone()), input.map_x, input.map_y, input.pixels_per_tile.to_f64()) {
+        .Ok(t) => t,
+        .Err(e) => {
+            job.renderer = .Some(renderer)
+            state.world_map_tiles = .Some(job)
+            fail e
+        }
+    }
+    job.renderer = .Some(renderer)
+    let disposed: bool = job.disposed
+    state.world_map_tiles = .Some(job)
+    match tile {
+        .Some(t) => {
+            if disposed { .Stale } else { .Tile(t) }
+        }
+        .None => .Stale,
+    }
+}
+
+/// Consumes a renderer: releases its loc/texture/var sub-loaders; the
+/// caches and indexes drop with it.
+priv fn release_renderer(move r: rs.map.WorldMapArchiveRenderer) {
+    rs.cache.loader.FactoryLocTypeLoader.release(move r.loc_type_loader)
+    rs.texture.TextureLoader.release(move r.texture_loader)
+    match move r.var_manager {
+        .Some(vars) => rs.config.vartype.VarManager.release(move vars),
+        .None => {}
+    }
+}
+
+/// Consumes the job at worker shutdown: releases the renderer and its
+/// var manager; the rest drops.
+pub fn WorldMapTileJob.release(move job: WorldMapTileJob) {
+    match move job.renderer {
+        .Some(renderer) => release_renderer(move renderer),
+        .None => {}
+    }
+    rs.config.vartype.VarManager.release(move job.vars)
+}
+
+priv fn WorldMapTileJob.get_renderer(mut job: WorldMapTileJob, mut cache_system: rs.cache.CacheSystem, cache_info: rs.cache.CacheInfo, loc_type_loader: rs.config.loctype.LocTypeLoader, texture_loader: rs.texture.TextureLoader, map_scenes: Vec<Option<rs.sprite.IndexedSprite>>, palette: rs.util.Palette) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match job.renderer.is_some() {
+        true => return (),
+        false => {}
+    }
+    if job.disposed { return () }
+    // Build into a local first: every fallible step runs before the
+    // job's renderer slot is touched.
+    for id in [rs.cache.IDX_OSRS_WORLD_MAP, rs.cache.IDX_OSRS_WORLD_MAP_GEOGRAPHY, rs.cache.IDX_OSRS_WORLD_MAP_GROUND] {
+        if cache_system.index_exists(id) { continue }
+        if !cache_system.open_index(id)? {
+            fail rs.cache.CacheError.IndexNotFound { index: id }
+        }
+    }
+    let config: rs.cache.CacheIndex = match cache_system.get_index(rs.cache.IDX_DAT2_CONFIGS) {
+        .Some(index) => index.to_owned(),
+        .None => fail rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS },
+    }
+    let map_functions: i32 = if cache_info.game == .Oldschool {
+        MAP_FUNCTIONS_OSRS
+    } else {
+        MAP_FUNCTIONS_RS2
+    }
+    let map_element_type_loader: Option<rs.config.meltype.MapElementTypeLoader> = match config.archive_exists(map_functions) {
+        true => .Some(rs.config.meltype.MapElementTypeLoader.new(cache_info.clone(), config.get_archive(map_functions, [])?)),
+        false => .None,
+    }
+    let overlay_loader: rs.config.floortype.ArchiveOverlayFloorTypeLoader = rs.config.floortype.ArchiveOverlayFloorTypeLoader.new(cache_info.clone(), config.get_archive(rs.cache.CFG_DAT2_OVERLAYS, [])?)
+    let renderer: rs.map.WorldMapArchiveRenderer = rs.map.WorldMapArchiveRenderer.new(
+        cache_system.clone(),
+        rs.cache.loader.FactoryLocTypeLoader.Standard(loc_type_loader.clone()),
+        map_element_type_loader,
+        overlay_loader,
+        custom.items.clone_texture_loader(texture_loader),
+        map_scenes.clone(),
+        .Some(job.vars.duplicate()),
+        palette.clone(),
+    )?
+    let old = move job.renderer
+    job.renderer = .Some(renderer)
+    match move old {
+        .Some(existing) => release_renderer(move existing),
+        .None => {}
+    }
+}

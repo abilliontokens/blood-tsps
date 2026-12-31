@@ -1,0 +1,1351 @@
+namespace rs.map
+
+const WALL_LINE_DARK: i32 = 0xcc0000
+const WALL_LINE_LIGHT: i32 = 0xcccccc
+
+/// One icon drawn on a rendered world map tile (`WorldMapRenderIcon`).
+pub struct WorldMapRenderIcon {
+    pub local_x: i32,
+    pub local_y: i32,
+    pub element_id: i32,
+    pub category: i32,
+    pub sprite_id: i32,
+    pub world_map_visible: Option<bool>,
+    pub name: Option<str>,
+    pub text_color: Option<i32>,
+    pub text_size: Option<i32>,
+    pub horizontal_alignment: Option<i32>,
+    pub vertical_alignment: Option<i32>,
+    pub source_plane: Option<i32>,
+    pub source_x: Option<i32>,
+    pub source_y: Option<i32>,
+    pub display_plane: Option<i32>,
+    pub display_x: Option<i32>,
+    pub display_y: Option<i32>
+}
+
+/// A rendered 64x64 region (`WorldMapRenderedTile`): RGBA pixels plus the
+/// region's dynamic icons.
+pub struct WorldMapRenderedTile {
+    pub pixels: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+    pub icons: Vec<WorldMapRenderIcon>
+}
+
+/// The slice of a `WorldMapArea` the archive renderer needs
+/// (`WorldMapRenderArea`).
+pub struct WorldMapRenderArea {
+    pub id: i32,
+    pub internal_name: str,
+    pub background_color: i32,
+    pub region_low_x: i32,
+    pub region_high_x: i32,
+    pub region_low_y: i32,
+    pub region_high_y: i32
+}
+
+pub fn WorldMapArea.render_area(a: WorldMapArea) -> WorldMapRenderArea {
+    WorldMapRenderArea { id: a.id, internal_name: a.internal_name.clone(), background_color: a.background_color, region_low_x: a.region_low_x, region_high_x: a.region_high_x, region_low_y: a.region_low_y, region_high_y: a.region_high_y }
+}
+
+/// One region being decoded/rendered (`WorldMapRegionRecord`).
+pub struct WorldMapRegion {
+    pub region_x: i32,
+    pub region_y: i32,
+    pub data0: Option<WorldMapData>,
+    pub data1: Vec<WorldMapData>,
+    pub static_icons: Vec<WorldMapRenderIcon>,
+    pub dynamic_icons: Vec<WorldMapRenderIcon>,
+    pub geography_loaded: bool
+}
+
+/// Everything loaded for one area (`WorldMapAreaDataRecord`).
+pub struct WorldMapAreaData {
+    pub area: WorldMapRenderArea,
+    pub data0: Vec<WorldMapData>,
+    pub data1: Vec<WorldMapData>,
+    pub static_icons: Vec<StaticWorldMapIcon>,
+    pub regions: std.OrderedMap<i32, WorldMapRegion>
+}
+
+/// Renders world map region images from the world map indexes
+/// (`WorldMapArchiveRenderer`). The original is async (it waits for streamed
+/// cache groups and yields before rasterizing); here loads are synchronous
+/// and a group the page cache does not hold yet fails
+/// `CacheError.GroupMissing`, so the caller retries when the group arrives.
+pub fn WorldMapArchiveRenderer.release(move r: WorldMapArchiveRenderer) {
+    rs.texture.TextureLoader.release(move r.texture_loader)
+    rs.cache.loader.FactoryLocTypeLoader.release(move r.loc_type_loader)
+    match move r.var_manager {
+        .Some(vm) => rs.config.vartype.VarManager.release(move vm),
+        .None => {},
+    }
+}
+
+pub struct WorldMapArchiveRenderer {
+    pub world_map_index: rs.cache.CacheIndex,
+    pub geography_index: rs.cache.CacheIndex,
+    pub ground_index: rs.cache.CacheIndex,
+    priv area_cache: std.OrderedMap<i32, Option<WorldMapAreaData>>,
+    priv ground_sprite_cache: std.OrderedMap<i64, Vec<i32>>,
+    priv scale_handlers: Vec<WorldMapScaleHandler>,
+    priv rendered_region_cache: std.OrderedMap<i64, WorldMapRenderedTile>,
+    priv rendered_region_cache_bytes: i64,
+    priv decoded_regions: std.OrderedMap<i64, i64>,
+    priv decoded_region_bytes: i64,
+    priv active_regions: std.OrderedMap<i64, i32>,
+    pub loc_type_loader: rs.cache.loader.FactoryLocTypeLoader,
+    pub map_element_type_loader: rs.config.meltype.MapElementTypeLoader,
+    priv has_map_element_type_loader: bool,
+    pub overlay_type_loader: rs.config.floortype.ArchiveOverlayFloorTypeLoader,
+    pub texture_loader: rs.texture.TextureLoader,
+    pub map_scenes: Vec<Option<rs.sprite.IndexedSprite>>,
+    pub var_manager: Option<rs.config.vartype.VarManager>,
+    pub palette: rs.util.Palette,
+    pub max_rendered_region_bytes: i64
+}
+
+/// Opens the three world map indexes from the cache system (failing
+/// `IndexNotFound` when one was never opened, as the original's constructor
+/// throws) and starts with empty caches.
+pub fn WorldMapArchiveRenderer.new(cache_system: rs.cache.CacheSystem, move loc_type_loader: rs.cache.loader.FactoryLocTypeLoader, move map_element_type_loader: Option<rs.config.meltype.MapElementTypeLoader>, move overlay_type_loader: rs.config.floortype.ArchiveOverlayFloorTypeLoader, move texture_loader: rs.texture.TextureLoader, move map_scenes: Vec<Option<rs.sprite.IndexedSprite>>, move var_manager: Option<rs.config.vartype.VarManager>, move palette: rs.util.Palette) -> WorldMapArchiveRenderer fails { rs.cache.CacheError } {
+    let world_map_index = match try cache_system.expect_index(rs.cache.IDX_OSRS_WORLD_MAP) {
+        .Ok(index) => index.to_owned(),
+        .Err(e) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            match var_manager {
+                .Some(vars) => rs.config.vartype.VarManager.release(move vars),
+                .None => {},
+            }
+            fail e
+        },
+    }
+    let geography_index = match try cache_system.expect_index(rs.cache.IDX_OSRS_WORLD_MAP_GEOGRAPHY) {
+        .Ok(index) => index.to_owned(),
+        .Err(e) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            match var_manager {
+                .Some(vars) => rs.config.vartype.VarManager.release(move vars),
+                .None => {},
+            }
+            fail e
+        },
+    }
+    let ground_index = match try cache_system.expect_index(rs.cache.IDX_OSRS_WORLD_MAP_GROUND) {
+        .Ok(index) => index.to_owned(),
+        .Err(e) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            match var_manager {
+                .Some(vars) => rs.config.vartype.VarManager.release(move vars),
+                .None => {},
+            }
+            fail e
+        },
+    }
+    let (element_loader, has_map_element_type_loader): (rs.config.meltype.MapElementTypeLoader, bool) = match map_element_type_loader {
+        .Some(l) => (l, true),
+        .None => (rs.config.meltype.MapElementTypeLoader.new(rs.cache.CacheInfo { name: "".clone(), game: rs.cache.GameType.Oldschool, environment: "".clone(), revision: 0, timestamp: "".clone(), size: 0i64 }, rs.cache.Archive.create(-1, [])), false),
+    }
+    WorldMapArchiveRenderer { world_map_index, geography_index, ground_index, area_cache: std.OrderedMap.new(), ground_sprite_cache: std.OrderedMap.new(), scale_handlers: [], rendered_region_cache: std.OrderedMap.new(), rendered_region_cache_bytes: 0i64, decoded_regions: std.OrderedMap.new(), decoded_region_bytes: 0i64, active_regions: std.OrderedMap.new(), loc_type_loader, map_element_type_loader: element_loader, has_map_element_type_loader, overlay_type_loader, texture_loader, map_scenes, var_manager, palette, max_rendered_region_bytes: 50331648i64 }
+}
+
+pub fn WorldMapArchiveRenderer.clear(mut r: WorldMapArchiveRenderer) {
+    r.area_cache.clear()
+    r.ground_sprite_cache.clear()
+    r.decoded_regions.clear()
+    r.decoded_region_bytes = 0i64
+    r.scale_handlers.clear()
+    r.rendered_region_cache.clear()
+    r.rendered_region_cache_bytes = 0i64
+}
+
+fn pack_region_key(area_id: i32, region_key: i32) -> i64 {
+    area_id.to_i64() * 4294967296i64 + (region_key.to_i64() & 4294967295i64)
+}
+
+fn pack_rendered_key(area_id: i32, map_x: i32, map_y: i32, pixels_per_tile: i32) -> i64 {
+    (((area_id.to_i64() * 512i64 + map_x.to_i64()) * 512i64 + map_y.to_i64()) * 16i64) + pixels_per_tile.to_i64()
+}
+
+fn pack_ground_key(group_id: i32, file_id: i32) -> i64 {
+    group_id.to_i64() * 4294967296i64 + (file_id.to_i64() & 4294967295i64)
+}
+
+/// Renders one region image (64*pixels_per_tile square RGBA) with its icons,
+/// or `.None` when the area/region has no geography or the ground sprite
+/// cannot be decoded. `pixels_per_tile` is a zoom scale, clamped to 1..8.
+pub fn WorldMapArchiveRenderer.load_tile(mut r: WorldMapArchiveRenderer, area: Option<WorldMapRenderArea>, map_x: i32, map_y: i32, pixels_per_tile: f64) -> Option<WorldMapRenderedTile> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let .Some(area) = area.clone() else { return .None }
+    let area_id = area.id
+    let p = pixels_per_tile
+    if p == 0.0 || p != p {
+        p = 1.0
+    }
+    let ppt: i32 = std.num.max(1, std.num.min(8, std.f64.ceil(p).to_i32()))
+    if !r.ensure_area_data(area.clone())? {
+        return .None
+    }
+    let region_key = get_region_key(map_x, map_y)
+    let region_record = match r.get_region_record(area.clone(), map_x, map_y) {
+        .Some(reg) => reg,
+        .None => return .None,
+    }
+    if region_record.data0.is_none() && region_record.data1.len() == 0 {
+        return .None
+    }
+    let cache_key = pack_rendered_key(area_id, map_x, map_y, ppt)
+    match r.rendered_region_cache.remove(cache_key) {
+        .Some(tile) => {
+            r.rendered_region_cache.insert(cache_key, tile.clone())
+            return .Some(tile)
+        },
+        .None => {},
+    }
+    let (source_group, source_file): (i32, i32) = match region_record.data0.clone() {
+        .Some(d) => (d.group_id, if d.headerless { d.file_id } else { 0 }),
+        .None => {
+            let first = region_record.data1[0u64].clone()
+            (first.group_id, if first.headerless { first.file_id } else { 0 })
+        },
+    }
+    let packed = pack_region_key(area_id, region_key)
+    r.pin_region(packed)
+    let ground_colors = match r.get_ground_colors(source_group, source_file)? {
+        .Some(colors) => colors,
+        .None => {
+            r.unpin_region(packed)
+            r.prune_decoded_regions()
+            return .None
+        },
+    }
+    let geo_ok = match try r.load_geography(area_id, region_key) {
+        .Ok(ok) => ok,
+        .Err(e) => {
+            r.unpin_region(packed)
+            r.prune_decoded_regions()
+            fail e
+        },
+    }
+    if !geo_ok {
+        r.unpin_region(packed)
+        r.prune_decoded_regions()
+        return .None
+    }
+    let loaded_region = match r.get_cached_region(area_id, region_key) {
+        .Some(reg) => reg,
+        .None => {
+            r.unpin_region(packed)
+            r.prune_decoded_regions()
+            return .None
+        },
+    }
+    let width = ppt * 64
+    let rgb_pixels: Vec<i32> = Vec.filled((width * width).to_u64(), 0)
+    let handler = r.get_scale_handler(ppt)
+    let drawn: bool = match loaded_region.data0.clone() {
+        .Some(d) => match try r.draw_map_data0(mut rgb_pixels.view_of_mut(), width, d, handler.clone(), ground_colors.view_of(), area.background_color) {
+            .Ok(_) => true,
+            .Err(e) => {
+                r.unpin_region(packed)
+                r.prune_decoded_regions()
+                fail e
+            },
+        },
+        .None => match try r.draw_map_data1(mut rgb_pixels.view_of_mut(), width, loaded_region.data1.view_of(), handler.clone(), ground_colors.view_of(), area.background_color) {
+            .Ok(_) => true,
+            .Err(e) => {
+                r.unpin_region(packed)
+                r.prune_decoded_regions()
+                fail e
+            },
+        },
+    }
+    let _ = drawn
+    let tile = WorldMapRenderedTile { pixels: convert_rgb_to_rgba(rgb_pixels.view_of()), width, height: width, icons: loaded_region.dynamic_icons.clone() }
+    r.set_rendered_region_cache(cache_key, tile.clone())
+    r.unpin_region(packed)
+    r.prune_decoded_regions()
+    .Some(tile)
+}
+
+/// The static and dynamic icons of one region, loaded with its geography, or
+/// `.None` when the area/region does not exist or its group has not arrived
+/// yet (the original returns undefined on a missing group here).
+pub fn WorldMapArchiveRenderer.get_icons(mut r: WorldMapArchiveRenderer, area: Option<WorldMapArea>, map_x: i32, map_y: i32) -> Option<Vec<WorldMapRenderIcon>> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let .Some(area) = area.clone() else { return .None }
+    let render_area = area.render_area()
+    let has_data = match try r.ensure_area_data(render_area.clone()) {
+        .Ok(has) => has,
+        .Err(e) => match e {
+            .GroupMissing { index, archive } => {
+                let _ = index
+                let _ = archive
+                return .None
+            },
+            _ => fail e,
+        },
+    }
+    if !has_data {
+        return .None
+    }
+    let region_key = get_region_key(map_x, map_y)
+    let region_record = match r.get_region_record(render_area, map_x, map_y) {
+        .Some(reg) => reg,
+        .None => return .None,
+    }
+    let packed = pack_region_key(area.id, region_key)
+    r.pin_region(packed)
+    let needs_geo = (region_record.data0.is_some() || region_record.data1.len() > 0) && !region_record.geography_loaded
+    if needs_geo {
+        match try r.load_geography(area.id, region_key) {
+            .Ok(_) => {},
+            .Err(e) => match e {
+                .GroupMissing { index, archive } => {
+                    let _ = index
+                    let _ = archive
+                    r.unpin_region(packed)
+                    r.prune_decoded_regions()
+                    return .None
+                },
+                _ => {
+                    r.unpin_region(packed)
+                    r.prune_decoded_regions()
+                    fail e
+                },
+            },
+        }
+    }
+    let loaded_region = match r.get_cached_region(area.id, region_key) {
+        .Some(reg) => reg,
+        .None => region_record,
+    }
+    let icons: Vec<WorldMapRenderIcon> = loaded_region.static_icons.clone()
+    for icon in loaded_region.dynamic_icons.view_of() {
+        icons.push(icon.clone())
+    }
+    r.unpin_region(packed)
+    r.prune_decoded_regions()
+    if icons.len() == 0 { .None } else { .Some(icons) }
+}
+
+pub fn WorldMapArchiveRenderer.pin_region(mut r: WorldMapArchiveRenderer, packed: i64) {
+    let count: i32 = match r.active_regions.get_cloned(packed) {
+        .Some(c) => c,
+        .None => 0,
+    }
+    r.active_regions.insert(packed, count + 1)
+}
+
+pub fn WorldMapArchiveRenderer.unpin_region(mut r: WorldMapArchiveRenderer, packed: i64) {
+    let count: i32 = match r.active_regions.get_cloned(packed) {
+        .Some(c) => c - 1,
+        .None => 0,
+    }
+    if count > 0 {
+        r.active_regions.insert(packed, count)
+    } else {
+        let _ = r.active_regions.remove(packed)
+    }
+}
+
+pub fn WorldMapArchiveRenderer.cache_area_data(mut r: WorldMapArchiveRenderer, id: i32, move data: Option<WorldMapAreaData>) {
+    let _ = r.area_cache.remove(id)
+    r.area_cache.insert(id, move data)
+    while r.area_cache.len() > 2 {
+        match r.area_cache.key_view_at(0u64) {
+            .Some(k) => {
+                let oldest = k.clone()
+                let _ = r.area_cache.remove(oldest)
+            },
+            .None => break,
+        }
+    }
+}
+
+/// True when area data (possibly a cached miss) is present; loads the
+/// composite map on first use. A missing group fails for the caller's retry;
+/// other load failures cache a miss, as the original does.
+pub fn WorldMapArchiveRenderer.ensure_area_data(mut r: WorldMapArchiveRenderer, area: WorldMapRenderArea) -> bool needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
+    match r.area_cache.remove(area.id) {
+        .Some(entry) => {
+            let has = entry.is_some()
+            r.area_cache.insert(area.id, entry)
+            return has
+        },
+        .None => {},
+    }
+    let composite_id = world_map_group_id(r.world_map_index, "compositemap")
+    if composite_id < 0 {
+        r.cache_area_data(area.id, .None)
+        return false
+    }
+    let failed: bool = false
+    let archive = r.world_map_index.get_archive(composite_id, []) catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+        _ => {
+            failed = true
+            rs.cache.Archive.create(-1, [])
+        },
+    }
+    if failed {
+        host.Log.line("[WorldMapArchiveRenderer] Failed to load area data areaId=${area.id} internalName=${area.internal_name}")
+        r.cache_area_data(area.id, .None)
+        return false
+    }
+    let file = composite_map_file_for(mut archive, area.id, area.internal_name.clone())
+    let .Some(file) = file else {
+        r.cache_area_data(area.id, .None)
+        return false
+    }
+    match try read_composite_map(file.data.view_of(), true, area.id) {
+        .Ok(comp) => {
+            let data = WorldMapAreaData { area: area.clone(), data0: comp.data0, data1: comp.data1, static_icons: comp.icons, regions: std.OrderedMap.new() }
+            r.cache_area_data(area.id, .Some(data))
+            true
+        },
+        .Err(_) => {
+            host.Log.line("[WorldMapArchiveRenderer] Failed to load area data areaId=${area.id} internalName=${area.internal_name}")
+            r.cache_area_data(area.id, .None)
+            false
+        },
+    }
+}
+
+pub fn WorldMapArchiveRenderer.get_cached_area_data(r: WorldMapArchiveRenderer, area_id: i32) -> Option<WorldMapAreaData> {
+    match r.area_cache.get_cloned(area_id) {
+        .Some(entry) => entry,
+        .None => .None,
+    }
+}
+
+pub fn WorldMapArchiveRenderer.get_cached_region(r: WorldMapArchiveRenderer, area_id: i32, region_key: i32) -> Option<WorldMapRegion> {
+    match r.get_cached_area_data(area_id) {
+        .Some(data) => data.regions.get_cloned(region_key),
+        .None => .None,
+    }
+}
+
+pub fn WorldMapArchiveRenderer.store_region(mut r: WorldMapArchiveRenderer, area_id: i32, region_key: i32, move region_record: WorldMapRegion) {
+    let .Some(data) = r.get_cached_area_data(area_id) else { return }
+    let data = data
+    data.regions.insert(region_key, move region_record)
+    r.area_cache.insert(area_id, .Some(data))
+}
+
+/// The region record for a region, built (with its static icons) on first
+/// use; `.None` outside the area bounds or without area data.
+pub fn WorldMapArchiveRenderer.get_region_record(mut r: WorldMapArchiveRenderer, area: WorldMapRenderArea, region_x: i32, region_y: i32) -> Option<WorldMapRegion> needs { host.Cache, host.Log, host.Clock } {
+    if region_x < area.region_low_x || region_x > area.region_high_x || region_y < area.region_low_y || region_y > area.region_high_y {
+        return .None
+    }
+    let key = get_region_key(region_x, region_y)
+    match r.get_cached_region(area.id, key) {
+        .Some(reg) => return .Some(reg),
+        .None => {},
+    }
+    let .Some(data) = r.get_cached_area_data(area.id) else { return .None }
+    let data0: Option<WorldMapData> = .None
+    for entry in data.data0.view_of() {
+        if entry.region_x == region_x && entry.region_y == region_y {
+            data0 = .Some(entry.clone())
+        }
+    }
+    let data1: Vec<WorldMapData> = []
+    for entry in data.data1.view_of() {
+        if entry.region_x == region_x && entry.region_y == region_y {
+            data1.push(entry.clone())
+        }
+    }
+    let static_icons = r.get_static_icons_for_region(data.static_icons.view_of(), region_x, region_y)
+    let region_record = WorldMapRegion { region_x, region_y, data0, data1, static_icons, dynamic_icons: [], geography_loaded: false }
+    r.store_region(area.id, key, region_record.clone())
+    .Some(region_record)
+}
+
+pub fn WorldMapArchiveRenderer.get_static_icons_for_region(mut r: WorldMapArchiveRenderer, static_icons: [StaticWorldMapIcon], region_x: i32, region_y: i32) -> Vec<WorldMapRenderIcon> needs { host.Cache, host.Log, host.Clock } {
+    let icons: Vec<WorldMapRenderIcon> = []
+    for icon in static_icons {
+        if (icon.x >> 6) != region_x || (icon.y >> 6) != region_y {
+            continue
+        }
+        let metadata = r.load_map_element(icon.element_id)
+        let fields = render_icon_fields(metadata)
+        match fields.world_map_visible {
+            .Some(false) => continue,
+            _ => {},
+        }
+        icons.push(WorldMapRenderIcon { local_x: icon.x & 63, local_y: icon.y & 63, element_id: icon.element_id, category: fields.category, sprite_id: fields.sprite_id, world_map_visible: fields.world_map_visible, name: fields.name, text_color: fields.text_color, text_size: fields.text_size, horizontal_alignment: fields.horizontal_alignment, vertical_alignment: fields.vertical_alignment, source_plane: .Some(icon.plane), source_x: .Some(icon.x), source_y: .Some(icon.y), display_plane: .Some(icon.plane), display_x: .Some(icon.x), display_y: .Some(icon.y) })
+    }
+    icons
+}
+
+struct RenderIconFields {
+    category: i32,
+    sprite_id: i32,
+    world_map_visible: Option<bool>,
+    name: Option<str>,
+    text_color: Option<i32>,
+    text_size: Option<i32>,
+    horizontal_alignment: Option<i32>,
+    vertical_alignment: Option<i32>
+}
+
+fn render_icon_fields(metadata: Option<rs.config.meltype.MapElementType>) -> RenderIconFields {
+    match metadata {
+        .Some(m) => RenderIconFields { category: m.category, sprite_id: m.sprite_id, world_map_visible: .Some(m.world_map_visible), name: m.name.clone(), text_color: .Some(m.text_color), text_size: .Some(m.text_size), horizontal_alignment: .Some(m.horizontal_alignment), vertical_alignment: .Some(m.vertical_alignment) },
+        .None => RenderIconFields { category: -1, sprite_id: -1, world_map_visible: .None, name: .None, text_color: .None, text_size: .None, horizontal_alignment: .None, vertical_alignment: .None },
+    }
+}
+
+pub fn WorldMapArchiveRenderer.load_map_element(mut r: WorldMapArchiveRenderer, element_id: i32) -> Option<rs.config.meltype.MapElementType> needs { host.Cache, host.Log, host.Clock } {
+    if !r.has_map_element_type_loader {
+        return .None
+    }
+    match try r.map_element_type_loader.load_cloned(element_id) {
+        .Ok(m) => .Some(m),
+        .Err(_) => .None,
+    }
+}
+
+/// Loads a region's geography (and builds its dynamic icons), reporting the
+/// decoded byte size and pruning old regions, as the original's
+/// `loadGeography`. Decode failures of a geography file read as `false`;
+/// a group that has not arrived yet fails for the caller's retry.
+pub fn WorldMapArchiveRenderer.load_geography(mut r: WorldMapArchiveRenderer, area_id: i32, region_key: i32) -> bool needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let packed = pack_region_key(area_id, region_key)
+    let previous_bytes: i64 = match r.decoded_regions.remove(packed) {
+        .Some(b) => {
+            r.decoded_regions.insert(packed, b)
+            b
+        },
+        .None => 0i64,
+    }
+    let region_record = match r.get_cached_region(area_id, region_key) {
+        .Some(reg) => reg,
+        .None => return false,
+    }
+    let was_loaded = region_record.geography_loaded
+    let loaded: bool = if region_record.geography_loaded {
+        true
+    } else {
+        region_record.dynamic_icons = []
+        let ok: bool = match region_record.data0.clone() {
+            .Some(d0) => {
+                let d0 = d0
+                if r.load_world_map_data_geography(mut d0)? {
+                    r.build_icons(mut region_record, d0.clone(), 0, 0, 64, 64)?
+                    region_record.data0 = .Some(d0)
+                    region_record.geography_loaded = true
+                    true
+                } else {
+                    region_record.data0 = .Some(d0)
+                    false
+                }
+            },
+            .None => {
+                let headerless: bool = if region_record.data1.len() == 0 {
+                    false
+                } else {
+                    region_record.data1[0u64].headerless
+                }
+                if headerless {
+                    if r.load_chunk_region_geography(mut region_record.data1.view_of_mut())? {
+                        region_record.geography_loaded = true
+                        let entries = region_record.data1.clone()
+                        for entry in entries.view_of() {
+                            r.build_icons(mut region_record, entry.clone(), entry.chunk_x * 8, entry.chunk_y * 8, 8, 8)?
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let missing_group: bool = false
+                    let missing_index: i32 = 0
+                    let missing_archive: i32 = 0
+                    let all_loaded: bool = true
+                    let count = region_record.data1.len()
+                    let idx: u64 = 0
+                    while idx < count {
+                        let entry = region_record.data1[idx].clone()
+                        match try r.load_world_map_data_geography(mut entry) {
+                            .Ok(ok) => {
+                                region_record.data1[idx] = entry
+                                if !ok {
+                                    all_loaded = false
+                                }
+                            },
+                            .Err(.GroupMissing { index, archive }) => {
+                                missing_group = true
+                                missing_index = index
+                                missing_archive = archive
+                                all_loaded = false
+                            },
+                            .Err(_) => {
+                                all_loaded = false
+                            },
+                        }
+                        if missing_group {
+                            // keep scanning like the original, which records
+                            // the first missing group and rethrows it below
+                        }
+                        idx += 1
+                    }
+                    if missing_group {
+                        r.store_region(area_id, region_key, region_record.clone())
+                        fail .GroupMissing { index: missing_index, archive: missing_archive }
+                    }
+                    if !all_loaded {
+                        false
+                    } else {
+                        region_record.geography_loaded = true
+                        let entries = region_record.data1.clone()
+                        for entry in entries.view_of() {
+                            r.build_icons(mut region_record, entry.clone(), entry.chunk_x * 8, entry.chunk_y * 8, 8, 8)?
+                        }
+                        true
+                    }
+                }
+            },
+        }
+        ok
+    }
+    r.store_region(area_id, region_key, region_record.clone())
+    if !was_loaded {
+        let bytes = region_geography_bytes(region_record.clone())
+        r.decoded_region_bytes += bytes - previous_bytes
+        r.decoded_regions.insert(packed, bytes)
+    }
+    r.prune_decoded_regions()
+    loaded
+}
+
+fn region_geography_bytes(region_record: WorldMapRegion) -> i64 {
+    let bytes: i64 = 0i64
+    let datas: Vec<WorldMapData> = match region_record.data0.clone() {
+        .Some(d) => {
+            let one: Vec<WorldMapData> = []
+            one.push(d)
+            one
+        },
+        .None => region_record.data1.clone(),
+    }
+    for data in datas.view_of() {
+        bytes += data.floor_underlay_ids.len().to_i64() * 2i64
+        for ids in data.floor_overlay_ids.view_of() {
+            bytes += ids.len().to_i64() * 2i64
+        }
+        for ids in data.overlay_shapes.view_of() {
+            bytes += ids.len().to_i64()
+        }
+        for ids in data.overlay_rotations.view_of() {
+            bytes += ids.len().to_i64()
+        }
+        for plane in data.decorations.view_of() {
+            bytes += plane.len().to_i64() * 8i64
+            for row in plane.view_of() {
+                match row.clone() {
+                    .Some(decs) => bytes += 32i64 + decs.len().to_i64() * 48i64,
+                    .None => {},
+                }
+            }
+        }
+    }
+    bytes
+}
+
+pub fn WorldMapArchiveRenderer.prune_decoded_regions(mut r: WorldMapArchiveRenderer) {
+    let entries = r.decoded_regions.entries()
+    for (packed, bytes) in entries.view_of() {
+        if r.decoded_regions.len() <= 16 && r.decoded_region_bytes <= 8388608i64 {
+            break
+        }
+        if r.active_regions.contains(packed) {
+            continue
+        }
+        let _ = r.decoded_regions.remove(packed)
+        r.decoded_region_bytes -= bytes
+        let area_id = (packed / 4294967296i64).to_i32()
+        let region_key = (packed & 4294967295i64).to_i32()
+        match r.get_cached_region(area_id, region_key) {
+            .Some(region_record) => {
+                let region_record = region_record
+                match region_record.data0.clone() {
+                    .Some(d) => {
+                        let d = d
+                        clear_geography_arrays(mut d)
+                        region_record.data0 = .Some(d)
+                    },
+                    .None => {},
+                }
+                for data in mut region_record.data1 {
+                    clear_geography_arrays(mut data)
+                }
+                region_record.dynamic_icons = []
+                region_record.geography_loaded = false
+                r.store_region(area_id, region_key, move region_record)
+            },
+            .None => {},
+        }
+    }
+}
+
+fn clear_geography_arrays(mut data: WorldMapData) {
+    data.floor_underlay_ids = []
+    data.floor_overlay_ids = []
+    data.overlay_shapes = []
+    data.overlay_rotations = []
+    data.decorations = []
+    data.geography_loaded = false
+}
+
+pub fn WorldMapArchiveRenderer.load_chunk_region_geography(mut r: WorldMapArchiveRenderer, mut entries: [WorldMapData]) -> bool needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
+    let all_loaded: bool = true
+    for entry in entries {
+        if !entry.geography_loaded {
+            all_loaded = false
+        }
+    }
+    if all_loaded {
+        return true
+    }
+    let first = entries[0u64].clone()
+    let file: Option<rs.cache.ArchiveFile> = match try r.geography_index.get_file(first.group_id, first.file_id, []) {
+        .Ok(f) => f,
+        .Err(.GroupMissing { index, archive }) => fail .GroupMissing { index, archive },
+        .Err(_) => {
+            host.Log.line("[WorldMap] chunk region geography regionX=${first.region_x} regionY=${first.region_y}")
+            return false
+        },
+    }
+    let .Some(file) = file else { return false }
+    match try decode_headerless_chunk_region(mut entries, file.data.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => {
+            host.Log.line("[WorldMap] chunk region geography regionX=${first.region_x} regionY=${first.region_y}")
+            false
+        },
+    }
+}
+
+pub fn WorldMapArchiveRenderer.load_world_map_data_geography(mut r: WorldMapArchiveRenderer, mut data: WorldMapData) -> bool needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
+    if data.geography_loaded {
+        return true
+    }
+    let file: Option<rs.cache.ArchiveFile> = match try r.geography_index.get_file(data.group_id, data.file_id, []) {
+        .Ok(f) => f,
+        .Err(.GroupMissing { index, archive }) => fail .GroupMissing { index, archive },
+        .Err(_) => {
+            host.Log.line("[WorldMapArchiveRenderer] Failed to load geography groupId=${data.group_id} fileId=${data.file_id}")
+            return false
+        },
+    }
+    let .Some(file) = file else { return false }
+    if data.kind == 0 {
+        match try decode_world_map_data0_geography(mut data, file.data.view_of()) {
+            .Ok(_) => true,
+            .Err(_) => {
+                host.Log.line("[WorldMapArchiveRenderer] Failed to load geography groupId=${data.group_id} fileId=${data.file_id}")
+                false
+            },
+        }
+    } else {
+        match try decode_world_map_data1_geography(mut data, file.data.view_of()) {
+            .Ok(_) => true,
+            .Err(_) => {
+                host.Log.line("[WorldMapArchiveRenderer] Failed to load geography groupId=${data.group_id} fileId=${data.file_id}")
+                false
+            },
+        }
+    }
+}
+
+pub fn WorldMapArchiveRenderer.build_icons(mut r: WorldMapArchiveRenderer, mut region_record: WorldMapRegion, data: WorldMapData, start_x: i32, start_y: i32, width: i32, height: i32) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let tile_x: i32 = start_x
+    while tile_x < start_x + width {
+        let tile_y: i32 = start_y
+        while tile_y < start_y + height {
+            let index = get_tile_index(tile_x, tile_y)
+            let tile_done: bool = false
+            let plane: i32 = 0
+            while plane < data.planes && !tile_done {
+                match data.decorations_at(plane, index) {
+                    .Some(decorations) => {
+                        if decorations.len() > 0 {
+                            for decoration in decorations.view_of() {
+                                let loc_type = r.loc_type_loader.load_cloned(decoration.object_definition_id)?
+                                let map_icon_id = r.resolve_map_icon_id(loc_type)?
+                                if map_icon_id == -1 {
+                                    continue
+                                }
+                                match r.create_loc_icon(region_record.region_x, region_record.region_y, data, map_icon_id, plane, tile_x, tile_y) {
+                                    .Some(icon) => region_record.dynamic_icons.push(icon),
+                                    .None => {},
+                                }
+                                tile_done = true
+                                break
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                plane += 1
+            }
+            tile_y += 1
+        }
+        tile_x += 1
+    }
+}
+
+pub fn WorldMapArchiveRenderer.resolve_map_icon_id(mut r: WorldMapArchiveRenderer, loc_type: rs.config.loctype.LocType) -> i32 needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match loc_type.transforms.clone() {
+        .Some(transforms) => {
+            let variant_id: Option<i32> = match r.var_manager {
+                .Some(vars) => loc_type.transform_id(vars),
+                .None => .None,
+            }
+            let transformed: Option<rs.config.loctype.LocType> = match variant_id {
+                .Some(transform_id) => .Some(r.loc_type_loader.load_cloned(transform_id)?),
+                .None => .None,
+            }
+            match transformed {
+                .Some(t) => {
+                    if t.map_function_id != -1 {
+                        return t.map_function_id
+                    }
+                },
+                .None => {},
+            }
+            for transform_id in transforms.view_of() {
+                if transform_id == -1 {
+                    continue
+                }
+                let candidate = r.loc_type_loader.load_cloned(transform_id)?
+                if candidate.map_function_id != -1 {
+                    return candidate.map_function_id
+                }
+            }
+            -1
+        },
+        .None => loc_type.map_function_id,
+    }
+}
+
+pub fn WorldMapArchiveRenderer.create_loc_icon(mut r: WorldMapArchiveRenderer, region_x: i32, region_y: i32, data: WorldMapData, element_id: i32, plane: i32, tile_x: i32, tile_y: i32) -> Option<WorldMapRenderIcon> needs { host.Cache, host.Log, host.Clock } {
+    let metadata = r.load_map_element(element_id)
+    let fields = render_icon_fields(metadata)
+    match fields.world_map_visible {
+        .Some(false) => return .None,
+        _ => {},
+    }
+    let source_plane = plane + data.min_plane
+    let (source_x, source_y): (i32, i32) = if data.kind == 0 {
+        (tile_x + data.region_x_low * 64, tile_y + data.region_y_low * 64)
+    } else {
+        (data.region_x_low * 64 + tile_x + data.chunk_x_low * 8, data.region_y_low * 64 + tile_y + data.chunk_y_low * 8)
+    }
+    .Some(WorldMapRenderIcon { local_x: tile_x & 63, local_y: tile_y & 63, element_id, category: fields.category, sprite_id: fields.sprite_id, world_map_visible: fields.world_map_visible, name: fields.name, text_color: fields.text_color, text_size: fields.text_size, horizontal_alignment: fields.horizontal_alignment, vertical_alignment: fields.vertical_alignment, source_plane: .Some(source_plane), source_x: .Some(source_x), source_y: .Some(source_y), display_plane: .Some(plane), display_x: .Some(region_x * 64 + tile_x), display_y: .Some(region_y * 64 + tile_y) })
+}
+
+pub fn WorldMapArchiveRenderer.draw_map_data0(mut r: WorldMapArchiveRenderer, mut pixels: [i32], width: i32, data: WorldMapData, handler: WorldMapScaleHandler, ground_colors: [i32], background_color: i32) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let tile_x: i32 = 0
+    while tile_x < 64 {
+        let tile_y: i32 = 0
+        while tile_y < 64 {
+            r.draw_tile_ground(mut pixels, width, tile_x, tile_y, data, handler, ground_colors, background_color)
+            r.draw_tile_overlays(mut pixels, width, tile_x, tile_y, data, handler, background_color)
+            tile_y += 1
+        }
+        tile_x += 1
+    }
+    let tx: i32 = 0
+    while tx < 64 {
+        let ty: i32 = 0
+        while ty < 64 {
+            r.draw_tile_decorations(mut pixels, width, tx, ty, data)?
+            ty += 1
+        }
+        tx += 1
+    }
+}
+
+pub fn WorldMapArchiveRenderer.draw_map_data1(mut r: WorldMapArchiveRenderer, mut pixels: [i32], width: i32, data_list: [WorldMapData], handler: WorldMapScaleHandler, ground_colors: [i32], background_color: i32) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    for data in data_list {
+        let tile_x: i32 = data.chunk_x * 8
+        while tile_x < data.chunk_x * 8 + 8 {
+            let tile_y: i32 = data.chunk_y * 8
+            while tile_y < data.chunk_y * 8 + 8 {
+                r.draw_tile_ground(mut pixels, width, tile_x, tile_y, data, handler, ground_colors, background_color)
+                r.draw_tile_overlays(mut pixels, width, tile_x, tile_y, data, handler, background_color)
+                tile_y += 1
+            }
+            tile_x += 1
+        }
+    }
+    for data in data_list {
+        let tile_x: i32 = data.chunk_x * 8
+        while tile_x < data.chunk_x * 8 + 8 {
+            let tile_y: i32 = data.chunk_y * 8
+            while tile_y < data.chunk_y * 8 + 8 {
+                r.draw_tile_decorations(mut pixels, width, tile_x, tile_y, data)?
+                tile_y += 1
+            }
+            tile_x += 1
+        }
+    }
+}
+
+pub fn WorldMapArchiveRenderer.draw_tile_ground(mut r: WorldMapArchiveRenderer, mut pixels: [i32], width: i32, tile_x: i32, tile_y: i32, data: WorldMapData, handler: WorldMapScaleHandler, ground_colors: [i32], background_color: i32) needs { host.Cache, host.Log, host.Clock } {
+    let index = get_tile_index(tile_x, tile_y)
+    let underlay_id = data.underlay_id(index) - 1
+    let overlay_id = data.overlay_id(0, index) - 1
+    let ppt = handler.pixels_per_tile
+    let x = tile_x * ppt
+    let y = (63 - tile_y) * ppt
+    if underlay_id == -1 && overlay_id == -1 {
+        fill_tile(mut pixels, width, x, y, ppt, background_color)
+        return
+    }
+    let overlay_color = if overlay_id != -1 { r.get_floor_overlay_color(overlay_id, background_color) } else { 0xff00ff }
+    let shape = data.overlay_shape(0, index)
+    if overlay_id > -1 && shape == 0 {
+        fill_tile(mut pixels, width, x, y, ppt, overlay_color)
+        return
+    }
+    let ground_index = tile_y * 64 + tile_x
+    let underlay_color = if data.underlay_id(index) == 0 {
+        background_color
+    } else if ground_index >= 0 && ground_index.to_u64() < ground_colors.len() {
+        ground_colors[ground_index.to_u64()]
+    } else {
+        0
+    }
+    if overlay_id == -1 {
+        fill_tile(mut pixels, width, x, y, ppt, underlay_color)
+        return
+    }
+    draw_template_tile(mut pixels, width, x, y, ppt, .Some(underlay_color), overlay_color, handler.get_template(shape, data.overlay_rotation(0, index)))
+}
+
+pub fn WorldMapArchiveRenderer.draw_tile_overlays(mut r: WorldMapArchiveRenderer, mut pixels: [i32], width: i32, tile_x: i32, tile_y: i32, data: WorldMapData, handler: WorldMapScaleHandler, background_color: i32) needs { host.Cache, host.Log, host.Clock } {
+    let index = get_tile_index(tile_x, tile_y)
+    let ppt = handler.pixels_per_tile
+    let x = tile_x * ppt
+    let y = (63 - tile_y) * ppt
+    let plane: i32 = 1
+    while plane < data.planes {
+        let overlay_id = data.overlay_id(plane, index) - 1
+        if overlay_id > -1 {
+            let overlay_color = r.get_floor_overlay_color(overlay_id, background_color)
+            let shape = data.overlay_shape(plane, index)
+            if shape == 0 {
+                fill_tile(mut pixels, width, x, y, ppt, overlay_color)
+            } else {
+                // The original passes no underlay here: only the shape's
+                // overlay half is drawn and the layer below shows through.
+                draw_template_tile(mut pixels, width, x, y, ppt, .None, overlay_color, handler.get_template(shape, data.overlay_rotation(plane, index)))
+            }
+        }
+        plane += 1
+    }
+}
+
+pub fn WorldMapArchiveRenderer.draw_tile_decorations(mut r: WorldMapArchiveRenderer, mut pixels: [i32], width: i32, tile_x: i32, tile_y: i32, data: WorldMapData) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    r.draw_map_scene_lines(mut pixels, width, tile_x, tile_y, data)?
+    r.draw_map_scene(mut pixels, width, tile_x, tile_y, data)?
+}
+
+pub fn WorldMapArchiveRenderer.draw_map_scene_lines(mut r: WorldMapArchiveRenderer, mut pixels: [i32], width: i32, tile_x: i32, tile_y: i32, data: WorldMapData) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let index = get_tile_index(tile_x, tile_y)
+    let plane: i32 = 0
+    while plane < data.planes {
+        match data.decorations_at(plane, index) {
+            .Some(decorations) => {
+                for decoration in decorations.view_of() {
+                    if !((decoration.decoration >= 0 && decoration.decoration <= 3) || decoration.decoration == 9) {
+                        continue
+                    }
+                    let loc_type = r.loc_type_loader.load_cloned(decoration.object_definition_id)?
+                    let color = if loc_type.is_interactive != 0 { WALL_LINE_DARK } else { WALL_LINE_LIGHT }
+                    if decoration.decoration == 0 {
+                        draw_wall_line(mut pixels, width, tile_x, tile_y, decoration.rotation, color)
+                    } else if decoration.decoration == 2 {
+                        draw_wall_line(mut pixels, width, tile_x, tile_y, decoration.rotation, WALL_LINE_LIGHT)
+                        draw_wall_line(mut pixels, width, tile_x, tile_y, decoration.rotation + 1, color)
+                    } else if decoration.decoration == 3 {
+                        draw_corner_point(mut pixels, width, tile_x, tile_y, decoration.rotation, color)
+                    } else if decoration.decoration == 9 {
+                        draw_diagonal_line(mut pixels, width, tile_x, tile_y, decoration.rotation, color)
+                    }
+                }
+            },
+            .None => {},
+        }
+        plane += 1
+    }
+}
+
+pub fn WorldMapArchiveRenderer.draw_map_scene(mut r: WorldMapArchiveRenderer, mut pixels: [i32], width: i32, tile_x: i32, tile_y: i32, data: WorldMapData) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let index = get_tile_index(tile_x, tile_y)
+    let plane: i32 = 0
+    while plane < data.planes {
+        match data.decorations_at(plane, index) {
+            .Some(decorations) => {
+                for decoration in decorations.view_of() {
+                    if !((decoration.decoration >= 10 && decoration.decoration <= 11) || decoration.decoration == 22) {
+                        continue
+                    }
+                    let loc_type = r.loc_type_loader.load_cloned(decoration.object_definition_id)?
+                    if loc_type.map_scene_id == -1 {
+                        continue
+                    }
+                    match r.map_scenes.get_cloned(loc_type.map_scene_id.to_u64()) {
+                        .Some(.Some(sprite)) => {
+                            let ppt = std.num.max(1, width / 64)
+                            let size_tiles = if decoration.rotation != 1 && decoration.rotation != 3 { loc_type.size_y } else { loc_type.size_x }
+                            draw_indexed_sprite_scaled(mut pixels, width, width, sprite, tile_x * ppt, (64 - size_tiles - tile_y) * ppt, ppt * 2, ppt * 2)
+                        },
+                        .Some(.None) => {},
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+        plane += 1
+    }
+}
+
+pub fn draw_wall_line(mut pixels: [i32], width: i32, tile_x: i32, tile_y: i32, rotation: i32, color: i32) {
+    let ppt = std.num.max(1, width / 64)
+    let x = tile_x * ppt
+    let y = (63 - tile_y) * ppt
+    let normalized = rotation & 3
+    if normalized == 0 {
+        draw_vertical_line(mut pixels, width, x, y, ppt, color)
+    } else if normalized == 1 {
+        draw_horizontal_line(mut pixels, width, x, y, ppt, color)
+    } else if normalized == 2 {
+        draw_vertical_line(mut pixels, width, x + ppt - 1, y, ppt, color)
+    } else {
+        draw_horizontal_line(mut pixels, width, x, y + ppt - 1, ppt, color)
+    }
+}
+
+pub fn draw_corner_point(mut pixels: [i32], width: i32, tile_x: i32, tile_y: i32, rotation: i32, color: i32) {
+    let ppt = std.num.max(1, width / 64)
+    let x = tile_x * ppt
+    let y = (63 - tile_y) * ppt
+    let rgb = color & 0xffffff
+    if (rotation & 3) == 0 {
+        put_pixel(mut pixels, y * width + x, rgb)
+    } else if (rotation & 3) == 1 {
+        put_pixel(mut pixels, y * width + x + ppt - 1, rgb)
+    } else if (rotation & 3) == 2 {
+        put_pixel(mut pixels, (y + ppt - 1) * width + x + ppt - 1, rgb)
+    } else {
+        put_pixel(mut pixels, (y + ppt - 1) * width + x, rgb)
+    }
+}
+
+pub fn draw_diagonal_line(mut pixels: [i32], width: i32, tile_x: i32, tile_y: i32, rotation: i32, color: i32) {
+    let ppt = std.num.max(1, width / 64)
+    let x = tile_x * ppt
+    let y = (63 - tile_y) * ppt
+    let rgb = color & 0xffffff
+    let i: i32 = 0
+    while i < ppt {
+        if (rotation & 1) == 0 {
+            put_pixel(mut pixels, (y + ppt - 1 - i) * width + x + i, rgb)
+        } else {
+            put_pixel(mut pixels, (y + i) * width + x + i, rgb)
+        }
+        i += 1
+    }
+}
+
+pub fn draw_vertical_line(mut pixels: [i32], width: i32, x: i32, y: i32, height: i32, color: i32) {
+    let rgb = color & 0xffffff
+    let yy: i32 = 0
+    while yy < height {
+        put_pixel(mut pixels, (y + yy) * width + x, rgb)
+        yy += 1
+    }
+}
+
+pub fn draw_horizontal_line(mut pixels: [i32], width: i32, x: i32, y: i32, line_width: i32, color: i32) {
+    let rgb = color & 0xffffff
+    let offset = y * width + x
+    let xx: i32 = 0
+    while xx < line_width {
+        put_pixel(mut pixels, offset + xx, rgb)
+        xx += 1
+    }
+}
+
+pub fn fill_tile(mut pixels: [i32], width: i32, x: i32, y: i32, size: i32, color: i32) {
+    let rgb = color & 0xffffff
+    let yy: i32 = 0
+    while yy < size {
+        let xx: i32 = 0
+        while xx < size {
+            put_pixel(mut pixels, (y + yy) * width + x + xx, rgb)
+            xx += 1
+        }
+        yy += 1
+    }
+}
+
+/// Draws one tile shape: template cells (non-zero) take the overlay colour,
+/// the rest the underlay colour — or keep the layer below when the underlay
+/// is `.None`. Without a template the whole tile is the overlay colour.
+pub fn draw_template_tile(mut pixels: [i32], width: i32, x: i32, y: i32, size: i32, underlay_color: Option<i32>, overlay_color: i32, template: Option<Vec<i8>>) {
+    match template {
+        .None => {
+            fill_tile(mut pixels, width, x, y, size, overlay_color)
+            return
+        },
+        .Some(t) => {
+            let overlay_rgb = overlay_color & 0xffffff
+            match underlay_color {
+                .None => {
+                    let yy: i32 = 0
+                    while yy < size {
+                        let xx: i32 = 0
+                        while xx < size {
+                            let ti = (yy * size + xx).to_u64()
+                            if ti < t.len() && t[ti] != 0i8 {
+                                put_pixel(mut pixels, (y + yy) * width + x + xx, overlay_rgb)
+                            }
+                            xx += 1
+                        }
+                        yy += 1
+                    }
+                },
+                .Some(underlay) => {
+                    let underlay_rgb = underlay & 0xffffff
+                    let yy: i32 = 0
+                    while yy < size {
+                        let xx: i32 = 0
+                        while xx < size {
+                            let ti = (yy * size + xx).to_u64()
+                            let filled = ti < t.len() && t[ti] != 0i8
+                            put_pixel(mut pixels, (y + yy) * width + x + xx, if filled { overlay_rgb } else { underlay_rgb })
+                            xx += 1
+                        }
+                        yy += 1
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Draws an indexed sprite scaled into a destination rectangle (the
+/// original's blit with fixed-point steps).
+pub fn draw_indexed_sprite_scaled(mut pixels: [i32], width: i32, height: i32, sprite: rs.sprite.IndexedSprite, x_in: i32, y_in: i32, draw_width_in: i32, draw_height_in: i32) {
+    let step_x: f64 = (sprite.width << 16).to_f64() / draw_width_in.to_f64()
+    let step_y: f64 = (sprite.height << 16).to_f64() / draw_height_in.to_f64()
+    let x = x_in
+    let y = y_in
+    let source_x_start: f64 = 0.0
+    let source_y_start: f64 = 0.0
+    if sprite.x_offset > 0 {
+        let adjust = js.to_int32((step_x + (sprite.x_offset << 16).to_f64() - 1.0) / step_x)
+        x += adjust
+        source_x_start += adjust.to_f64() * step_x - (sprite.x_offset << 16).to_f64()
+    }
+    if sprite.y_offset > 0 {
+        let adjust = js.to_int32((step_y + (sprite.y_offset << 16).to_f64() - 1.0) / step_y)
+        y += adjust
+        source_y_start += adjust.to_f64() * step_y - (sprite.y_offset << 16).to_f64()
+    }
+    let draw_width = draw_width_in
+    let draw_height = draw_height_in
+    if sprite.sub_width < sprite.width {
+        draw_width = js.to_int32((step_x + (sprite.sub_width << 16).to_f64() - source_x_start - 1.0) / step_x)
+    }
+    if sprite.sub_height < sprite.height {
+        draw_height = js.to_int32((step_y + (sprite.sub_height << 16).to_f64() - source_y_start - 1.0) / step_y)
+    }
+    let start_x = std.num.max(0, x)
+    let start_y = std.num.max(0, y)
+    let end_x = std.num.min(width, x + draw_width)
+    let end_y = std.num.min(height, y + draw_height)
+    let dst_y: i32 = start_y
+    while dst_y < end_y {
+        let src_y = js.sar(js.to_int32(source_y_start + (dst_y - y).to_f64() * step_y), 16)
+        if src_y >= 0 && src_y < sprite.sub_height {
+            let dst_x: i32 = start_x
+            while dst_x < end_x {
+                let src_x = js.sar(js.to_int32(source_x_start + (dst_x - x).to_f64() * step_x), 16)
+                if src_x >= 0 && src_x < sprite.sub_width {
+                    let src_index: u64 = (src_y * sprite.sub_width + src_x).to_u64()
+                    if src_index < sprite.pixels.len() {
+                        let palette_index = sprite.pixels[src_index].to_u64()
+                        let alpha_zero: bool = match sprite.alpha {
+                            .Some(alphas) => src_index < alphas.len() && alphas[src_index] == 0u8,
+                            .None => false,
+                        }
+                        if palette_index != 0 && !alpha_zero && palette_index < sprite.palette.len() {
+                            put_pixel(mut pixels, dst_y * width + dst_x, sprite.palette[palette_index] & 0xffffff)
+                        }
+                    }
+                }
+                dst_x += 1
+            }
+        }
+        dst_y += 1
+    }
+}
+
+fn put_pixel(mut pixels: [i32], index: i32, value: i32) {
+    if index >= 0 && index.to_u64() < pixels.len() {
+        pixels[index.to_u64()] = value
+    }
+}
+
+pub fn WorldMapArchiveRenderer.get_floor_overlay_color(mut r: WorldMapArchiveRenderer, floor_overlay_id: i32, default_color: i32) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let overlay: rs.config.floortype.OverlayFloorType = match try r.overlay_type_loader.load_cloned(floor_overlay_id) {
+        .Ok(o) => o,
+        .Err(_) => return default_color,
+    }
+    let hsl: i32 = -1
+    if overlay.secondary_rgb >= 0 {
+        hsl = rs.util.pack_hsl(overlay.secondary_hue, overlay.secondary_saturation, overlay.secondary_lightness)
+    } else if overlay.texture_id >= 0 {
+        hsl = r.texture_loader.get_average_hsl(overlay.texture_id)
+    } else if overlay.primary_rgb == 16711935 {
+        return default_color
+    } else {
+        hsl = rs.util.pack_hsl(overlay.hue, overlay.saturation, overlay.lightness)
+    }
+    let idx = rs.util.adjust_overlay_light(hsl, 96)
+    if idx < 0 || idx > 65534 {
+        return default_color
+    }
+    r.palette.rgb_at(idx)
+}
+
+pub fn WorldMapArchiveRenderer.get_ground_colors(mut r: WorldMapArchiveRenderer, group_id: i32, file_id: i32) -> Option<Vec<i32>> needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
+    let key = pack_ground_key(group_id, file_id)
+    match r.ground_sprite_cache.remove(key) {
+        .Some(colors) => {
+            r.ground_sprite_cache.insert(key, colors.clone())
+            return .Some(colors)
+        },
+        .None => {},
+    }
+    let failed: bool = false
+    let archive = r.ground_index.get_archive(group_id, []) catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+        _ => {
+            failed = true
+            rs.cache.Archive.create(-1, [])
+        },
+    }
+    if failed {
+        host.Log.line("[WorldMapArchiveRenderer] Failed to load ground sprite groupId=${group_id}")
+        return .None
+    }
+    let file_bytes: Option<Vec<u8>> = match archive.get_file(file_id) {
+        .Some(f) => .Some(f.to_owned().data),
+        .None => match archive.get_file(0) {
+            .Some(f) => .Some(f.to_owned().data),
+            .None => {
+                let files = archive.files()
+                if files.len() == 0 { .None } else { .Some(files[0u64].clone().data) }
+            },
+        },
+    }
+    let .Some(bytes) = file_bytes else { return .None }
+    let .Some(colors) = decode_world_map_sprite(bytes.view_of()) else { return .None }
+    r.ground_sprite_cache.insert(key, colors.clone())
+    while r.ground_sprite_cache.len() > 32 {
+        match r.ground_sprite_cache.key_view_at(0u64) {
+            .Some(k) => {
+                let oldest = k.clone()
+                let _ = r.ground_sprite_cache.remove(oldest)
+            },
+            .None => break,
+        }
+    }
+    .Some(colors)
+}
+
+/// Decodes one ground sprite into 64x64 RGB colours. Every ground sprite is
+/// an 8-bit RGB PNG; other formats have no synchronous decoder in Blood
+/// (the original falls back to the browser image decoder) and read as
+/// `.None` here.
+fn decode_world_map_sprite(data: [u8]) -> Option<Vec<i32>> {
+    let png = decode_rgb_png(data)?
+    let w = std.num.min(64, png.width)
+    let h = std.num.min(64, png.height)
+    let colors: Vec<i32> = Vec.filled(4096u64, 0)
+    let y: i32 = 0
+    while y < h {
+        let x: i32 = 0
+        while x < w {
+            colors[(y * 64 + x).to_u64()] = png.rgb[(y * png.width + x).to_u64()]
+            x += 1
+        }
+        y += 1
+    }
+    .Some(colors)
+}
+
+pub fn WorldMapArchiveRenderer.get_scale_handler(mut r: WorldMapArchiveRenderer, pixels_per_tile: i32) -> WorldMapScaleHandler {
+    for handler in r.scale_handlers.view_of() {
+        if handler.pixels_per_tile == pixels_per_tile {
+            return handler.clone()
+        }
+    }
+    let handler = WorldMapScaleHandler.new(pixels_per_tile)
+    r.scale_handlers.push(handler.clone())
+    handler
+}
+
+pub fn WorldMapArchiveRenderer.set_rendered_region_cache(mut r: WorldMapArchiveRenderer, key: i64, move tile: WorldMapRenderedTile) {
+    let max_bytes = r.max_rendered_region_bytes
+    if max_bytes <= 0 {
+        return
+    }
+    match r.rendered_region_cache.remove(key) {
+        .Some(previous) => r.rendered_region_cache_bytes -= previous.pixels.len().to_i64(),
+        .None => {},
+    }
+    r.rendered_region_cache_bytes += tile.pixels.len().to_i64()
+    r.rendered_region_cache.insert(key, move tile)
+    while r.rendered_region_cache_bytes > max_bytes {
+        match r.rendered_region_cache.key_view_at(0u64) {
+            .Some(k) => {
+                let oldest = k.clone()
+                match r.rendered_region_cache.remove(oldest) {
+                    .Some(removed) => r.rendered_region_cache_bytes -= removed.pixels.len().to_i64(),
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+}
+
+fn convert_rgb_to_rgba(rgb_pixels: [i32]) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.filled(rgb_pixels.len() * 4u64, 0u8)
+    let offset: u64 = 0
+    let i: u64 = 0
+    while i < rgb_pixels.len() {
+        let rgb = rgb_pixels[i] & 0xffffff
+        pixels[offset] = (rgb >> 16).to_u8()
+        pixels[offset + 1u64] = (rgb >> 8).to_u8()
+        pixels[offset + 2u64] = rgb.to_u8()
+        pixels[offset + 3u64] = 255u8
+        offset += 4
+        i += 1
+    }
+    pixels
+}

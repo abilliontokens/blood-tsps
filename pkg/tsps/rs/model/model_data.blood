@@ -1,0 +1,864 @@
+// `ModelData` from `rs/model/ModelData.ts`: core type, normal merging,
+// model merging and copying. The cache decoders live in
+// model_data_decode.blood; geometry operations and lighting in
+// model_data_ops.blood. The TS base class `Entity` is not ported as a type:
+// its `height` field is inlined and its virtuals are ModelData's own
+// can_merge_normals / merge_normals.
+namespace rs.model
+
+/// The stamp caches behind the TS statics `mergedNormalsModel0Cache` /
+/// `mergedNormalsModel1Cache` and their counter: one state per caller (there
+/// is no global mutable state), sized 10000 exactly as the original.
+pub struct MergeNormalsState {
+    pub count: i32 = 0
+    pub model0_cache: Vec<i32> = []
+    pub model1_cache: Vec<i32> = []
+}
+
+pub fn MergeNormalsState.new() -> MergeNormalsState {
+    MergeNormalsState { count: 0, model0_cache: Vec.filled(10000, 0), model1_cache: Vec.filled(10000, 0) }
+}
+
+/// A decoded model before lighting: vertices, faces, texture placement and
+/// skins. Typed arrays become Vec<i32> holding the values the JS arrays
+/// held (signed bytes sign-extended, colors 0..65535, Int16 fields wrapped
+/// to signed range at decode); `undefined` arrays are None.
+pub struct ModelData {
+    pub version: i32 = -1
+    pub hd_uv_orientation: i32 = 0
+    /// Entity.height, inlined.
+    pub height: i32 = 1000
+    pub vertices_count: i32 = 0
+    pub used_vertex_count: i32 = 0
+    pub vertices_x: Vec<i32> = []
+    pub vertices_y: Vec<i32> = []
+    pub vertices_z: Vec<i32> = []
+    pub contour_vertices_y: Option<Vec<i32>> = .None
+    pub face_count: i32 = 0
+    pub indices1: Vec<i32> = []
+    pub indices2: Vec<i32> = []
+    pub indices3: Vec<i32> = []
+    pub face_render_types: Option<Vec<i32>> = .None
+    pub face_render_priorities: Option<Vec<i32>> = .None
+    pub face_alphas: Option<Vec<i32>> = .None
+    pub texture_coords: Option<Vec<i32>> = .None
+    pub face_colors: Vec<i32> = []
+    pub face_textures: Option<Vec<i32>> = .None
+    pub priority: i32 = 0
+    pub texture_face_count: i32 = 0
+    pub texture_render_types: Option<Vec<i32>> = .None
+    pub texture_mapping_p: Option<Vec<i32>> = .None
+    pub texture_mapping_m: Option<Vec<i32>> = .None
+    pub texture_mapping_n: Option<Vec<i32>> = .None
+    pub texture_scale_x: Option<Vec<i32>> = .None
+    pub texture_scale_y: Option<Vec<i32>> = .None
+    pub texture_scale_z: Option<Vec<i32>> = .None
+    pub texture_rotation: Option<Vec<i32>> = .None
+    pub texture_direction: Option<Vec<i32>> = .None
+    pub texture_speed: Option<Vec<i32>> = .None
+    pub texture_trans_u: Option<Vec<i32>> = .None
+    pub texture_trans_v: Option<Vec<i32>> = .None
+    pub vertex_skins: Option<Vec<i32>> = .None
+    pub face_skins: Option<Vec<i32>> = .None
+    pub vertex_labels: Option<Vec<Vec<i32>>> = .None
+    pub face_labels: Option<Vec<Vec<i32>>> = .None
+    pub anim_maya_groups: Option<Vec<Vec<i32>>> = .None
+    pub anim_maya_scales: Option<Vec<Vec<i32>>> = .None
+    pub face_normals: Option<Vec<Option<FaceNormal>>> = .None
+    pub normals: Option<Vec<Option<VertexNormal>>> = .None
+    pub merged_normals: Option<Vec<Option<VertexNormal>>> = .None
+    pub ambient: i32 = 0
+    pub contrast: i32 = 0
+    pub is_bounds_calculated: bool = false
+    pub min_height: i32 = 0
+    pub min_x: i32 = 0
+    pub max_x: i32 = 0
+    pub min_y: i32 = 0
+    pub max_y: i32 = 0
+    pub min_z: i32 = 0
+    pub max_z: i32 = 0
+}
+
+pub fn ModelData.new() -> ModelData {
+    ModelData { version: -1, vertices_count: 0, used_vertex_count: 0, face_count: 0, priority: 0, is_bounds_calculated: false }
+}
+
+/// The value a TS Int8Array store would hold.
+priv fn model_wrap_i8(v: i32) -> i32 {
+    let r = ((v % 256) + 256) % 256
+    if r >= 128 { r - 256 } else { r }
+}
+
+/// The value a TS Int16Array store would hold.
+priv fn model_wrap_i16(v: i32) -> i32 {
+    let r = ((v % 65536) + 65536) % 65536
+    if r >= 32768 { r - 65536 } else { r }
+}
+
+priv fn model_zeros(count: i32) -> Vec<i32> {
+    if count <= 0 { [] } else { Vec.filled(count.to_u64(), 0) }
+}
+
+/// Typed-array read: 0 outside the array, where JS reads undefined.
+priv fn model_at(xs: [i32], i: i32) -> i32 {
+    if i < 0 || i.to_u64() >= xs.len() { 0 } else { xs[i.to_u64()] }
+}
+
+/// Typed-array write: dropped outside the array, exactly as JS.
+priv fn model_set(mut xs: [i32], i: i32, v: i32) {
+    if i >= 0 && i.to_u64() < xs.len() { xs[i.to_u64()] = v }
+}
+
+priv fn model_at_vec(xs: [Vec<i32>], i: i32) -> Vec<i32> {
+    if i < 0 || i.to_u64() >= xs.len() { [] } else { xs[i.to_u64()].clone() }
+}
+
+/// `blendLight` (see rs.util.blend_light).
+pub fn ModelData.adjust_lightness(hsl: i32, lightness: i32) -> i32 {
+    rs.util.blend_light(hsl, lightness)
+}
+
+pub fn ModelData.clamp_lightness(lightness: i32) -> i32 {
+    if lightness < 2 { 2 } else if lightness > 126 { 126 } else { lightness }
+}
+
+pub fn ModelData.can_merge_normals(m: ModelData) -> bool {
+    true
+}
+
+priv fn model_normal_at(xs: [Option<VertexNormal>], i: i32) -> VertexNormal {
+    if i < 0 || i.to_u64() >= xs.len() {
+        VertexNormal.new()
+    } else {
+        match xs[i.to_u64()] {
+            .Some(n) => n,
+            .None => VertexNormal.new(),
+        }
+    }
+}
+
+priv fn model_merged_at(xs: [Option<VertexNormal>], i: i32) -> Option<VertexNormal> {
+    if i < 0 || i.to_u64() >= xs.len() { .None } else { xs[i.to_u64()] }
+}
+
+priv fn model_none_normals(count: i32) -> Vec<Option<VertexNormal>> {
+    if count <= 0 { [] } else { Vec.filled(count.to_u64(), .None) }
+}
+
+priv fn model_stamp(mut cache: [i32], idx: i32, stamp: i32) {
+    if idx >= 0 && idx.to_u64() < cache.len() { cache[idx.to_u64()] = stamp }
+}
+
+priv fn model_stamped(cache: [i32], idx: i32, stamp: i32) -> bool {
+    idx >= 0 && idx.to_u64() < cache.len() && cache[idx.to_u64()] == stamp
+}
+
+priv fn model_hide_faces(mut m: ModelData, cache: [i32], stamp: i32) {
+    let types: Vec<i32> = match m.face_render_types.clone() {
+        .Some(xs) => xs,
+        .None => model_zeros(m.face_count),
+    }
+    let created = m.face_render_types.is_some()
+    let i: i32 = 0
+    while i < m.face_count {
+        if model_stamped(cache, model_at(m.indices1.view_of(), i), stamp)
+            && model_stamped(cache, model_at(m.indices2.view_of(), i), stamp)
+            && model_stamped(cache, model_at(m.indices3.view_of(), i), stamp) {
+            model_set(mut types, i, 2)
+            created = true
+        }
+        i += 1
+    }
+    if created { m.face_render_types = .Some(move types) }
+}
+
+/// Merges the vertex normals of two models where vertices coincide exactly
+/// (the TS static mergeNormals; the stamp state replaces the TS statics).
+@overflow(wrap)
+pub fn ModelData.merge_normals(mut state: MergeNormalsState, mut model0: ModelData, mut model1: ModelData, offset_x: i32, offset_y: i32, offset_z: i32, hide_occluded_faces: bool) {
+    model0.calculate_bounds()
+    model0.calculate_vertex_normals()
+    model1.calculate_bounds()
+    model1.calculate_vertex_normals()
+    let normals0: Vec<Option<VertexNormal>> = match model0.normals.clone() {
+        .Some(xs) => xs,
+        .None => return,
+    }
+    let normals1: Vec<Option<VertexNormal>> = match model1.normals.clone() {
+        .Some(xs) => xs,
+        .None => return,
+    }
+    state.count += 1
+    let ys0: Vec<i32> = match model0.contour_vertices_y.clone() {
+        .Some(v) => v,
+        .None => model0.vertices_y.clone(),
+    }
+    let ys1: Vec<i32> = match model1.contour_vertices_y.clone() {
+        .Some(v) => v,
+        .None => model1.vertices_y.clone(),
+    }
+    // Most neighbours never touch: when no vertex of model0 can land inside
+    // model1's ranges, nothing merges.
+    if model0.max_x - offset_x < model1.min_x
+        || model0.min_x - offset_x > model1.max_x
+        || model0.max_z - offset_z < model1.min_z
+        || model0.min_z - offset_z > model1.max_z
+        || model0.min_y - offset_y > model1.min_height {
+        return
+    }
+    let merged0: Vec<Option<VertexNormal>> = match model0.merged_normals.clone() {
+        .Some(xs) => xs,
+        .None => model_none_normals(model0.used_vertex_count),
+    }
+    let merged1: Vec<Option<VertexNormal>> = match model1.merged_normals.clone() {
+        .Some(xs) => xs,
+        .None => model_none_normals(model1.used_vertex_count),
+    }
+    let merged0_touched = model0.merged_normals.is_some()
+    let merged1_touched = model1.merged_normals.is_some()
+    let heads = common.utils.Int32IndexMap.new()
+    let heads_built = false
+    let next: Vec<i32> = []
+    let merged_count: i32 = 0
+    let v0: i32 = 0
+    while v0 < model0.used_vertex_count {
+        let normal0 = model_normal_at(normals0.view_of(), v0)
+        if normal0.magnitude != 0 {
+            let y = model_at(ys0.view_of(), v0) - offset_y
+            if y <= model1.min_height {
+                let x = model_at(model0.vertices_x.view_of(), v0) - offset_x
+                if x >= model1.min_x && x <= model1.max_x {
+                    let z = model_at(model0.vertices_z.view_of(), v0) - offset_z
+                    if z >= model1.min_z && z <= model1.max_z {
+                        if !heads_built {
+                            heads = common.utils.Int32IndexMap.with_capacity(model1.used_vertex_count)
+                            next = model_zeros(model1.used_vertex_count)
+                            let v1d: i32 = model1.used_vertex_count - 1
+                            while v1d >= 0 {
+                                if model_normal_at(normals1.view_of(), v1d).magnitude != 0 {
+                                    let key = js.imul(model_at(model1.vertices_x.view_of(), v1d), 16777619) ^ model_at(model1.vertices_z.view_of(), v1d)
+                                    next[v1d.to_u64()] = match heads.get(key) {
+                                        .Some(h) => h,
+                                        .None => -1,
+                                    }
+                                    heads.set(key, v1d)
+                                }
+                                v1d -= 1
+                            }
+                            heads_built = true
+                        }
+                        let bucket = js.imul(x, 16777619) ^ z
+                        let v1: i32 = match heads.get(bucket) {
+                            .Some(h) => h,
+                            .None => -1,
+                        }
+                        while v1 >= 0 {
+                            if model_at(ys1.view_of(), v1) == y
+                                && model_at(model1.vertices_x.view_of(), v1) == x
+                                && model_at(model1.vertices_z.view_of(), v1) == z {
+                                let normal1 = model_normal_at(normals1.view_of(), v1)
+                                let e0 = match model_merged_at(merged0.view_of(), v0) {
+                                    .Some(n) => n,
+                                    .None => normal0,
+                                }
+                                if v0 >= 0 && v0.to_u64() < merged0.len() {
+                                    merged0[v0.to_u64()] = .Some(VertexNormal { x: e0.x + normal1.x, y: e0.y + normal1.y, z: e0.z + normal1.z, magnitude: e0.magnitude + normal1.magnitude })
+                                }
+                                merged0_touched = true
+                                let e1 = match model_merged_at(merged1.view_of(), v1) {
+                                    .Some(n) => n,
+                                    .None => normal1,
+                                }
+                                if v1 >= 0 && v1.to_u64() < merged1.len() {
+                                    merged1[v1.to_u64()] = .Some(VertexNormal { x: e1.x + normal0.x, y: e1.y + normal0.y, z: e1.z + normal0.z, magnitude: e1.magnitude + normal0.magnitude })
+                                }
+                                merged1_touched = true
+                                merged_count += 1
+                                model_stamp(mut state.model0_cache, v0, state.count)
+                                model_stamp(mut state.model1_cache, v1, state.count)
+                            }
+                            v1 = model_at(next.view_of(), v1)
+                            if v1 < 0 { break }
+                        }
+                    }
+                }
+            }
+        }
+        v0 += 1
+    }
+    if merged0_touched { model0.merged_normals = .Some(move merged0) }
+    if merged1_touched { model1.merged_normals = .Some(move merged1) }
+    if merged_count >= 3 && hide_occluded_faces {
+        model_hide_faces(mut model0, state.model0_cache.view_of(), state.count)
+        model_hide_faces(mut model1, state.model1_cache.view_of(), state.count)
+    }
+}
+
+priv fn model_merge_copy_vertex(mut vertices_x: [i32], mut vertices_y: [i32], mut vertices_z: [i32], mut vertex_skins: [i32], mut maya_groups: [Option<Vec<i32>>], mut maya_scales: [Option<Vec<i32>>], has_maya: bool, model: ModelData, index: i32, count: i32) -> (i32, i32) {
+    let vert_x = model_at(model.vertices_x.view_of(), index)
+    let vert_y = model_at(model.vertices_y.view_of(), index)
+    let vert_z = model_at(model.vertices_z.view_of(), index)
+    let i: i32 = 0
+    while i < count {
+        if model_at(vertices_x, i) == vert_x && model_at(vertices_y, i) == vert_y && model_at(vertices_z, i) == vert_z {
+            return (i, count)
+        }
+        i += 1
+    }
+    if count >= 0 && count.to_u64() < vertices_x.len() {
+        vertices_x[count.to_u64()] = vert_x
+        vertices_y[count.to_u64()] = vert_y
+        vertices_z[count.to_u64()] = vert_z
+        let skin: i32 = match model.vertex_skins.clone() {
+            .Some(xs) => model_at(xs, index),
+            .None => -1,
+        }
+        model_set(mut vertex_skins, count, skin)
+        if has_maya {
+            match model.anim_maya_groups.clone() {
+                .Some(gs) => {
+                    if count >= 0 && count.to_u64() < maya_groups.len() {
+                        maya_groups[count.to_u64()] = .Some(model_at_vec(gs.view_of(), index))
+                    }
+                    match model.anim_maya_scales.clone() {
+                        .Some(ss) => {
+                            if count >= 0 && count.to_u64() < maya_scales.len() {
+                                maya_scales[count.to_u64()] = .Some(model_at_vec(ss.view_of(), index))
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    (count, count + 1)
+}
+
+priv fn model_merge_claim(mut claimed: [u8], mut vertices_x: [i32], mut vertices_y: [i32], mut vertices_z: [i32], mut vertex_skins: [i32], mut maya_groups: [Option<Vec<i32>>], mut maya_scales: [Option<Vec<i32>>], has_maya: bool, model: ModelData, index: i32, count: i32) -> i32 {
+    if index >= 0 && index.to_u64() < claimed.len() {
+        if claimed[index.to_u64()] != 0 { return count }
+        claimed[index.to_u64()] = 1
+    }
+    let r = model_merge_copy_vertex(mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model, index, count)
+    r.1
+}
+
+/// Merges `models`, keeping their face order. Vertices at the same position
+/// are shared, and the first model to add one decides its animation label.
+/// `vertex_order` (empty: none) lists some of the same models in the order
+/// they claim vertices. Missing entries (None) are skipped, as the
+/// original's undefined slots. The @overflow(wrap) mirrors JS number
+/// arithmetic on the counters.
+@overflow(wrap)
+pub fn ModelData.merge(models: [Option<ModelData>], count: i32, vertex_order: [Option<ModelData>]) -> ModelData {
+    let result = ModelData.new()
+    result.version = 12
+    let total_vertices: i32 = 0
+    let total_faces: i32 = 0
+    let total_tex_faces: i32 = 0
+    let result_priority: i32 = -1
+    let has_render_types = false
+    let has_render_priorities = false
+    let has_alphas = false
+    let has_face_skins = false
+    let has_textures = false
+    let has_texture_coords = false
+    let has_maya = false
+    let i: i32 = 0
+    while i < count {
+        match models[i.to_u64()].clone() {
+            .Some(model) => {
+                total_vertices += model.vertices_count
+                total_faces += model.face_count
+                total_tex_faces += model.texture_face_count
+                if model.face_render_priorities.is_some() {
+                    has_render_priorities = true
+                } else {
+                    if result_priority == -1 { result_priority = model.priority }
+                    if result_priority != model.priority { has_render_priorities = true }
+                }
+                has_render_types = has_render_types || model.face_render_types.is_some()
+                has_alphas = has_alphas || model.face_alphas.is_some()
+                has_face_skins = has_face_skins || model.face_skins.is_some()
+                has_textures = has_textures || model.face_textures.is_some()
+                has_texture_coords = has_texture_coords || model.texture_coords.is_some()
+                has_maya = has_maya || model.anim_maya_groups.is_some()
+            },
+            .None => {},
+        }
+        i += 1
+    }
+    let vertices_x: Vec<i32> = model_zeros(total_vertices)
+    let vertices_y: Vec<i32> = model_zeros(total_vertices)
+    let vertices_z: Vec<i32> = model_zeros(total_vertices)
+    let vertex_skins: Vec<i32> = model_zeros(total_vertices)
+    let indices1: Vec<i32> = model_zeros(total_faces)
+    let indices2: Vec<i32> = model_zeros(total_faces)
+    let indices3: Vec<i32> = model_zeros(total_faces)
+    let face_render_types: Vec<i32> = if has_render_types { model_zeros(total_faces) } else { [] }
+    let face_render_priorities: Vec<i32> = if has_render_priorities { model_zeros(total_faces) } else { [] }
+    let face_alphas: Vec<i32> = if has_alphas { model_zeros(total_faces) } else { [] }
+    let face_skins: Vec<i32> = if has_face_skins { model_zeros(total_faces) } else { [] }
+    let face_textures: Vec<i32> = if has_textures { model_zeros(total_faces) } else { [] }
+    let texture_coords: Vec<i32> = if has_texture_coords { model_zeros(total_faces) } else { [] }
+    let maya_empty: Vec<Option<Vec<i32>>> = []
+    let maya_groups: Vec<Option<Vec<i32>>> = if has_maya { Vec.filled(total_vertices.to_u64(), .None) } else { maya_empty.clone() }
+    let maya_scales: Vec<Option<Vec<i32>>> = if has_maya { Vec.filled(total_vertices.to_u64(), .None) } else { maya_empty }
+    let face_colors: Vec<i32> = model_zeros(total_faces)
+    let texture_render_types: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let texture_mapping_p: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let texture_mapping_m: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let texture_mapping_n: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let texture_scale_x: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let texture_scale_y: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let texture_scale_z: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let texture_rotation: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let texture_direction: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let texture_speed: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let texture_trans_u: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let texture_trans_v: Vec<i32> = if total_tex_faces > 0 { model_zeros(total_tex_faces) } else { [] }
+    let vertices_count: i32 = 0
+    let face_count: i32 = 0
+    let texture_face_count: i32 = 0
+    let vo: i32 = 0
+    while vo.to_u64() < vertex_order.len() {
+        match vertex_order[vo.to_u64()].clone() {
+            .Some(model) => {
+                let claimed: Vec<u8> = if model.vertices_count > 0 { Vec.filled(model.vertices_count.to_u64(), 0u8) } else { [] }
+                let f: i32 = 0
+                while f < model.face_count {
+                    vertices_count = model_merge_claim(mut claimed, mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(model.indices1.view_of(), f), vertices_count)
+                    vertices_count = model_merge_claim(mut claimed, mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(model.indices2.view_of(), f), vertices_count)
+                    vertices_count = model_merge_claim(mut claimed, mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(model.indices3.view_of(), f), vertices_count)
+                    f += 1
+                }
+                let tf: i32 = 0
+                while tf < model.texture_face_count {
+                    let trt: Vec<i32> = match model.texture_render_types.clone() {
+                        .Some(xs) => xs,
+                        .None => [],
+                    }
+                    if model_at(trt.view_of(), tf) == 0 {
+                        let mp: Vec<i32> = match model.texture_mapping_p.clone() {
+                            .Some(xs) => xs,
+                            .None => [],
+                        }
+                        let mm: Vec<i32> = match model.texture_mapping_m.clone() {
+                            .Some(xs) => xs,
+                            .None => [],
+                        }
+                        let mn: Vec<i32> = match model.texture_mapping_n.clone() {
+                            .Some(xs) => xs,
+                            .None => [],
+                        }
+                        vertices_count = model_merge_claim(mut claimed, mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(mp.view_of(), tf), vertices_count)
+                        vertices_count = model_merge_claim(mut claimed, mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(mm.view_of(), tf), vertices_count)
+                        vertices_count = model_merge_claim(mut claimed, mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(mn.view_of(), tf), vertices_count)
+                    }
+                    tf += 1
+                }
+            },
+            .None => {},
+        }
+        vo += 1
+    }
+    let mi: i32 = 0
+    while mi < count {
+        match models[mi.to_u64()].clone() {
+            .Some(model) => {
+                let src_render_types: Vec<i32> = match model.face_render_types.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let src_priorities: Vec<i32> = match model.face_render_priorities.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let src_alphas: Vec<i32> = match model.face_alphas.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let src_face_skins: Vec<i32> = match model.face_skins.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let src_face_textures: Vec<i32> = match model.face_textures.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let src_texture_coords: Vec<i32> = match model.texture_coords.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let f: i32 = 0
+                while f < model.face_count {
+                    if has_render_types && model.face_render_types.is_some() {
+                        model_set(mut face_render_types, face_count, model_at(src_render_types.view_of(), f))
+                    }
+                    if has_render_priorities {
+                        if model.face_render_priorities.is_some() {
+                            model_set(mut face_render_priorities, face_count, model_at(src_priorities.view_of(), f))
+                        } else {
+                            model_set(mut face_render_priorities, face_count, model.priority)
+                        }
+                    }
+                    if has_alphas && model.face_alphas.is_some() {
+                        model_set(mut face_alphas, face_count, model_at(src_alphas.view_of(), f))
+                    }
+                    if has_face_skins {
+                        if model.face_skins.is_some() {
+                            model_set(mut face_skins, face_count, model_at(src_face_skins.view_of(), f))
+                        } else {
+                            model_set(mut face_skins, face_count, -1)
+                        }
+                    }
+                    if has_textures {
+                        if model.face_textures.is_some() {
+                            model_set(mut face_textures, face_count, model_at(src_face_textures.view_of(), f))
+                        } else {
+                            model_set(mut face_textures, face_count, -1)
+                        }
+                    }
+                    if has_texture_coords {
+                        let c = model_at(src_texture_coords.view_of(), f)
+                        if model.texture_coords.is_some() && c != -1 {
+                            model_set(mut texture_coords, face_count, model_wrap_i8(texture_face_count + c))
+                        } else {
+                            model_set(mut texture_coords, face_count, -1)
+                        }
+                    }
+                    model_set(mut face_colors, face_count, model_at(model.face_colors.view_of(), f))
+                    let r1 = model_merge_copy_vertex(mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(model.indices1.view_of(), f), vertices_count)
+                    model_set(mut indices1, face_count, r1.0)
+                    vertices_count = r1.1
+                    let r2 = model_merge_copy_vertex(mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(model.indices2.view_of(), f), vertices_count)
+                    model_set(mut indices2, face_count, r2.0)
+                    vertices_count = r2.1
+                    let r3 = model_merge_copy_vertex(mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(model.indices3.view_of(), f), vertices_count)
+                    model_set(mut indices3, face_count, r3.0)
+                    vertices_count = r3.1
+                    face_count += 1
+                    f += 1
+                }
+                let trt_src: Vec<i32> = match model.texture_render_types.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let tmp_src: Vec<i32> = match model.texture_mapping_p.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let tmm_src: Vec<i32> = match model.texture_mapping_m.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let tmn_src: Vec<i32> = match model.texture_mapping_n.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let tsx_src: Vec<i32> = match model.texture_scale_x.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let tsy_src: Vec<i32> = match model.texture_scale_y.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let tsz_src: Vec<i32> = match model.texture_scale_z.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let trot_src: Vec<i32> = match model.texture_rotation.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let tdir_src: Vec<i32> = match model.texture_direction.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let tspd_src: Vec<i32> = match model.texture_speed.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let ttu_src: Vec<i32> = match model.texture_trans_u.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let ttv_src: Vec<i32> = match model.texture_trans_v.clone() {
+                    .Some(xs) => xs,
+                    .None => [],
+                }
+                let tf: i32 = 0
+                while tf < model.texture_face_count {
+                    let type_v = model_at(trt_src.view_of(), tf)
+                    model_set(mut texture_render_types, texture_face_count, type_v)
+                    if type_v == 0 {
+                        let rp = model_merge_copy_vertex(mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(tmp_src.view_of(), tf), vertices_count)
+                        model_set(mut texture_mapping_p, texture_face_count, model_wrap_i16(rp.0))
+                        vertices_count = rp.1
+                        let rm = model_merge_copy_vertex(mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(tmm_src.view_of(), tf), vertices_count)
+                        model_set(mut texture_mapping_m, texture_face_count, model_wrap_i16(rm.0))
+                        vertices_count = rm.1
+                        let rn = model_merge_copy_vertex(mut vertices_x, mut vertices_y, mut vertices_z, mut vertex_skins, mut maya_groups, mut maya_scales, has_maya, model.clone(), model_at(tmn_src.view_of(), tf), vertices_count)
+                        model_set(mut texture_mapping_n, texture_face_count, model_wrap_i16(rn.0))
+                        vertices_count = rn.1
+                    }
+                    if type_v >= 1 && type_v <= 3 {
+                        model_set(mut texture_mapping_p, texture_face_count, model_at(tmp_src.view_of(), tf))
+                        model_set(mut texture_mapping_m, texture_face_count, model_at(tmm_src.view_of(), tf))
+                        model_set(mut texture_mapping_n, texture_face_count, model_at(tmn_src.view_of(), tf))
+                        model_set(mut texture_scale_x, texture_face_count, model_at(tsx_src.view_of(), tf))
+                        model_set(mut texture_scale_y, texture_face_count, model_at(tsy_src.view_of(), tf))
+                        model_set(mut texture_scale_z, texture_face_count, model_at(tsz_src.view_of(), tf))
+                        model_set(mut texture_rotation, texture_face_count, model_at(trot_src.view_of(), tf))
+                        model_set(mut texture_direction, texture_face_count, model_at(tdir_src.view_of(), tf))
+                        model_set(mut texture_speed, texture_face_count, model_at(tspd_src.view_of(), tf))
+                    }
+                    if type_v == 2 {
+                        model_set(mut texture_trans_u, texture_face_count, model_at(ttu_src.view_of(), tf))
+                        model_set(mut texture_trans_v, texture_face_count, model_at(ttv_src.view_of(), tf))
+                    }
+                    texture_face_count += 1
+                    tf += 1
+                }
+            },
+            .None => {},
+        }
+        mi += 1
+    }
+    result.vertices_count = vertices_count
+    result.face_count = face_count
+    result.texture_face_count = texture_face_count
+    result.priority = result_priority
+    result.vertices_x = move vertices_x
+    result.vertices_y = move vertices_y
+    result.vertices_z = move vertices_z
+    result.vertex_skins = .Some(move vertex_skins)
+    result.indices1 = move indices1
+    result.indices2 = move indices2
+    result.indices3 = move indices3
+    if has_render_types { result.face_render_types = .Some(move face_render_types) }
+    if has_render_priorities { result.face_render_priorities = .Some(move face_render_priorities) }
+    if has_alphas { result.face_alphas = .Some(move face_alphas) }
+    if has_face_skins { result.face_skins = .Some(move face_skins) }
+    if has_textures { result.face_textures = .Some(move face_textures) }
+    if has_texture_coords { result.texture_coords = .Some(move texture_coords) }
+    if has_maya {
+        let groups: Vec<Vec<i32>> = []
+        let scales: Vec<Vec<i32>> = []
+        let gi: i32 = 0
+        while gi.to_u64() < maya_groups.len() {
+            let gv: Vec<i32> = []
+            match maya_groups[gi.to_u64()].clone() {
+                .Some(v) => {
+                    let vi: u64 = 0
+                    while vi < v.len() {
+                        gv.push(v[vi])
+                        vi += 1
+                    }
+                },
+                .None => {},
+            }
+            groups.push(move gv)
+            let sv: Vec<i32> = []
+            match maya_scales[gi.to_u64()].clone() {
+                .Some(v) => {
+                    let vi: u64 = 0
+                    while vi < v.len() {
+                        sv.push(v[vi])
+                        vi += 1
+                    }
+                },
+                .None => {},
+            }
+            scales.push(move sv)
+            gi += 1
+        }
+        result.anim_maya_groups = .Some(move groups)
+        result.anim_maya_scales = .Some(move scales)
+    }
+    result.face_colors = move face_colors
+    if total_tex_faces > 0 {
+        result.texture_render_types = .Some(move texture_render_types)
+        result.texture_mapping_p = .Some(move texture_mapping_p)
+        result.texture_mapping_m = .Some(move texture_mapping_m)
+        result.texture_mapping_n = .Some(move texture_mapping_n)
+        result.texture_scale_x = .Some(move texture_scale_x)
+        result.texture_scale_y = .Some(move texture_scale_y)
+        result.texture_scale_z = .Some(move texture_scale_z)
+        result.texture_rotation = .Some(move texture_rotation)
+        result.texture_direction = .Some(move texture_direction)
+        result.texture_speed = .Some(move texture_speed)
+        result.texture_trans_u = .Some(move texture_trans_u)
+        result.texture_trans_v = .Some(move texture_trans_v)
+    }
+    result.used_vertex_count = vertices_count
+    result
+}
+
+/// Copies the vertex at `index` into `m`, sharing by position (the TS
+/// copyVertex). Returns the index in `m`.
+pub fn ModelData.copy_vertex(mut m: ModelData, model: ModelData, index: i32) -> i32 {
+    let vert_x = model_at(model.vertices_x.view_of(), index)
+    let vert_y = model_at(model.vertices_y.view_of(), index)
+    let vert_z = model_at(model.vertices_z.view_of(), index)
+    let count = m.vertices_count
+    let i: i32 = 0
+    while i < count {
+        if model_at(m.vertices_x.view_of(), i) == vert_x && model_at(m.vertices_y.view_of(), i) == vert_y && model_at(m.vertices_z.view_of(), i) == vert_z {
+            return i
+        }
+        i += 1
+    }
+    if count >= 0 && count.to_u64() < m.vertices_x.len() {
+        m.vertices_x[count.to_u64()] = vert_x
+        m.vertices_y[count.to_u64()] = vert_y
+        m.vertices_z[count.to_u64()] = vert_z
+        match m.vertex_skins.clone() {
+            .Some(xs) => {
+                let skin: i32 = match model.vertex_skins.clone() {
+                    .Some(src) => model_at(src.view_of(), index),
+                    .None => -1,
+                }
+                if count.to_u64() < xs.len() { xs[count.to_u64()] = skin }
+                m.vertex_skins = .Some(move xs)
+            },
+            .None => {},
+        }
+        match model.anim_maya_groups.clone() {
+            .Some(gs) => {
+                match m.anim_maya_groups.clone() {
+                    .Some(groups) => {
+                        if count >= 0 && count.to_u64() < groups.len() {
+                            groups[count.to_u64()] = model_at_vec(gs.view_of(), index)
+                        }
+                        m.anim_maya_groups = .Some(move groups)
+                    },
+                    .None => {},
+                }
+                match model.anim_maya_scales.clone() {
+                    .Some(ss) => {
+                        match m.anim_maya_scales.clone() {
+                            .Some(scales) => {
+                                if count >= 0 && count.to_u64() < scales.len() {
+                                    scales[count.to_u64()] = model_at_vec(ss.view_of(), index)
+                                }
+                                m.anim_maya_scales = .Some(move scales)
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    m.vertices_count = count + 1
+    count
+}
+
+/// Fills `dest` from `model` (the TS instance copyFrom). The shallow flags
+/// only choose aliasing in the original; Blood values are owned, so every
+/// array is copied either way and the flags are accepted for signature
+/// compatibility. Fields the original does not copy (version, contour
+/// vertices, bounds) keep `dest`'s defaults.
+pub fn ModelData.copy_from_into(mut dest: ModelData, model: ModelData, shallow_indices: bool, shallow_vertices: bool, shallow_colors: bool, shallow_textures: bool) {
+    dest.vertices_count = model.vertices_count
+    dest.used_vertex_count = model.used_vertex_count
+    dest.hd_uv_orientation = model.hd_uv_orientation
+    dest.face_count = model.face_count
+    dest.texture_face_count = model.texture_face_count
+    dest.indices1 = model.indices1.clone()
+    dest.indices2 = model.indices2.clone()
+    dest.indices3 = model.indices3.clone()
+    dest.vertices_x = model.vertices_x.clone()
+    dest.vertices_y = model.vertices_y.clone()
+    dest.vertices_z = model.vertices_z.clone()
+    dest.face_colors = model.face_colors.clone()
+    dest.face_textures = model.face_textures.clone()
+    dest.face_alphas = model.face_alphas.clone()
+    dest.face_render_types = model.face_render_types.clone()
+    dest.face_render_priorities = model.face_render_priorities.clone()
+    dest.texture_coords = model.texture_coords.clone()
+    dest.priority = model.priority
+    dest.texture_render_types = model.texture_render_types.clone()
+    dest.texture_mapping_p = model.texture_mapping_p.clone()
+    dest.texture_mapping_m = model.texture_mapping_m.clone()
+    dest.texture_mapping_n = model.texture_mapping_n.clone()
+    dest.texture_scale_x = model.texture_scale_x.clone()
+    dest.texture_scale_y = model.texture_scale_y.clone()
+    dest.texture_scale_z = model.texture_scale_z.clone()
+    dest.texture_rotation = model.texture_rotation.clone()
+    dest.texture_direction = model.texture_direction.clone()
+    dest.texture_speed = model.texture_speed.clone()
+    dest.texture_trans_u = model.texture_trans_u.clone()
+    dest.texture_trans_v = model.texture_trans_v.clone()
+    dest.vertex_skins = model.vertex_skins.clone()
+    dest.face_skins = model.face_skins.clone()
+    dest.vertex_labels = model.vertex_labels.clone()
+    dest.face_labels = model.face_labels.clone()
+    dest.normals = model.normals.clone()
+    dest.face_normals = model.face_normals.clone()
+    dest.merged_normals = model.merged_normals.clone()
+    dest.anim_maya_groups = model.anim_maya_groups.clone()
+    dest.anim_maya_scales = model.anim_maya_scales.clone()
+    dest.ambient = model.ambient
+    dest.contrast = model.contrast
+}
+
+/// A copy of `model` (the TS static copyFrom).
+pub fn ModelData.copy_from(model: ModelData, shallow_indices: bool, shallow_vertices: bool, shallow_colors: bool, shallow_textures: bool) -> ModelData {
+    let dest = ModelData.new()
+    ModelData.copy_from_into(mut dest, model, shallow_indices, shallow_vertices, shallow_colors, shallow_textures)
+    dest
+}
+
+/// A shallow-by-TS-reference copy (the TS instance `copy`; named `copied`
+/// because `copy` is reserved in Blood). Blood copies own their arrays.
+/// Like the original, merged normals, contour vertices, Maya groups,
+/// version and bounds are not carried over.
+pub fn ModelData.copied(m: ModelData) -> ModelData {
+    let dest = ModelData.new()
+    dest.face_render_types = m.face_render_types.clone()
+    dest.vertices_count = m.vertices_count
+    dest.used_vertex_count = m.used_vertex_count
+    dest.hd_uv_orientation = m.hd_uv_orientation
+    dest.face_count = m.face_count
+    dest.texture_face_count = m.texture_face_count
+    dest.vertices_x = m.vertices_x.clone()
+    dest.vertices_y = m.vertices_y.clone()
+    dest.vertices_z = m.vertices_z.clone()
+    dest.indices1 = m.indices1.clone()
+    dest.indices2 = m.indices2.clone()
+    dest.indices3 = m.indices3.clone()
+    dest.face_render_priorities = m.face_render_priorities.clone()
+    dest.face_alphas = m.face_alphas.clone()
+    dest.texture_coords = m.texture_coords.clone()
+    dest.face_colors = m.face_colors.clone()
+    dest.face_textures = m.face_textures.clone()
+    dest.priority = m.priority
+    dest.texture_render_types = m.texture_render_types.clone()
+    dest.texture_mapping_p = m.texture_mapping_p.clone()
+    dest.texture_mapping_m = m.texture_mapping_m.clone()
+    dest.texture_mapping_n = m.texture_mapping_n.clone()
+    dest.texture_scale_x = m.texture_scale_x.clone()
+    dest.texture_scale_y = m.texture_scale_y.clone()
+    dest.texture_scale_z = m.texture_scale_z.clone()
+    dest.texture_rotation = m.texture_rotation.clone()
+    dest.texture_direction = m.texture_direction.clone()
+    dest.texture_speed = m.texture_speed.clone()
+    dest.texture_trans_u = m.texture_trans_u.clone()
+    dest.texture_trans_v = m.texture_trans_v.clone()
+    dest.vertex_skins = m.vertex_skins.clone()
+    dest.face_skins = m.face_skins.clone()
+    dest.vertex_labels = m.vertex_labels.clone()
+    dest.face_labels = m.face_labels.clone()
+    dest.normals = m.normals.clone()
+    dest.face_normals = m.face_normals.clone()
+    dest.ambient = m.ambient
+    dest.contrast = m.contrast
+    dest
+}

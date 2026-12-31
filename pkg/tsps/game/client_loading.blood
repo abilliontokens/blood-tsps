@@ -1,0 +1,738 @@
+namespace game
+
+// OsrsClient cache initialization and phased loading (initCache /
+// runPhasedLoading), plus the loaded-var change handlers the original
+// installs on the VarManager during phase 7.
+//
+// Dropped with their host ownership: the JS5 range client, its broadcast
+// coordinator and sweep timer, and the dat2-chunk subscription all live
+// behind the game.App's i32 js5 handles (the page owns those objects); init_cache
+// only resets the handles. The TS `await` phases become synchronous steps:
+// the two image loads start their host requests and complete through the
+// login renderer's completion handlers, and there is no forced render or
+// 1ms wait between phases (Blood never waits; the page repaints on its own
+// frame). The heading-indicator graphics-defaults retry stays pending in
+// `phased_loading` and is driven by retry_heading_indicator from the
+// cache_ready path.
+
+const VARP_POPOUT_PANEL_SETTINGS: i32 = 3417
+const CFG_RS2_MAP_FUNCTIONS: i32 = 36
+
+/// State the phased loading carries across its steps and completions.
+pub struct PhasedLoading {
+    pub graphics_defaults: Option<rs.config.defaults.GraphicsDefaults> = .None,
+    pub heading_defaults_pending: bool = false,
+    pub heading_cache_info: Option<rs.cache.CacheInfo> = .None,
+    // The player-sync Huffman table (TS module singleton), loaded in phase
+    // 5; the sync unit reads it via PlayerSyncHuffmanProvider.get when it
+    // constructs its decoder.
+    pub player_huffman: game.sync.PlayerSyncHuffmanProvider = game.sync.PlayerSyncHuffmanProvider.new(),
+}
+
+pub fn App.show_loading_phase(mut app: game.App, percent: i32, text: str) {
+    app.login_state.loading_percent = percent
+    app.login_state.loading_text = text.clone()
+}
+
+pub fn App.init_cache(mut app: game.App, move cache: LoadedCache) needs { host.Audio, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Http, host.Images, host.Jobs, host.Log, host.Net, host.Random, host.Storage, gl.Gl, host.Timer } {
+    // Transition from DOWNLOADING to LOADING state
+    if app.current_game_state() == game.login.GameState.Downloading {
+        app.update_game_state(game.login.GameState.Loading)
+    }
+
+    let info = cache.info.clone()
+    app.loaded_cache = .Some(move cache)
+    app.client_scripts.clear()
+
+    // Open every index the page has metadata for (the original's fromFiles);
+    // a missing meta group simply leaves that slot unopened.
+    let system = rs.cache.CacheSystem.new([], .Some(info.clone()))
+    let index_id: i32 = 0
+    while index_id < 256 {
+        match try system.open_index(index_id) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        index_id += 1
+    }
+    app.cache_system = move system
+
+    // The page owns the js5 range client behind these handles; reset them
+    // so the host tears the old client down before any new sparse cache.
+    app.js5 = 0
+    app.js5_coordinator = 0
+    app.js5_sweep_timer = 0
+    app.unsubscribe_dat2_chunks = 0
+
+    // Initialize the worker pool early: it needs cache files, not indexes.
+    let palette_gamma = ui.gamma_from_screen_brightness(ui.load_screen_brightness())
+    app.worker_palette.seed(palette_gamma)
+    let _ = ui.apply_palette_brightness(mut app.palette, palette_gamma)
+    match move app.worker_pool {
+        .Some(pool) => {
+            app.worker_pool = .None
+            let _ = pool.set_palette_brightness(palette_gamma)
+            let policy = game.performance.get_worker_performance_policy(game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, app.device_info))
+            let performance = game.worker.SetPerformancePayload {
+                map_square_cache_limit: policy.map_square_cache_limit,
+                scene_chunk_max_squares: policy.scene_chunk_max_squares,
+                scene_chunk_max_bytes: policy.scene_chunk_max_bytes,
+                deferred_save_bytes: policy.deferred_save_bytes.to_i64(),
+            }
+            let payload = game.worker.InitCachePayload {
+                cache_name: info.name.clone(),
+                cache_game: info.game.value(),
+                cache_environment: info.environment.clone(),
+                cache_revision: info.revision,
+                cache_timestamp: info.timestamp.clone(),
+                cache_size: info.size,
+                xteas: [],
+                npc_instances: [],
+                archives: app.loader_factory.definition_archives.get_definition_archives(),
+                raster_supported: true,
+            }
+            pool.init_cache(payload, performance)
+            app.worker_pool = match move app.worker_pool {
+                .Some(existing) => {
+                    game.worker.RenderDataWorkerPool.release(move existing)
+                    .Some(move pool)
+                },
+                .None => .Some(move pool),
+            }
+        },
+        .None => {
+            app.worker_pool = .None
+        },
+    }
+
+    app.init_world_map_controller()
+    app.npc_instances.clear_local()
+    app.clear_minimap_image_urls()
+    app.clear_world_map_images()
+    app.set_world_map_state(rs.map.WorldMapState.empty())
+
+    // Login/title assets load in phases; the transition to LOGIN_SCREEN
+    // happens when run_phased_loading completes.
+    app.run_phased_loading(info)
+}
+
+/// A dat2 chunk the page created after init_cache (sparse caches) reaches
+/// the render workers, which read the same shared memory.
+pub fn App.on_dat2_chunk(mut app: game.App, index: i32, chunk: Vec<u8>) needs { host.Jobs } {
+    match move app.worker_pool {
+        .Some(pool) => {
+            pool.add_cache_chunk(index, chunk)
+            app.worker_pool = .Some(move pool)
+        },
+        .None => { app.worker_pool = .None },
+    }
+}
+
+pub fn App.run_phased_loading(mut app: game.App, move info: rs.cache.CacheInfo) needs { host.Audio, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Http, host.Images, host.Jobs, host.Log, host.Net, host.Random, host.Storage, gl.Gl, host.Timer } {
+    // Phase 1: title background (starts host requests; completion lands in
+    // the login renderer).
+    app.show_loading_phase(5, "Loading title...")
+    if !app.login_renderer.load_title_background(app.cache_system) {
+        host.Log.line("[OsrsClient] Title background load failed")
+    }
+
+    // Phase 2: logo (same completion path; the cache sprite fallback is the
+    // login unit's).
+    app.show_loading_phase(15, "Loading logo...")
+    if !app.login_renderer.load_logo_image() {
+        host.Log.line("[OsrsClient] Logo load failed")
+    }
+
+    // Phase 3: title sprites. The graphics defaults are decoded once here:
+    // the login flames' colours first, then the compass, scrollbars and
+    // heading arrows in phase 9.
+    app.show_loading_phase(25, "Loading sprites...")
+    let graphics_defaults: Option<rs.config.defaults.GraphicsDefaults> = match try rs.config.defaults.load_graphics_defaults(info.clone(), mut app.cache_system) {
+        .Ok(defaults) => .Some(defaults),
+        .Err(_) => {
+            host.Log.line("[OsrsClient] Failed to load GraphicsDefaults")
+            .None
+        },
+    }
+    app.phased_loading.graphics_defaults = graphics_defaults.clone()
+    let flame_palettes: Option<Vec<Vec<i32>>> = match graphics_defaults {
+        .Some(defaults) => defaults.flame_palettes.clone(),
+        .None => .None,
+    }
+    if !app.login_renderer.load_title_sprites(app.cache_system, flame_palettes) {
+        host.Log.line("[OsrsClient] Title sprites failed to load")
+    }
+
+    // Phase 4: fonts (cache parse).
+    app.show_loading_phase(35, "Loading fonts...")
+    if !app.login_renderer.load_fonts(app.cache_system) {
+        host.Log.line("[OsrsClient] Fonts failed to load")
+    }
+
+    // Phase 5: config (type loaders). A factory failure aborts to the same
+    // login-screen tail as any other phased-loading failure.
+    app.show_loading_phase(45, "Loading config...")
+    if !app.load_phase_config(info.clone()) {
+        app.fail_phased_loading()
+        return
+    }
+
+    // Phase 6: sounds (audio systems).
+    app.show_loading_phase(55, "Loading sounds...")
+    let sound_loader = rs.audio.SoundEffectLoader.new(info.clone(), app.cache_system)
+    let loader_available = sound_loader.available()
+    app.sound_effect_loader = .Some(sound_loader.clone())
+    app.sound_effect_system = if loader_available { .Some(game.audio.SoundEffectSystem.new(sound_loader)) } else { .None }
+    app.music_system = .Some(game.audio.MusicSystem.new(app.cache_system.clone()))
+    app.music_volume = 1.0
+    app.sfx_volume = 1.0
+    app.ambient_volume = 1.0
+    app.master_volume = 1.0
+    match app.music_system.take() {
+        .Some(music) => {
+            let music_volume = if app.login_state.title_music_disabled { 0.0 } else { app.music_volume * app.master_volume }
+            music.set_volume(music_volume)
+            app.music_system = .Some(move music)
+        },
+        .None => {},
+    }
+    match app.sound_effect_system.take() {
+        .Some(sound) => {
+            sound.set_volume(app.sfx_volume * app.master_volume)
+            sound.set_ambient_volume(app.ambient_volume * app.master_volume)
+            app.sound_effect_system = .Some(move sound)
+        },
+        .None => {},
+    }
+
+    // Phase 7: variables.
+    app.show_loading_phase(65, "Loading variables...")
+    if !app.load_phase_vars(info.clone()) {
+        app.fail_phased_loading()
+        return
+    }
+
+    // Phase 8: maps.
+    app.show_loading_phase(75, "Loading maps...")
+    match try app.loader_factory.get_map_file_loader() {
+        .Ok(map_file_loader) => {
+            app.map_file_index = map_file_loader.map_file_index
+        },
+        .Err(_) => {
+            app.fail_phased_loading()
+            return
+        },
+    }
+    app.is_new_texture_anim = info.game == rs.cache.GameType.Runescape && info.revision >= 681
+    match try rs.map.WorldMapState.load(app.cache_system) {
+        .Ok(state) => app.set_world_map_state(move state),
+        .Err(_) => app.set_world_map_state(rs.map.WorldMapState.empty()),
+    }
+    game.world_map.WorldMapController.init_archive_renderer(mut app)
+
+    // Phase 9: interface.
+    app.show_loading_phase(90, "Preparing interface...")
+    app.widget_manager = widgets.WidgetManager.with_loader(widgets.WidgetLoader.new_with_cache(app.cache_system))
+    app.widget_manager.set_minimap_state(app.var_manager.get_varbit(runelite.api.gameval.MINIMAP_STATE))
+    if graphics_defaults is .Some(defaults) {
+        if defaults.compass >= 0 { app.widget_manager.compass_sprite_id = defaults.compass }
+        if defaults.scroll_bars >= 0 { app.widget_manager.scrollbar_sprite_archive_id = defaults.scroll_bars }
+    }
+    // The helm's heading arrows. When the load above failed, the group may
+    // not have streamed in yet (a fresh browser cache): stay pending and
+    // retry from the cache_ready path, or the arrows would be missing for
+    // the whole session.
+    app.heading_indicator.load_status = "loading"
+    app.phased_loading.heading_cache_info = .Some(info.clone())
+    match graphics_defaults {
+        .Some(defaults) => app.apply_heading_defaults(defaults),
+        .None => app.retry_heading_indicator(),
+    }
+    app.start_client_tick_loop()
+    match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            renderer.init_cache(mut app)
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move renderer)
+                },
+                .None => .Some(move renderer),
+            }
+        },
+        .None => { app.renderer = .None },
+    }
+    app.flush_all_hitsplats()
+    app.init_cache_dependent()
+
+    // Phase 10: overlays (hitsplat/health bar sprites and fonts).
+    app.show_loading_phase(95, "Loading overlays...")
+    match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            renderer.init_overlays(mut app)
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move renderer)
+                },
+                .None => .Some(move renderer),
+            }
+        },
+        .None => { app.renderer = .None },
+    }
+
+    app.finish_phased_loading()
+}
+
+pub fn App.finish_phased_loading(mut app: game.App) needs { host.Audio, host.Cache, host.Clock, host.Dom, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    app.login_state.loading_text = ""
+    app.login_state.login_index = game.login.LoginIndex.Welcome
+    app.update_game_state(game.login.GameState.LoginScreen)
+    app.try_auto_login()
+}
+
+pub fn App.fail_phased_loading(mut app: game.App) needs { host.Audio, host.Cache, host.Clock, host.Dom, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    app.login_state.loading_percent = 100
+    app.login_state.loading_text = ""
+    app.login_state.login_index = game.login.LoginIndex.Welcome
+    app.update_game_state(game.login.GameState.LoginScreen)
+}
+
+/// The heading indicator now has its models: record how the load went (the
+/// original's __headingDebug status) and hand the models over.
+pub fn App.apply_heading_defaults(mut app: game.App, defaults: rs.config.defaults.GraphicsDefaults) {
+    let models = defaults.heading_indicator_models.clone()
+    let first = models.get_cloned(0) ?? -1
+    let second = models.get_cloned(1) ?? -1
+    let status = match app.phased_loading.heading_cache_info.clone() {
+        .Some(info) => {
+            let index17 = if app.cache_system.index_exists(17) { "present" } else { "missing" }
+            "loaded [$first,$second] (${info.game.value()} ${info.revision}, index 17 $index17)"
+        },
+        .None => "loaded [$first,$second]",
+    }
+    app.heading_indicator.load_status = status
+    app.heading_indicator.set_models([first, second])
+}
+
+/// One attempt at the heading models when the graphics-defaults group had
+/// not streamed in during phased loading. A still-missing group stays
+/// pending for the cache_ready path; any other failure gives up.
+pub fn App.retry_heading_indicator(mut app: game.App) needs { host.Cache, host.Log } {
+    let .Some(info) = app.phased_loading.heading_cache_info.clone() else { return }
+    match try rs.config.defaults.load_graphics_defaults(info, mut app.cache_system) {
+        .Ok(defaults) => {
+            app.phased_loading.heading_defaults_pending = false
+            app.phased_loading.graphics_defaults = .Some(defaults.clone())
+            app.apply_heading_defaults(defaults)
+        },
+        .Err(rs.cache.CacheError.GroupMissing { index: _, archive: _ }) => {
+            app.phased_loading.heading_defaults_pending = true
+        },
+        .Err(_) => {
+            app.phased_loading.heading_defaults_pending = false
+            app.heading_indicator.load_status = "gave up: the group never streamed in"
+            host.Log.line("[OsrsClient] Failed to load the heading indicator models")
+        },
+    }
+}
+
+/// Phase 5: build the loader factory and assign every loader the client
+/// keeps. Returns false when the factory or a getter fails (the original
+/// throws into the phased-loading catch).
+///
+/// Dropped wraps, pending type unification (see the port report): the
+/// seated-actions and client spot-anim wrappers take the standard loader
+/// types, while the factory returns the custom-wrapped loaders the game.App
+/// fields now hold, so both wraps are applied at integration, not here.
+pub fn App.load_phase_config(mut app: game.App, info: rs.cache.CacheInfo) -> bool needs { host.Cache, host.Clock, host.Log } {
+    app.phased_loading.player_huffman.init(.Some(app.cache_system.clone()))
+    match try rs.cache.loader.get_cache_loader_factory(info.clone(), app.cache_system.clone()) {
+        .Ok(factory) => {
+            let old_factory = move app.loader_factory
+            rs.cache.loader.Dat2CacheLoaderFactory.release(move old_factory)
+            app.loader_factory = factory
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_enum_type_loader() {
+        .Ok(enum_loader) => match move enum_loader {
+            .Some(loader) => app.clan_motif.set_clan_motif_enum_loader(.Some(rs.config.enumtype.EnumTypeLoader { loader: loader.base.loader.loader })),
+            .None => app.clan_motif.set_clan_motif_enum_loader(.None),
+        },
+        .Err(_) => app.clan_motif.set_clan_motif_enum_loader(.None),
+    }
+    app.map_scene_sprites = .None
+    match try app.loader_factory.get_texture_loader() {
+        .Ok(loader) => {
+            let old_texture_loader = move app.texture_loader
+            rs.texture.TextureLoader.release(move old_texture_loader)
+            app.texture_loader = loader
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_model_loader() {
+        .Ok(loader) => {
+            let old_model_loader = move app.model_loader
+            rs.model.ModelLoader.release(move old_model_loader)
+            app.model_loader = loader
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_seq_type_loader() {
+        .Ok(loader) => {
+            let old_seq_type_loader = move app.seq_type_loader
+            custom.animations.CustomSeqTypeLoader.release(move old_seq_type_loader)
+            app.seq_type_loader = loader
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_seq_frame_loader() {
+        .Ok(loader) => {
+            let old_seq_frame_loader = move app.seq_frame_loader
+            match move old_seq_frame_loader {
+                .Some(l) => rs.model.seq.SeqFrameLoader.release(move l),
+                .None => {}
+            }
+            app.seq_frame_loader = .Some(loader)
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_skeletal_seq_loader() {
+        .Ok(loader) => {
+            let old_skeletal_seq_loader = move app.skeletal_seq_loader
+            match move old_skeletal_seq_loader {
+                .Some(l) => rs.model.skeletal.SkeletalSeqLoader.release(move l),
+                .None => {}
+            }
+            app.skeletal_seq_loader = loader
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_world_entity_type_loader() {
+        .Ok(loader) => {
+            let old_world_entity_type_loader = move app.world_entity_type_loader
+            match move old_world_entity_type_loader {
+                .Some(l) => rs.config.worldentitytype.ArchiveWorldEntityTypeLoader.release(move l),
+                .None => {}
+            }
+            app.world_entity_type_loader = loader
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_spot_anim_type_loader() {
+        .Ok(loader) => {
+            let old_spot_anim_type_loader = move app.spot_anim_type_loader
+            rs.cache.loader.FactorySpotAnimTypeLoader.release(move old_spot_anim_type_loader)
+            app.spot_anim_type_loader = loader
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_loc_type_loader() {
+        .Ok(loader) => {
+            let old_loc_type_loader = move app.loc_type_loader
+            rs.cache.loader.FactoryLocTypeLoader.release(move old_loc_type_loader)
+            app.loc_type_loader = loader
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_obj_type_loader() {
+        .Ok(loader) => {
+            let old_obj_type_loader = move app.obj_type_loader
+            custom.items.CustomObjTypeLoader.release(move old_obj_type_loader)
+            app.obj_type_loader = loader
+        },
+        .Err(_) => return false,
+    }
+    app.map_element_type_loader = .None
+    match app.cache_system.get_index(rs.cache.IDX_DAT2_CONFIGS) {
+        .Some(config_index) => {
+            let map_functions_id = if info.game == rs.cache.GameType.Oldschool { rs.cache.CFG_OSRS_MAP_FUNCTIONS } else { CFG_RS2_MAP_FUNCTIONS }
+            if config_index.archive_exists(map_functions_id) {
+                match try config_index.get_archive(map_functions_id, []) {
+                    .Ok(archive) => {
+                        app.map_element_type_loader = .Some(rs.config.meltype.MapElementTypeLoader.new(info.clone(), archive))
+                    },
+                    .Err(_) => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    match app.obj_type_loader.base {
+        .PostProcessed(post_processed) => {
+            let old_obj_model_loader = move app.obj_model_loader
+            app.obj_model_loader = rs.config.objtype.ObjModelLoader.new(post_processed, app.model_loader, app.texture_loader, app.custom_items, app.custom_models, app.gear_visuals, custom.items.ColorDebugState {}, app.clan_motif)
+            rs.config.objtype.ObjModelLoader.release(move old_obj_model_loader)
+        },
+        .CustomDefinition(_) => {},
+    }
+    match try app.loader_factory.get_npc_type_loader() {
+        .Ok(loader) => {
+            let old_npc_type_loader = move app.npc_type_loader
+            app.npc_type_loader = loader
+            custom.npcs.CustomNpcTypeLoader.release(move old_npc_type_loader)
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_bas_type_loader() {
+        .Ok(loader) => {
+            let old_bas_type_loader = move app.bas_type_loader
+            app.bas_type_loader = loader
+            let _ = move old_bas_type_loader
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_idk_type_loader() {
+        .Ok(loader) => {
+            let old_idk_type_loader = move app.idk_type_loader
+            app.idk_type_loader = loader
+            let _ = move old_idk_type_loader
+        },
+        .Err(_) => return false,
+    }
+    true
+}
+
+/// The loaders player base-model building needs, constructed from the
+/// app's current loaders: the original builds this bag per call site
+/// (OsrsClient handshake/bitstream appearance, PlayerRenderer), always
+/// from the loaders current at that moment, so this is built on demand
+/// rather than stored. `None` before the config phase has assigned the
+/// loaders, or when a required archive/loader is unavailable.
+pub fn App.build_player_base_deps(mut app: game.App) -> Option<game.ecs.PlayerBaseDeps> needs { host.Cache, host.Log, host.Clock } {
+    let seq_frame_loader: rs.model.seq.SeqFrameLoader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let seq_archive_loader: rs.config.seqtype.ArchiveSeqTypeLoader = match app.seq_type_loader.base.base.clone() {
+        .Archive(a) => a,
+        _ => {
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            return .None
+        },
+    }
+    let npc_type_loader: rs.config.npctype.NpcTypeLoader = match move app.npc_type_loader.base {
+        .Standard(l) => {
+            let result = l.clone()
+            app.npc_type_loader.base = .Standard(move l)
+            result
+        },
+        .CustomDefinition(c) => {
+            let archived = rs.config.npctype.NpcTypeLoader.Archived(c.base.clone())
+            app.npc_type_loader.base = .CustomDefinition(move c)
+            archived
+        },
+    }
+    let skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader> = rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(app.skeletal_seq_loader)
+    let vars_dup: rs.config.vartype.VarManager = app.var_manager.duplicate()
+    let sampled_dup: custom.animations.SampledAnimationRegistry = app.sampled_animations.share()
+    let npc_model_loader: rs.config.npctype.NpcModelLoader = rs.config.npctype.NpcModelLoader.new(
+        npc_type_loader,
+        app.model_loader,
+        app.texture_loader,
+        seq_archive_loader,
+        seq_frame_loader,
+        skeletal_seq_loader,
+        vars_dup,
+        sampled_dup,
+        128,
+    )
+    rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+    match move skeletal_seq_loader {
+        .Some(l) => rs.model.skeletal.SkeletalSeqLoader.release(move l),
+        .None => {}
+    }
+    rs.config.vartype.VarManager.release(move vars_dup)
+    custom.animations.SampledAnimationRegistry.release(move sampled_dup)
+    let rs.config.seqtype.ArchiveSeqTypeLoader { loader: _seq_archive_inner } = move seq_archive_loader
+    let configs_index: rs.cache.CacheIndex = match app.cache_system.get_index(rs.cache.IDX_DAT2_CONFIGS) {
+        .Some(index_view) => index_view.to_owned(),
+        .None => {
+            rs.config.npctype.NpcModelLoader.release(move npc_model_loader)
+            return .None
+        },
+    }
+    let .Some(info) = app.cache_system.cache_info.clone() else {
+        rs.config.npctype.NpcModelLoader.release(move npc_model_loader)
+        return .None
+    }
+    let obj_archive: rs.cache.Archive = match try rs.cache.CacheIndex.get_archive(configs_index, rs.cache.CFG_DAT2_OBJS, []) {
+        .Ok(a) => a,
+        .Err(_) => {
+            rs.config.npctype.NpcModelLoader.release(move npc_model_loader)
+            return .None
+        },
+    }
+    let player_model_loader: rs.config.player.PlayerModelLoader = rs.config.player.PlayerModelLoader.new(
+        rs.config.ArchiveTypeLoader.new(app.idk_type_loader.loader.cache_info.clone(), app.idk_type_loader.loader.archive.clone()),
+        rs.config.ArchiveTypeLoader.new(info, obj_archive),
+        app.model_loader.clone(),
+        custom.items.clone_texture_loader(app.texture_loader),
+    )
+    player_model_loader.set_gear_visuals(app.gear_visuals.share())
+    .Some(game.ecs.PlayerBaseDeps {
+        player_model_loader,
+        npc_model_loader,
+        npc_type_loader: .Some(npc_type_loader),
+        bas_type_loader: .Some(app.bas_type_loader.clone()),
+    })
+}
+
+/// Phase 7: variables. Returns false when a var definition loader fails.
+pub fn App.load_phase_vars(mut app: game.App, info: rs.cache.CacheInfo) -> bool needs { host.Cache, host.Clock, host.Log, host.Storage } {
+    app.inventory.clear()
+    app.inventory_seeded_from_server = false
+    app.apply_npc_name_overrides()
+    app.write_varcs()
+    app.varc_persistence.reset_write_tracking()
+    let old_vm = move app.var_manager
+    rs.config.vartype.VarManager.release(move old_vm)
+    app.var_manager = rs.config.vartype.VarManager.new()
+    match try app.loader_factory.get_var_bit_type_loader() {
+        .Ok(loader) => {
+            let defs: Vec<rs.config.vartype.bit.VarBitType> = []
+            let count = loader.get_count()
+            let def_id: i32 = 0
+            while def_id < count {
+                match try loader.load_cloned(def_id) {
+                    .Ok(def) => defs.push(def),
+                    .Err(_) => {},
+                }
+                def_id += 1
+            }
+            app.var_manager.prime_varbit_defs(defs)
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_varc_int_type_loader() {
+        .Ok(loader) => {
+            let types: Vec<rs.config.vartype.VarcIntType> = []
+            let count = loader.get_count()
+            let type_id: i32 = 0
+            while type_id < count {
+                match try loader.load_cloned(type_id) {
+                    .Ok(def) => types.push(def),
+                    .Err(_) => {},
+                }
+                type_id += 1
+            }
+            app.var_manager.load_persistent_metadata(types)
+        },
+        .Err(_) => return false,
+    }
+    app.init_varc_storage_key(info.clone())
+    app.restore_varcs_from_browser()
+    app.account_type_varbit_available = .None
+
+    app.init_combat_options_controller()
+    game.combat.CombatOptionsController.init_var_defaults(mut app)
+
+    // Initial attack options and roof state from the restored variables.
+    app.client_state.player_attack_option = std.num.clamp(app.var_manager.get_varp(common.VARP_OPTION_ATTACK_PRIORITY_PLAYER), 0, 4)
+    app.client_state.npc_attack_option = std.num.clamp(app.var_manager.get_varp(common.VARP_OPTION_ATTACK_PRIORITY_NPC), 0, 3)
+    app.set_roofs_hidden(app.var_manager.get_varbit(common.VARBIT_ROOF_REMOVAL) == 1)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Loaded variable changes (the original's VarManager callbacks, installed
+// in phase 7). Direct variable-change events route here: server varp/varc
+// sync calls on_loaded_varp_change/on_loaded_varc_change when a set reports
+// the value changed. The CS2 VM drain calls game.App.on_varp_change (transmit
+// marking only); route script-driven changes through here as well so the
+// secondary effects below are not lost.
+
+// Server-backed stockmarket fields are separate from cache pending-offer varps.
+pub fn App.on_loaded_varp_change(mut app: game.App, varp_id: i32, new_value: i32) needs { host.Cache, host.Clock, host.Log, host.Net, host.Audio, host.Storage, host.Http, host.Jobs, host.Dom, host.Random, gl.Gl, host.Timer } {
+    if varp_id >= 7900 && varp_id < 7900 + 8 * 7 {
+        game.TransmitCycles.mark_stock_transmit(mut app.transmit_cycles)
+    }
+    game.TransmitCycles.mark_var_transmit(mut app.transmit_cycles, .Some(varp_id))
+    app.apply_audio_varp_change(varp_id, new_value)
+    if varp_id == VARP_POPOUT_PANEL_SETTINGS { app.schedule_mobile_popout_layout() }
+    // Toplevel 901 and inventory 6007 do not watch varp 4507, so a restored
+    // or server-sent varbit 16111 would otherwise leave tap-to-drop stale.
+    if varp_id == common.VARP_SETTINGS_MOBILE_4 { app.schedule_mobile_tap_to_drop_refresh() }
+    // 7583 flips 11518 without invoking 7581, so Tag never appears unless we
+    // reinstall. Row 112 likewise only flips varbit 12342.
+    if varp_id == common.VARP_NPC_HIGHLIGHT_SETTINGS || varp_id == common.VARP_TILE_HIGHLIGHT_SETTINGS || varp_id == common.VARP_DESKTOP_TILE_HIGHLIGHT_SETTINGS {
+        app.schedule_mobile_hotkey_feature_refresh()
+    }
+    match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            renderer.on_varp_change(mut app, varp_id)
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move renderer)
+                },
+                .None => .Some(move renderer),
+            }
+        },
+        .None => { app.renderer = .None },
+    }
+    let is_transmit_varp = false
+    for candidate in common.transmit_varps().view_of() {
+        if candidate == varp_id { is_transmit_varp = true }
+    }
+    if !app.server_varp_sync && is_transmit_varp && network.server_connection.outgoing.connection_info.is_server_connected(app) {
+        network.server_connection.outgoing.movement.send_varp_transmit(mut app, varp_id, new_value)
+    }
+    if varp_id == common.VARP_OPTION_RUN {
+        let run_on = new_value != 0
+        if app.run_mode != run_on { app.run_mode = run_on }
+    }
+    if varp_id == common.VARP_OPTION_ATTACK_PRIORITY_PLAYER {
+        app.client_state.player_attack_option = std.num.clamp(new_value, 0, 4)
+    } else if varp_id == common.VARP_OPTION_ATTACK_PRIORITY_NPC {
+        app.client_state.npc_attack_option = std.num.clamp(new_value, 0, 3)
+    }
+    app.apply_control_setting_vars()
+    // Varbit changes arrive through their underlying varp, so re-read the
+    // roof varbit on every varp update.
+    app.set_roofs_hidden(app.var_manager.get_varbit(common.VARBIT_ROOF_REMOVAL) == 1)
+    // Varbit 6719 (minimap_state) rides in the toplevel_temp varp, so
+    // re-read it on every varp update: 2 and 5 hide the map, 3-5 the compass.
+    app.widget_manager.set_minimap_state(app.var_manager.get_varbit(runelite.api.gameval.MINIMAP_STATE))
+    // Varbit 4070 is packed into varp 439: track its value so a spellbook
+    // switch clears any spell selected in the old book.
+    let spellbook = app.var_manager.get_varbit(common.VARBIT_ACTIVE_SPELLBOOK)
+    if app.last_active_spellbook is .Some(previous) {
+        if spellbook != previous { app.clear_selected_spell() }
+    }
+    app.last_active_spellbook = .Some(spellbook)
+}
+
+/// Replay every queued loaded-var change through the handlers above (the
+/// original's VarManager callbacks fire synchronously inside each setter;
+/// Blood's setters queue instead, and every production batch drains here
+/// — server batches and the CS2 VM drain immediately, the tick drain
+/// catches the rest). Each entry's captured server-sync guard is restored
+/// for its handler call, so transmit-varp sends stay suppressed exactly
+/// when the original's callback suppressed them.
+pub fn App.drain_loaded_var_changes(mut app: game.App) needs { host.Cache, host.Clock, host.Log, host.Net, host.Audio, host.Storage, host.Http, host.Jobs, host.Dom, host.Random, gl.Gl, host.Timer } {
+    while true {
+        let pending = app.var_manager.take_pending_varp_changes()
+        if pending.is_empty() { break }
+        for (varp_id, new_value, server_sync) in pending.view_of() {
+            let was_sync = app.server_varp_sync
+            app.server_varp_sync = server_sync
+            app.on_loaded_varp_change(varp_id, new_value)
+            app.server_varp_sync = was_sync
+        }
+    }
+    let varcs = app.var_manager.take_pending_varc_changes()
+    for varc_id in varcs.view_of() {
+        app.on_loaded_varc_change(varc_id)
+    }
+}
+
+pub fn App.on_loaded_varc_change(mut app: game.App, varc_id: i32) {
+    if app.var_manager.is_persistent_varc(varc_id) {
+        app.mark_varcs_changed()
+    }
+}

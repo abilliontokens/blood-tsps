@@ -1,0 +1,863 @@
+// Port of game/menu/WorldMenuBuilder.ts: pure menu entry building for
+// world interactions (LOCs, OBJs, NPCs, Players), following the Java
+// client's priority and structure. The actual interaction checking and
+// click handling remains in the renderer (it needs GPU access and input
+// state).
+//
+// Port shape: OsrsMenuEntry has no click callback in the port, so each
+// built entry carries its WorldMenuClick (the original's onClick closure
+// as data) in BuiltMenuEntry. Attack/Interact clicks take their menu tile
+// from the renderer at dispatch time (the original's getMenuTile callback).
+// MenuActionCallbacks' other members are the dispatcher's job. The ground
+// item stack arrives as its enabled-ops bits (None = all five enabled, the
+// store's default). Vars ride in the generic MenuBuildContext (OpVarReader
+// is a trait in the port).
+namespace game.menu
+
+/// Active spell state for menu building.
+pub struct ActiveSpellState {
+    pub spell_id: i32 = 0,
+    pub action_name: str = "",
+    pub spell_name: str = "",
+    pub spell_level: i32 = 0,
+    pub runes: Vec<rs.SpellRune> = [],
+    /// Spell target flags (which entity types can be targeted).
+    pub target_mask: i32 = 0,
+}
+
+/// Selected inventory item state for menu building.
+pub struct SelectedItemState {
+    pub item_id: i32 = 0,
+    pub item_name: str = "",
+    pub slot: i32 = 0,
+}
+
+/// Context needed for building menu entries. `vars` reads varps/varbits
+/// for an option's conditional name and sub-menu rows.
+pub struct MenuBuildContext<R: rs.config.OpVarReader> {
+    pub active_spell: Option<ActiveSpellState> = .None,
+    pub selected_item: Option<SelectedItemState> = .None,
+    pub debug_id: bool = false,
+    /// 0=depends on level, 1=always right-click, 2=left-click, 3=hidden.
+    pub npc_attack_option: i32 = 0,
+    pub local_player_combat_level: i32 = 0,
+    /// When true, all options on follower NPCs are deprioritized.
+    pub follower_ops_low_priority: bool = false,
+    /// Active follower NPC server index; follower menus are gated to it.
+    pub follower_index: Option<i32> = .None,
+    pub vars: Option<R> = .None,
+}
+
+/// What a built entry does when clicked (the original's onClick closure,
+/// as data for the renderer's dispatcher).
+pub enum WorldMenuClick {
+    UseItemOnLoc { map_x: i32, map_y: i32 },
+    UseItemOnObj,
+    UseItemOnNpc { map_x: i32, map_y: i32 },
+    UseItemOnPlayer { player_server_id: i32 },
+    TakeGroundItem { stack_id: i32 },
+    CloseMenu,
+    AttackNpc { npc_type_id: i32, map_x: i32, map_y: i32 },
+    InteractNpc { npc_type_id: i32, option: str, map_x: i32, map_y: i32 },
+    FollowPlayer { server_id: i32 },
+    TradePlayer { server_id: i32 },
+    /// Picks one of an option's cache sub-menu rows (a fairy ring's
+    /// favourite code); op_num is 1-based as the cache ids.
+    LocSubOption { loc_id: i32, map_x: i32, map_y: i32, op_num: i32, sub_op: i32, name: str },
+}
+
+/// One built menu entry plus its click.
+pub struct BuiltMenuEntry {
+    pub entry: rs.OsrsMenuEntry,
+    pub click: Option<WorldMenuClick> = .None,
+    /// Sub-menu rows (a loc option's favourites), mirrored into
+    /// entry.sub_entries as plain entries.
+    pub sub_entries: Vec<BuiltMenuEntry> = [],
+}
+
+/// The builders' result: the action entries and the Examine entry
+/// (None when suppressed, and always None for players).
+pub struct BuiltMenuEntries {
+    pub actions: Vec<BuiltMenuEntry> = [],
+    pub examine: Option<BuiltMenuEntry> = .None,
+}
+
+fn spell_option_name(spell: ActiveSpellState) -> str {
+    if spell.action_name.is_empty() { "Cast".clone() } else { spell.action_name.clone() }
+}
+
+fn spell_metadata(
+    spell: ActiveSpellState,
+    map_x: Option<i32>,
+    map_y: Option<i32>,
+    player_server_id: Option<i32>,
+) -> rs.SpellCastMetadata {
+    rs.SpellCastMetadata {
+        spell_id: spell.spell_id,
+        spell_name: spell.spell_name.clone(),
+        spell_level: .Some(spell.spell_level),
+        runes: spell.runes.clone(),
+        map_x,
+        map_y,
+        npc_server_id: .None,
+        player_server_id,
+    }
+}
+
+fn contains_id(ids: Vec<i32>, id: i32) -> bool {
+    for candidate in ids.view_of() {
+        if candidate == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Pet NPC ids (predating some cached follower options).
+fn pet_npc_ids() -> Vec<i32> {
+    [
+        318, 425, 495, 497, 1625, 2055, 2130, 2131, 2132, 2833, 3564, 5536, 5537,
+        5561, 5884, 5892, 5893, 6628, 6629, 6630, 6631, 6632, 6633, 6634, 6635,
+        6636, 6637, 6638, 6639, 6640, 6642, 6715, 6717, 6718, 6719, 6720, 6722,
+        7219, 7334, 7335, 7336, 7337, 7338, 7339, 7340, 7341, 7342, 7343, 7344,
+        7345, 7346, 7347, 7348, 7349, 7350, 7520, 7642, 7674, 7675, 7759, 7890,
+        7891, 8025, 8008, 8010, 8011, 8196, 8197, 8198, 8199, 8200, 8201, 8202,
+        8203, 8204, 8205, 8336, 8483, 8492, 8493, 8494, 8495, 8737, 8738, 8739,
+        9399, 10620, 10625, 10636, 10637, 11157, 11158, 11159, 11160, 2144,
+        11402, 11429, 12593, 12768, 12857, 14045, 14046, 14204, 14785, 14930,
+        14931, 4002, 5591, 5592, 5593, 5594, 5595, 5596, 7232, 7370, 5557, 5558,
+        11985, 11986, 964, 1619, 1620, 1621, 1622, 1623, 7892, 7893, 3566, 5008,
+        12014, 12015, 12016, 13683, 13684, 10651, 11812, 11813, 11846, 11847,
+        11848, 11849, 11850, 1624, 5597, 5598, 5599, 5600, 5601, 5602, 5603,
+        5604, 8541, 12595, 14932, 3081, 3082, 3083, 3084, 11276, 11652, 12005,
+        12153, 12154, 12155, 12156, 13681,
+    ]
+}
+
+/// Pet families with a server-side Metamorphosis cycle. The cache gives
+/// many pets a Metamorphosis option at its own slot; this set supplies the
+/// ones it misses so the action is selectable in-game.
+fn morphable_pet_npc_ids() -> Vec<i32> {
+    [
+        318, 8010, 5557, 11985, 5558, 11986, 2130, 2131, 2132, 5536, 5537, 5893,
+        10625, 6637, 6638, 6639, 8483, 6718, 6719, 6720, 6722, 10636, 7337, 7338,
+        7339, 7340, 7341, 7342, 7343, 7344, 7345, 7346, 7347, 7348, 7349, 7350,
+        7520, 8201, 8202, 8203, 8204, 8205, 7675, 8011, 8492, 8493, 8494, 8495,
+        2144, 11159, 11160, 8737, 8738, 9399, 8541, 12593, 12595, 7370, 3081,
+        3082, 3083, 3084, 14931, 14932, 7892, 7893, 3566, 5008, 12014, 12015,
+        12016, 13683, 13684, 6635, 10651, 11812, 11813, 11846, 11847, 11848,
+        11849, 11850,
+    ]
+}
+
+fn castle_wars_barricade_ids() -> Vec<i32> {
+    [5722, 5724, 15582, 15584]
+}
+
+fn ensure_action_len(actions: Vec<Option<str>>, len: u64) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = actions.clone()
+    while out.len() < len {
+        out.push(.None)
+    }
+    out
+}
+
+fn action_is_blank(action: Option<str>) -> bool {
+    match action {
+        .Some(text) => text.is_empty(),
+        .None => true,
+    }
+}
+
+fn action_lower_equals(action: Option<str>, lower: str) -> bool {
+    match action {
+        .Some(text) => std.text.lower(text) == lower,
+        .None => false,
+    }
+}
+
+/// The NPC type's menu actions after conditional renames, pet defaults
+/// and the Castle Wars barricade rule. Blank slots stay None.
+fn npc_type_menu_actions<R: rs.config.OpVarReader + ?Discard>(
+    npc_type: rs.config.npctype.NpcType,
+    vars: Option<R>,
+) -> Vec<Option<str>> {
+    let actions: Vec<Option<str>> = npc_type.actions.clone()
+    // A varp/varbit condition can rename an option, or blank it (the
+    // option is then not offered).
+    if !npc_type.entity_ops.is_empty() && vars.is_some() {
+        let i: u64 = 0
+        while i < actions.len() {
+            actions[i] = npc_type.entity_ops.op_name(i.to_i32(), actions[i].clone(), vars)
+            i += 1
+        }
+    }
+    if contains_id(castle_wars_barricade_ids(), npc_type.id) {
+        let i: u64 = 0
+        while i < actions.len() {
+            if action_lower_equals(actions[i].clone(), "burn") {
+                actions[i] = .None
+            }
+            i += 1
+        }
+        return actions
+    }
+    if !contains_id(pet_npc_ids(), npc_type.id) {
+        return actions
+    }
+    let actions: Vec<Option<str>> = ensure_action_len(actions, 3)
+    if action_is_blank(actions[0].clone()) {
+        actions[0] = .Some("Talk-to".clone())
+    }
+    let has_metamorphosis: bool = false
+    for action in actions.view_of() {
+        if action_lower_equals(action.clone(), "metamorph") || action_lower_equals(action.clone(), "metamorphosis") {
+            has_metamorphosis = true
+        }
+    }
+    if !has_metamorphosis && contains_id(morphable_pet_npc_ids(), npc_type.id) && action_is_blank(actions[1].clone()) {
+        actions[1] = .Some("Metamorphosis".clone())
+    }
+    let has_pick_up: bool = false
+    for action in actions.view_of() {
+        if action_lower_equals(action.clone(), "pick-up") {
+            has_pick_up = true
+        }
+    }
+    if !has_pick_up {
+        actions[2] = .Some("Pick-up".clone())
+    }
+    actions
+}
+
+/// The type's options; `enabled_ops` (bit i: option i+1) blanks those the
+/// server switched off for this one NPC.
+pub fn get_npc_menu_actions<R: rs.config.OpVarReader + ?Discard>(
+    npc_type: rs.config.npctype.NpcType,
+    vars: Option<R>,
+    enabled_ops: Option<i32>,
+) -> Vec<Option<str>> {
+    let actions: Vec<Option<str>> = npc_type_menu_actions(npc_type, vars)
+    let enabled: i32 = match enabled_ops {
+        .Some(bits) => bits,
+        .None => return actions,
+    }
+    let out: Vec<Option<str>> = []
+    let i: u64 = 0
+    while i < actions.len() {
+        let on: bool = i < 31 && (enabled & (1 << i.to_i32())) != 0
+        out.push(if on { actions[i].clone() } else { .None })
+        i += 1
+    }
+    out
+}
+
+/// One cache NPC action annotated with the internal opcode of its click.
+pub struct NpcMenuOption {
+    pub option: str,
+    pub action_index: i32,
+    pub opcode: ui.menu.MenuOpcode,
+    pub is_attack: bool,
+}
+
+/// A no-vars reader for the unconditioned option list.
+struct NoVars {}
+
+impl rs.config.OpVarReader for NoVars {
+    fn get_varp(r: NoVars, id: i32) -> i32 {
+        0
+    }
+    fn get_varbit(r: NoVars, id: i32) -> i32 {
+        0
+    }
+}
+
+fn npc_opcode_for_index(action_index: i32) -> Option<ui.menu.MenuOpcode> {
+    match action_index {
+        0 => .Some(ui.menu.MenuOpcode.NpcFirstOption),
+        1 => .Some(ui.menu.MenuOpcode.NpcSecondOption),
+        2 => .Some(ui.menu.MenuOpcode.NpcThirdOption),
+        3 => .Some(ui.menu.MenuOpcode.NpcFourthOption),
+        4 => .Some(ui.menu.MenuOpcode.NpcFifthOption),
+        _ => .None,
+    }
+}
+
+/// Cache actions annotated with the same internal opcode used for their
+/// clicks (no conditional renames, as in the original).
+pub fn get_npc_menu_options(npc_type: rs.config.npctype.NpcType) -> Vec<NpcMenuOption> {
+    let options: Vec<NpcMenuOption> = []
+    let no_vars: Option<NoVars> = .None
+    let actions: Vec<Option<str>> = npc_type_menu_actions(npc_type, no_vars)
+    let i: u64 = 0
+    while i < actions.len() {
+        let action_index: i32 = i.to_i32()
+        match actions[i].clone() {
+            .Some(option) => {
+                if !option.is_empty() {
+                    match npc_opcode_for_index(action_index) {
+                        .Some(opcode) => options.push(NpcMenuOption {
+                            option: option.clone(),
+                            action_index,
+                            opcode,
+                            is_attack: std.text.lower(option.clone()) == "attack",
+                        }),
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    options
+}
+
+/// An option's cache sub-menu rows: a fairy ring's saved favourites,
+/// 1-based as the cache ids.
+pub fn loc_sub_menu_rows<R: rs.config.OpVarReader + ?Discard>(
+    loc_type: rs.config.loctype.LocType,
+    action_index: i32,
+    vars: Option<R>,
+) -> Vec<rs.config.SubOpName> {
+    loc_type.entity_ops.sub_op_names(action_index, vars)
+}
+
+/// Menu entries for a loc option's sub-menu rows, in cache order (an
+/// empty list for none).
+pub fn build_loc_sub_entries<R: rs.config.OpVarReader + ?Discard>(
+    loc_type: rs.config.loctype.LocType,
+    action_index: i32,
+    target_id: i32,
+    target_name: str,
+    map_x: i32,
+    map_y: i32,
+    vars: Option<R>,
+) -> Vec<BuiltMenuEntry> {
+    let entries: Vec<BuiltMenuEntry> = []
+    for row in loc_sub_menu_rows(loc_type, action_index, vars).view_of() {
+        entries.push(BuiltMenuEntry {
+            entry: rs.OsrsMenuEntry {
+                option: row.name.clone(),
+                target_id,
+                target_type: rs.MenuTargetType.Loc,
+                target_name: target_name.clone(),
+                target_level: -1,
+                sub_op: .Some(row.sub_op),
+                map_x: .Some(map_x),
+                map_y: .Some(map_y),
+                opcode: .Some(ui.menu.MenuOpcode.Custom.value()),
+            },
+            click: .Some(WorldMenuClick.LocSubOption {
+                loc_id: target_id,
+                map_x,
+                map_y,
+                op_num: action_index + 1,
+                sub_op: row.sub_op,
+                name: row.name.clone(),
+            }),
+        })
+    }
+    entries
+}
+
+/// Build menu entries for a LOC (location/object in world).
+/// `has_sub_option_handler` is the original callbacks.onLocSubOption
+/// presence test.
+pub fn build_loc_menu_entries<R: rs.config.OpVarReader + ?Discard>(
+    loc_type: rs.config.loctype.LocType,
+    map_x: i32,
+    map_y: i32,
+    ctx: MenuBuildContext<R>,
+    has_sub_option_handler: bool,
+) -> BuiltMenuEntries {
+    let actions: Vec<BuiltMenuEntry> = []
+
+    if loc_type.name == "null" && !ctx.debug_id {
+        return BuiltMenuEntries { actions, examine: .None }
+    }
+
+    // Cast spell on LOC - only if spell can target objects
+    match ctx.active_spell.clone() {
+        .Some(spell) => {
+            if widgets.can_target_object(spell.target_mask) {
+                actions.push(BuiltMenuEntry {
+                    entry: rs.OsrsMenuEntry {
+                        option: spell_option_name(spell.clone()),
+                        target_id: loc_type.id,
+                        target_type: rs.MenuTargetType.Loc,
+                        target_name: "${spell.spell_name} -> ${loc_type.name}",
+                        target_level: -1,
+                        map_x: .Some(map_x),
+                        map_y: .Some(map_y),
+                        spell_cast: .Some(spell_metadata(spell, .Some(map_x), .Some(map_y), .None)),
+                    },
+                    click: .None,
+                })
+            }
+        }
+        .None => {}
+    }
+
+    // Use item on LOC
+    match ctx.selected_item.clone() {
+        .Some(item) => {
+            actions.push(BuiltMenuEntry {
+                entry: rs.OsrsMenuEntry {
+                    option: "Use".clone(),
+                    target_id: loc_type.id,
+                    target_type: rs.MenuTargetType.Loc,
+                    target_name: "${item.item_name} -> ${loc_type.name}",
+                    target_level: -1,
+                    map_x: .Some(map_x),
+                    map_y: .Some(map_y),
+                },
+                click: .Some(WorldMenuClick.UseItemOnLoc { map_x: map_x, map_y: map_y }),
+            })
+        }
+        .None => {}
+    }
+
+    // LOC actions from definition
+    let action_idx: u64 = 0
+    while action_idx < loc_type.actions.len() {
+        match loc_type.actions[action_idx].clone() {
+            .Some(option) => {
+                let sub_entries: Vec<BuiltMenuEntry> = if has_sub_option_handler {
+                    build_loc_sub_entries(loc_type, action_idx.to_i32(), loc_type.id, loc_type.name.clone(), map_x, map_y, ctx.vars)
+                } else {
+                    []
+                }
+                let entry: rs.OsrsMenuEntry = rs.OsrsMenuEntry {
+                    option: option.clone(),
+                    target_id: loc_type.id,
+                    target_type: rs.MenuTargetType.Loc,
+                    target_name: loc_type.name.clone(),
+                    target_level: -1,
+                    sub_entries: entry_vec(sub_entries.clone()),
+                    map_x: .Some(map_x),
+                    map_y: .Some(map_y),
+                    action_index: .Some(action_idx.to_i32()),
+                }
+                actions.push(BuiltMenuEntry { entry: entry, click: .None, sub_entries: sub_entries })
+            }
+            .None => {}
+        }
+        action_idx += 1
+    }
+
+    // OSRS: Don't show Examine when item is selected
+    let examine: Option<BuiltMenuEntry> = match ctx.selected_item.clone() {
+        .Some(_) => .None,
+        .None => .Some(BuiltMenuEntry {
+            entry: rs.OsrsMenuEntry {
+                option: "Examine".clone(),
+                target_id: loc_type.id,
+                target_type: rs.MenuTargetType.Loc,
+                target_name: loc_type.name.clone(),
+                target_level: -1,
+            },
+            click: .None,
+        }),
+    }
+
+    BuiltMenuEntries { actions, examine }
+}
+
+/// The sub-menu BuiltMenuEntries as plain entries for entry.sub_entries.
+fn entry_vec(entries: Vec<BuiltMenuEntry>) -> Vec<rs.OsrsMenuEntry> {
+    let out: Vec<rs.OsrsMenuEntry> = []
+    for entry in entries.view_of() {
+        out.push(entry.entry.clone())
+    }
+    out
+}
+
+/// Build menu entries for a ground item (OBJ). `stack_enabled_ops` is the
+/// stack's enabled-ops bits (None = the store's all-enabled default).
+pub fn build_ground_item_menu_entries<R: rs.config.OpVarReader + ?Discard>(
+    obj_type: rs.config.objtype.ObjType,
+    stack_id: i32,
+    stack_enabled_ops: Option<i32>,
+    map_x: i32,
+    map_y: i32,
+    ctx: MenuBuildContext<R>,
+) -> BuiltMenuEntries {
+    let enabled_ops: i32 = match stack_enabled_ops {
+        .Some(ops) => ops,
+        .None => 31,
+    }
+    let actions: Vec<BuiltMenuEntry> = []
+
+    if obj_type.name == "null" && !ctx.debug_id {
+        return BuiltMenuEntries { actions, examine: .None }
+    }
+
+    // Cast spell on ground item - only if spell can target ground items
+    match ctx.active_spell.clone() {
+        .Some(spell) => {
+            if widgets.can_target_ground_item(spell.target_mask) {
+                actions.push(BuiltMenuEntry {
+                    entry: rs.OsrsMenuEntry {
+                        option: spell_option_name(spell.clone()),
+                        target_id: obj_type.id,
+                        target_type: rs.MenuTargetType.Obj,
+                        target_name: "${spell.spell_name} -> ${obj_type.name}",
+                        target_level: -1,
+                        map_x: .Some(map_x),
+                        map_y: .Some(map_y),
+                        spell_cast: .Some(spell_metadata(spell, .Some(map_x), .Some(map_y), .None)),
+                    },
+                    click: .None,
+                })
+            }
+        }
+        .None => {}
+    }
+
+    // Use item on ground item
+    match ctx.selected_item.clone() {
+        .Some(item) => {
+            actions.push(BuiltMenuEntry {
+                entry: rs.OsrsMenuEntry {
+                    option: "Use".clone(),
+                    target_id: obj_type.id,
+                    target_type: rs.MenuTargetType.Obj,
+                    target_name: "${item.item_name} -> ${obj_type.name}",
+                    target_level: -1,
+                    map_x: .Some(map_x),
+                    map_y: .Some(map_y),
+                },
+                click: .Some(WorldMenuClick.UseItemOnObj),
+            })
+        }
+        .None => {}
+    }
+
+    // Ground item actions from definition. OSRS: If action at index 2 is
+    // null, show "Take" as default (opcode 20).
+    let has_take_action: bool = false
+    let action_idx: u64 = 0
+    while action_idx < obj_type.ground_actions.len() {
+        match obj_type.ground_actions[action_idx].clone() {
+            .Some(option) => {
+                if game.data.ground.is_ground_item_operation_enabled(enabled_ops, action_idx.to_i32()) {
+                    if action_idx == 2 {
+                        has_take_action = true
+                    }
+                    // The original's click takes the stack for a "take"
+                    // option and closes the menu for everything else.
+                    let click: WorldMenuClick = if std.text.lower(option.clone()) == "take" {
+                        WorldMenuClick.TakeGroundItem { stack_id }
+                    } else {
+                        WorldMenuClick.CloseMenu
+                    }
+                    actions.push(BuiltMenuEntry {
+                        entry: rs.OsrsMenuEntry {
+                            option: option.clone(),
+                            target_id: obj_type.id,
+                            target_type: rs.MenuTargetType.Obj,
+                            target_name: obj_type.name.clone(),
+                            target_level: -1,
+                            map_x: .Some(map_x),
+                            map_y: .Some(map_y),
+                            action_index: .Some(action_idx.to_i32()),
+                        },
+                        click: .Some(click),
+                    })
+                }
+            }
+            .None => {}
+        }
+        action_idx += 1
+    }
+
+    // OSRS: Default "Take" option if no action defined at index 2
+    if !has_take_action && game.data.ground.is_ground_item_operation_enabled(enabled_ops, 2) {
+        actions.push(BuiltMenuEntry {
+            entry: rs.OsrsMenuEntry {
+                option: "Take".clone(),
+                target_id: obj_type.id,
+                target_type: rs.MenuTargetType.Obj,
+                target_name: obj_type.name.clone(),
+                target_level: -1,
+                map_x: .Some(map_x),
+                map_y: .Some(map_y),
+                // OSRS uses opcode 20 which maps to actionIndex 2
+                action_index: .Some(2),
+            },
+            click: .Some(WorldMenuClick.TakeGroundItem { stack_id }),
+        })
+    }
+
+    // OSRS: Don't show Examine when item is selected
+    let examine: Option<BuiltMenuEntry> = match ctx.selected_item.clone() {
+        .Some(_) => .None,
+        .None => .Some(BuiltMenuEntry {
+            entry: rs.OsrsMenuEntry {
+                option: "Examine".clone(),
+                target_id: obj_type.id,
+                target_type: rs.MenuTargetType.Obj,
+                target_name: obj_type.name.clone(),
+                target_level: -1,
+            },
+            click: .None,
+        }),
+    }
+
+    BuiltMenuEntries { actions, examine }
+}
+
+/// Build menu entries for an NPC. `npc_server_id` gates follower menus to
+/// the active follower when passed.
+pub fn build_npc_menu_entries<R: rs.config.OpVarReader + ?Discard>(
+    npc_type: rs.config.npctype.NpcType,
+    map_x: i32,
+    map_y: i32,
+    ctx: MenuBuildContext<R>,
+    npc_server_id: Option<i32>,
+) -> BuiltMenuEntries {
+    let actions: Vec<BuiltMenuEntry> = []
+
+    if (npc_type.name == "null" || !npc_type.is_interactable) && !ctx.debug_id {
+        return BuiltMenuEntries { actions, examine: .None }
+    }
+
+    match npc_server_id {
+        .Some(server_id) => {
+            if npc_type.is_follower && (ctx.follower_index ?? -1) != server_id {
+                return BuiltMenuEntries { actions: [], examine: .None }
+            }
+        }
+        .None => {}
+    }
+
+    let is_follower_low_priority: bool = npc_type.low_priority_follower_ops && ctx.follower_ops_low_priority
+
+    // OSRS: When follower has low priority, Examine is added FIRST
+    // (appears at top of menu). This ensures left-click doesn't trigger
+    // follower actions.
+    if is_follower_low_priority {
+        actions.push(BuiltMenuEntry {
+            entry: rs.OsrsMenuEntry {
+                option: "Examine".clone(),
+                target_id: npc_type.id,
+                target_type: rs.MenuTargetType.Npc,
+                target_name: npc_type.name.clone(),
+                target_level: npc_type.combat_level,
+                deprioritized: true,
+            },
+            click: .None,
+        })
+    }
+
+    // Cast spell on NPC - only if spell can target NPCs
+    match ctx.active_spell.clone() {
+        .Some(spell) => {
+            if widgets.can_target_npc(spell.target_mask) {
+                actions.push(BuiltMenuEntry {
+                    entry: rs.OsrsMenuEntry {
+                        option: spell_option_name(spell.clone()),
+                        target_id: npc_type.id,
+                        target_type: rs.MenuTargetType.Npc,
+                        target_name: "${spell.spell_name} -> ${npc_type.name}",
+                        target_level: npc_type.combat_level,
+                        map_x: .Some(map_x),
+                        map_y: .Some(map_y),
+                        spell_cast: .Some(spell_metadata(spell, .Some(map_x), .Some(map_y), .None)),
+                    },
+                    click: .None,
+                })
+            }
+        }
+        .None => {}
+    }
+
+    // Use item on NPC
+    match ctx.selected_item.clone() {
+        .Some(item) => {
+            actions.push(BuiltMenuEntry {
+                entry: rs.OsrsMenuEntry {
+                    option: "Use".clone(),
+                    target_id: npc_type.id,
+                    target_type: rs.MenuTargetType.Npc,
+                    target_name: "${item.item_name} -> ${npc_type.name}",
+                    target_level: npc_type.combat_level,
+                    map_x: .Some(map_x),
+                    map_y: .Some(map_y),
+                },
+                click: .Some(WorldMenuClick.UseItemOnNpc { map_x: map_x, map_y: map_y }),
+            })
+        }
+        .None => {}
+    }
+
+    // NPC actions from definition
+    for npc_option in get_npc_menu_options(npc_type).view_of() {
+        // OSRS Attack option handling: 0 = depends on combat level,
+        // 1 = always right-click, 2 = left-click, 3 = hidden.
+        if npc_option.is_attack && ctx.npc_attack_option == 3 {
+            continue
+        }
+
+        let deprioritized: bool = false
+        if npc_option.is_attack {
+            if ctx.npc_attack_option == 1 {
+                // Always right-click: always deprioritize
+                deprioritized = true
+            } else if ctx.npc_attack_option == 0 {
+                // Depends on combat level: deprioritize if NPC level >
+                // player level
+                if npc_type.combat_level > ctx.local_player_combat_level {
+                    deprioritized = true
+                }
+            }
+            // npcAttackOption === 2: Left-click where available, never
+            // deprioritize
+        }
+        // Follower low priority: deprioritize ALL options on followers
+        if is_follower_low_priority {
+            deprioritized = true
+        }
+
+        let click: WorldMenuClick = if npc_option.is_attack {
+            WorldMenuClick.AttackNpc { npc_type_id: npc_type.id, map_x: map_x, map_y: map_y }
+        } else {
+            WorldMenuClick.InteractNpc { npc_type_id: npc_type.id, option: npc_option.option.clone(), map_x: map_x, map_y: map_y }
+        }
+        actions.push(BuiltMenuEntry {
+            entry: rs.OsrsMenuEntry {
+                option: npc_option.option.clone(),
+                target_id: npc_type.id,
+                target_type: rs.MenuTargetType.Npc,
+                target_name: npc_type.name.clone(),
+                target_level: npc_type.combat_level,
+                map_x: .Some(map_x),
+                map_y: .Some(map_y),
+                action_index: .Some(npc_option.action_index),
+                opcode: .Some(npc_option.opcode.value()),
+                deprioritized,
+                is_attack: npc_option.is_attack,
+            },
+            click: .Some(click),
+        })
+    }
+
+    // OSRS: Don't show Examine if: follower with low priority (already
+    // added at top), or an item is selected (only "Use" shows).
+    let examine: Option<BuiltMenuEntry> = if is_follower_low_priority {
+        .None
+    } else {
+        match ctx.selected_item.clone() {
+            .Some(_) => .None,
+            .None => .Some(BuiltMenuEntry {
+                entry: rs.OsrsMenuEntry {
+                    option: "Examine".clone(),
+                    target_id: npc_type.id,
+                    target_type: rs.MenuTargetType.Npc,
+                    target_name: npc_type.name.clone(),
+                    target_level: npc_type.combat_level,
+                },
+                click: .None,
+            }),
+        }
+    }
+
+    BuiltMenuEntries { actions, examine }
+}
+
+/// Build menu entries for a Player (no Examine entry).
+pub fn build_player_menu_entries<R: rs.config.OpVarReader + ?Discard>(
+    target_name: str,
+    server_id: i32,
+    my_server_id: i32,
+    ctx: MenuBuildContext<R>,
+    target_combat_level: i32,
+) -> BuiltMenuEntries {
+    let actions: Vec<BuiltMenuEntry> = []
+
+    // Don't show menu for self
+    if server_id == my_server_id {
+        return BuiltMenuEntries { actions, examine: .None }
+    }
+
+    let level: i32 = target_combat_level
+
+    // Cast spell on player - only if spell can target players
+    match ctx.active_spell.clone() {
+        .Some(spell) => {
+            if widgets.can_target_player(spell.target_mask) {
+                actions.push(BuiltMenuEntry {
+                    entry: rs.OsrsMenuEntry {
+                        option: spell_option_name(spell.clone()),
+                        target_id: -1,
+                        target_type: rs.MenuTargetType.Player,
+                        target_name: "${spell.spell_name} -> ${target_name}",
+                        target_level: level,
+                        spell_cast: .Some(spell_metadata(spell, .None, .None, .Some(server_id))),
+                    },
+                    click: .None,
+                })
+            }
+        }
+        .None => {}
+    }
+
+    // Follow player
+    actions.push(BuiltMenuEntry {
+        entry: rs.OsrsMenuEntry {
+            option: "Follow".clone(),
+            target_id: server_id,
+            target_type: rs.MenuTargetType.Player,
+            target_name: target_name.clone(),
+            target_level: level,
+            // OPPLAYER3 - Follow
+            action_index: .Some(2),
+        },
+        click: .Some(WorldMenuClick.FollowPlayer { server_id: server_id }),
+    })
+
+    // Trade with player
+    actions.push(BuiltMenuEntry {
+        entry: rs.OsrsMenuEntry {
+            option: "Trade with".clone(),
+            target_id: server_id,
+            target_type: rs.MenuTargetType.Player,
+            target_name: target_name.clone(),
+            target_level: level,
+            // OPPLAYER2 - Trade with
+            action_index: .Some(1),
+        },
+        click: .Some(WorldMenuClick.TradePlayer { server_id: server_id }),
+    })
+
+    // Use item on player
+    match ctx.selected_item.clone() {
+        .Some(item) => {
+            actions.push(BuiltMenuEntry {
+                entry: rs.OsrsMenuEntry {
+                    option: "Use".clone(),
+                    target_id: -1,
+                    target_type: rs.MenuTargetType.Player,
+                    target_name: "${item.item_name} -> ${target_name}",
+                    target_level: level,
+                },
+                click: .Some(WorldMenuClick.UseItemOnPlayer { player_server_id: server_id }),
+            })
+        }
+        .None => {}
+    }
+
+    BuiltMenuEntries { actions, examine: .None }
+}
+
+/// Check if mouse position is in a UI region (minimap) of the resizable
+/// layouts. The side panel, its tab stones and the chatbox are not
+/// hardcoded here: which of them take a click is decided by the widgets
+/// drawn there, so the gaps around them stay click-through to the world
+/// in every layout, panel arrangement and screen size.
+pub fn is_mouse_in_ui_region(mx: f64, my: f64, canvas_width: f64) -> bool {
+    let fw: f64 = canvas_width
+    // Minimap/orbs region: top-right area
+    mx >= fw - 216.0 && mx <= fw && my >= 0.0 && my <= 172.0
+}

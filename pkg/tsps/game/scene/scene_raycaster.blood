@@ -1,0 +1,1181 @@
+// game/scene/SceneRaycaster.ts (part 1) — picking: casts a ray through the
+// visible map squares (DDA tile walk) and tests loc models, ground items,
+// NPCs and players, front-to-back, with the fog boundary cutting hits.
+// Part 2 (scene_raycaster_models.blood) holds the model-intersection tests.
+//
+// The TS provider closures become renderer calls at integration (see the
+// provider helpers below); the map manager is held by value from
+// construction, as the 3.renderer lifecycle wiring passes it in.
+namespace game.scene
+
+const PLAYER_INTERACT_BASE: i32 = 32768
+/// The OSRS client clamps player model AABBs to 32 model units, then adds 8
+/// units of clickable padding.
+const PLAYER_PICK_HALF_SIZE: f64 = 40.0 / 128.0
+const MODEL_WORLD_SCALE: f64 = 1.0 / 128.0
+// Fog boundary corner rounding in tiles; must match the shaders' fog.
+const FOG_CORNER_ROUNDING: f64 = 0.0
+/// How far from its anchor tile a loc's footprint or model is looked for.
+const LOC_SEARCH_RANGE: i32 = 6
+/// rs.scene.Scene.MAP_SQUARE_SIZE.
+const MAP_SQUARE_SIZE: i32 = 64
+
+/// `count` points as x, y, z runs in `points`, which may be longer. A posed
+/// model also gives originX/Y/Z, the world point its model origin was
+/// placed at.
+pub struct FlatPoints {
+    pub points: Vec<f32>
+    pub count: i32
+    pub origin_x: Option<f64> = .None
+    pub origin_y: Option<f64> = .None
+    pub origin_z: Option<f64> = .None
+}
+
+/// A graphic attached to an actor: three points a face in model units, and
+/// how high it is drawn in tiles.
+pub struct AttachedGfxMesh {
+    pub points: Vec<f32>
+    pub height: f64
+}
+
+pub struct SceneRaycastHit {
+    pub t: f64
+    pub interact_type: render.InteractType
+    pub interact_id: i32
+    pub map_id: i32
+    pub tile_x: Option<i32> = .None
+    pub tile_y: Option<i32> = .None
+    pub loc_level: Option<i32> = .None
+    pub loc_type_rot: Option<i32> = .None
+    /// For loc hits: a part of a boat with no menu of its own, so the boat's
+    /// own applies.
+    pub hull: bool = false
+    /// For NPC hits: server ID for direct lookup.
+    pub npc_server_id: Option<i32> = .None
+    /// For NPC hits: ECS ID for direct access to NPC data.
+    pub npc_ecs_id: Option<i32> = .None
+    /// For player hits: ECS index for direct access to player data.
+    pub player_ecs_index: Option<i32> = .None
+}
+
+pub struct SceneRaycastOptions {
+    pub max_distance: Option<f64> = .None
+    pub max_hits: Option<i32> = .None
+    /// Restrict world interactions (LOC/OBJ/NPC/PLAYER) to this plane.
+    pub base_plane: Option<i32> = .None
+    /// If set, only pick locs on visible planes, with no actor/item hits.
+    pub loc_plane_limit: Option<i32> = .None
+    /// Include decorative scenery and ignore separate boat scenes for roof hover.
+    pub roof_hover: bool = false
+    /// Leave out locs and ground items whose tile is more than this many
+    /// tiles from the player on either axis.
+    pub scenery_range: Option<f64> = .None
+}
+
+/// A loc's model mesh for picking: vertices, face indices, bounds.
+pub struct LocModelMesh {
+    pub vertices_x: Vec<i32>
+    pub vertices_y: Vec<i32>
+    pub vertices_z: Vec<i32>
+    pub indices1: Vec<i32>
+    pub indices2: Vec<i32>
+    pub indices3: Vec<i32>
+    pub face_colors3: Option<Vec<i32>> = .None
+    pub face_count: i32
+    pub min_x: i32
+    pub max_x: i32
+    pub min_y: i32
+    pub max_y: i32
+    pub min_z: i32
+    pub max_z: i32
+}
+
+/// The fog shape the last frame drew (fogShapeProvider): its end, its height
+/// (0 = unlimited) and the ground it stands on.
+pub struct FogShape {
+    pub fog_end: f64
+    pub fog_height: f64
+    pub fog_base_height: f64
+}
+
+/// The scene raycaster (game/scene/SceneRaycaster.ts). Scratch buffers and
+/// caches are reused across casts; the hover pick runs every frame.
+pub struct SceneRaycaster {
+    pub map_manager: game.MapManager
+    pub interact_loc_model_loader: Option<rs.config.loctype.LocModelLoader> = .None
+    pub resolved_loc_type_cache: std.Map<i32, rs.config.loctype.LocType> = std.Map.new()
+    /// Meshes by loc id, model type and rotation, then by sequence and frame.
+    pub loc_model_mesh_cache: std.Map<i32, std.Map<i32, LocModelMesh>> = std.Map.new()
+    /// Animated-loc index, rebuilt when a square replaces its list
+    /// (identified by the square's locs stamp).
+    pub animated_loc_index: std.Map<i64, Vec<render.loc.LocAnimated>> = std.Map.new()
+    pub animated_index_stamp: u64 = 0
+    pub animated_index_map_id: i32 = -1
+    /// The square being tested is a boat whose bare hull can be clicked.
+    pub pick_hull: bool = false
+    pub visited_anchors: Vec<u8> = []
+    pub resolved_loc_types: std.Map<i32, rs.config.loctype.LocType> = std.Map.new()
+    pub players_by_map: std.Map<i32, Vec<i32>> = std.Map.new()
+    pub npc_points: Vec<f32> = []
+    pub mouse_frame_ray: Option<game.math.Ray> = .None
+    pub cached_mouse_frame: Option<MouseFrame> = .None
+    /// Projected vertices for one model test; grows to the largest model.
+    pub projected: Vec<f32> = []
+    pub gfx_points: Vec<f32> = []
+    /// Sequence-height cache for npc/player_height_offset (ActorHeight).
+    pub seq_height_cache: game.scene.SeqHeightCache = game.scene.SeqHeightCache.new()
+}
+
+pub fn SceneRaycaster.new(map_manager: game.MapManager, app: game.App) -> SceneRaycaster {
+    SceneRaycaster { map_manager: map_manager.clone() }
+}
+
+pub fn SceneRaycaster.clear_cache(mut rc: SceneRaycaster) {
+    rc.resolved_loc_type_cache.clear()
+    rc.loc_model_mesh_cache.clear()
+    match move rc.interact_loc_model_loader {
+        .Some(loader) => {
+            loader.clear_cache()
+            rc.interact_loc_model_loader = .Some(move loader)
+        }
+        .None => {
+            rc.interact_loc_model_loader = .None
+        }
+    }
+}
+
+// --- Providers (TS closure fields, wired to renderer calls) ---
+
+fn deck_to_world(app: game.App, entity_index: i32, fine_x: i32, fine_y: i32) -> Option<game.CameraPosition> {
+    match app.renderer {
+        .Some(renderer) => match renderer.project_deck_to_world(entity_index, fine_x.to_f64(), fine_y.to_f64()) {
+            .Some(p) => .Some(game.CameraPosition { x: p.x.to_i32(), y: p.y.to_i32(), level: 0 }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn npc_default_height(mut app: game.App, npc_type_id: i32) -> i32 needs { host.Log, host.Cache, host.Clock } {
+    match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            let height: i32 = renderer.get_npc_default_height(mut app, npc_type_id)
+            match move app.renderer {
+                .Some(placeholder) => {
+                    app.renderer = .Some(move placeholder)
+                    render.WebGLOsrsRenderer.release(move renderer)
+                }
+                .None => {
+                    app.renderer = .Some(move renderer)
+                }
+            }
+            height
+        }
+        .None => {
+            app.renderer = .None
+            200
+        },
+    }
+}
+
+fn fog_shape(app: game.App) -> Option<FogShape> {
+    match app.renderer {
+        .Some(renderer) => .Some(FogShape {
+            fog_end: renderer.frame_fog_end,
+            fog_height: renderer.frame_fog_height,
+            fog_base_height: renderer.frame_fog_base_height,
+        }),
+        .None => .None,
+    }
+}
+
+fn active_map_area(app: game.App) -> Option<i32> {
+    match app.renderer {
+        .Some(renderer) => renderer.visible_map_area(),
+        .None => .None,
+    }
+}
+
+fn mat4_from_slice(v: Vec<f32>) -> Option<js.Mat4> {
+    if v.len() < 16 { return .None }
+    .Some(js.Mat4.from_values(
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+        v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15],
+    ))
+}
+
+fn is_identity_mat4(m: js.Mat4) -> bool {
+    let identity: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let i: u64 = 0
+    while i < 16 {
+        if m.m[i] != identity[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Mouse-frame projection bases for one ray (built once per raycast).
+pub struct MouseFrame {
+    pub ox: f64
+    pub oy: f64
+    pub oz: f64
+    pub dx: f64
+    pub dy: f64
+    pub dz: f64
+    pub rx: f64
+    pub rz: f64
+    pub ux: f64
+    pub uy: f64
+    pub uz: f64
+    pub pad: f64
+}
+
+// --- Height sampling ---
+
+fn get_controlled_player_world_view_id(app: game.App) -> i32 {
+    match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(idx) => app.player_ecs.get_world_view_id(idx),
+        .None => -1,
+    }
+}
+
+fn get_preferred_map_for_world_tile(rc: SceneRaycaster, app: game.App, tile_x: i32, tile_y: i32) -> Option<render.WebGLMapSquare> {
+    let preferred_world_view_id = get_controlled_player_world_view_id(app)
+    if preferred_world_view_id >= 0 {
+        match app.world_view_manager.get_world_view(preferred_world_view_id) {
+            .Some(view) => {
+                if view.contains_tile(tile_x, tile_y) {
+                    match app.world_view_manager.get_overlay_map_square(preferred_world_view_id, rc.map_manager) {
+                        .Some(overlay) => return .Some(overlay),
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    match rc.map_manager.get_map_for_world_tile(tile_x, tile_y) {
+        .Some(m) => .Some(m.to_owned()),
+        .None => .None,
+    }
+}
+
+fn get_map_local_tile(map: render.WebGLMapSquare, tile_x: i32, tile_y: i32) -> Option<(i32, i32)> {
+    let map_tile_span = map.get_local_tile_span()
+    let local_x = tile_x - map.get_render_base_tile_x()
+    let local_y = tile_y - map.get_render_base_tile_y()
+    if local_x < 0 || local_y < 0 || local_x >= map_tile_span || local_y >= map_tile_span {
+        return .None
+    }
+    .Some((local_x, local_y))
+}
+
+/// Where an actor stands: the highest ground under its footprint (see
+/// ActorFootprint).
+fn sample_standing_height_at(rc: SceneRaycaster, app: game.App, world_x: f64, world_z: f64, base_plane: i32, footprint: i32) -> f64 {
+    // Who is on a raised deck is up there. (Raised decks came from plugins;
+    // with plugins dropped this always answers none, keeping the call shape.)
+    match content.raised_deck_at(app, world_x.floor().to_i32(), world_z.floor().to_i32()) {
+        .Some(raised) => return sample_height_at(rc, app, world_x, world_z, base_plane, true) - raised.up,
+        .None => {}
+    }
+    let height = sample_height_at(rc, app, world_x, world_z, base_plane, true)
+    let half = js.sar(footprint, 1)
+    if half <= 0 { return height }
+    let fine_x = js.to_int32((world_x * 128.0).round())
+    let fine_z = js.to_int32((world_z * 128.0).round())
+    // Heights are negative-up: the highest ground is the smallest.
+    let height = std.f64.min(height, sample_height_at(rc, app, (fine_x - half).to_f64() / 128.0, (fine_z - half).to_f64() / 128.0, base_plane, true))
+    let height = std.f64.min(height, sample_height_at(rc, app, (fine_x - half).to_f64() / 128.0, (fine_z + half).to_f64() / 128.0, base_plane, true))
+    let height = std.f64.min(height, sample_height_at(rc, app, (fine_x + half).to_f64() / 128.0, (fine_z - half).to_f64() / 128.0, base_plane, true))
+    let height = std.f64.min(height, sample_height_at(rc, app, (fine_x + half).to_f64() / 128.0, (fine_z + half).to_f64() / 128.0, base_plane, true))
+    let height = {
+        let h = height
+        let tile_x = js.sar(fine_x - half, 7) + 1
+        let end_x = js.sar(fine_x + half, 7)
+        while tile_x <= end_x {
+            let tile_y = js.sar(fine_z - half, 7) + 1
+            let end_y = js.sar(fine_z + half, 7)
+            while tile_y <= end_y {
+                h = std.f64.min(h, sample_height_at(rc, app, tile_x.to_f64(), tile_y.to_f64(), base_plane, true))
+                tile_y += 1
+            }
+            tile_x += 1
+        }
+        h
+    }
+    height
+}
+
+fn sample_height_at(rc: SceneRaycaster, app: game.App, world_x: f64, world_z: f64, base_plane: i32, actor: bool) -> f64 {
+    let tile_x = world_x.floor().to_i32()
+    let tile_y = world_z.floor().to_i32()
+    let map_opt = get_preferred_map_for_world_tile(rc, app, tile_x, tile_y)
+    let map = match map_opt {
+        .Some(m) => {
+            if m.height_map_data.is_empty() {
+                let sample = if actor {
+                    sample_actor_height_for_world_tile(rc.map_manager.clone(), world_x, world_z, base_plane, BridgePlaneStrategy.Render)
+                } else {
+                    sample_bridge_height_for_world_tile(rc.map_manager.clone(), world_x, world_z, base_plane, BridgePlaneStrategy.Render)
+                }
+                return sample.height
+            }
+            m
+        }
+        .None => {
+            let sample = if actor {
+                sample_actor_height_for_world_tile(rc.map_manager.clone(), world_x, world_z, base_plane, BridgePlaneStrategy.Render)
+            } else {
+                sample_bridge_height_for_world_tile(rc.map_manager.clone(), world_x, world_z, base_plane, BridgePlaneStrategy.Render)
+            }
+            return sample.height
+        }
+    }
+    let local_px_x = (world_x - map.get_render_base_world_x()) * 128.0
+    let local_px_y = (world_z - map.get_render_base_world_y()) * 128.0
+    let map_tile_span = map.get_local_tile_span()
+    let local_tile_x = js.sar(js.to_int32(local_px_x), 7)
+    let local_tile_y = js.sar(js.to_int32(local_px_y), 7)
+    if local_tile_x < 0 || local_tile_y < 0 || local_tile_x >= map_tile_span || local_tile_y >= map_tile_span {
+        let sample = if actor {
+            sample_actor_height_for_world_tile(rc.map_manager.clone(), world_x, world_z, base_plane, BridgePlaneStrategy.Render)
+        } else {
+            sample_bridge_height_for_world_tile(rc.map_manager.clone(), world_x, world_z, base_plane, BridgePlaneStrategy.Render)
+        }
+        return sample.height
+    }
+    let off_x = local_px_x / 128.0 - (local_px_x / 128.0).floor()
+    let off_y = local_px_y / 128.0 - (local_px_y / 128.0).floor()
+    local_tile_x = std.num.max(0, std.num.min(map_tile_span - 1, local_tile_x))
+    local_tile_y = std.num.max(0, std.num.min(map_tile_span - 1, local_tile_y))
+    let effective_base_plane = if map.interaction_plane >= 0 { map.interaction_plane } else { base_plane }
+    let sample_plane = resolve_height_sample_plane_for_local(map, effective_base_plane, local_tile_x, local_tile_y)
+    let size = map.height_map_size
+    if size <= 0 {
+        let sample = if actor {
+            sample_actor_height_for_world_tile(rc.map_manager.clone(), world_x, world_z, base_plane, BridgePlaneStrategy.Render)
+        } else {
+            sample_bridge_height_for_world_tile(rc.map_manager.clone(), world_x, world_z, base_plane, BridgePlaneStrategy.Render)
+        }
+        return sample.height
+    }
+    let border_size = map.border_size
+    let base = sample_plane * size * size
+    let ix = local_tile_x + border_size
+    let iy = local_tile_y + border_size
+    let ix1 = std.num.min(ix + 1, size - 1)
+    let iy1 = std.num.min(iy + 1, size - 1)
+    let data = map.height_map_data.clone()
+    let h00 = height_at(data, base + iy * size + ix).to_f64()
+    let h10 = height_at(data, base + iy * size + ix1).to_f64()
+    let h01 = height_at(data, base + iy1 * size + ix).to_f64()
+    let h11 = height_at(data, base + iy1 * size + ix1).to_f64()
+    let h_world = if actor {
+        interpolate_actor_height(h00, h10, h01, h11, off_x, off_y, tile_surface_kind(data, size, sample_plane, ix, iy))
+    } else {
+        interpolate_terrain_height(h00, h10, h01, h11, off_x, off_y)
+    }
+    -(h_world / 128.0)
+}
+
+// --- Raycast entry ---
+
+/// From some raised decks clicks go past trees and houses: who is aboard
+/// can't use those. (Raised decks came from plugins; with plugins dropped
+/// aboard_raised always answers none, so hits pass unfiltered.)
+pub fn SceneRaycaster.raycast(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, options: SceneRaycastOptions) -> Vec<SceneRaycastHit> needs { host.Cache, host.Log, host.Clock, host.Dom, host.Storage } {
+    let hits = raycast_all(mut rc, mut app, ray, options)
+    match content.aboard_raised(app, content.own_actor(app)) {
+        .Some(_) => hits,
+        .None => hits,
+    }
+}
+
+/// The draw distance in tiles: the Performance policy's explicit one when
+/// set, else the client's render distance (the HD/GPU-plugin branches are
+/// dropped with those features, capping explicit values at 90).
+fn draw_distance(rc: SceneRaycaster, mut app: game.App, device_info: common.utils.DeviceInfo) -> f64 needs { host.Dom, host.Storage } {
+    let policy = game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, device_info)
+    match policy.explicit_draw_distance {
+        .Some(explicit) => std.f64.min(90.0, std.num.max(25, explicit).to_f64()),
+        .None => app.render_distance.to_f64(),
+    }
+}
+
+/// For world entity maps, compute a ray transformed into the static model
+/// space to account for the ship bobbing/rotation animation. The shader
+/// applies the world entity transform in view space
+/// (`weTransform * viewMatrix * worldPos`), so the equivalent world-space
+/// inverse is `viewInv * weTransformInv * view`.
+fn get_world_entity_adjusted_ray(rc: SceneRaycaster, app: game.App, ray: game.math.Ray, map: render.WebGLMapSquare) -> Option<game.math.Ray> {
+    if !rc.map_manager.world_entity_map_ids.contains(map.id) { return .None }
+    let transform: Option<js.Mat4> = match app.renderer {
+        .Some(renderer) => mat4_from_slice(renderer.get_world_entity_transform_for_map(map)),
+        .None => .None,
+    }
+    let we_transform = match transform {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    if is_identity_mat4(we_transform) { return .None }
+    let view_matrix = app.camera.view_matrix
+    let we_inv = match we_transform.invert() {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let view_inv = match view_matrix.invert() {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let t_inv = view_inv.mul(we_inv.mul(view_matrix))
+    let new_origin = ray.origin.transform_mat4(t_inv)
+    let far_point = js.Vec3.from_values(
+        (ray.origin.v[0].to_f64() + ray.direction.v[0].to_f64()).to_f32(),
+        (ray.origin.v[1].to_f64() + ray.direction.v[1].to_f64()).to_f32(),
+        (ray.origin.v[2].to_f64() + ray.direction.v[2].to_f64()).to_f32(),
+    )
+    let new_far = far_point.transform_mat4(t_inv)
+    let new_dir = new_far.subtract(new_origin).normalize()
+    .Some(game.math.Ray.new(new_origin, new_dir))
+}
+
+fn raycast_all(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, options: SceneRaycastOptions) -> Vec<SceneRaycastHit> needs { host.Cache, host.Log, host.Clock, host.Dom, host.Storage } {
+    let hits: Vec<SceneRaycastHit> = []
+    rc.resolved_loc_type_cache.clear()
+    rc.cached_mouse_frame = .None
+    rc.mouse_frame_ray = .None
+
+    let device_info = common.utils.DeviceInfo.capture()
+    let max_distance = match options.max_distance {
+        .Some(d) => d,
+        .None => std.f64.max(32.0, draw_distance(rc, mut app, device_info) + 32.0),
+    }
+    if !max_distance.is_finite() || max_distance <= 0.0 {
+        return hits
+    }
+
+    let base_plane_opt: Option<i32> = match options.base_plane {
+        .Some(p) => std.Option.Some(std.num.max(0, std.num.min(MAX_LEVELS - 1, p))),
+        .None => .None,
+    }
+    let loc_plane_limit = options.loc_plane_limit
+
+    // Interact buffers disable picking when full fog is reached; filter out
+    // hits beyond the fog boundary (a rounded square of half-extent
+    // u_renderDistance, see shaders/includes/fog.glsl).
+    let fog_cutoff: Option<f64> = .None
+    let player_world: Option<(f64, f64)> = .None
+    // On a boat the player stands in deck coordinates: deck hits are measured
+    // from there, main-world hits from where the deck is drawn.
+    let deck_view_contains = false
+    let root_world: Option<(f64, f64)> = .None
+    // The player's tile while they stand in the main world.
+    let scenery_center: Option<(i32, i32)> = .None
+    match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(idx) => {
+            let fine_x = app.player_ecs.get_x(idx)
+            let fine_y = app.player_ecs.get_y(idx)
+            player_world = .Some((fine_x.to_f64() / 128.0, fine_y.to_f64() / 128.0))
+            let world_view_id = app.player_ecs.get_world_view_id(idx)
+            if world_view_id < 0 {
+                scenery_center = .Some((js.sar(fine_x, 7), js.sar(fine_y, 7)))
+            }
+            let projected: Option<game.CameraPosition> = if world_view_id >= 0 {
+                deck_to_world(app, world_view_id, fine_x, fine_y)
+            } else {
+                .None
+            }
+            match projected {
+                .Some(p) => {
+                    match app.world_view_manager.get_world_view(world_view_id) {
+                        .Some(view) => {
+                            let _ = view
+                            deck_view_contains = true
+                            root_world = .Some((p.x.to_f64() / 128.0, p.y.to_f64() / 128.0))
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    // A finite fog height draws a circular ring of radius fogEnd: full fog
+    // beyond it, also in the square's corners.
+    let fog_circle: Option<FogShape> = .None
+    match player_world {
+        .Some(_) => {
+            match fog_shape(app) {
+                .Some(shape) => {
+                    if shape.fog_height > 0.0 && shape.fog_end.is_finite() && shape.fog_end > 0.0 {
+                        fog_cutoff = .Some(shape.fog_end)
+                        fog_circle = .Some(shape)
+                    } else {
+                        let fog_end = draw_distance(rc, mut app, device_info)
+                        if fog_end.is_finite() && fog_end >= 0.0 {
+                            fog_cutoff = .Some(fog_end)
+                        }
+                    }
+                }
+                .None => {
+                    let fog_end = draw_distance(rc, mut app, device_info)
+                    if fog_end.is_finite() && fog_end >= 0.0 {
+                        fog_cutoff = .Some(fog_end)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let has_planar_dir = std.f64.hypot(ray.direction.v[0].to_f64(), ray.direction.v[2].to_f64()) > 0.000001
+
+    let area = active_map_area(app)
+    let visible_ids = rc.map_manager.visible_map_ids.clone()
+    let map_index: u64 = 0
+    while map_index < visible_ids.len() {
+        let map = match rc.map_manager.map_squares.get_cloned(visible_ids[map_index]) {
+            .Some(m) => m,
+            .None => {
+                map_index += 1
+                continue
+            }
+        }
+        map_index += 1
+        if map.far_only { continue }
+        if options.roof_hover && rc.map_manager.world_entity_map_ids.contains(map.id) { continue }
+        rc.pick_hull = false
+        let boat_opt: Option<game.worldview.WorldEntity> = if rc.map_manager.world_entity_map_ids.contains(map.id) {
+            app.world_view_manager.get_world_entity_by_map(map.id)
+        } else {
+            .None
+        }
+        match boat_opt {
+            .Some(boat) => {
+                // A boat drawn flat takes no clicks, nor does anything on it.
+                if boat.flattened { continue }
+                let pick_target: Option<game.worldview.WorldEntityPickTarget> = .Some(game.worldview.WorldEntityPickTarget { world_view_id: boat.world_view_id, config_id: boat.config_id })
+                let picking = game.worldview.world_entity_picking(mut app, pick_target, get_controlled_player_world_view_id(app)) catch { _ => .Contents }
+                if picking == rs.config.worldentitytype.WorldEntityPicking.Nothing { continue }
+                rc.pick_hull = picking != rs.config.worldentitytype.WorldEntityPicking.Contents
+            }
+            .None => {}
+        }
+
+        let effective_ray = get_world_entity_adjusted_ray(rc, app, ray, map.clone()) ?? ray
+        let base_x = map.get_render_base_world_x()
+        let base_y = map.get_render_base_world_y()
+        let map_tile_span = map.get_local_tile_span()
+        let box_hit = game.math.ray_intersects_box(effective_ray, [base_x, -1000.0, base_y], [base_x + map_tile_span.to_f64(), 1000.0, base_y + map_tile_span.to_f64()])
+        let hit_box = match box_hit {
+            .Some(h) => h,
+            .None => continue,
+        }
+        let t_enter = std.f64.max(hit_box.t_min, 0.0)
+        let t_exit = hit_box.t_max
+        if t_enter > t_exit { continue }
+        if t_enter > max_distance { continue }
+        if t_exit > max_distance { t_exit = max_distance }
+        if t_exit <= 0.0 { continue }
+
+        let scenery_range: Option<f64> = match scenery_center {
+            .Some(_) => {
+                if rc.map_manager.world_entity_map_ids.contains(map.id) {
+                    .None
+                } else {
+                    options.scenery_range
+                }
+            }
+            .None => .None,
+        }
+        let square_in_area = match area {
+            .None => 1,
+            .Some(a) => {
+                if rc.map_manager.world_entity_map_ids.contains(map.id) {
+                    1
+                } else {
+                    let areas = match move app.renderer {
+                        .Some(renderer) => {
+                            let areas = renderer.map_areas.clone()
+                            app.renderer = .Some(renderer)
+                            areas
+                        }
+                        .None => {
+                            app.renderer = .None
+                            render.MapAreas.new()
+                        }
+                    }
+                    render.map_square_in_area(areas, a, map.get_render_base_tile_x(), map.get_render_base_tile_y())
+                }
+            }
+        }
+        let first_hit = hits.len()
+        if square_in_area < 0 {
+            // Nothing of this square is drawn but its actors.
+        } else {
+            match scenery_range {
+                .Some(range) => {
+                    let center = scenery_center ?? (0, 0)
+                    rc.collect_scenery_in_range(mut app, map.clone(), effective_ray, t_enter, t_exit, max_distance, mut hits, center, range, base_plane_opt, loc_plane_limit, options.roof_hover)
+                }
+                .None => {
+                    rc.traverse_map_tiles(mut app, map.clone(), effective_ray, t_enter, t_exit, max_distance, mut hits, base_plane_opt, loc_plane_limit, options.roof_hover)
+                }
+            }
+        }
+        if square_in_area == 0 {
+            let a = area ?? 0
+            let areas = match move app.renderer {
+                .Some(renderer) => {
+                    let areas = renderer.map_areas.clone()
+                    app.renderer = .Some(renderer)
+                    areas
+                }
+                .None => {
+                    app.renderer = .None
+                    render.MapAreas.new()
+                }
+            }
+            let write = first_hit
+            let j = first_hit
+            while j < hits.len() {
+                let hit = hits[j].clone()
+                let keep = match (hit.tile_x, hit.tile_y) {
+                    (.Some(tx), .Some(ty)) => render.map_area_at(areas, tx.to_f64(), ty.to_f64()) == a,
+                    _ => false,
+                }
+                if keep {
+                    hits[write] = hit
+                    write += 1
+                }
+                j += 1
+            }
+            hits.truncate(write)
+        }
+
+        if loc_plane_limit.is_none() {
+            rc.collect_npc_hits_for_map(mut app, map.clone(), effective_ray, max_distance, mut hits, base_plane_opt)
+        }
+    }
+
+    // NPCs aboard a boat stand in deck coordinates, which no map square holds.
+    if loc_plane_limit.is_none() {
+        rc.collect_deck_npc_hits(mut app, ray, max_distance, mut hits, base_plane_opt)
+    }
+
+    // Player hits (global, then bucketed per map)
+    if has_planar_dir && loc_plane_limit.is_none() {
+        rc.collect_player_hits(mut app, ray, max_distance, mut hits, base_plane_opt)
+    }
+
+    // Fog filtering, then front-to-back by distance along the ray.
+    match (fog_cutoff, player_world) {
+        (.Some(cutoff), .Some(player)) => {
+            let rounding = std.f64.min(FOG_CORNER_ROUNDING, cutoff)
+            let write: u64 = 0
+            let i: u64 = 0
+            while i < hits.len() {
+                let hit = hits[i].clone()
+                i += 1
+                let tile = match (hit.tile_x, hit.tile_y) {
+                    (.Some(tx), .Some(ty)) => (tx, ty),
+                    _ => {
+                        hits[write] = hit
+                        write += 1
+                        continue
+                    }
+                }
+                let cx = tile.0.to_f64() + 0.5
+                let cz = tile.1.to_f64() + 0.5
+                let on_own_deck = deck_view_contains && match app.world_view_manager.find_world_view_at(tile.0, tile.1) {
+                    .Some(view) => view.contains_tile(tile.0, tile.1) && view.id == get_controlled_player_world_view_id(app),
+                    .None => false,
+                }
+                let on_other_deck = false
+                if !on_own_deck {
+                    // Another boat's deck: measured where that deck is drawn.
+                    if app.world_view_manager.is_world_entity_tile(tile.0, tile.1) {
+                        match app.world_view_manager.find_world_view_at(tile.0, tile.1) {
+                            .Some(view) => {
+                                on_other_deck = !view.is_top_level()
+                                let drawn: Option<game.CameraPosition> = if on_other_deck {
+                                    deck_to_world(app, view.id, js.to_int32(cx * 128.0), js.to_int32(cz * 128.0))
+                                } else {
+                                    .None
+                                }
+                                match drawn {
+                                    .Some(d) => {
+                                        cx = d.x.to_f64() / 128.0
+                                        cz = d.y.to_f64() / 128.0
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                if fog_circle.is_some() && (on_own_deck || on_other_deck) {
+                    // Every shader leaves boat decks unfogged.
+                    hits[write] = hit
+                    write += 1
+                    continue
+                }
+                let from_root = root_world.is_some() && !on_own_deck
+                let ref_x = match root_world {
+                    .Some(r) => if from_root { r.0 } else { player.0 },
+                    .None => player.0,
+                }
+                let ref_z = match root_world {
+                    .Some(r) => if from_root { r.1 } else { player.1 },
+                    .None => player.1,
+                }
+                let qx = (cx - ref_x).abs() - cutoff + rounding
+                let qz = (cz - ref_z).abs() - cutoff + rounding
+                let sd = match fog_circle {
+                    .Some(circle) => {
+                        // World Y points down; the layer's top 40% thins out.
+                        let above_ground = circle.fog_base_height - (ray.origin.v[1].to_f64() + ray.direction.v[1].to_f64() * hit.t)
+                        if above_ground > circle.fog_height * 0.6 {
+                            -1.0
+                        } else {
+                            std.f64.hypot(cx - ref_x, cz - ref_z) - cutoff
+                        }
+                    }
+                    .None => std.f64.min(std.f64.max(qx, qz), 0.0) + std.f64.hypot(std.f64.max(qx, 0.0), std.f64.max(qz, 0.0)) - rounding,
+                }
+                if sd < 0.0 {
+                    hits[write] = hit
+                    write += 1
+                }
+            }
+            hits.truncate(write)
+        }
+        _ => {}
+    }
+    sort_hits_by_t(mut hits)
+    match options.max_hits {
+        .Some(n) => {
+            if hits.len() > n.to_u64() && n >= 0 {
+                hits.truncate(n.to_u64())
+            }
+            hits
+        }
+        .None => hits,
+    }
+}
+
+fn sort_hits_by_t(mut hits: Vec<SceneRaycastHit>) {
+    // Insertion sort (stable, as JS Array.sort): hits per cast are few.
+    let i: u64 = 1
+    while i < hits.len() {
+        let key = hits[i].clone()
+        let j = i
+        while j > 0 && hits[j - 1].t > key.t {
+            hits[j] = hits[j - 1].clone()
+            j -= 1
+        }
+        hits[j] = key
+        i += 1
+    }
+}
+
+/// traverseMapTiles for the locs and ground items within `range` tiles of
+/// `center` only.
+pub fn SceneRaycaster.collect_scenery_in_range(mut rc: SceneRaycaster, mut app: game.App, map: render.WebGLMapSquare, ray: game.math.Ray, t_enter: f64, t_exit: f64, max_distance: f64, mut hits: Vec<SceneRaycastHit>, center: (i32, i32), range: f64, base_plane: Option<i32>, loc_plane_limit: Option<i32>, roof_hover: bool) needs { host.Cache, host.Log, host.Clock } {
+    // One more tile, so rounding at the box's edge can't drop the outermost tile.
+    let reach = range + LOC_SEARCH_RANGE.to_f64() + 1.0
+    let near = game.math.ray_intersects_box(ray, [(center.0).to_f64() - reach, -1000.0, (center.1).to_f64() - reach], [(center.0).to_f64() + 1.0 + reach, 1000.0, (center.1).to_f64() + 1.0 + reach])
+    let near_hit = match near {
+        .Some(h) => h,
+        .None => return,
+    }
+    let t_near = std.f64.max(t_enter, near_hit.t_min)
+    let t_far = std.f64.min(t_exit, near_hit.t_max)
+    if t_near > t_far { return }
+    let write_start = hits.len()
+    rc.traverse_map_tiles(mut app, map, ray, t_near, t_far, max_distance, mut hits, base_plane, loc_plane_limit, roof_hover)
+    let write = write_start
+    let i = write_start
+    while i < hits.len() {
+        let hit = hits[i].clone()
+        let keep = match (hit.tile_x, hit.tile_y) {
+            (.Some(tx), .Some(ty)) => std.num.max((tx - center.0).abs(), (ty - center.1).abs()).to_f64() <= range,
+            _ => false,
+        }
+        if keep {
+            hits[write] = hit
+            write += 1
+        }
+        i += 1
+    }
+    hits.truncate(write)
+}
+
+pub fn SceneRaycaster.traverse_map_tiles(mut rc: SceneRaycaster, mut app: game.App, map: render.WebGLMapSquare, ray: game.math.Ray, t_enter: f64, t_exit: f64, max_distance: f64, mut hits: Vec<SceneRaycastHit>, base_plane: Option<i32>, loc_plane_limit: Option<i32>, roof_hover: bool) needs { host.Cache, host.Log, host.Clock } {
+    let base_x = map.get_render_base_tile_x()
+    let base_y = map.get_render_base_tile_y()
+    let map_tile_span = map.get_local_tile_span()
+    let map_max_tile_x = base_x + map_tile_span - 1
+    let map_max_tile_y = base_y + map_tile_span - 1
+
+    let t_effective_exit = std.f64.min(t_exit, max_distance)
+    let entry_point = ray.at(t_enter)
+    let exit_point = ray.at(t_effective_exit)
+
+    // Walk only the tiles the ray's ground projection crosses (Amanatides-Woo
+    // DDA); tile columns are effectively unbounded vertically.
+    let x0 = entry_point.v[0].to_f64()
+    let z0 = entry_point.v[2].to_f64()
+    let dx = exit_point.v[0].to_f64() - x0
+    let dz = exit_point.v[2].to_f64() - z0
+    let tile_x = std.num.min(map_max_tile_x, std.num.max(base_x, x0.floor().to_i32()))
+    let tile_y = std.num.min(map_max_tile_y, std.num.max(base_y, z0.floor().to_i32()))
+    let end_tile_x = std.num.min(map_max_tile_x, std.num.max(base_x, exit_point.v[0].to_f64().floor().to_i32()))
+    let end_tile_y = std.num.min(map_max_tile_y, std.num.max(base_y, exit_point.v[2].to_f64().floor().to_i32()))
+    let step_x = if dx > 0.0 { 1 } else { -1 }
+    let step_y = if dz > 0.0 { 1 } else { -1 }
+    let delta_x = if dx != 0.0 { (1.0 / dx).abs() } else { f64.INFINITY }
+    let delta_y = if dz != 0.0 { (1.0 / dz).abs() } else { f64.INFINITY }
+    let next_x = if dx != 0.0 {
+        (if step_x > 0 { tile_x.to_f64() + 1.0 - x0 } else { x0 - tile_x.to_f64() }) * delta_x
+    } else {
+        f64.INFINITY
+    }
+    let next_y = if dz != 0.0 {
+        (if step_y > 0 { tile_y.to_f64() + 1.0 - z0 } else { z0 - tile_y.to_f64() }) * delta_y
+    } else {
+        f64.INFINITY
+    }
+
+    // Adjacent ray tiles share most neighbours; mark (plane, x, y) as visited.
+    let anchor_count = MAX_LEVELS * map_tile_span * map_tile_span
+    while rc.visited_anchors.len() < anchor_count.to_u64() {
+        rc.visited_anchors.push(0u8)
+    }
+    let vi: u64 = 0
+    while vi < anchor_count.to_u64() {
+        rc.visited_anchors[vi] = 0u8
+        vi += 1
+    }
+    rc.resolved_loc_types.clear()
+
+    let max_steps = map_tile_span * 2 + 2
+    let moved_x: i32 = 0
+    let moved_y: i32 = 0
+    let last_planes: i32 = -1
+    let step: i32 = 0
+    while step <= max_steps {
+        last_planes = rc.collect_tile_hits(mut app, map.clone(), ray, tile_x, tile_y, max_distance, mut hits, base_plane, loc_plane_limit, roof_hover, moved_x, moved_y, last_planes)
+        if tile_x == end_tile_x && tile_y == end_tile_y { break }
+        if next_x < next_y {
+            tile_x += step_x
+            next_x += delta_x
+            moved_x = step_x
+            moved_y = 0
+        } else {
+            tile_y += step_y
+            next_y += delta_y
+            moved_x = 0
+            moved_y = step_y
+        }
+        if tile_x < base_x || tile_x > map_max_tile_x || tile_y < base_y || tile_y > map_max_tile_y { break }
+        step += 1
+    }
+}
+
+// --- Per-tile hits: ground items and locs ---
+
+/// Returns the planes searched for locs, packed. Given those of the tile
+/// before (`last_planes`) and the step from it, skips covered anchors.
+pub fn SceneRaycaster.collect_tile_hits(mut rc: SceneRaycaster, mut app: game.App, map: render.WebGLMapSquare, ray: game.math.Ray, world_tile_x: i32, world_tile_y: i32, max_distance: f64, mut hits: Vec<SceneRaycastHit>, base_plane: Option<i32>, loc_plane_limit: Option<i32>, roof_hover: bool, moved_x: i32, moved_y: i32, last_planes: i32) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let local = match get_map_local_tile(map.clone(), world_tile_x, world_tile_y) {
+        .Some(l) => l,
+        .None => return -1,
+    }
+    let base_x = map.get_render_base_tile_x()
+    let base_y = map.get_render_base_tile_y()
+    let local_x = local.0
+    let local_y = local.1
+    let map_id = map.id
+
+    let effective_plane: Option<i32> = match base_plane {
+        .Some(p) => std.Option.Some(if map.interaction_plane >= 0 { map.interaction_plane } else { p }),
+        .None => .None,
+    }
+    let interaction_level: Option<i32> = match effective_plane {
+        .Some(p) => .Some(resolve_interaction_plane_for_local(map, p, local_x, local_y)),
+        .None => .None,
+    }
+    let ground_item_plane: Option<i32> = match base_plane {
+        .Some(p) => .Some(resolve_ground_item_stack_plane(p)),
+        .None => .None,
+    }
+
+    // Ground items: a shallow world-space box over the full tile footprint
+    // using bridge-aware ground height.
+    let ground_item_start_plane = ground_item_plane ?? 0
+    let ground_item_end_plane = match loc_plane_limit {
+        .None => (ground_item_plane ?? (MAX_LEVELS - 1)) + 1,
+        .Some(_) => 0,
+    }
+    let level = ground_item_start_plane
+    while level < ground_item_end_plane {
+        let stacks = app.ground_items.get_stacks_at(world_tile_x, world_tile_y, level)
+        if !stacks.is_empty() {
+            let ground_y = sample_height_at(rc, app, world_tile_x.to_f64() + 0.5, world_tile_y.to_f64() + 0.5, level, false)
+            let surface_map = get_preferred_map_for_world_tile(rc, app, world_tile_x, world_tile_y)
+            // On a boat's deck the item rests on the deck plane, where drawn.
+            let surface_level = match surface_map.clone() {
+                .Some(sm) => if sm.interaction_plane >= 0 { sm.interaction_plane } else { level },
+                .None => level,
+            }
+            let surface_height = match surface_map {
+                .Some(sm) => sm.get_obj_surface_height(surface_level, world_tile_x - sm.get_render_base_tile_x(), world_tile_y - sm.get_render_base_tile_y()).to_f64() / 128.0,
+                .None => 0.0,
+            }
+            let item_y = ground_y - surface_height
+            let box_hit = game.math.ray_intersects_box(ray, [world_tile_x.to_f64(), item_y - 0.2, world_tile_y.to_f64()], [world_tile_x.to_f64() + 1.0, item_y + 0.1, world_tile_y.to_f64() + 1.0])
+            match box_hit {
+                .Some(box_h) => {
+                    let t_hit = std.f64.max(box_h.t_min, 0.0)
+                    if t_hit >= 0.0 && t_hit <= max_distance {
+                        for stack in stacks.view_of() {
+                            let interact_id = stack.id
+                            if interact_id > 0 {
+                                hits.push(SceneRaycastHit {
+                                    t: t_hit,
+                                    interact_type: render.InteractType.Obj,
+                                    interact_id: interact_id,
+                                    map_id: map_id,
+                                    tile_x: .Some(world_tile_x),
+                                    tile_y: .Some(world_tile_y),
+                                })
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        level += 1
+    }
+
+    // LOC hits: exact model geometry (AABB + per-triangle ray test).
+    let map_tile_span = map.get_local_tile_span()
+    let start_plane = interaction_level ?? 0
+    let end_plane = match loc_plane_limit {
+        .None => (interaction_level ?? (MAX_LEVELS - 1)) + 1,
+        .Some(limit) => std.num.min(MAX_LEVELS, limit + 1),
+    }
+    let planes = start_plane * (MAX_LEVELS + 1) + end_plane
+    let stepped = planes == last_planes
+    let from_dx = if stepped && moved_x > 0 { LOC_SEARCH_RANGE } else { -LOC_SEARCH_RANGE }
+    let to_dx = if stepped && moved_x < 0 { -LOC_SEARCH_RANGE } else { LOC_SEARCH_RANGE }
+    let from_dy = if stepped && moved_y > 0 { LOC_SEARCH_RANGE } else { -LOC_SEARCH_RANGE }
+    let to_dy = if stepped && moved_y < 0 { -LOC_SEARCH_RANGE } else { LOC_SEARCH_RANGE }
+
+    // Packed per-level loc arrays (offsets[i]..offsets[i+1] per tile i).
+    let packed_offsets = map.tile_loc_offsets_by_level.clone()
+    let packed_ids = map.tile_loc_ids_by_level.clone()
+    let packed_type_rots = map.tile_loc_type_rot_by_level.clone()
+
+    // A boat's hull is clicked on every level; what stands on it, its deck level.
+    let from_level = if rc.pick_hull { 0 } else { start_plane }
+    let to_level = if rc.pick_hull { MAX_LEVELS } else { end_plane }
+    let level = from_level
+    while level < to_level {
+        let on_plane = level >= start_plane && level < end_plane
+        let use_packed = level >= 0 && level.to_u64() < packed_offsets.len() && level.to_u64() < packed_ids.len()
+        let anchor_dx = from_dx
+        while anchor_dx <= to_dx {
+            let anchor_dy = from_dy
+            while anchor_dy <= to_dy {
+                let anchor_local_x = local_x + anchor_dx
+                let anchor_local_y = local_y + anchor_dy
+                if anchor_local_x >= 0 && anchor_local_y >= 0 && anchor_local_x < map_tile_span && anchor_local_y < map_tile_span {
+                    let visited_key = (level * map_tile_span + anchor_local_x) * map_tile_span + anchor_local_y
+                    let already_visited = false
+                    if visited_key >= 0 && visited_key.to_u64() < rc.visited_anchors.len() {
+                        already_visited = rc.visited_anchors[visited_key.to_u64()] != 0u8
+                        if !already_visited {
+                            rc.visited_anchors[visited_key.to_u64()] = 1u8
+                        }
+                    }
+                    if !already_visited {
+                        rc.collect_loc_anchor_hits(mut app, map.clone(), ray, level, anchor_local_x, anchor_local_y, world_tile_x, world_tile_y, base_x, base_y, max_distance, mut hits, on_plane, roof_hover, use_packed, packed_offsets.clone(), packed_ids.clone(), packed_type_rots.clone())
+                    }
+                }
+                anchor_dy += 1
+            }
+            anchor_dx += 1
+        }
+        level += 1
+    }
+    planes
+}
+
+@overflow(wrap)
+pub fn SceneRaycaster.collect_loc_anchor_hits(mut rc: SceneRaycaster, mut app: game.App, map: render.WebGLMapSquare, ray: game.math.Ray, level: i32, anchor_local_x: i32, anchor_local_y: i32, world_tile_x: i32, world_tile_y: i32, base_x: i32, base_y: i32, max_distance: f64, mut hits: Vec<SceneRaycastHit>, on_plane: bool, roof_hover: bool, use_packed: bool, packed_offsets: Vec<Vec<u32>>, packed_ids: Vec<Vec<i32>>, packed_type_rots: Vec<Vec<u8>>) needs { host.Cache, host.Log, host.Clock } {
+    let map_tile_span = map.get_local_tile_span()
+    let map_id = map.id
+    let start: i32 = 0
+    let end: i32 = 0
+    let loc_ids: Vec<i32> = []
+    let loc_type_rots: Vec<i32> = []
+    let have_type_rots = false
+    if use_packed {
+        let offsets = packed_offsets[level.to_u64()].clone()
+        let ids = packed_ids[level.to_u64()].clone()
+        let idx = (anchor_local_y * map_tile_span + anchor_local_x).to_u64()
+        if idx + 1 >= offsets.len() { return }
+        start = offsets[idx].to_i32()
+        end = offsets[idx + 1].to_i32()
+        if end <= start { return }
+        loc_ids = ids
+        // Misaligned type/rotations read as none (as getLocTypeRotsAtLocal).
+        if level.to_u64() < packed_type_rots.len() {
+            let level_rots = packed_type_rots[level.to_u64()].clone()
+            if loc_ids.len().to_i64() >= end.to_i64() && level_rots.len().to_i64() >= end.to_i64() {
+                let rots: Vec<i32> = []
+                for r in level_rots.view_of() { rots.push(r.to_i32()) }
+                loc_type_rots = rots
+                have_type_rots = true
+            }
+        }
+    } else {
+        let mutable_map = map.clone()
+        loc_ids = mutable_map.get_loc_ids_at_local(level, anchor_local_x, anchor_local_y)
+        if loc_ids.is_empty() { return }
+        end = loc_ids.len().to_i32()
+    }
+
+    let anchor_world_x = base_x + anchor_local_x
+    let anchor_world_y = base_y + anchor_local_y
+
+    let slot = start
+    while slot < end {
+        let loc_id = loc_ids[slot.to_u64()]
+        // Loc id 0 is a real loc (Dwarf Cannon's remains multiloc).
+        if loc_id >= 0 {
+            let loc_type_opt = rc.get_resolved_loc_type(mut app, loc_id, true)
+            let loc_type = match loc_type_opt {
+                .Some(t) => t,
+                .None => {
+                    slot += 1
+                    continue
+                }
+            }
+            let hull = !roof_hover && !game.scene.is_loc_type_interactive(loc_type.clone()) && app.gamemode_content_store.get_map_warp_actions(loc_id, anchor_world_x, anchor_world_y, level).is_none()
+            let skip = if hull { !rc.pick_hull } else { !on_plane }
+            if !skip {
+                if !use_packed && !have_type_rots {
+                    let mutable_map = map.clone()
+                    loc_type_rots = mutable_map.get_loc_type_rots_at_local(level, anchor_local_x, anchor_local_y)
+                    have_type_rots = true
+                }
+                let packed_type_rot = if slot >= 0 && slot.to_u64() < loc_type_rots.len() {
+                    loc_type_rots[slot.to_u64()]
+                } else {
+                    rs.config.loctype.LocModelType.Normal.value()
+                }
+                let decoded = decode_loc_model_type_rotation(packed_type_rot)
+                let model_type = decoded.0
+                let raw_rotation = decoded.1
+                let model_rotation = decoded.2
+
+                // The scene places a loc by the footprint of the id the map
+                // holds; a multiloc's current form only swaps model/menu.
+                let placed_type = if loc_type.id == loc_id {
+                    loc_type.clone()
+                } else {
+                    match try app.loc_type_loader.load_cloned(loc_id) {
+                        .Ok(t) => t,
+                        .Err(_) => loc_type.clone(),
+                    }
+                }
+                let size_x = std.num.max(1, placed_type.size_x)
+                let size_y = std.num.max(1, placed_type.size_y)
+                if raw_rotation == 1 || raw_rotation == 3 {
+                    let tmp = size_x
+                    size_x = size_y
+                    size_y = tmp
+                }
+
+                let tile_center_x = js.shl(anchor_world_x, 7) + js.shl(size_x, 6)
+                let tile_center_z = js.shl(anchor_world_y, 7) + js.shl(size_y, 6)
+                let entity_x = tile_center_x
+                let entity_z = tile_center_z
+                let raw_type = packed_type_rot & 63
+                let diagonal_offset = raw_type == rs.config.loctype.LocModelType.WallDecorationDiagonalOutside.value()
+                    || raw_type == rs.config.loctype.LocModelType.WallDecorationDiagonalDouble.value()
+                if raw_type == rs.config.loctype.LocModelType.WallDecorationOutside.value() || diagonal_offset {
+                    // Match SceneBuilder's wall decoration placement.
+                    let displacement: i32 = 16
+                    let wall = start
+                    let wall_end = if use_packed { end } else { loc_type_rots.len().to_i32() }
+                    while have_type_rots && wall < wall_end {
+                        if (loc_type_rots[wall.to_u64()] & 63) <= rs.config.loctype.LocModelType.WallRectCorner.value() {
+                            let wall_loc_id = loc_ids[wall.to_u64()]
+                            displacement = match try app.loc_type_loader.load_cloned(wall_loc_id) {
+                                .Ok(t) => t.decor_displacement,
+                                .Err(_) => displacement,
+                            }
+                            break
+                        }
+                        wall += 1
+                    }
+                    if diagonal_offset { displacement = js.sar(displacement, 1) }
+                    let table_x: [i32; 4] = if diagonal_offset { [1, -1, -1, 1] } else { [1, 0, -1, 0] }
+                    let table_z: [i32; 4] = if diagonal_offset { [-1, -1, 1, 1] } else { [0, -1, 0, 1] }
+                    entity_x += displacement * table_x[raw_rotation.to_u64()]
+                    entity_z += displacement * table_z[raw_rotation.to_u64()]
+                }
+
+                let animated = rc.animated_loc_at(map.clone(), loc_id, level, entity_x - js.shl(base_x, 7), entity_z - js.shl(base_y, 7), loc_type.id)
+                // Most locs near the ray are beside it: drop before sampling ground.
+                let misses = raw_type != rs.config.loctype.LocModelType.WallDecorationDiagonalDouble.value()
+                    && rc.ray_misses_loc_footprint(mut app, ray, loc_type.clone(), model_type, model_rotation, entity_x, entity_z, animated.clone())
+                if !misses {
+                    let ground_y = sample_height_at(rc, app, anchor_world_x.to_f64() + size_x.to_f64() * 0.5, anchor_world_y.to_f64() + size_y.to_f64() * 0.5, level, false)
+                    let t_hit = rc.intersect_loc_model(mut app, ray, max_distance, loc_type.clone(), model_type, model_rotation, entity_x, entity_z, ground_y, animated.clone())
+                    if raw_type == rs.config.loctype.LocModelType.WallDecorationDiagonalDouble.value() {
+                        // SceneLocs draws shape 8's opposite face without the offset.
+                        let opposite_animated = rc.animated_loc_at(map.clone(), loc_id, level, tile_center_x - js.shl(base_x, 7), tile_center_z - js.shl(base_y, 7), loc_type.id)
+                        let opposite_hit = rc.intersect_loc_model(mut app, ray, max_distance, loc_type.clone(), model_type, ((raw_rotation + 2) & 3) + 4, tile_center_x, tile_center_z, ground_y, opposite_animated)
+                        match (t_hit, opposite_hit) {
+                            (.Some(cur), .Some(opp)) => {
+                                if opp < cur { t_hit = .Some(opp) }
+                            }
+                            (.None, .Some(opp)) => { t_hit = .Some(opp) }
+                            _ => {}
+                        }
+                    }
+                    // The opposite-face test above passes the decoded model
+                    // type; TS passes ((rawRotation + 2) & 3) + 4 as the
+                    // model rotation with the decoded model type.
+                    match t_hit {
+                        .Some(t) => {
+                            hits.push(SceneRaycastHit {
+                                t: t,
+                                interact_type: render.InteractType.Loc,
+                                interact_id: loc_id,
+                                map_id: map_id,
+                                tile_x: .Some(anchor_world_x),
+                                tile_y: .Some(anchor_world_y),
+                                loc_level: .Some(level),
+                                loc_type_rot: .Some(packed_type_rot),
+                                hull: hull,
+                            })
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        slot += 1
+    }
+}

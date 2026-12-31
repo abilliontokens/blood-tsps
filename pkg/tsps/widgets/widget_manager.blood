@@ -1,0 +1,1990 @@
+// Widget tree registry, dirty tracking and lazy layout invalidation. Port of
+// widgets/widgets.WidgetManager.ts (core part; group loading/flags in widget_manager_groups.blood,
+// root/sub interfaces and script triggers in widget_manager_open.blood).
+//
+// Storage is flat (agreed with widgets-core-b): one OrderedMap<i32, widgets.WidgetNode> keyed by
+// uid, dynamic children referenced by uid in slot order on the parent. Script triggers
+// take `mut app` because running a widget script needs the whole client (the CS2 VM);
+// event listeners of the original become drained event queues on the manager.
+namespace widgets
+
+/// ContentType constants from the OSRS client.
+pub const CONTENT_TYPE_VIEWPORT: i32 = 1337
+pub const CONTENT_TYPE_MINIMAP: i32 = 1338
+pub const CONTENT_TYPE_COMPASS: i32 = 1339
+pub const CONTENT_TYPE_WORLDMAP: i32 = 1400
+
+/// The invalidation source of a script's layout ops (rs/cs2 handlers/WidgetOps).
+pub const SCRIPT_LAYOUT: str = "script-layout"
+
+const REBUILD_RECT_PAD: i32 = 2
+const LIVE_MODEL_RECT_PAD: i32 = 6
+const REBUILD_MAX_RECTS: i32 = 16
+const MAX_ROOT_WIDGETS: i32 = 100
+
+/// A device-pixel rect of the widget canvas.
+pub struct WidgetDirtyRect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// One loaded interface group, indexed by uid and by file id.
+pub struct WidgetGroupInstance {
+    pub group_id: i32
+    pub root_uid: i32
+    pub widget_uids: Vec<i32> = []
+    pub widget_by_file_id: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+}
+
+/// A mounted sub-interface: which group sits in a container widget, and how.
+pub struct InterfaceParent {
+    pub group: i32
+    pub type_: i32
+    pub is_modal: bool = false
+    pub close_on_outside_click: bool = false
+}
+
+/// Which script-handler paths are wired to the CS2 VM. The original stores listener
+/// and invoker closures on the manager; the port's game.App dispatch is invoked instead,
+/// and these flags say which of the original's two handler systems is live.
+pub struct WidgetScriptHooks {
+    pub cache_on_load: bool = false
+    pub runtime_on_load: bool = false
+    pub cache_on_resize: bool = false
+    pub runtime_on_resize: bool = false
+    pub cache_on_sub_change: bool = false
+    pub runtime_on_sub_change: bool = false
+    pub runtime_on_dialog_abort: bool = false
+}
+
+/// A closed-interface notification drained by the client each tick (the original's
+/// interfaceClosedListeners and onInterfaceClose callback).
+pub struct WidgetClosedEvent {
+    pub group: i32
+    pub modal_mode: i32
+    pub unloaded: bool
+    /// The original's `onInterfaceClose` callback fires for this close
+    /// (sub-interface close and notifyInterfacesClosed, but not an
+    /// explicit unloadGroup, whose listeners-only notice carries no
+    /// input/custom-interface click-target cleanup).
+    pub notify_close: bool
+}
+
+priv struct ChildRebuild {
+    parent_uid: i32
+    before: str
+    before_own: str
+    children: Vec<i32>
+}
+
+priv struct TimerWidgetPath {
+    uid: i32
+    parent_index: i32
+    container_uid: i32
+}
+
+priv struct ShortcutWidgetPath {
+    uid: i32
+    parent_index: i32
+}
+
+/// The widget manager: every loaded widget by uid, group indexes, dirty/root tracking,
+/// batch invalidation state and the interface mount tables.
+pub struct WidgetManager {
+    pub widgets: std.OrderedMap<i32, widgets.WidgetNode> = std.OrderedMap.new()
+    groups: std.OrderedMap<i32, WidgetGroupInstance> = std.OrderedMap.new()
+    pub interface_parents: std.OrderedMap<i32, InterfaceParent> = std.OrderedMap.new()
+    group_to_container_uid: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+    cc_by_component: std.OrderedMap<i32, std.OrderedMap<i32, i32>> = std.OrderedMap.new()
+    model_widget_uids: Option<Vec<i32>> = .None
+    open_model_groups: std.Set<i32> = std.Set.new()
+    timer_widgets: std.Set<i32> = std.Set.new()
+    timer_widget_paths: Option<Vec<TimerWidgetPath>> = .None
+    timer_root_interface: i32 = -1
+    shortcut_widgets: std.Set<i32> = std.Set.new()
+    shortcut_widget_paths: Option<Vec<ShortcutWidgetPath>> = .None
+    shortcut_root_interface: i32 = -1
+    active_timer_widget_uids: std.Set<i32> = std.Set.new()
+    widget_uids_by_group: std.OrderedMap<i32, std.Set<i32>> = std.OrderedMap.new()
+    dynamic_uid_next_by_group: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+    widget_flags_overrides: std.OrderedMap<i64, i32> = std.OrderedMap.new()
+    widget_op_mask_overrides: std.OrderedMap<i64, i32> = std.OrderedMap.new()
+    pub widget_flags_version: i32 = 1
+    static_children_by_parent: std.OrderedMap<i32, Vec<i32>> = std.OrderedMap.new()
+    roots_by_group: std.OrderedMap<i32, Vec<i32>> = std.OrderedMap.new()
+    server_owned_widgets: std.Set<i32> = std.Set.new()
+    loaded_groups: Vec<bool> = []
+    groups_loaded_for_lookup: std.Set<i32> = std.Set.new()
+    pending_group_retries: std.Set<i32> = std.Set.new()
+    pub viewport_widget_uid: i32 = -1
+    pub minimap_widget_uid: i32 = -1
+    pub compass_widget_uid: i32 = -1
+    pub meslayer_continue_widget_uid: i32 = -1
+    pub minimap_state: i32 = 0
+    pub compass_sprite_id: i32 = -1
+    pub scrollbar_sprite_archive_id: i32 = -1
+    pub root_interface: i32 = -1
+    pub structure_version: i32 = 0
+    pub canvas_width: i32 = 0
+    pub canvas_height: i32 = 0
+    pending_root_on_load: i32 = -1
+    pub overlay_widget_uids: Vec<i32> = []
+    pub mobile_hud_adjust_active: bool = false
+    pub chat_disabled_flag: bool = false
+    last_mobile_chat_disabled: bool = false
+    last_all_settings_open: bool = false
+    last_mobile_world_map_open: bool = false
+    last_mobile_main_modal_open: bool = false
+    pub root_widget_count: i32 = 0
+    root_widget_xs: Vec<i32> = std.Vec.filled(100, 0)
+    root_widget_ys: Vec<i32> = std.Vec.filled(100, 0)
+    root_widget_widths: Vec<i32> = std.Vec.filled(100, 0)
+    root_widget_heights: Vec<i32> = std.Vec.filled(100, 0)
+    valid_root_widgets: Vec<i8> = std.Vec.filled(100, 0i8)
+    needs_present: Vec<i8> = std.Vec.filled(100, 0i8)
+    global_dirty: bool = true
+    dirty_roots: std.Set<i32> = std.Set.new()
+    precise_dirty_widgets: std.Set<i32> = std.Set.new()
+    pub precise_dirty_rects: Vec<WidgetDirtyRect> = []
+    batch_depth: i32 = 0
+    pending_invalidations: std.Set<i32> = std.Set.new()
+    batch_layout_before: std.OrderedMap<i32, str> = std.OrderedMap.new()
+    batch_forced: std.Set<i32> = std.Set.new()
+    batch_layout_read: bool = false
+    dirty_layout_widgets: std.Set<i32> = std.Set.new()
+    frame_layouts_validated: bool = false
+    invalidate_count: i32 = 0
+    last_invalidate_log_ms: f64 = 0.0
+    invalidate_sources: std.OrderedMap<str, i32> = std.OrderedMap.new()
+    child_rebuilds: std.OrderedMap<i32, ChildRebuild> = std.OrderedMap.new()
+    pub child_rebuild_count: i32 = 0
+    pub scroll_count: i32 = 0
+    dirty_check_dirty: i32 = 0
+    dirty_check_clean: i32 = 0
+    dirty_check_last_log_ms: f64 = 0.0
+    pub if1_mouse_over: widgets.If1MouseOver
+    loader: Option<widgets.WidgetLoader> = .None
+    pub hooks: WidgetScriptHooks = WidgetScriptHooks {}
+    pub loaded_events: Vec<i32> = []
+    pub remounted_events: Vec<i32> = []
+    pub closed_events: Vec<WidgetClosedEvent> = []
+    pub unregistered_events: Vec<i32> = []
+    pub rebuild_kept_events: Vec<(i32, i32)> = []
+    last_minimap_signature: Option<f64> = .None
+    last_minimap_dots: f64 = 0.0
+    last_minimap_widget_uid: i32 = -1
+    last_minimap_redraw_ms: Option<f64> = .None
+}
+
+pub fn WidgetManager.new() -> widgets.WidgetManager {
+    widgets.WidgetManager { if1_mouse_over: widgets.If1MouseOver.new() }
+}
+
+/// A manager with its group loader installed.
+pub fn WidgetManager.with_loader(move loader: widgets.WidgetLoader) -> widgets.WidgetManager {
+    let m: widgets.WidgetManager = widgets.WidgetManager.new()
+    m.loader = .Some(loader)
+    m
+}
+
+pub fn WidgetManager.set_loader(mut m: widgets.WidgetManager, move loader: widgets.WidgetLoader) {
+    m.loader = .Some(loader)
+}
+
+/// Register one server-defined dynamic widget group with the loader, so the
+/// next load of that group serves it ahead of the cache (no-op without a loader).
+pub fn WidgetManager.register_dynamic_group(mut m: widgets.WidgetManager, group_id: i32, move data: widgets.WidgetGroupData) {
+    if m.loader.clone() is .Some(loader) {
+        loader.register_dynamic_group(group_id, move data)
+        m.loader = .Some(loader)
+    }
+}
+
+/// The interface group a uid belongs to.
+pub fn group_of_uid(uid: i32) -> i32 {
+    js.ushr(uid, 16) & 0xffff
+}
+
+/// Whether a widget's layout is marked valid (the original's `isLayoutValid === true`).
+/// The port's node field is a plain bool (widgets-core-b), so undefined and false
+/// coincide: a freshly decoded widget reads invalid until first laid out.
+fn layout_is_valid(w: widgets.WidgetNode) -> bool {
+    w.is_layout_valid
+}
+
+/// Whether a widget's layout is marked invalid.
+fn layout_is_invalid(w: widgets.WidgetNode) -> bool {
+    !w.is_layout_valid
+}
+
+/// A borrowed widget by uid.
+pub fn WidgetManager.widget_by_uid(m: widgets.WidgetManager, uid: i32) -> Option<view widgets.WidgetNode> from { m } {
+    m.widgets.get_view(uid)
+}
+
+/// An owned copy of a widget by uid, for mutation by take-out/put-back (`replace_widget`).
+pub fn WidgetManager.widget_cloned(m: widgets.WidgetManager, uid: i32) -> Option<widgets.WidgetNode> {
+    m.widgets.get_cloned(uid)
+}
+
+pub fn WidgetManager.has_widget(m: widgets.WidgetManager, uid: i32) -> bool {
+    m.widgets.contains(uid)
+}
+
+/// The original's getWidgetByUid: the live widget by uid, borrowed, nothing consumed.
+pub fn WidgetManager.get_widget_by_uid(m: widgets.WidgetManager, uid: i32) -> Option<view widgets.WidgetNode> from { m } {
+    m.widgets.get_view(uid)
+}
+
+/// The container widget uid a group is mounted into, if it is mounted.
+pub fn WidgetManager.get_container_uid_for_group(m: widgets.WidgetManager, group_id: i32) -> Option<i32> {
+    m.group_to_container_uid.get_cloned(group_id)
+}
+
+/// The group of the sub-interface mounted at a container widget, if any.
+pub fn WidgetManager.interface_parent_group(m: widgets.WidgetManager, uid: i32) -> Option<i32> {
+    match m.interface_parents.get_cloned(uid) {
+        .Some(parent) => .Some(parent.group),
+        .None => .None,
+    }
+}
+
+/// Every container widget uid holding a mounted sub-interface, in mount order.
+pub fn WidgetManager.interface_parent_targets(m: widgets.WidgetManager) -> Vec<i32> {
+    m.interface_parents.keys()
+}
+
+/// Whether a sub-interface is mounted at the container widget.
+pub fn WidgetManager.is_sub_interface_open(m: widgets.WidgetManager, target_uid: i32) -> bool {
+    m.interface_parents.contains(target_uid)
+}
+
+/// Whether the mobile chatbox is toggled off (the original's isMobileChatDisabled callback).
+pub fn WidgetManager.is_mobile_chat_disabled(m: widgets.WidgetManager) -> bool {
+    m.chat_disabled_flag
+}
+
+/// Records a drawn IF1 mouse-over source component.
+pub fn WidgetManager.if1_mouse_over_add(mut m: widgets.WidgetManager, w: widgets.WidgetNode) {
+    m.if1_mouse_over.add(w)
+}
+
+/// Removes a widget from the store, keeping insertion order of the rest.
+pub fn WidgetManager.take_widget(mut m: widgets.WidgetManager, uid: i32) -> Option<widgets.WidgetNode> {
+    m.widgets.remove(uid)
+}
+
+/// Inserts a widget (existing keys keep their place; new keys append). The stored
+/// copy's generation stamp is bumped past the replaced node's, if any.
+pub fn WidgetManager.put_widget(mut m: widgets.WidgetManager, move w: widgets.WidgetNode) {
+    let uid: i32 = w.uid
+    let generation: i32 = match m.widgets.get_view(uid) {
+        .Some(old) => old.generation + 1,
+        .None => w.generation,
+    }
+    w.generation = generation
+    m.widgets.insert(uid, move w)
+}
+
+/// Replaces a registered widget in place, keeping its iteration place, and bumps
+/// its generation stamp so snapshots taken earlier read as stale.
+pub fn WidgetManager.replace_widget(mut m: widgets.WidgetManager, move w: widgets.WidgetNode) -> bool {
+    let uid: i32 = w.uid
+    let generation: i32 = match m.widgets.get_view(uid) {
+        .Some(old) => old.generation + 1,
+        .None => w.generation,
+    }
+    w.generation = generation
+    m.widgets.replace(uid, move w).is_some()
+}
+
+/// Writes the draw-time absolute stamps (`_absX` etc. in TS, written on the
+/// stored widget object) back to the stored widget by uid. A no-op when the
+/// stored stamps already match, so static UI pays one lookup per frame, not
+/// a clone. Absent widgets (entry roots, custom widgets) are left alone.
+pub fn WidgetManager.stamp_drawn_position(mut m: widgets.WidgetManager, uid: i32, x: i32, y: i32, logical_x: i32, logical_y: i32, width: i32, height: i32, scale_x: f64, scale_y: f64) {
+    match m.widgets.get_view(uid) {
+        .Some(s) => {
+            if s.abs_x == .Some(x) && s.abs_y == .Some(y) && s.abs_logical_x == .Some(logical_x) && s.abs_logical_y == .Some(logical_y) && s.abs_width == .Some(width) && s.abs_height == .Some(height) && s.abs_scale_x == .Some(scale_x) && s.abs_scale_y == .Some(scale_y) { return }
+        }
+        .None => return,
+    }
+    let .Some(stored) = m.widgets.get_cloned(uid) else { return }
+    stored.abs_x = .Some(x)
+    stored.abs_y = .Some(y)
+    stored.abs_logical_x = .Some(logical_x)
+    stored.abs_logical_y = .Some(logical_y)
+    stored.abs_width = .Some(width)
+    stored.abs_height = .Some(height)
+    stored.abs_scale_x = .Some(scale_x)
+    stored.abs_scale_y = .Some(scale_y)
+    let _ = m.widgets.replace(uid, move stored)
+}
+
+fn same_text_bounds(a: Option<widgets.TextBounds>, b: Option<widgets.TextBounds>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x.x == y.x && x.y == y.y && x.width == y.width && x.height == y.height,
+            .None => false,
+        },
+        .None => b.is_none(),
+    }
+}
+
+fn same_live_model_bounds(a: Option<widgets.LiveModelBounds>, b: Option<widgets.LiveModelBounds>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x.x == y.x && x.y == y.y && x.width == y.width && x.height == y.height && x.box_x == y.box_x && x.box_y == y.box_y && x.box_width == y.box_width && x.box_height == y.box_height,
+            .None => false,
+        },
+        .None => b.is_none(),
+    }
+}
+
+/// Writes the other draw-time stamps (text bounds, live-model bounds, click
+/// target id) back to the stored widget; see `stamp_drawn_position`.
+pub fn WidgetManager.patch_drawn_bounds(mut m: widgets.WidgetManager, uid: i32, move text_bounds: Option<widgets.TextBounds>, move live_model_bounds: Option<widgets.LiveModelBounds>, move click_target_id: Option<str>) {
+    match m.widgets.get_view(uid) {
+        .Some(s) => {
+            if same_text_bounds(s.text_bounds.clone(), text_bounds.clone()) && same_live_model_bounds(s.live_model_bounds.clone(), live_model_bounds.clone()) && s.click_target_id == click_target_id { return }
+        }
+        .None => return,
+    }
+    let .Some(stored) = m.widgets.get_cloned(uid) else { return }
+    stored.text_bounds = text_bounds
+    stored.live_model_bounds = live_model_bounds
+    stored.click_target_id = click_target_id
+    let _ = m.widgets.replace(uid, move stored)
+}
+
+/// The live generation stamp of a widget by uid (-1 when absent, so it never
+/// matches a stamp captured from a node).
+pub fn WidgetManager.widget_generation(m: widgets.WidgetManager, uid: i32) -> i32 {
+    match m.widgets.get_view(uid) {
+        .Some(w) => w.generation,
+        .None => -1,
+    }
+}
+
+/// What a script's position, size and hide ops change on a widget.
+fn layout_inputs(w: widgets.WidgetNode) -> str {
+    // Absolute-position ops also write x/y; a raw round-trip must not erase a layout adjustment.
+    "${opt_i32(w.raw_x)},${opt_i32(w.raw_y)},${opt_i32(w.raw_width)},${opt_i32(w.raw_height)},${opt_i32(w.x_position_mode)},${opt_i32(w.y_position_mode)},${opt_i32(w.width_mode)},${opt_i32(w.height_mode)},${opt_bool(w.is_hidden)},${w.x},${w.y},${w.scroll_x},${w.scroll_y}"
+}
+
+fn opt_i32(v: Option<i32>) -> str {
+    match v {
+        .Some(x) => "${x}",
+        .None => "undefined",
+    }
+}
+
+fn opt_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+fn opt_i32_bool(v: Option<bool>) -> str {
+    match v {
+        .Some(true) => "true",
+        .Some(false) => "false",
+        .None => "undefined",
+    }
+}
+
+fn join_i32s(values: [i32]) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < values.len() {
+        if i > 0 {
+            out = "${out},"
+        }
+        out = "${out}${values[i]}"
+        i += 1
+    }
+    out
+}
+
+fn join_args(values: [widgets.ScriptArg]) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < values.len() {
+        if i > 0 {
+            out = "${out},"
+        }
+        out = match values[i] {
+            .Int(v) => "${out}${v}",
+            .Str(s) => "${out}${s}",
+            .Undefined => "${out}undefined",
+        }
+        i += 1
+    }
+    out
+}
+
+fn on_arg(values: Option<Vec<widgets.ScriptArg>>) -> str {
+    match values {
+        .Some(args) => join_args(args),
+        .None => "",
+    }
+}
+
+/// What a widget and its dynamic children draw: their own settings, not computed layout.
+/// Without `with_children`, only the widget's own; without `with_position`, wherever it is put.
+/// The original reflects over own keys; the port lists the fields explicitly, skipping the
+/// same set (runtime uids, underscore render caches, computed layout and animation frame).
+fn widget_signature(m: widgets.WidgetManager, w: widgets.WidgetNode, with_children: bool, with_position: bool) -> str {
+    let parts: str = ""
+    append_widget_signature(m, w, with_children, with_position, true, mut parts)
+    parts
+}
+
+fn append_widget_signature(
+    m: widgets.WidgetManager,
+    w: widgets.WidgetNode,
+    with_children: bool,
+    with_position: bool,
+    is_root: bool,
+    mut parts: str,
+) {
+    // The transmit pass stamps every widget it visits; a rebuilt child has no stamp yet.
+    // That only counts for a child that can be clicked.
+    let skip_stamp: bool = is_root || !widgets.has_widget_interaction(w)
+    let leaf: str = widget_leaf_signature(w, with_position, skip_stamp)
+    parts = "${parts}${leaf}|"
+    if with_children {
+        let i: u64 = 0
+        while i < w.children.len() {
+            let child_uid: i32 = w.children[i]
+            if child_uid == -1 {
+                parts = "${parts}-"
+            } else if m.widgets.get_cloned(child_uid) is .Some(child) {
+                append_widget_signature(m, child, true, with_position, false, mut parts)
+            }
+            i += 1
+        }
+    }
+    parts = "${parts}^"
+}
+
+fn widget_leaf_signature(w: widgets.WidgetNode, with_position: bool, skip_stamp: bool) -> str {
+    let s: str = ""
+    s = "${s}id=${opt_i32(w.id)};parent=${w.parent_uid};group=${w.group_id};file=${w.file_id};child=${w.child_index};type=${widget_type_of(w)};button=${w.button_type};if3=${opt_i32_bool(w.is_if3)};"
+    s = "${s}overlay=${opt_point(w.overlay_position)};aspect=${w.aspect_width},${w.aspect_height};"
+    s = "${s}grid=${opt_i32(w.grid_columns)},${opt_i32(w.grid_rows)},${opt_i32(w.grid_x_pitch)},${opt_i32(w.grid_y_pitch)};"
+    if with_position {
+        s = "${s}raw=${w.raw_x},${w.raw_y};posmode=${w.x_position_mode},${w.y_position_mode};"
+    }
+    s = "${s}rawsize=${w.raw_width},${w.raw_height};sizemode=${w.width_mode},${w.height_mode};"
+    s = "${s}max=${opt_i32(w.max_width)},${opt_i32(w.max_height)};fit=${opt_bool(w.fit_to_viewport)};sep=${opt_bool(w.render_separately)};"
+    s = "${s}hidden=${opt_bool(w.is_hidden)},${opt_bool(w.hidden)},${opt_i32_bool(w.cached_hidden)},${opt_bool(w.no_click_through)},${opt_bool(w.no_scroll_through)},${opt_bool(w.pinch_enabled)};"
+    s = "${s}text=${w.text ?? ""};${w.text2 ?? ""};color=${opt_i32(w.text_color)},${opt_i32(w.keyboard_text_color)};kbout=${opt_bool(w.keyboard_outline)};"
+    s = "${s}shadow=${opt_bool(w.text_shadow)},${opt_bool(w.text_shadowed)};font=${opt_i32(w.font_id)};align=${opt_i32(w.x_text_alignment)},${opt_i32(w.y_text_alignment)};line=${opt_i32(w.line_height)};"
+    s = "${s}buttontext=${w.button_text ?? ""};overflow=${opt_bool(w.overflow_scroll)};examine=${opt_bool(w.examine_as_operation)};recycle=${opt_bool(w.recycle_model)};fitmodel=${opt_bool(w.fit_model)};suppress=${opt_bool(w.suppress_hover_text)};"
+    s = "${s}color=${opt_i32(w.color)},${opt_i32(w.color2)},${opt_i32(w.mouse_over_color)},${opt_i32(w.mouse_over_color2)};filled=${opt_bool(w.filled)};fill=${opt_i32(w.fill_color)},${opt_i32(w.fill_mode)},${opt_i32(w.transparency_bot)};"
+    s = "${s}opacity=${opt_i32(w.opacity)},${opt_i32(w.transparency)};linewidth=${opt_i32(w.line_width)};linedir=${opt_bool(w.line_direction)};arc=${opt_i32(w.arc_start)},${opt_i32(w.arc_end)};border=${opt_i32(w.border_type)};"
+    s = "${s}sprite=${w.sprite_id},${w.sprite_id2};hoverowner=${opt_i32(w.hover_owner_uid)};mouseredirect=${w.mouse_over_redirect};if1shown=${opt_bool(w.if1_shown)};"
+    s = "${s}gshadow=${opt_i32(w.graphic_shadow)},${opt_i32(w.shadow_color)};flip=${opt_bool(w.v_flip)},${opt_bool(w.h_flip)},${opt_bool(w.vertical_flip)},${opt_bool(w.horizontal_flip)};angle=${opt_i32(w.sprite_angle)};tiling=${opt_bool(w.sprite_tiling)};"
+    s = "${s}item=${w.item_id},${opt_i32(w.item_amount)},${w.item_quantity},${w.item_quantity_mode},${opt_i32_bool(w.item_show_quantity)};"
+    s = "${s}items=${join_i32s(w.item_ids)};qtys=${join_i32s(w.item_quantities)};"
+    s = "${s}model=${opt_i32(w.model_id)},${opt_i32(w.model_id2)},${opt_i32(w.model_type)},${opt_i32(w.model_type2)},${opt_i32(w.model_zoom)};"
+    s = "${s}modeloff=${opt_i32(w.model_offset_x)},${opt_i32(w.model_offset_y)},${opt_i32(w.model_x)},${opt_i32(w.model_y)},${opt_i32(w.model_z)};"
+    s = "${s}rot=${opt_i32(w.rotation_x)},${opt_i32(w.rotation_y)},${opt_i32(w.rotation_z)},${opt_i32(w.model_rotation_speed)};"
+    s = "${s}angle=${opt_i32(w.model_angle_x)},${opt_i32(w.model_angle_y)},${opt_i32(w.model_angle_z)};"
+    s = "${s}anim=${opt_i32(w.model_anim)},${opt_i32(w.sequence_id)},${opt_i32(w.sequence_id2)};orthog=${opt_bool(w.model_orthog)},${opt_bool(w.model_transparent)};"
+    s = "${s}light=${opt_i32(w.model_ambient)},${opt_i32(w.model_contrast)},${opt_i32(w.model_light_x)},${opt_i32(w.model_light_y)},${opt_i32(w.model_light_z)};"
+    s = "${s}actions=${join_actions(w.actions)};sub=${join_submenus(w.submenu_actions)};"
+    s = "${s}opbase=${w.op_base ?? ""};targetpri=${opt_i32(w.target_priority)};force=${opt_bool(w.force_left_click)};verb=${w.target_verb ?? ""};tmask=${opt_i32(w.target_mask)};"
+    s = "${s}listener=${opt_bool(w.has_listener)};first=${opt_bool(w.prioritize_menu_entry)};scrollbar=${opt_bool(w.is_scroll_bar)};data=${w.data_text ?? ""};"
+    s = "${s}drag=${opt_bool(w.is_draggable)},${opt_i32(w.drag_zone_size)},${opt_i32(w.drag_threshold)},${opt_i32(w.drag_dead_zone)},${opt_i32(w.drag_dead_time)},${w.drag_render_area_uid},${opt_i32(w.drag_render_behaviour)};"
+    s = "${s}keys=${w.op_keys.len()},${w.op_key_rates.len()},${opt_bool(w.has_key_bindings)};"
+    s = "${s}keychars=${w.key_chars.len()};keycodes=${w.key_codes.len()};keyrates=${join_i32s(w.key_repeat_rates)};keytimers=${join_i32s(w.key_timers)};"
+    s = "${s}handlers=${w.event_handlers.len()};"
+    s = "${s}onload=${on_arg(w.on_load)};onresize=${on_arg(w.on_resize)};onop=${on_arg(w.on_op)};onclick=${on_arg(w.on_click)};"
+    s = "${s}onhold=${on_arg(w.on_hold)};onrelease=${on_arg(w.on_release)};onover=${on_arg(w.on_mouse_over)};onleave=${on_arg(w.on_mouse_leave)};"
+    s = "${s}ondrag=${on_arg(w.on_drag)};ondragdone=${on_arg(w.on_drag_complete)};ontargetin=${on_arg(w.on_target_enter)};ontargetout=${on_arg(w.on_target_leave)};"
+    s = "${s}onvar=${on_arg(w.on_var_transmit)};ontimer=${on_arg(w.on_timer)};onscroll=${on_arg(w.on_scroll)};onrepeat=${on_arg(w.on_mouse_repeat)},${on_arg(w.on_click_repeat)};"
+    s = "${s}oninv=${on_arg(w.on_inv_transmit)};onstat=${on_arg(w.on_stat_transmit)};onchat=${on_arg(w.on_chat_transmit)};onkey=${on_arg(w.on_key)};"
+    s = "${s}onfriend=${on_arg(w.on_friend_transmit)};onclan=${on_arg(w.on_clan_transmit)};onmisc=${on_arg(w.on_misc_transmit)};onabort=${on_arg(w.on_dialog_abort)};"
+    s = "${s}onsub=${on_arg(w.on_sub_change)};onstock=${on_arg(w.on_stock_transmit)};oninput=${on_arg(w.on_input_submit)},${on_arg(w.on_input_abort)},${on_arg(w.on_input_focus_changed)},${on_arg(w.on_input_update)};"
+    s = "${s}onclanset=${on_arg(w.on_clan_settings_transmit)};onclanchannel=${on_arg(w.on_clan_channel_transmit)};onkeydown=${on_arg(w.on_key_down)};onkeyup=${on_arg(w.on_key_up)};onmappost=${on_arg(w.on_map_post)};"
+    s = "${s}triggers=${join_i32s(w.var_transmit_triggers)},${join_i32s(w.inv_transmit_triggers)},${join_i32s(w.stat_transmit_triggers)};"
+    s = "${s}content=${w.content_type};flags=${w.flags};cs1=${join_i32s(w.cs1_comparison_values)};"
+    s = "${s}resolved=${opt_i32(w.resolved_x)},${opt_i32(w.resolved_y)},${opt_i32(w.resolved_width)},${opt_i32(w.resolved_height)};"
+    if skip_stamp {
+        // last_transmit_cycle skipped (see append_widget_signature).
+    } else {
+        s = "${s}txcycle=${w.last_transmit_cycle};"
+    }
+    s = "${s}counters=${w.last_changed_varp_count},${w.last_changed_inv_count},${w.last_item_definition_revision},${w.last_changed_stat_count};"
+    s = "${s}scroll=${w.scroll_x},${w.scroll_y},${w.scroll_width},${w.scroll_height};"
+    s
+}
+
+fn opt_point(v: Option<widgets.OverlayPosition>) -> str {
+    match v {
+        .Some(p) => "${p.x},${p.y}",
+        .None => "",
+    }
+}
+
+fn join_actions(values: [Option<str>]) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < values.len() {
+        if i > 0 {
+            out = "${out},"
+        }
+        out = match values[i] {
+            .Some(text) => "${out}${text}",
+            .None => "${out}",
+        }
+        i += 1
+    }
+    out
+}
+
+fn join_submenus(rows: Vec<Option<Vec<Option<str>>>>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i] is .Some(row) {
+            out = "${out}${join_actions(row)};"
+        }
+        i += 1
+    }
+    out
+}
+
+/// Gives an identical rebuild, which is not redrawn, what drawing gave the children it
+/// replaced: their screen position, measured text and size. Kept pairs are queued in
+/// `rebuild_kept_events` (the original's onWidgetRebuildKept callback).
+fn keep_drawn_state(mut m: widgets.WidgetManager, from_uids: Vec<i32>, to_uids: Vec<i32>) {
+    if from_uids.len() == 0 || to_uids.len() == 0 {
+        return
+    }
+    let i: u64 = 0
+    while i < to_uids.len() {
+        if i < from_uids.len() {
+            let before_uid: i32 = from_uids[i]
+            let after_uid: i32 = to_uids[i]
+            if before_uid != -1 && after_uid != -1 && before_uid != after_uid {
+                if m.widgets.get_cloned(before_uid) is .Some(before) {
+                    if m.widgets.get_cloned(after_uid) is .Some(after_start) {
+                        let after: widgets.WidgetNode = after_start
+                        copy_drawn_position(before, mut after)
+                        m.widgets.replace(after_uid, move after)
+                        m.rebuild_kept_events.push((before_uid, after_uid))
+                        if m.widgets.get_cloned(before_uid) is .Some(b2) {
+                            if m.widgets.get_cloned(after_uid) is .Some(a2) {
+                                keep_drawn_state(mut m, b2.children.clone(), a2.children.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn copy_drawn_position(before: widgets.WidgetNode, mut after: widgets.WidgetNode) {
+    if before.abs_x.is_some() {
+        after.abs_x = before.abs_x.clone()
+    }
+    if before.abs_y.is_some() {
+        after.abs_y = before.abs_y.clone()
+    }
+    if before.abs_logical_x.is_some() {
+        after.abs_logical_x = before.abs_logical_x.clone()
+    }
+    if before.abs_logical_y.is_some() {
+        after.abs_logical_y = before.abs_logical_y.clone()
+    }
+    if before.abs_width.is_some() {
+        after.abs_width = before.abs_width.clone()
+    }
+    if before.abs_height.is_some() {
+        after.abs_height = before.abs_height.clone()
+    }
+    if before.abs_scale_x.is_some() {
+        after.abs_scale_x = before.abs_scale_x.clone()
+    }
+    if before.abs_scale_y.is_some() {
+        after.abs_scale_y = before.abs_scale_y.clone()
+    }
+    if before.text_bounds.is_some() {
+        after.text_bounds = before.text_bounds.clone()
+    }
+    if before.live_model_bounds.is_some() {
+        after.live_model_bounds = before.live_model_bounds.clone()
+    }
+    // Left marked invalid: the next layout pass still computes it.
+    if before.abs_x.is_some() && !layout_is_valid(after) {
+        after.x = before.x
+        after.y = before.y
+        after.width = before.width
+        after.height = before.height
+    }
+}
+
+/// Where a rebuilt parent's changed dynamic children were drawn and where the new ones
+/// will be, as device rects inside the parent. `None` when the rects cannot be told
+/// before drawing (see the original's rebuiltChildrenRects for the cases).
+pub fn rebuilt_children_rects(mut m: widgets.WidgetManager, parent_uid: i32, before: Vec<i32>) -> Option<Vec<WidgetDirtyRect>> {
+    let .Some(parent) = m.widgets.get_cloned(parent_uid) else {
+        return .None
+    }
+    // Only a layer offsets its children by its scroll and clips them to itself.
+    if widget_type_of(parent) != 0 && widget_type_of(parent) != 11 {
+        return .None
+    }
+    let .Some(abs_x) = parent.abs_x else {
+        return .None
+    }
+    let .Some(abs_y) = parent.abs_y else {
+        return .None
+    }
+    let .Some(abs_w) = parent.abs_width else {
+        return .None
+    }
+    let .Some(abs_h) = parent.abs_height else {
+        return .None
+    }
+    let .Some(log_x) = parent.abs_logical_x else {
+        return .None
+    }
+    let .Some(log_y) = parent.abs_logical_y else {
+        return .None
+    }
+    let .Some(scale_x) = parent.abs_scale_x else {
+        return .None
+    }
+    let .Some(scale_y) = parent.abs_scale_y else {
+        return .None
+    }
+    if !scale_x.is_finite() || !scale_y.is_finite() {
+        return .None
+    }
+    let offset_x: f64 = abs_x.to_f64() - log_x.to_f64() * scale_x
+    let offset_y: f64 = abs_y.to_f64() - log_y.to_f64() * scale_y
+    let origin_x: i32 = log_x - parent.scroll_x
+    let origin_y: i32 = log_y - parent.scroll_y
+
+    let after: Vec<i32> = parent.children.clone()
+    let count: u64 = if before.len() > after.len() { before.len() } else { after.len() }
+    let boxes: Vec<DirtyBox> = []
+    let index: u64 = 0
+    while index < count {
+        let old_uid: i32 = if index < before.len() { before[index] } else { -1 }
+        let next_uid: i32 = if index < after.len() { after[index] } else { -1 }
+        let old: Option<widgets.WidgetNode> = if old_uid == -1 {
+            .None
+        } else {
+            m.widgets.get_cloned(old_uid)
+        }
+        let next: Option<widgets.WidgetNode> = if next_uid == -1 {
+            .None
+        } else {
+            m.widgets.get_cloned(next_uid)
+        }
+        if old is .Some(o) {
+            if !is_simple_child(o) {
+                return .None
+            }
+        }
+        if next is .Some(n) {
+            if !is_simple_child(n) {
+                return .None
+            }
+        }
+        let was: Option<DirtyBox> = match old {
+            .Some(o) => drawn_box(o),
+            .None => .None,
+        }
+        let will: Option<DirtyBox> = match next {
+            .Some(n) => coming_box(mut m, n, origin_x, origin_y, scale_x, scale_y, offset_x, offset_y),
+            .None => .None,
+        }
+        let same: bool = match old {
+            .Some(o) => match next {
+                .Some(n) => {
+                    widget_signature(m, o.clone(), true, false) == widget_signature(m, n.clone(), true, false)
+                }
+                .None => false,
+            },
+            .None => false,
+        }
+        // A child that can be clicked is always drawn: deleting the old one dropped its
+        // click target, and only drawing registers the new one's.
+        let unmoved: bool = match old {
+            .Some(o) => match next {
+                .Some(n) => {
+                    is_unmoved(o, n, origin_x, origin_y, scale_x, scale_y)
+                }
+                .None => false,
+            },
+            .None => false,
+        }
+        let clickable_next: bool = match next {
+            .Some(n) => widgets.has_widget_interaction(n.clone()),
+            .None => false,
+        }
+        if same && was.is_some() && will.is_some() && !clickable_next && unmoved {
+            if old_uid != -1 && next_uid != -1 {
+                m.rebuild_kept_events.push((old_uid, next_uid))
+            }
+        } else {
+            if old is .Some(o) {
+                if widget_type_of(o) == 4 {
+                    if was is .Some(b) {
+                        if !text_fitted(o.clone(), b) {
+                            return .None
+                        }
+                    }
+                }
+            }
+            if next is .Some(n) {
+                if widget_type_of(n) == 4 && n.text.is_some() {
+                    let fits: bool = if same {
+                        match old {
+                            .Some(o) => match was {
+                                .Some(b) => text_fitted(o.clone(), b),
+                                .None => false,
+                            },
+                            .None => false,
+                        }
+                    } else {
+                        false
+                    }
+                    if !fits {
+                        return .None
+                    }
+                }
+            }
+            if was is .Some(b) {
+                boxes.push(b)
+            }
+            if will is .Some(b) {
+                boxes.push(b)
+            }
+        }
+        index += 1
+    }
+
+    // Merge boxes whose padded extents overlap; parts apart keep their own rects.
+    let merged: Vec<DirtyBox> = merge_dirty_boxes(boxes)
+    let merged: Vec<DirtyBox> = if merged.len() > REBUILD_MAX_RECTS.to_u64() {
+        let all: DirtyBox = merged[0].clone()
+        let j: u64 = 1
+        while j < merged.len() {
+            let b: DirtyBox = merged[j].clone()
+            if b.x0 < all.x0 { all.x0 = b.x0 }
+            if b.y0 < all.y0 { all.y0 = b.y0 }
+            if b.x1 > all.x1 { all.x1 = b.x1 }
+            if b.y1 > all.y1 { all.y1 = b.y1 }
+            j += 1
+        }
+        [all].to_vec()
+    } else {
+        merged
+    }
+    let rects: Vec<WidgetDirtyRect> = []
+    let k: u64 = 0
+    while k < merged.len() {
+        let b: DirtyBox = merged[k].clone()
+        let x0: i32 = {
+            let v: i32 = (b.x0.floor()).to_i32() - REBUILD_RECT_PAD
+            if v > abs_x { v } else { abs_x }
+        }
+        let y0: i32 = {
+            let v: i32 = (b.y0.floor()).to_i32() - REBUILD_RECT_PAD
+            if v > abs_y { v } else { abs_y }
+        }
+        let x1: i32 = {
+            let v: i32 = (b.x1.ceil()).to_i32() + REBUILD_RECT_PAD
+            let limit: i32 = abs_x + abs_w
+            if v < limit { v } else { limit }
+        }
+        let y1: i32 = {
+            let v: i32 = (b.y1.ceil()).to_i32() + REBUILD_RECT_PAD
+            let limit: i32 = abs_y + abs_h
+            if v < limit { v } else { limit }
+        }
+        if x1 > x0 && y1 > y0 {
+            rects.push(WidgetDirtyRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+        }
+        k += 1
+    }
+    .Some(rects)
+}
+
+priv struct DirtyBox {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+fn is_simple_child(child: widgets.WidgetNode) -> bool {
+    // Rectangles, text and sprites; a model or line is not bounded by its box, nor is a
+    // rotated sprite or a legacy (non-IF3) component.
+    if widget_type_of(child) != 3 && widget_type_of(child) != 4 && widget_type_of(child) != 5 {
+        return false
+    }
+    if child.is_if3 == .Some(false) {
+        return false
+    }
+    if widget_type_of(child) == 5 {
+        if child.sprite_angle is .Some(angle) {
+            if angle != 0 {
+                return false
+            }
+        }
+    }
+    if child.children.len() > 0 {
+        return false
+    }
+    true
+}
+
+fn drawn_box(child: widgets.WidgetNode) -> Option<DirtyBox> {
+    let .Some(x) = child.abs_x else {
+        return .None
+    }
+    let .Some(y) = child.abs_y else {
+        return .None
+    }
+    let .Some(w) = child.abs_width else {
+        return .None
+    }
+    let .Some(h) = child.abs_height else {
+        return .None
+    }
+    .Some(DirtyBox {
+        x0: x.to_f64(),
+        y0: y.to_f64(),
+        x1: (x + w).to_f64(),
+        y1: (y + h).to_f64(),
+    })
+}
+
+fn text_fitted(child: widgets.WidgetNode, b: DirtyBox) -> bool {
+    let .Some(text) = child.text_bounds else {
+        return child.text.is_none()
+    }
+    text.x.to_f64() >= b.x0 - REBUILD_RECT_PAD.to_f64()
+        && text.y.to_f64() >= b.y0 - REBUILD_RECT_PAD.to_f64()
+        && text.x.to_f64() + text.width.to_f64() <= b.x1 + REBUILD_RECT_PAD.to_f64()
+        && text.y.to_f64() + text.height.to_f64() <= b.y1 + REBUILD_RECT_PAD.to_f64()
+}
+
+fn coming_box(
+    mut m: widgets.WidgetManager,
+    child: widgets.WidgetNode,
+    origin_x: i32,
+    origin_y: i32,
+    scale_x: f64,
+    scale_y: f64,
+    offset_x: f64,
+    offset_y: f64,
+) -> Option<DirtyBox> {
+    if child.hidden || child.is_hidden {
+        return .None
+    }
+    let child_uid: i32 = child.uid
+    if !layout_is_valid(child) {
+        m.ensure_layout(child_uid)
+    }
+    let live: widgets.WidgetNode = match m.widgets.get_cloned(child_uid) {
+        .Some(w) => w,
+        .None => child,
+    }
+    let x: i32 = origin_x + live.x
+    let y: i32 = origin_y + live.y
+    let x0: f64 = (x.to_f64() * scale_x + offset_x).round()
+    let y0: f64 = (y.to_f64() * scale_y + offset_y).round()
+    let w: i32 = if live.width > 1 { live.width } else { 1 }
+    let h: i32 = if live.height > 1 { live.height } else { 1 }
+    let x1: f64 = {
+        let end: f64 = ((x + w).to_f64() * scale_x + offset_x).round()
+        if end > x0 + 1.0 { end } else { x0 + 1.0 }
+    }
+    let y1: f64 = {
+        let end: f64 = ((y + h).to_f64() * scale_y + offset_y).round()
+        if end > y0 + 1.0 { end } else { y0 + 1.0 }
+    }
+    .Some(DirtyBox { x0: x0, y0: y0, x1: x1, y1: y1 })
+}
+
+fn is_unmoved(old: widgets.WidgetNode, next: widgets.WidgetNode, origin_x: i32, origin_y: i32, scale_x: f64, scale_y: f64) -> bool {
+    let .Some(old_lx) = old.abs_logical_x else { return false }
+    let .Some(old_ly) = old.abs_logical_y else { return false }
+    let .Some(old_sx) = old.abs_scale_x else { return false }
+    let .Some(old_sy) = old.abs_scale_y else { return false }
+    old_lx == origin_x + next.x
+        && old_ly == origin_y + next.y
+        && old.width == next.width
+        && old.height == next.height
+        && old_sx == scale_x
+        && old_sy == scale_y
+}
+
+fn merge_dirty_boxes(boxes: Vec<DirtyBox>) -> Vec<DirtyBox> {
+    let merged: Vec<DirtyBox> = []
+    let i: u64 = 0
+    while i < boxes.len() {
+        let pending: DirtyBox = boxes[i].clone()
+        let j: u64 = 0
+        while j < merged.len() {
+            if boxes_near(pending, merged[j].clone()) {
+                let other: DirtyBox = merged[j].clone()
+                // Mutate the pending box to the union, then restart the scan.
+                pending.x0 = if other.x0 < pending.x0 { other.x0 } else { pending.x0 }
+                pending.y0 = if other.y0 < pending.y0 { other.y0 } else { pending.y0 }
+                pending.x1 = if other.x1 > pending.x1 { other.x1 } else { pending.x1 }
+                pending.y1 = if other.y1 > pending.y1 { other.y1 } else { pending.y1 }
+                let _ = merged.remove(j) ?? pending.clone()
+                j = 0
+                continue
+            }
+            j += 1
+        }
+        merged.push(pending)
+        i += 1
+    }
+    merged
+}
+
+fn boxes_near(a: DirtyBox, b: DirtyBox) -> bool {
+    let pad: f64 = REBUILD_RECT_PAD.to_f64()
+    a.x0 <= b.x1 + pad && b.x0 <= a.x1 + pad && a.y0 <= b.y1 + pad && b.y0 <= a.y1 + pad
+}
+
+/// Widget.getWidget's group load for a CS2 lookup: a closed interface is loaded without
+/// counting as opened.
+pub fn load_group_for_cs2_lookup(mut m: widgets.WidgetManager, group_id: i32) needs { host.Cache, host.Log } {
+    let _ = m.load_group_for_lookup(group_id)
+}
+
+// === Root dirty tracking ===
+
+pub fn WidgetManager.resolve_root_index(m: widgets.WidgetManager, uid: i32) -> Option<i32> {
+    let .Some(w) = m.widgets.get_cloned(uid) else {
+        return .None
+    }
+    if w.root_index >= 0 && w.root_index < MAX_ROOT_WIDGETS {
+        return .Some(w.root_index)
+    }
+    let current_uid: i32 = w.parent_uid
+    let hops: i32 = 0
+    while current_uid != -1 {
+        let .Some(parent) = m.widgets.get_cloned(current_uid) else {
+            break
+        }
+        if parent.root_index >= 0 && parent.root_index < MAX_ROOT_WIDGETS {
+            return .Some(parent.root_index)
+        }
+        current_uid = parent.parent_uid
+        hops += 1
+        if hops > 50 {
+            break
+        }
+    }
+    // Mounted interfaces are separate trees: resolve through the mount container.
+    let group_id: i32 = w.group_id
+    if m.group_to_container_uid.get_view(group_id) is .Some(container_uid) {
+        let container_uid: i32 = container_uid.clone()
+        return m.resolve_root_index(container_uid)
+    }
+    .None
+}
+
+pub fn WidgetManager.mark_root_dirty(mut m: widgets.WidgetManager, uid: i32) {
+    if m.resolve_root_index(uid) is .Some(idx) {
+        let i: u64 = idx.to_u64()
+        if i < m.valid_root_widgets.len() {
+            m.valid_root_widgets[i] = 1i8
+        }
+        let _ = m.dirty_roots.insert(idx)
+    }
+}
+
+pub fn WidgetManager.note_widget_invalidation(mut m: widgets.WidgetManager, source: str) needs { host.Clock } {
+    m.invalidate_count += 1
+    if source.len() > 0 {
+        let count: i32 = match m.invalidate_sources.get_cloned(source.clone()) {
+            .Some(v) => v,
+            .None => 0,
+        }
+        m.invalidate_sources.insert(source.clone(), count + 1)
+    }
+    let now: f64 = host.Clock.now_ms()
+    if now - m.last_invalidate_log_ms > 2000.0 {
+        m.invalidate_count = 0
+        m.invalidate_sources.clear()
+        m.last_invalidate_log_ms = now
+    }
+}
+
+/// Called at start of each frame to reset dirty tracking.
+pub fn WidgetManager.begin_frame(mut m: widgets.WidgetManager) {
+    let prev_count: i32 = m.root_widget_count
+    let i: i32 = 0
+    while i < prev_count && i < MAX_ROOT_WIDGETS {
+        m.needs_present[i.to_u64()] = m.valid_root_widgets[i.to_u64()]
+        m.valid_root_widgets[i.to_u64()] = 0i8
+        i += 1
+    }
+    let j: i32 = prev_count
+    while j < MAX_ROOT_WIDGETS {
+        m.valid_root_widgets[j.to_u64()] = 0i8
+        m.needs_present[j.to_u64()] = 0i8
+        j += 1
+    }
+    m.root_widget_count = 0
+    m.dirty_roots.clear()
+    let k: i32 = 0
+    while k < MAX_ROOT_WIDGETS {
+        if m.needs_present[k.to_u64()] == 1i8 {
+            m.dirty_roots.insert(k)
+        }
+        k += 1
+    }
+    if m.global_dirty {
+        let g: i32 = 0
+        while g < MAX_ROOT_WIDGETS {
+            m.valid_root_widgets[g.to_u64()] = 1i8
+            m.dirty_roots.insert(g)
+            m.needs_present[g.to_u64()] = 1i8
+            g += 1
+        }
+        m.global_dirty = false
+    }
+    m.frame_layouts_validated = false
+    m.dirty_layout_widgets.clear()
+}
+
+/// Register a root widget region and assign it an index. Returns -1 when the cap is hit.
+pub fn WidgetManager.register_root_widget(mut m: widgets.WidgetManager, uid: i32, x: i32, y: i32, width: i32, height: i32) -> i32 {
+    if m.root_widget_count >= MAX_ROOT_WIDGETS {
+        return -1
+    }
+    let idx: i32 = m.root_widget_count
+    m.root_widget_count += 1
+    if m.widgets.get_cloned(uid) is .Some(w) {
+        let updated: widgets.WidgetNode = w
+        updated.root_index = idx
+        m.widgets.replace(uid, move updated)
+    }
+    let i: u64 = idx.to_u64()
+    m.root_widget_xs[i] = x
+    m.root_widget_ys[i] = y
+    m.root_widget_widths[i] = width
+    m.root_widget_heights[i] = height
+    idx
+}
+
+/// Device-pixel rect of a registered root widget region, if the index is live.
+pub fn WidgetManager.root_rect(m: widgets.WidgetManager, root_index: i32) -> Option<ui.devoverlay.DirtyRect> {
+    if root_index < 0 || root_index >= m.root_widget_count { return .None }
+    let i: u64 = root_index.to_u64()
+    .Some(ui.devoverlay.DirtyRect { x: m.root_widget_xs[i], y: m.root_widget_ys[i], w: m.root_widget_widths[i], h: m.root_widget_heights[i] })
+}
+
+pub fn WidgetManager.is_root_dirty(m: widgets.WidgetManager, root_index: i32) -> bool {
+    if root_index < 0 || root_index >= MAX_ROOT_WIDGETS {
+        return false
+    }
+    let i: u64 = root_index.to_u64()
+    m.valid_root_widgets[i] == 1i8 || m.needs_present[i] == 1i8
+}
+
+pub fn WidgetManager.consume_root_dirty(mut m: widgets.WidgetManager, root_index: i32) {
+    if root_index < 0 || root_index >= MAX_ROOT_WIDGETS {
+        return
+    }
+    let i: u64 = root_index.to_u64()
+    m.valid_root_widgets[i] = 0i8
+    m.needs_present[i] = 0i8
+    let _ = m.dirty_roots.remove(root_index)
+}
+
+pub fn WidgetManager.consume_all_root_dirty(mut m: widgets.WidgetManager) {
+    let i: u64 = 0
+    while i < m.valid_root_widgets.len() {
+        m.valid_root_widgets[i] = 0i8
+        i += 1
+    }
+    let j: u64 = 0
+    while j < m.needs_present.len() {
+        m.needs_present[j] = 0i8
+        j += 1
+    }
+    m.dirty_roots.clear()
+    m.global_dirty = false
+}
+
+/// Whether any root widget region needs redraw.
+pub fn WidgetManager.is_any_root_dirty(mut m: widgets.WidgetManager) -> bool needs { host.Clock } {
+    if m.global_dirty {
+        m.dirty_check_dirty += 1
+        m.log_dirty_stats()
+        return true
+    }
+    if m.dirty_roots.len() > 0 {
+        m.dirty_check_dirty += 1
+        m.log_dirty_stats()
+        return true
+    }
+    m.dirty_check_clean += 1
+    m.log_dirty_stats()
+    false
+}
+
+pub fn WidgetManager.is_global_dirty(m: widgets.WidgetManager) -> bool {
+    m.global_dirty
+}
+
+pub fn WidgetManager.log_dirty_stats(mut m: widgets.WidgetManager) needs { host.Clock } {
+    let now: f64 = host.Clock.now_ms()
+    if now - m.dirty_check_last_log_ms > 2000.0 {
+        m.dirty_check_last_log_ms = now
+        m.dirty_check_dirty = 0
+        m.dirty_check_clean = 0
+    }
+}
+
+/// Mark all widget regions as dirty (full repaint).
+pub fn WidgetManager.invalidate_all(mut m: widgets.WidgetManager) {
+    m.global_dirty = true
+}
+
+// === Precise dirty rects/widgets ===
+
+pub fn WidgetManager.invalidate_widget_rect(mut m: widgets.WidgetManager, uid: i32) {
+    if uid == -1 {
+        return
+    }
+    let _ = m.precise_dirty_widgets.insert(uid)
+}
+
+/// Device rects to redraw besides the dirty roots and widgets.
+pub fn WidgetManager.get_precise_dirty_rects(m: widgets.WidgetManager) -> Vec<WidgetDirtyRect> {
+    m.precise_dirty_rects.clone()
+}
+
+/// Widgets queued for precise redraw, by uid.
+pub fn WidgetManager.get_precise_dirty_widgets(m: widgets.WidgetManager) -> Vec<i32> {
+    m.precise_dirty_widgets.items()
+}
+
+/// Empties the precise widgets and rects once the draw has read them.
+pub fn WidgetManager.consume_precise_dirty(mut m: widgets.WidgetManager) {
+    m.precise_dirty_widgets.clear()
+    m.precise_dirty_rects = []
+}
+
+pub fn WidgetManager.invalidate_live_model(mut m: widgets.WidgetManager, uid: i32) -> bool needs { host.Clock } {
+    let .Some(w) = m.widgets.get_cloned(uid) else {
+        return false
+    }
+    let .Some(bounds) = w.live_model_bounds else {
+        return false
+    }
+    if m.is_effectively_hidden(uid) {
+        return true
+    }
+    let rect: WidgetDirtyRect = WidgetDirtyRect {
+        x: bounds.x - LIVE_MODEL_RECT_PAD,
+        y: bounds.y - LIVE_MODEL_RECT_PAD,
+        w: bounds.width + LIVE_MODEL_RECT_PAD * 2,
+        h: bounds.height + LIVE_MODEL_RECT_PAD * 2,
+    }
+    let queued: bool = {
+        let found: bool = false
+        let i: u64 = 0
+        while i < m.precise_dirty_rects.len() {
+            let r: WidgetDirtyRect = m.precise_dirty_rects[i].clone()
+            if r.x == rect.x && r.y == rect.y && r.w == rect.w && r.h == rect.h {
+                found = true
+            }
+            i += 1
+        }
+        found
+    }
+    if !queued {
+        m.note_widget_invalidation("widget-model-live")
+        m.precise_dirty_rects.push(rect)
+    }
+    true
+}
+
+/// Device rect of a render-only change, when redrawing that box is enough. Only plain
+/// IF3 rectangles, arcs and unrotated sprites are bounded by their box.
+pub fn WidgetManager.content_dirty_rect(m: widgets.WidgetManager, uid: i32) -> Option<WidgetDirtyRect> {
+    let .Some(w) = m.widgets.get_cloned(uid) else {
+        return .None
+    }
+    let wtype: i32 = widget_type_of(w)
+    let arc: bool = w.arc_start.is_some() || w.arc_end.is_some()
+    if wtype != 3 && wtype != 5 && !arc {
+        return .None
+    }
+    if w.is_if3 == .Some(false) {
+        return .None
+    }
+    if w.content_type == CONTENT_TYPE_MINIMAP || w.content_type == CONTENT_TYPE_COMPASS {
+        return .None
+    }
+    if wtype == 5 {
+        if w.sprite_angle is .Some(angle) {
+            if angle != 0 {
+                return .None
+            }
+        }
+    }
+    if w.children.len() > 0 {
+        return .None
+    }
+    if m.static_children_by_parent.get_view(w.uid) is .Some(siblings) {
+        if siblings.len() > 0 {
+            return .None
+        }
+    }
+    let .Some(x) = w.abs_x else {
+        return .None
+    }
+    let .Some(y) = w.abs_y else {
+        return .None
+    }
+    let .Some(width) = w.abs_width else {
+        return .None
+    }
+    let .Some(height) = w.abs_height else {
+        return .None
+    }
+    if width <= 0 || height <= 0 {
+        return .None
+    }
+    .Some(WidgetDirtyRect {
+        x: x - REBUILD_RECT_PAD,
+        y: y - REBUILD_RECT_PAD,
+        w: width + REBUILD_RECT_PAD * 2,
+        h: height + REBUILD_RECT_PAD * 2,
+    })
+}
+
+/// Mark a widget's root region as needing redraw.
+pub fn WidgetManager.invalidate_widget_render(mut m: widgets.WidgetManager, uid: i32, source: str) needs { host.Clock } {
+    if uid == -1 {
+        return
+    }
+    if m.child_rebuilds.len() > 0 && source != "dynamic-children" && m.is_in_child_rebuild(uid) {
+        return
+    }
+    m.note_widget_invalidation(source.clone())
+    m.mark_root_dirty(uid)
+}
+
+/// Mark a render-only change (no layout or children change).
+pub fn WidgetManager.invalidate_widget_content(mut m: widgets.WidgetManager, uid: i32, source: str) needs { host.Clock } {
+    if uid == -1 {
+        return
+    }
+    if m.child_rebuilds.len() > 0 && m.is_in_child_rebuild(uid) {
+        return
+    }
+    m.note_widget_invalidation(source.clone())
+    if m.content_dirty_rect(uid) is .Some(rect) {
+        m.precise_dirty_rects.push(rect)
+        return
+    }
+    m.mark_root_dirty(uid)
+}
+
+/// PERF: Invalidate render for scroll changes without layout invalidation.
+pub fn WidgetManager.invalidate_scroll(mut m: widgets.WidgetManager, uid: i32) needs { host.Clock } {
+    m.scroll_count += 1
+    m.invalidate_widget_render(uid, "scroll")
+}
+
+// === Child rebuilds ===
+
+/// Called before a script clears a widget's dynamic children.
+pub fn WidgetManager.begin_child_rebuild(mut m: widgets.WidgetManager, parent_uid: i32) {
+    let uid: i32 = parent_uid
+    if uid < 0 || m.child_rebuilds.contains(uid) {
+        return
+    }
+    let .Some(parent) = m.widgets.get_cloned(uid) else {
+        return
+    }
+    m.child_rebuild_count += 1
+    let before: str = widget_signature(m, parent.clone(), true, true)
+    let before_own: str = widget_signature(m, parent.clone(), false, true)
+    let children: Vec<i32> = parent.children.clone()
+    m.child_rebuilds.insert(
+        uid,
+        ChildRebuild { parent_uid: uid, before: before, before_own: before_own, children: children },
+    )
+}
+
+/// Lays out rebuilt children not drawn yet, so hit testing finds them.
+pub fn WidgetManager.layout_pending_rebuilds(mut m: widgets.WidgetManager) {
+    let parents: Vec<i32> = m.child_rebuilds.keys()
+    let i: u64 = 0
+    while i < parents.len() {
+        m.layout_rebuild_children(parents[i])
+        i += 1
+    }
+}
+
+pub fn WidgetManager.layout_rebuild_children(mut m: widgets.WidgetManager, parent_uid: i32) {
+    let .Some(parent) = m.widgets.get_cloned(parent_uid) else {
+        return
+    }
+    let i: u64 = 0
+    while i < parent.children.len() {
+        let child_uid: i32 = parent.children[i]
+        if child_uid != -1 {
+            m.ensure_layout(child_uid)
+            m.layout_rebuild_children(child_uid)
+        }
+        i += 1
+    }
+}
+
+/// Redraws the rebuilt widgets that came out different. Runs before the UI is drawn.
+pub fn WidgetManager.flush_child_rebuilds(mut m: widgets.WidgetManager) needs { host.Clock } {
+    if m.child_rebuilds.len() == 0 {
+        return
+    }
+    let rebuilds: Vec<ChildRebuild> = {
+        let out: Vec<ChildRebuild> = []
+        let keys: Vec<i32> = m.child_rebuilds.keys()
+        let i: u64 = 0
+        while i < keys.len() {
+            if m.child_rebuilds.get_cloned(keys[i]) is .Some(rb) {
+                out.push(rb)
+            }
+            i += 1
+        }
+        out
+    }
+    m.child_rebuilds.clear()
+    let i: u64 = 0
+    while i < rebuilds.len() {
+        let rb: ChildRebuild = rebuilds[i].clone()
+        let .Some(parent) = m.widgets.get_cloned(rb.parent_uid) else {
+            i += 1
+            continue
+        }
+        if widget_signature(m, parent.clone(), true, true) != rb.before {
+            // Only the children changed: redraw where they were and where they will be.
+            let own_same: bool = widget_signature(m, parent.clone(), false, true) == rb.before_own
+            let rects: Option<Vec<WidgetDirtyRect>> = if own_same {
+                rebuilt_children_rects(mut m, rb.parent_uid, rb.children.clone())
+            } else {
+                .None
+            }
+            if rects is .Some(list) {
+                let j: u64 = 0
+                while j < list.len() {
+                    m.precise_dirty_rects.push(list[j].clone())
+                    j += 1
+                }
+            } else {
+                m.invalidate_widget_render(rb.parent_uid, "dynamic-children")
+            }
+        } else {
+            // Still on screen as drawn.
+            keep_drawn_state(mut m, rb.children.clone(), parent.children.clone())
+        }
+        i += 1
+    }
+}
+
+pub fn WidgetManager.is_in_child_rebuild(m: widgets.WidgetManager, uid: i32) -> bool {
+    // Dynamic children sit directly (or a few levels) under the widget being rebuilt.
+    let current_uid: i32 = uid
+    let depth: i32 = 0
+    while current_uid != -1 && depth < 4 {
+        if m.child_rebuilds.contains(current_uid) {
+            return true
+        }
+        let .Some(node) = m.widgets.get_cloned(current_uid) else {
+            return false
+        }
+        current_uid = node.parent_uid
+        depth += 1
+    }
+    false
+}
+
+// === Layout invalidation ===
+
+/// Marks this widget and all its children as needing layout recalculation. When
+/// batching, defers the cascade until `end_batch`.
+pub fn WidgetManager.invalidate_widget(mut m: widgets.WidgetManager, uid: i32, source: str) needs { host.Clock } {
+    if uid == -1 {
+        return
+    }
+    let .Some(w) = m.widgets.get_cloned(uid) else {
+        return
+    }
+    // Layout mutations must always trigger a redraw, even if already marked dirty.
+    if layout_is_invalid(w) {
+        m.dirty_layout_widgets.insert(uid)
+        let src: str = if source.len() > 0 { source.clone() } else { "layout-already-dirty" }
+        m.invalidate_widget_render(uid, src)
+        return
+    }
+    if m.batch_depth > 0 {
+        m.pending_invalidations.insert(uid)
+        if source != SCRIPT_LAYOUT {
+            m.batch_forced.insert(uid)
+        }
+        return
+    }
+    let unseen: Vec<i32> = []
+    m.invalidate_widget_direct(uid, source.clone(), false, mut unseen)
+}
+
+/// Called by a script's position/size op just before it changes the widget.
+pub fn WidgetManager.before_script_layout_change(mut m: widgets.WidgetManager, uid: i32) {
+    if m.batch_depth > 0 && !m.batch_layout_before.contains(uid) {
+        if m.widgets.get_cloned(uid) is .Some(w) {
+            let inputs: str = layout_inputs(w)
+            m.batch_layout_before.insert(uid, inputs)
+        }
+    }
+}
+
+/// Direct invalidation without batch check. With `use_unseen`, nothing is redrawn:
+/// the widgets are collected in `unseen` to lay out again instead.
+pub fn WidgetManager.invalidate_widget_direct(
+    mut m: widgets.WidgetManager,
+    uid: i32,
+    source: str,
+    use_unseen: bool,
+    mut unseen: Vec<i32>,
+) needs { host.Clock } {
+    if uid == -1 {
+        return
+    }
+    let .Some(w) = m.widgets.get_cloned(uid) else {
+        return
+    }
+    if layout_is_invalid(w) {
+        if !use_unseen {
+            let src: str = if source.len() > 0 { source.clone() } else { "layout-already-dirty" }
+            m.invalidate_widget_render(uid, src)
+        }
+        return
+    }
+    let updated: widgets.WidgetNode = w
+    updated.is_layout_valid = false
+    m.widgets.replace(uid, move updated)
+    m.dirty_layout_widgets.insert(uid)
+    if use_unseen {
+        unseen.push(uid)
+    } else {
+        let src: str = if source.len() > 0 { source.clone() } else { "layout-cascade" }
+        m.invalidate_widget_render(uid, src)
+    }
+    // Cascade down to dynamic and static children, and mounted group roots.
+    let dynamic_children: Vec<i32> = m.get_dynamic_children_by_parent(uid)
+    let i: u64 = 0
+    while i < dynamic_children.len() {
+        m.invalidate_widget_direct(dynamic_children[i], "layout-child", use_unseen, mut unseen)
+        i += 1
+    }
+    if m.static_children_by_parent.get_view(uid) is .Some(siblings) {
+        let static_children: Vec<i32> = siblings.to_owned()
+        let j: u64 = 0
+        while j < static_children.len() {
+            m.invalidate_widget_direct(static_children[j], "layout-static-child", use_unseen, mut unseen)
+            j += 1
+        }
+    }
+    if m.interface_parents.get_view(uid) is .Some(mounted) {
+        let group: i32 = mounted.group
+        let roots: Vec<i32> = m.get_all_group_roots(group)
+        let k: u64 = 0
+        while k < roots.len() {
+            m.invalidate_widget_direct(roots[k], "layout-mounted-root", use_unseen, mut unseen)
+            k += 1
+        }
+    }
+}
+
+/// Begin a batch of widget operations; outermost `end_batch` flushes invalidations.
+pub fn WidgetManager.begin_batch(mut m: widgets.WidgetManager) {
+    m.batch_depth += 1
+}
+
+/// End a batch. Widgets whose layout inputs round-tripped unchanged (and were never
+/// read mid-batch) skip invalidation entirely.
+pub fn WidgetManager.end_batch(mut m: widgets.WidgetManager) needs { host.Clock } {
+    if m.batch_depth <= 0 {
+        return
+    }
+    m.batch_depth -= 1
+    if m.batch_depth == 0 && m.pending_invalidations.len() > 0 {
+        let pending: Vec<i32> = m.pending_invalidations.items()
+        m.pending_invalidations.clear()
+        let unseen: Vec<i32> = []
+        let i: u64 = 0
+        while i < pending.len() {
+            let uid: i32 = pending[i]
+            let same: bool = {
+                let forced: bool = m.batch_forced.contains(uid)
+                let before: Option<str> = m.batch_layout_before.get_cloned(uid)
+                let unchanged: bool = match before {
+                    .Some(text) => match m.widgets.get_cloned(uid) {
+                        .Some(w) => text == layout_inputs(w),
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                !forced && unchanged
+            }
+            if same && !m.batch_layout_read {
+                i += 1
+                continue
+            }
+            m.invalidate_widget_direct(uid, "batch", same, mut unseen)
+            i += 1
+        }
+        // With no redraw to come, nothing else would lay these out: input reads them too.
+        let j: u64 = 0
+        while j < unseen.len() {
+            m.ensure_layout(unseen[j])
+            j += 1
+        }
+    }
+    if m.batch_depth == 0 {
+        m.batch_layout_before.clear()
+        m.batch_forced.clear()
+        m.batch_layout_read = false
+    }
+}
+
+/// Ensures a widget's layout is valid before its computed values are read: validates
+/// parents first, then solves this widget with single-widget layout.
+pub fn WidgetManager.ensure_layout(mut m: widgets.WidgetManager, uid: i32) {
+    if uid == -1 {
+        return
+    }
+    let .Some(w) = m.widgets.get_cloned(uid) else {
+        return
+    }
+    if layout_is_valid(w) {
+        if m.batch_depth <= 0 || m.pending_invalidations.len() == 0 {
+            return
+        }
+        // In a batch, a pending invalidation on this widget or an ancestor forces revalidation.
+        let needs_revalidate: bool = m.pending_invalidations.contains(uid)
+        if !needs_revalidate {
+            let current_uid: i32 = w.parent_uid
+            let hops: i32 = 0
+            while current_uid != -1 {
+                if m.pending_invalidations.contains(current_uid) {
+                    needs_revalidate = true
+                    break
+                }
+                let .Some(parent) = m.widgets.get_cloned(current_uid) else {
+                    break
+                }
+                current_uid = parent.parent_uid
+                hops += 1
+                if hops > 50 {
+                    break
+                }
+            }
+        }
+        if !needs_revalidate {
+            return
+        }
+    }
+    if m.batch_depth > 0 {
+        m.batch_layout_read = true
+    }
+
+    let parent_w: i32 = m.canvas_width
+    let parent_h: i32 = m.canvas_height
+    if w.parent_uid != -1 {
+        if m.widgets.get_cloned(w.parent_uid) is .Some(parent) {
+            m.ensure_layout(parent.uid)
+            let live_parent: widgets.WidgetNode = match m.widgets.get_cloned(parent.uid) {
+                .Some(p) => p,
+                .None => parent,
+            }
+            parent_w = if live_parent.scroll_width != 0 {
+                live_parent.scroll_width
+            } else {
+                live_parent.width
+            }
+            parent_h = if live_parent.scroll_height != 0 {
+                live_parent.scroll_height
+            } else {
+                live_parent.height
+            }
+        }
+    } else if m.group_to_container_uid.get_view(w.group_id) is .Some(container_uid) {
+        let container_uid: i32 = container_uid.clone()
+        if m.widgets.get_cloned(container_uid) is .Some(container) {
+            m.ensure_layout(container.uid)
+            let live_container: widgets.WidgetNode = match m.widgets.get_cloned(container.uid) {
+                .Some(c) => c,
+                .None => container,
+            }
+            parent_w = if live_container.scroll_width != 0 {
+                live_container.scroll_width
+            } else {
+                live_container.width
+            }
+            parent_h = if live_container.scroll_height != 0 {
+                live_container.scroll_height
+            } else {
+                live_container.height
+            }
+        }
+    }
+
+    widgets.layout.layout_single_widget(mut m, uid, parent_w, parent_h)
+
+    if m.widgets.get_cloned(uid) is .Some(current) {
+        let updated: widgets.WidgetNode = current
+        updated.is_layout_valid = true
+        m.widgets.replace(uid, move updated)
+    }
+    let _ = m.dirty_layout_widgets.remove(uid)
+}
+
+/// App-aware ensure_layout: the TS single-widget path always runs the
+/// installed mobile HUD adjuster, which needs the whole App. Like TS's
+/// ensureLayout recursion, this walks the ancestor chain root-first:
+/// each node is solved and adjusted before its child is solved, so the
+/// child lays out against the adjusted parent dims.
+pub fn WidgetManager.ensure_layout_app(mut app: game.App, uid: i32) {
+    if uid == -1 {
+        return
+    }
+    // Chain from uid up through parents (or the group container for a
+    // parentless root, mirroring ensure_layout), then walk it in reverse.
+    let chain: Vec<i32> = []
+    let current: i32 = uid
+    let hops: i32 = 0
+    while current != -1 {
+        chain.push(current)
+        let next: i32 = match app.widget_manager.widgets.get_cloned(current) {
+            .Some(w) => {
+                if w.parent_uid != -1 {
+                    w.parent_uid
+                } else {
+                    match app.widget_manager.group_to_container_uid.get_view(w.group_id) {
+                        .Some(c) => {
+                            let c: i32 = c.clone()
+                            if c != current { c } else { -1 }
+                        },
+                        .None => -1,
+                    }
+                }
+            },
+            .None => -1,
+        }
+        current = next
+        hops += 1
+        if hops > 64 {
+            break
+        }
+    }
+    let i: i64 = chain.len().to_i64() - 1
+    while i >= 0 {
+        let node_uid: i32 = chain[i.to_u64()]
+        app.widget_manager.ensure_layout(node_uid)
+        if app.widget_manager.mobile_hud_adjust_active {
+            let parent_w: i32 = app.widget_manager.canvas_width
+            let parent_h: i32 = app.widget_manager.canvas_height
+            match app.widget_manager.widgets.get_cloned(node_uid) {
+                .Some(w) => {
+                    let parent_uid: i32 = if w.parent_uid != -1 {
+                        w.parent_uid
+                    } else {
+                        match app.widget_manager.group_to_container_uid.get_view(w.group_id) {
+                            .Some(c) => c.clone(),
+                            .None => -1,
+                        }
+                    }
+                    if parent_uid != -1 {
+                        match app.widget_manager.widgets.get_cloned(parent_uid) {
+                            .Some(p) => {
+                                parent_w = if p.scroll_width != 0 { p.scroll_width } else { p.width }
+                                parent_h = if p.scroll_height != 0 { p.scroll_height } else { p.height }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+            WidgetManager.adjust_mobile_hud(mut app, node_uid, parent_w, parent_h)
+        }
+        i -= 1
+    }
+}
+
+/// Validates all dirty layouts in parent-first order, once per frame.
+pub fn WidgetManager.validate_all_layouts(mut m: widgets.WidgetManager) {
+    if m.frame_layouts_validated {
+        return
+    }
+    if m.dirty_layout_widgets.len() == 0 {
+        m.frame_layouts_validated = true
+        return
+    }
+    let widgets: Vec<i32> = m.dirty_layout_widgets.items()
+    sort_uids_by_depth(m, mut widgets)
+    let i: u64 = 0
+    while i < widgets.len() {
+        if m.widgets.get_cloned(widgets[i]) is .Some(w) {
+            if !layout_is_valid(w) {
+                m.ensure_layout(widgets[i])
+            }
+        }
+        i += 1
+    }
+    m.dirty_layout_widgets.clear()
+    m.frame_layouts_validated = true
+}
+
+fn sort_uids_by_depth(m: widgets.WidgetManager, mut uids: Vec<i32>) {
+    // Insertion sort by parent-chain depth (dirty sets are small).
+    let i: u64 = 1
+    while i < uids.len() {
+        let key: i32 = uids[i]
+        let key_depth: i32 = widget_depth(m, key)
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && widget_depth(m, uids[j.to_u64()]) > key_depth {
+            uids[(j + 1).to_u64()] = uids[j.to_u64()]
+            j -= 1
+        }
+        uids[(j + 1).to_u64()] = key
+        i += 1
+    }
+}
+
+fn widget_depth(m: widgets.WidgetManager, uid: i32) -> i32 {
+    let depth: i32 = 0
+    let current_uid: i32 = uid
+    while current_uid != -1 {
+        let .Some(w) = m.widgets.get_cloned(current_uid) else {
+            break
+        }
+        current_uid = w.parent_uid
+        depth += 1
+        if depth > 50 {
+            break
+        }
+    }
+    depth
+}
+
+/// Whether layout should skip validation: hidden widgets and their children.
+pub fn WidgetManager.should_skip_layout(m: widgets.WidgetManager, uid: i32) -> bool {
+    let .Some(w) = m.widgets.get_cloned(uid) else {
+        return true
+    }
+    if w.is_hidden {
+        return true
+    }
+    if w.parent_uid != -1 {
+        if m.widgets.get_cloned(w.parent_uid) is .Some(parent) {
+            if parent.is_hidden {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Conditional ensure_layout respecting visibility culling.
+pub fn WidgetManager.ensure_layout_if_visible(mut m: widgets.WidgetManager, uid: i32) -> bool {
+    if uid == -1 {
+        return false
+    }
+    if m.widgets.get_cloned(uid) is .Some(w) {
+        if layout_is_valid(w) {
+            return true
+        }
+    } else {
+        return false
+    }
+    if m.should_skip_layout(uid) {
+        return false
+    }
+    m.ensure_layout(uid)
+    true
+}
+
+/// Whether a widget is effectively hidden: itself, any ancestor, or its mount container.
+pub fn WidgetManager.is_effectively_hidden(m: widgets.WidgetManager, uid: i32) -> bool {
+    let .Some(widget) = m.widgets.get_cloned(uid) else {
+        return true
+    }
+    if widget.hidden && !widget.if1_shown {
+        return true
+    }
+    let parent_uid: i32 = widget.parent_uid
+    while parent_uid != -1 {
+        let .Some(parent) = m.widgets.get_cloned(parent_uid) else {
+            break
+        }
+        if parent.hidden && !parent.if1_shown {
+            return true
+        }
+        parent_uid = parent.parent_uid
+    }
+    let group_id: i32 = group_of_uid(uid)
+    if m.group_to_container_uid.get_view(group_id) is .Some(container_uid) {
+        let container_uid: i32 = container_uid.clone()
+        if m.is_effectively_hidden(container_uid) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a canvas point is outside what shows of a widget (its last drawn bounds,
+/// cut by every container above it through the mount too).
+pub fn WidgetManager.is_clipped_at(m: widgets.WidgetManager, uid: i32, x: i32, y: i32) -> bool {
+    let current_uid: i32 = uid
+    let depth: i32 = 0
+    while current_uid != -1 && depth < 64 {
+        let .Some(w) = m.widgets.get_cloned(current_uid) else {
+            break
+        }
+        if w.abs_x is .Some(ax) {
+            if w.abs_y is .Some(ay) {
+                if w.abs_width is .Some(aw) {
+                    if w.abs_height is .Some(ah) {
+                        if x < ax || y < ay || x >= ax + aw || y >= ay + ah {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        if w.render_separately {
+            return false
+        }
+        if w.parent_uid != -1 {
+            current_uid = w.parent_uid
+        } else if m.group_to_container_uid.get_view(group_of_uid(current_uid)) is .Some(container_uid) {
+            current_uid = container_uid.clone()
+        } else {
+            current_uid = -1
+        }
+        depth += 1
+    }
+    false
+}
+
+/// Update canvas dimensions used for root widget sizing. The original also initializes
+/// a root whose onLoad was pending inline; that deferred step is `initialize_pending_root`.
+pub fn WidgetManager.resize(mut m: widgets.WidgetManager, width: i32, height: i32) needs { host.Log, host.Clock } {
+    // Mobile gameframe (601) keeps its HUD layout adjuster; portrait plugin layout is dropped.
+    let mobile: bool = m.root_interface == 601
+    m.mobile_hud_adjust_active = mobile
+    let changed: bool = m.canvas_width != width || m.canvas_height != height
+    m.canvas_width = width
+    m.canvas_height = height
+    if changed {
+        host.Log.line("[tsps] widgets.WidgetManager screen size ${width}x${height}")
+        let roots: Vec<i32> = {
+            let out: Vec<i32> = []
+            let groups: Vec<WidgetGroupInstance> = m.groups.values()
+            let i: u64 = 0
+            while i < groups.len() {
+                let root_uid: i32 = groups[i].root_uid
+                if root_uid != -1 {
+                    out.push(root_uid)
+                }
+                i += 1
+            }
+            out
+        }
+        let j: u64 = 0
+        while j < roots.len() {
+            m.invalidate_widget(roots[j], "resize")
+            j += 1
+        }
+        m.invalidate_all()
+    }
+}
+
+/// Whether a pending root onLoad should initialize now (canvas sized, root set).
+pub fn WidgetManager.has_pending_root(m: widgets.WidgetManager) -> bool {
+    m.pending_root_on_load != -1 && m.pending_root_on_load == m.root_interface && m.canvas_width > 0 && m.canvas_height > 0
+}
+
+/// Applies the mobile HUD adjustment to one widget when the adjuster is active.
+/// The adjustment mutates a node value (game.widgets MobileHudLayout), so the node is
+/// cloned out, adjusted, and put back.
+pub fn WidgetManager.adjust_mobile_hud(mut app: game.App, uid: i32, width: i32, height: i32) {
+    if !app.widget_manager.mobile_hud_adjust_active {
+        return
+    }
+    let .Some(node) = app.widget_manager.widgets.get_cloned(uid) else {
+        return
+    }
+    game.widgets.adjust_mobile_hud_widget(mut app, mut node, width, height)
+    let _ = app.widget_manager.widgets.replace(uid, move node)
+}
+
+/// Lay the All Settings window (group 134) and the mobile main modal that hosts it out
+/// again when the mobile chat is toggled or the window opens or closes.
+pub fn WidgetManager.sync_mobile_chat_toggle(mut app: game.App) needs { host.Clock } {
+    // The world map takes the whole mobile gameframe while it is open.
+    let world_map_open: bool = app.widget_manager.root_interface == 601
+        && game.widgets.is_mobile_world_map_open(app)
+    if world_map_open != app.widget_manager.last_mobile_world_map_open {
+        app.widget_manager.last_mobile_world_map_open = world_map_open
+        if app.widget_manager.groups.get_view(601) is .Some(group) {
+            let root_uid: i32 = group.root_uid
+            app.widget_manager.invalidate_widget(root_uid, "world-map")
+        }
+        app.widget_manager.invalidate_all()
+    }
+    // The main modal's host moves over on a narrow phone while it is in use.
+    let main_modal_open: bool = app.widget_manager.root_interface == 601
+        && game.widgets.is_mobile_main_modal_open(app)
+    if main_modal_open != app.widget_manager.last_mobile_main_modal_open {
+        app.widget_manager.last_mobile_main_modal_open = main_modal_open
+        let host_uid: i32 = (601 << 16) | 26
+        if app.widget_manager.widgets.contains(host_uid) {
+            app.widget_manager.invalidate_widget(host_uid, "main-modal")
+        }
+    }
+    let disabled: bool = app.widget_manager.chat_disabled_flag
+    let main_modal: i32 = (601 << 16) | 27
+    let settings_open: bool = match app.widget_manager.interface_parents.get_view(main_modal) {
+        .Some(parent) => parent.group == 134,
+        .None => false,
+    }
+    if disabled == app.widget_manager.last_mobile_chat_disabled && settings_open == app.widget_manager.last_all_settings_open {
+        return
+    }
+    app.widget_manager.last_mobile_chat_disabled = disabled
+    app.widget_manager.last_all_settings_open = settings_open
+    if app.widget_manager.groups.get_view(134) is .Some(group) {
+        let root_uid: i32 = group.root_uid
+        app.widget_manager.invalidate_widget(root_uid, "chat-toggle")
+    }
+    if app.widget_manager.widgets.contains(main_modal) {
+        app.widget_manager.invalidate_widget(main_modal, "chat-toggle")
+    }
+}

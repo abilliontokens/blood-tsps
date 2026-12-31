@@ -1,0 +1,512 @@
+namespace custom.animations
+
+@derive(Eq, Show)
+pub enum SampledAnimationError {
+    Message(str)
+}
+
+/// One chunk of a sampled (baked-vertex) animation: model-local signed
+/// i16 XYZ poses, little endian, in the encoded model's vertex order,
+/// zlib-compressed and base64'd across `total` rows.
+@derive(bind.Pack)
+pub struct SampledAnimationRow {
+    pub id: i32,
+    pub model_id: i32,
+    pub vertex_count: i32,
+    pub frame_lengths: Vec<i32>,
+    pub looping: bool,
+    pub part: i32,
+    pub total: i32,
+    pub hash: str,
+    pub data: str
+}
+
+/// An installed sampled animation: its rows, decoded poses (i16 values),
+/// and the `SeqType`s built per cache (game:revision).
+pub struct SampledEntry {
+    pub row: SampledAnimationRow,
+    pub rows: Vec<SampledAnimationRow>,
+    pub poses: Vec<i32>,
+    pub types: std.OrderedMap<str, rs.config.seqtype.SeqType>
+}
+
+priv struct SampledPending {
+    priv row: SampledAnimationRow,
+    priv rows: std.OrderedMap<i32, SampledAnimationRow>
+}
+
+priv struct SampledState {
+    priv entries: std.OrderedMap<i32, SampledEntry>,
+    priv pending: std.OrderedMap<i32, SampledPending>,
+    priv revision: i32
+}
+
+/// Sampled animations from the server, from
+/// `custom/animations/SampledAnimationRegistry.ts`: a shared-handle
+/// registry (see `NpcModelOverrideRegistry` for the pattern).
+pub struct SampledAnimationRegistry {
+    priv inner: Shared<Mutex<SampledState>>
+}
+
+pub fn SampledAnimationRegistry.new() -> SampledAnimationRegistry {
+    SampledAnimationRegistry {
+        inner: Shared.new_mutex(SampledState {
+            entries: std.OrderedMap.new(),
+            pending: std.OrderedMap.new(),
+            revision: 0,
+        }),
+    }
+}
+
+/// Another handle on the same registry state.
+pub fn SampledAnimationRegistry.share(r: SampledAnimationRegistry) -> SampledAnimationRegistry {
+    SampledAnimationRegistry { inner: r.inner.share() }
+}
+
+/// Gives one handle back. The last one frees the state.
+pub fn SampledAnimationRegistry.release(move r: SampledAnimationRegistry) {
+    let SampledAnimationRegistry { inner } = move r
+    Shared.release_mutex(move inner)
+}
+
+pub fn SampledAnimationRegistry.revision(r: SampledAnimationRegistry) -> i32 {
+    r.inner.with_mutex() { mut st => st.revision }
+}
+
+fn sampled_fail(message: str) -> SampledAnimationError {
+    .Message(message.clone())
+}
+
+/// FNV-1a hash of the compressed chunk bytes, as lowercase hex.
+pub fn animation_hash(bytes: [u8]) -> str {
+    let hash: i32 = -2128831035
+    let h: i32 = hash
+    for b in bytes {
+        h = js.imul(h ^ b.to_i32(), 16777619)
+    }
+    hex_u32(h.to_u32())
+}
+
+fn hex_u32(value: u32) -> str {
+    if value == 0u32 {
+        return "0"
+    }
+    let digits: Vec<str> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let text = ""
+    let v: u32 = value
+    while v > 0u32 {
+        text = "${digits[(v & 15u32).to_u64()]}${text}"
+        v = v >> 4u32
+    }
+    text
+}
+
+fn metadata_of(row: SampledAnimationRow) -> str {
+    let lens = row.frame_lengths.view_of()
+    let parts = ""
+    let i: u64 = 0
+    while i < lens.len() {
+        if i > 0u64 {
+            parts = "$parts,"
+        }
+        parts = "$parts${lens[i]}"
+        i += 1
+    }
+    "[${row.id},${row.model_id},${row.vertex_count},[$parts],${row.looping},${row.total},\"${row.hash}\"]"
+}
+
+fn hash_valid(hash: str) -> bool {
+    let bytes: [u8] = hash
+    if bytes.is_empty() || bytes.len() > 8u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let digit = b >= 48u8 && b <= 57u8
+        let letter = b >= 97u8 && b <= 102u8
+        if !digit && !letter {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn data_valid(data: str) -> bool {
+    let bytes: [u8] = data
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 47u8 || b == 61u8
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn validate_row(row: SampledAnimationRow) -> () fails { SampledAnimationError } {
+    let lens_sum: i32 = 0
+    let lens_ok = row.frame_lengths.len() >= 1u64 && row.frame_lengths.len() <= 240u64
+    for n in row.frame_lengths.view_of() {
+        if n < 1 || n > 400 {
+            lens_ok = false
+        }
+        lens_sum += n
+    }
+    if row.id < 50000 || row.id > 65534
+        || row.model_id < 1000000 || row.model_id > 2147483647
+        || row.vertex_count < 1 || row.vertex_count > 24000
+        || !lens_ok || lens_sum > 400
+        || row.total < 1 || row.total > 48
+        || row.part < 0 || row.part >= row.total
+        || !hash_valid(row.hash.clone())
+        || row.data.len() > 32000u64 || !data_valid(row.data.clone()) {
+        fail sampled_fail("Invalid sampled animation chunk")
+    }
+}
+
+/// Accepts one chunk row; returns the installed rows when the last chunk
+/// completes the animation, else `None`.
+pub fn SampledAnimationRegistry.accept(r: SampledAnimationRegistry, row: SampledAnimationRow) -> Option<Vec<SampledAnimationRow>> fails { SampledAnimationError } {
+    validate_row(row.clone())?
+    // Already installed with the same metadata: nothing to do.
+    let installed_same: bool = r.inner.with_mutex() { mut st => match st.entries.get_view(row.id) {
+        .Some(entry) => metadata_of(entry.row.clone()) == metadata_of(row.clone()),
+        .None => false,
+    } }
+    if installed_same {
+        return .None
+    }
+    let outcome: Result<Option<Vec<SampledAnimationRow>>, SampledAnimationError> = r.inner.with_mutex() { mut st => {
+        let had_pending: bool = st.pending.contains(row.id)
+        let bundle: SampledPending = match st.pending.remove(row.id) {
+            .Some(bundle) => {
+                if bundle.row.hash != row.hash {
+                    SampledPending { row: row.clone(), rows: std.OrderedMap.new() }
+                } else {
+                    bundle
+                }
+            },
+            .None => SampledPending { row: row.clone(), rows: std.OrderedMap.new() },
+        }
+        let outcome: Result<Option<Vec<SampledAnimationRow>>, SampledAnimationError> = .Ok(.None)
+        if !had_pending && st.pending.len() >= 64u64 {
+            outcome = .Err(sampled_fail("Too many pending animations"))
+        } else if metadata_of(bundle.row.clone()) != metadata_of(row.clone()) {
+            st.pending.insert(row.id, bundle)
+            outcome = .Err(sampled_fail("Animation chunks disagree"))
+        } else {
+            bundle.rows.insert(row.part, row.clone())
+            if bundle.rows.len().to_i32() != row.total {
+                st.pending.insert(row.id, bundle)
+            } else {
+                let rows: Vec<SampledAnimationRow> = []
+                let i: i32 = 0
+                while i < row.total {
+                    match bundle.rows.get_cloned(i) {
+                        .Some(part_row) => rows.push(part_row),
+                        .None => rows.push(row.clone()),
+                    }
+                    i += 1
+                }
+                outcome = .Ok(.Some(rows))
+            }
+        }
+        outcome
+    } }
+    let rows: Vec<SampledAnimationRow> = match outcome {
+        .Ok(.Some(rows)) => rows,
+        .Ok(.None) => return .None,
+        .Err(e) => fail e,
+    }
+    // Join and verify outside the lock.
+    let joined = ""
+    for part_row in rows.view_of() {
+        joined = "$joined${part_row.data}"
+    }
+    let compressed: Vec<u8> = match try std.enc.base64_decode_vec(joined, std.enc.Base64.Standard) {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail sampled_fail("Animation checksum mismatch"),
+    }
+    if animation_hash(compressed.view_of()) != row.hash {
+        fail sampled_fail("Animation checksum mismatch")
+    }
+    let expected_bytes: i64 = row.vertex_count.to_i64() * row.frame_lengths.len().to_i64() * 6
+    let options = std.compress.deflate.Options { max_out: (expected_bytes + 1).to_u64() }
+    let inflated: Vec<u8> = match try std.compress.deflate.inflate_zlib(compressed.view_of(), options) {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail sampled_fail("Animation geometry is truncated"),
+    }
+    if inflated.len().to_i64() > expected_bytes {
+        fail sampled_fail("Animation exceeds declared size")
+    }
+    if inflated.len().to_i64() != expected_bytes {
+        fail sampled_fail("Animation geometry is truncated")
+    }
+    let poses: Vec<i32> = []
+    let i: u64 = 0
+    while i + 1u64 < inflated.len() {
+        let lo = inflated[i].to_i32()
+        let hi = inflated[i + 1u64].to_i32()
+        let value = lo + hi * 256
+        poses.push(if value >= 32768 { value - 65536 } else { value })
+        i += 2
+    }
+    let entry = SampledEntry {
+        row: rows[0u64].clone(),
+        rows: rows.clone(),
+        poses,
+        types: std.OrderedMap.new(),
+    }
+    r.inner.with_mutex() { mut st => {
+        st.entries.insert(row.id, entry)
+        st.revision += 1
+    } }
+    .Some(rows)
+}
+
+pub fn SampledAnimationRegistry.get(r: SampledAnimationRegistry, id: i32) -> Option<SampledEntry> {
+    r.inner.with_mutex() { mut st => st.entries.get_cloned(id) }
+}
+
+pub fn SampledAnimationRegistry.ids(r: SampledAnimationRegistry) -> Vec<i32> {
+    r.inner.with_mutex() { mut st => st.entries.keys() }
+}
+
+pub fn SampledAnimationRegistry.get_all(r: SampledAnimationRegistry) -> Vec<SampledAnimationRow> {
+    r.inner.with_mutex() { mut st => {
+        let out: Vec<SampledAnimationRow> = []
+        for entry in st.entries.values() {
+            for row in entry.rows.view_of() {
+                out.push(row.clone())
+            }
+        }
+        out
+    } }
+}
+
+pub fn SampledAnimationRegistry.has_model(r: SampledAnimationRegistry, model_id: i32) -> bool {
+    r.inner.with_mutex() { mut st => {
+        let found: bool = false
+        for entry in st.entries.values() {
+            if entry.row.model_id == model_id {
+                found = true
+            }
+        }
+        found
+    } }
+}
+
+pub fn SampledAnimationRegistry.is_sampled_sequence(r: SampledAnimationRegistry, type_: rs.config.seqtype.SeqType) -> bool {
+    r.inner.with_mutex() { mut st => {
+        let found: bool = false
+        for entry in st.entries.values() {
+            for t in entry.types.values() {
+                if t.id == type_.id
+                    && eq_i32_lists(t.frame_lengths.view_of(), type_.frame_lengths.view_of()) {
+                    found = true
+                }
+            }
+        }
+        found
+    } }
+}
+
+pub fn SampledAnimationRegistry.clear(r: SampledAnimationRegistry) {
+    r.inner.with_mutex() { mut st => {
+        if !st.entries.is_empty() {
+            st.revision += 1
+        }
+        st.entries.clear()
+        st.pending.clear()
+    } }
+}
+
+/// The `SeqType` for a sampled animation (built once per cache), or
+/// `None` when the id is not a sampled animation.
+pub fn SampledAnimationRegistry.sequence(r: SampledAnimationRegistry, id: i32, info: rs.cache.CacheInfo) -> Option<rs.config.seqtype.SeqType> {
+    let key = "${info.game.value()}:${info.revision}"
+    let existing: Option<rs.config.seqtype.SeqType> = r.inner.with_mutex() { mut st => match st.entries.get_view(id) {
+        .Some(entry) => entry.types.get_cloned(key.clone()),
+        .None => .None,
+    } }
+    match existing {
+        .Some(type_) => return .Some(type_),
+        .None => {},
+    }
+    let type_: Option<rs.config.seqtype.SeqType> = r.inner.with_mutex() { mut st => {
+        match st.entries.remove(id) {
+            .Some(entry) => {
+                let type_: rs.config.seqtype.SeqType = rs.config.Definition.blank(id, info.clone())
+                let frame_count = entry.row.frame_lengths.len()
+                type_.frame_ids = Vec.filled(frame_count, 0i32)
+                type_.frame_lengths = entry.row.frame_lengths.clone()
+                type_.frame_step = if entry.row.looping { frame_count.to_i32() } else { -1 }
+                type_.max_loops = if entry.row.looping { 99 } else { 1 }
+                type_.looping = entry.row.looping
+                type_.priority = 0
+                type_.precedence_animating = 0
+                type_.forced_priority = 5
+                let key = "${info.game.value()}:${info.revision}"
+                entry.types.insert(key, type_.clone())
+                st.entries.insert(id, entry)
+                .Some(type_)
+            },
+            .None => .None,
+        }
+    } }
+    type_
+}
+
+fn pose_at(poses: [i32], index: i32) -> f32 {
+    // (SeqType carries no cache_info in this port; identity is matched by
+    // id + frame lengths in is_sampled_sequence.)
+    let u = index.to_u64()
+    if u < poses.len() { poses[u].to_f32() } else { 0.0 }
+}
+
+fn eq_i32_lists(a: [i32], b: [i32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Blends `model`'s vertices between frames `frame` and `next_frame` of
+/// sampled animation `id` (the original's `apply`).
+pub fn SampledAnimationRegistry.apply(r: SampledAnimationRegistry, mut model: rs.model.Model, model_id: i32, id: i32, frame: i32, next_frame: i32, alpha: f64) -> bool {
+    let entry: Option<SampledEntry> = r.get(id)
+    let entry = match entry {
+        .Some(entry) => entry,
+        .None => return false,
+    }
+    if entry.row.model_id != model_id || model.vertices_count != entry.row.vertex_count {
+        return false
+    }
+    let count = entry.row.frame_lengths.len().to_i32()
+    if count <= 0 {
+        return false
+    }
+    let stride = entry.row.vertex_count * 3
+    let frame_a = if frame < 0 { 0 } else { frame }
+    let frame_b = if next_frame < 0 { 0 } else { next_frame }
+    let a = (frame_a % count) * stride
+    let b = (frame_b % count) * stride
+    let t: f64 = if alpha < 0.0 { 0.0 } else if alpha > 1.0 { 1.0 } else { alpha }
+    model.enable_fractional_animation()
+    let i: i32 = 0
+    while i < model.vertices_count {
+        let u = i.to_u64()
+        if u < model.vertices_x.len() {
+            model.vertices_x[u] = (pose_at(entry.poses.view_of(), a + i * 3).to_f64() + (pose_at(entry.poses.view_of(), b + i * 3).to_f64() - pose_at(entry.poses.view_of(), a + i * 3).to_f64()) * t).to_f32()
+        }
+        if u < model.vertices_y.len() {
+            model.vertices_y[u] = (pose_at(entry.poses.view_of(), a + i * 3 + 1).to_f64() + (pose_at(entry.poses.view_of(), b + i * 3 + 1).to_f64() - pose_at(entry.poses.view_of(), a + i * 3 + 1).to_f64()) * t).to_f32()
+        }
+        if u < model.vertices_z.len() {
+            model.vertices_z[u] = (pose_at(entry.poses.view_of(), a + i * 3 + 2).to_f64() + (pose_at(entry.poses.view_of(), b + i * 3 + 2).to_f64() - pose_at(entry.poses.view_of(), a + i * 3 + 2).to_f64()) * t).to_f32()
+        }
+        i += 1
+    }
+    model.invalidate_bounds()
+    true
+}
+
+/// The registry revision (the free-function form `NpcModelLoader`
+/// polls to invalidate its model cache).
+pub fn sampled_animation_revision(r: SampledAnimationRegistry) -> i32 {
+    r.revision()
+}
+
+/// Whether any sampled animation targets `model_id`.
+pub fn sampled_animation_has_model(r: SampledAnimationRegistry, model_id: i32) -> bool {
+    r.has_model(model_id)
+}
+
+/// Whether `seq_type` is a sampled animation's built type.
+pub fn sampled_animation_is_sampled_sequence(r: SampledAnimationRegistry, seq_type: rs.config.seqtype.SeqType) -> bool {
+    r.is_sampled_sequence(seq_type)
+}
+
+/// Applies sampled animation `id` to `model` (owned in/out form).
+pub fn sampled_animation_apply(r: SampledAnimationRegistry, move model: rs.model.Model, model_id: i32, id: i32, frame: i32, next_frame: i32, alpha: f64) -> rs.model.Model {
+    let applied: bool = r.apply(mut model, model_id, id, frame, next_frame, alpha)
+    let _ = applied
+    model
+}
+
+fn sj_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+fn sj_i32(v: std.json.Value, key: str) -> Option<i32> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => {
+                let value = n.to_i32()
+                if n == value.to_i64() { .Some(value) } else { .None }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Parses one `customSampledAnimations` dataset row (JSON object).
+pub fn parse_sampled_animation_row(v: std.json.Value) -> SampledAnimationRow fails { SampledAnimationError } {
+    let frame_lengths: Vec<i32> = []
+    match v.get_view("frameLengths") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let i: u64 = 0
+                while i < arr.len() {
+                    match arr.at_view(i) {
+                        .Some(item) => match item.as_i64() {
+                            .Some(n) => frame_lengths.push(n.to_i32()),
+                            .None => fail sampled_fail("Invalid sampled animation chunk"),
+                        },
+                        .None => fail sampled_fail("Invalid sampled animation chunk"),
+                    }
+                    i += 1
+                }
+            }
+        },
+        .None => {},
+    }
+    SampledAnimationRow {
+        id: sj_i32(v.clone(), "id") ?? -2,
+        model_id: sj_i32(v.clone(), "modelId") ?? -2,
+        vertex_count: sj_i32(v.clone(), "vertexCount") ?? -2,
+        frame_lengths,
+        looping: match v.get_view("loop") {
+            .Some(x) => x.as_bool() ?? false,
+            .None => false,
+        },
+        part: sj_i32(v.clone(), "part") ?? -2,
+        total: sj_i32(v.clone(), "total") ?? -2,
+        hash: sj_str(v.clone(), "hash"),
+        data: sj_str(v.clone(), "data"),
+    }
+}
+
+/// `accept` from the dataset's JSON row.
+pub fn SampledAnimationRegistry.accept_value(r: SampledAnimationRegistry, v: std.json.Value) -> Option<Vec<SampledAnimationRow>> fails { SampledAnimationError } {
+    let row = parse_sampled_animation_row(v)?
+    r.accept(row)?
+}

@@ -1,0 +1,395 @@
+namespace rs.scene
+
+// Instance (REBUILD_REGION) scene building: 8x8 template chunks copied from
+// cache regions with optional rotation, from
+// `rs/scene/SceneBuilder.ts` (buildInstanceSceneSteps and helpers).
+
+priv fn template_at(chunks: Vec<Vec<Vec<i32>>>, plane: i32, cx: i32, cy: i32) -> i32 {
+    if plane < 0 || cx < 0 || cy < 0 { return -1 }
+    let pu = plane.to_u64()
+    let xu = cx.to_u64()
+    let yu = cy.to_u64()
+    if pu >= chunks.len() { return -1 }
+    let plane_grid = chunks[pu].view_of()
+    if xu >= plane_grid.len() { return -1 }
+    let row = plane_grid[xu].view_of()
+    if yu >= row.len() { return -1 }
+    row[yu]
+}
+
+priv fn find_archive(archives: [LoadedRegionArchive], region_id: i32) -> Option<u64> {
+    let i: u64 = 0
+    while i < archives.len() {
+        if archives[i].region_id == region_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn SceneBuilder.build_instance_scene(mut b: SceneBuilder, template_chunks: Vec<Vec<Vec<i32>>>, base_x: i32, base_y: i32, size_x: i32, size_y: i32, smooth_underlays: bool, loc_load_type: LocLoadType, palette: rs.util.Palette) -> Scene needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let _ = (base_x, base_y, size_x, size_y)
+    let scene = Scene.new(MAX_LEVELS, common.instance.INSTANCE_SIZE, common.instance.INSTANCE_SIZE)
+
+    // Phase 1: Load all source region archives referenced by the template grid.
+    let archives = b.load_instance_region_archives(template_chunks.clone())?
+    let terrain_buffers: Vec<Option<rs.io.ByteBuffer>> = []
+    let loc_buffers: Vec<Option<rs.io.ByteBuffer>> = []
+    let terrain_offsets: Vec<Option<Vec<u32>>> = []
+    for archive in archives {
+        terrain_buffers.push(match archive.terrain.clone() {
+            .Some(d) => .Some(rs.io.ByteBuffer { data: move d }),
+            .None => .None,
+        })
+        loc_buffers.push(match archive.loc.clone() {
+            .Some(d) => .Some(rs.io.ByteBuffer { data: move d }),
+            .None => .None,
+        })
+        terrain_offsets.push(.None)
+    }
+
+    // Phase 2: Decode terrain chunk-by-chunk.
+    let plane: i32 = 0
+    while plane < common.instance.PLANE_COUNT {
+        let cx: i32 = 0
+        while cx < common.instance.INSTANCE_CHUNK_COUNT {
+            let cy: i32 = 0
+            while cy < common.instance.INSTANCE_CHUNK_COUNT {
+                let packed = template_at(template_chunks, plane, cx, cy)
+                if packed == -1 {
+                    clear_terrain_chunk(mut scene, plane, cx * common.instance.CHUNK_SIZE, cy * common.instance.CHUNK_SIZE)
+                } else {
+                    let unpacked = common.instance.unpack_template_chunk(packed)
+                    let region_id = ((unpacked.chunk_x >> 3) << 8) | (unpacked.chunk_y >> 3)
+                    match find_archive(archives, region_id) {
+                        .Some(archive_idx) => {
+                            let has_terrain = match terrain_buffers[archive_idx] {
+                                .Some(_) => true,
+                                .None => false,
+                            }
+                            if has_terrain {
+                                let offsets = ensure_terrain_offsets(mut b, mut scene, mut terrain_buffers, mut terrain_offsets, archive_idx)?
+                                let source_chunk_x = (unpacked.chunk_x & 7) * common.instance.CHUNK_SIZE
+                                let source_chunk_y = (unpacked.chunk_y & 7) * common.instance.CHUNK_SIZE
+                                let noise_x_offset = (unpacked.chunk_x - cx) * common.instance.CHUNK_SIZE
+                                let noise_y_offset = (unpacked.chunk_y - cy) * common.instance.CHUNK_SIZE
+                                let buffer_opt = terrain_buffers[archive_idx].take()
+                                let .Some(buffer) = buffer_opt else { continue }
+                                let buffer = buffer
+                                decode_instance_terrain_chunk(mut b, mut scene, mut buffer, plane, cx * common.instance.CHUNK_SIZE, cy * common.instance.CHUNK_SIZE, unpacked.plane, source_chunk_x, source_chunk_y, unpacked.rotation, noise_x_offset, noise_y_offset, offsets.view_of())?
+                                terrain_buffers[archive_idx] = .Some(buffer)
+                            } else {
+                                clear_terrain_chunk(mut scene, plane, cx * common.instance.CHUNK_SIZE, cy * common.instance.CHUNK_SIZE)
+                            }
+                        },
+                        .None => clear_terrain_chunk(mut scene, plane, cx * common.instance.CHUNK_SIZE, cy * common.instance.CHUNK_SIZE),
+                    }
+                }
+                cy += 1
+            }
+            cx += 1
+        }
+        plane += 1
+    }
+
+    // Phase 2b: Fill missing terrain for plane 0 empty chunks.
+    let cx2: i32 = 0
+    while cx2 < common.instance.INSTANCE_CHUNK_COUNT {
+        let cy2: i32 = 0
+        while cy2 < common.instance.INSTANCE_CHUNK_COUNT {
+            if template_at(template_chunks, 0, cx2, cy2) == -1 {
+                fill_missing_terrain(mut scene, cx2 * common.instance.CHUNK_SIZE, cy2 * common.instance.CHUNK_SIZE, common.instance.CHUNK_SIZE, common.instance.CHUNK_SIZE)
+            }
+            cy2 += 1
+        }
+        cx2 += 1
+    }
+
+    // Phase 3: Decode locs chunk-by-chunk.
+    let plane2: i32 = 0
+    while plane2 < common.instance.PLANE_COUNT {
+        let cx3: i32 = 0
+        while cx3 < common.instance.INSTANCE_CHUNK_COUNT {
+            let cy3: i32 = 0
+            while cy3 < common.instance.INSTANCE_CHUNK_COUNT {
+                let packed = template_at(template_chunks, plane2, cx3, cy3)
+                if packed != -1 {
+                    let unpacked = common.instance.unpack_template_chunk(packed)
+                    let region_id = ((unpacked.chunk_x >> 3) << 8) | (unpacked.chunk_y >> 3)
+                    match find_archive(archives, region_id) {
+                        .Some(archive_idx) => {
+                            let buffer_opt = loc_buffers[archive_idx].take()
+                            match buffer_opt {
+                                .Some(buffer) => {
+                                    let buffer = buffer
+                                    let source_chunk_x = (unpacked.chunk_x & 7) * common.instance.CHUNK_SIZE
+                                    let source_chunk_y = (unpacked.chunk_y & 7) * common.instance.CHUNK_SIZE
+                                    b.decode_instance_locs(mut scene, mut buffer, plane2, cx3 * common.instance.CHUNK_SIZE, cy3 * common.instance.CHUNK_SIZE, unpacked.plane, source_chunk_x, source_chunk_y, unpacked.rotation, loc_load_type)?
+                                    loc_buffers[archive_idx] = .Some(buffer)
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                cy3 += 1
+            }
+            cx3 += 1
+        }
+        plane2 += 1
+    }
+
+    // Phase 4: Post-processing (same as build_scene).
+    b.add_tile_models(mut scene, smooth_underlays, palette)?
+    scene.set_tile_min_levels()
+    b.set_floor_collision(mut scene)
+    if loc_load_type == .Models {
+        scene.light(b.loc_model_loader.texture_loader, -50, -10, -50)?
+    }
+    scene.apply_bridge_links()
+    scene.set_tile_min_levels()
+
+    scene
+}
+
+priv struct LoadedRegionArchive {
+    pub region_id: i32 = 0,
+    pub terrain: Option<Vec<u8>> = .None,
+    pub loc: Option<Vec<u8>> = .None,
+}
+
+priv fn ensure_terrain_offsets(mut b: SceneBuilder, mut scene: Scene, mut terrain_buffers: Vec<Option<rs.io.ByteBuffer>>, mut terrain_offsets: Vec<Option<Vec<u32>>>, archive_idx: u64) -> Vec<u32> fails { rs.io.DataError } {
+    match terrain_offsets[archive_idx].clone() {
+        .Some(offsets) => offsets,
+        .None => {
+            let buffer_opt = terrain_buffers[archive_idx].take()
+            let .Some(buffer) = buffer_opt else { return [] }
+            let buffer = buffer
+            let offsets = b.index_terrain_rows(mut scene, mut buffer)?
+            terrain_buffers[archive_idx] = .Some(buffer)
+            terrain_offsets[archive_idx] = .Some(offsets.clone())
+            offsets
+        },
+    }
+}
+
+/// Load all cache region archives referenced by the template chunks.
+pub fn SceneBuilder.load_instance_region_archives(mut b: SceneBuilder, template_chunks: Vec<Vec<Vec<i32>>>) -> Vec<LoadedRegionArchive> needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
+    let regions = common.instance.derive_regions_from_templates(template_chunks)
+    let archives: Vec<LoadedRegionArchive> = []
+    for region_id in regions.view_of() {
+        let map_x = (region_id >> 8) & 0xff
+        let map_y = region_id & 0xff
+        let terrain = b.map_file_loader.get_terrain_data(map_x, map_y, b.xteas_map)?
+        let loc = b.map_file_loader.get_loc_data(map_x, map_y, b.xteas_map)?
+        host.Log.line("[SceneBuilder] loadInstanceRegion ${region_id} (m${map_x}_${map_y})")
+        archives.push(LoadedRegionArchive { region_id, terrain, loc })
+    }
+    archives
+}
+
+pub fn SceneBuilder.index_terrain_rows(mut b: SceneBuilder, mut scene: Scene, mut buffer: rs.io.ByteBuffer) -> Vec<u32> fails { rs.io.DataError } {
+    let offsets: Vec<u32> = Vec.filled((MAX_LEVELS * MAP_SQUARE_SIZE * MAP_SQUARE_SIZE / common.instance.CHUNK_SIZE).to_u64(), 0u32)
+    let row: i32 = 0
+    while row < offsets.len().to_i32() {
+        offsets[row.to_u64()] = buffer.offset.to_u32()
+        let tile: i32 = 0
+        while tile < common.instance.CHUNK_SIZE {
+            b.decode_terrain_tile(mut scene, mut buffer, -1, -1, -1, 0, 0, 0)?
+            tile += 1
+        }
+        row += 1
+    }
+    offsets
+}
+
+/// Decode only the selected 8x8 terrain tiles, retaining destination height/noise rules.
+priv fn decode_instance_terrain_chunk(mut b: SceneBuilder, mut scene: Scene, mut buffer: rs.io.ByteBuffer, target_plane: i32, chunk_scene_x: i32, chunk_scene_y: i32, source_plane: i32, source_chunk_x: i32, source_chunk_y: i32, rotation: i32, noise_x_offset: i32, noise_y_offset: i32, row_offsets: [u32]) -> () fails { rs.io.DataError } {
+    // Clear bridge collision flags in the chunk area before decoding.
+    if target_plane >= 0 && target_plane < scene.collision_maps.len().to_i32() {
+        let x: i32 = chunk_scene_x
+        while x < chunk_scene_x + common.instance.CHUNK_SIZE {
+            let y: i32 = chunk_scene_y
+            while y < chunk_scene_y + common.instance.CHUNK_SIZE {
+                if scene.collision_maps[target_plane.to_u64()].is_within_bounds(x, y) {
+                    scene.collision_maps[target_plane.to_u64()].unflag(x, y, 0x40000000)
+                }
+                y += 1
+            }
+            x += 1
+        }
+    }
+
+    let x: i32 = source_chunk_x
+    while x < source_chunk_x + common.instance.CHUNK_SIZE {
+        let source_tile = (source_plane * MAP_SQUARE_SIZE + x) * MAP_SQUARE_SIZE + source_chunk_y
+        buffer.offset = row_offsets[(source_tile / common.instance.CHUNK_SIZE).to_u64()].to_u64()
+        let y: i32 = source_chunk_y
+        while y < source_chunk_y + common.instance.CHUNK_SIZE {
+            let local_x = x & 7
+            let local_y = y & 7
+            let dest_x = chunk_scene_x + common.instance.rotate_chunk_x(local_x, local_y, rotation)
+            let dest_y = chunk_scene_y + common.instance.rotate_chunk_y(local_x, local_y, rotation)
+            let noise_x = chunk_scene_x + local_x + noise_x_offset
+            let noise_y = chunk_scene_y + local_y + noise_y_offset
+            b.decode_terrain_tile(mut scene, mut buffer, target_plane, dest_x, dest_y, noise_x - dest_x, noise_y - dest_y, rotation)?
+            y += 1
+        }
+        x += 1
+    }
+}
+
+/// Clear an 8x8 terrain chunk with edge blending from adjacent chunks.
+priv fn clear_terrain_chunk(mut scene: Scene, level: i32, chunk_scene_x: i32, chunk_scene_y: i32) {
+    // Zero all heights in the chunk (the original does NOT clear tileRenderFlags here).
+    let lx: i32 = 0
+    while lx < common.instance.CHUNK_SIZE {
+        let ly: i32 = 0
+        while ly < common.instance.CHUNK_SIZE {
+            let x = lx + chunk_scene_x
+            let y = ly + chunk_scene_y
+            if x >= 0 && x < scene.size_x && y >= 0 && y < scene.size_y && level >= 0 && level < scene.levels {
+                scene.tile_heights[level.to_u64()][x.to_u64()][y.to_u64()] = 0
+            }
+            ly += 1
+        }
+        lx += 1
+    }
+
+    // Copy left edge heights from west neighbor.
+    if chunk_scene_x > 0 {
+        let ly2: i32 = 1
+        while ly2 < common.instance.CHUNK_SIZE {
+            let x = chunk_scene_x
+            let y = ly2 + chunk_scene_y
+            if x < scene.size_x && y >= 0 && y < scene.size_y && level >= 0 && level < scene.levels {
+                scene.tile_heights[level.to_u64()][x.to_u64()][y.to_u64()] = scene.tile_heights[level.to_u64()][(x - 1).to_u64()][y.to_u64()]
+            }
+            ly2 += 1
+        }
+    }
+
+    // Copy top edge heights from south neighbor.
+    if chunk_scene_y > 0 {
+        let lx2: i32 = 1
+        while lx2 < common.instance.CHUNK_SIZE {
+            let x = lx2 + chunk_scene_x
+            let y = chunk_scene_y
+            if x >= 0 && x < scene.size_x && y < scene.size_y && level >= 0 && level < scene.levels {
+                scene.tile_heights[level.to_u64()][x.to_u64()][y.to_u64()] = scene.tile_heights[level.to_u64()][x.to_u64()][(y - 1).to_u64()]
+            }
+            lx2 += 1
+        }
+    }
+
+    // Copy corner from diagonal neighbor.
+    if chunk_scene_x > 0 && chunk_scene_y >= 0 && chunk_scene_x < scene.size_x && chunk_scene_y < scene.size_y && level >= 0 && level < scene.levels {
+        if chunk_scene_x > 0 && scene.tile_heights[level.to_u64()][(chunk_scene_x - 1).to_u64()][chunk_scene_y.to_u64()] != 0 {
+            scene.tile_heights[level.to_u64()][chunk_scene_x.to_u64()][chunk_scene_y.to_u64()] = scene.tile_heights[level.to_u64()][(chunk_scene_x - 1).to_u64()][chunk_scene_y.to_u64()]
+        } else if chunk_scene_y > 0 && scene.tile_heights[level.to_u64()][chunk_scene_x.to_u64()][(chunk_scene_y - 1).to_u64()] != 0 {
+            scene.tile_heights[level.to_u64()][chunk_scene_x.to_u64()][chunk_scene_y.to_u64()] = scene.tile_heights[level.to_u64()][chunk_scene_x.to_u64()][(chunk_scene_y - 1).to_u64()]
+        } else if chunk_scene_x > 0 && chunk_scene_y > 0 && scene.tile_heights[level.to_u64()][(chunk_scene_x - 1).to_u64()][(chunk_scene_y - 1).to_u64()] != 0 {
+            scene.tile_heights[level.to_u64()][chunk_scene_x.to_u64()][chunk_scene_y.to_u64()] = scene.tile_heights[level.to_u64()][(chunk_scene_x - 1).to_u64()][(chunk_scene_y - 1).to_u64()]
+        }
+    }
+}
+
+/// Fill missing terrain for empty chunks on plane 0 by smoothing edge heights.
+priv fn fill_missing_terrain(mut scene: Scene, start_scene_x: i32, start_scene_y: i32, width: i32, height: i32) {
+    let scene_y: i32 = start_scene_y
+    while scene_y <= start_scene_y + height {
+        let scene_x: i32 = start_scene_x
+        while scene_x <= width + start_scene_x {
+            if scene_x >= 0 && scene_x < scene.size_x && scene_y >= 0 && scene_y < scene.size_y {
+                scene.tile_light_occlusions[0u64][scene_x.to_u64()][scene_y.to_u64()] = 127u8
+                if scene_x == start_scene_x && scene_x > 0 {
+                    scene.tile_heights[0u64][scene_x.to_u64()][scene_y.to_u64()] = scene.tile_heights[0u64][(scene_x - 1).to_u64()][scene_y.to_u64()]
+                }
+                if scene_x == width + start_scene_x && scene_x < scene.size_x - 1 {
+                    scene.tile_heights[0u64][scene_x.to_u64()][scene_y.to_u64()] = scene.tile_heights[0u64][(scene_x + 1).to_u64()][scene_y.to_u64()]
+                }
+                if scene_y == start_scene_y && scene_y > 0 {
+                    scene.tile_heights[0u64][scene_x.to_u64()][scene_y.to_u64()] = scene.tile_heights[0u64][scene_x.to_u64()][(scene_y - 1).to_u64()]
+                }
+                if scene_y == start_scene_y + height && scene_y < scene.size_y - 1 {
+                    scene.tile_heights[0u64][scene_x.to_u64()][scene_y.to_u64()] = scene.tile_heights[0u64][scene_x.to_u64()][(scene_y + 1).to_u64()]
+                }
+            }
+            scene_x += 1
+        }
+        scene_y += 1
+    }
+}
+
+/// Decode locs for an 8x8 instance chunk from a source region with rotation.
+pub fn SceneBuilder.decode_instance_locs(mut b: SceneBuilder, mut scene: Scene, mut buffer: rs.io.ByteBuffer, target_plane: i32, chunk_scene_x: i32, chunk_scene_y: i32, source_plane: i32, source_chunk_x: i32, source_chunk_y: i32, rotation: i32, loc_load_type: LocLoadType) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let id: i32 = -1
+    loop () {
+        let id_delta = buffer.read_smart3()?
+        if id_delta == 0 { break }
+        id += id_delta
+
+        let pos: i32 = 0
+        loop () {
+            let pos_delta = buffer.read_unsigned_smart()?
+            if pos_delta == 0 { break }
+            pos += pos_delta - 1
+
+            let local_y = pos & 0x3f
+            let local_x = (pos >> 6) & 0x3f
+            let local_plane = pos >> 12
+
+            let attributes = buffer.read_unsigned_byte()?
+            let type_value = attributes >> 2
+            let orientation = attributes & 3
+
+            if local_plane == source_plane
+                && local_x >= source_chunk_x && local_x < source_chunk_x + common.instance.CHUNK_SIZE
+                && local_y >= source_chunk_y && local_y < source_chunk_y + common.instance.CHUNK_SIZE {
+                let type_: rs.config.loctype.LocModelType = match rs.config.loctype.LocModelType.from_value(type_value) {
+                    .Some(t) => t,
+                    .None => continue,
+                }
+                let loc_type = b.loc_type_loader.load_cloned(id)?
+                let size_x = loc_type.size_x
+                let size_y = loc_type.size_y
+
+                let scene_x = chunk_scene_x + common.instance.rotate_object_chunk_x(local_x & 7, local_y & 7, rotation, size_x, size_y, orientation)
+                let scene_y = chunk_scene_y + common.instance.rotate_object_chunk_y(local_x & 7, local_y & 7, rotation, size_x, size_y, orientation)
+
+                if scene_x > 0 && scene_y > 0 && scene_x < scene.size_x - 1 && scene_y < scene.size_y - 1 {
+                    // Overrides use destination tiles and orientation, after chunk rotation.
+                    // A server-spawned loc suppresses the template hotspot at that tile.
+                    let final_rotation = (orientation + rotation) & 3
+                    let override_ = get_loc_override(b, scene_x, scene_y, target_plane, id, type_, final_rotation)
+                    let final_id = resolve_loc_override_id(override_, id)
+                    if final_id >= 0 {
+                        let move_to_x = match override_ { .Some(o) => o.move_to_x, .None => Option<i32>.None }
+                        let move_to_y = match override_ { .Some(o) => o.move_to_y, .None => Option<i32>.None }
+                        let has_move = move_to_x.is_some() && move_to_y.is_some()
+                        let target_x = match move_to_x { .Some(v) => v, .None => scene_x }
+                        let target_y = match move_to_y { .Some(v) => v, .None => scene_y }
+                        let _ = has_move
+                        if target_x > 0 && target_y > 0 && target_x < scene.size_x - 1 && target_y < scene.size_y - 1 {
+                            let collision_level = target_plane
+                            if scene.levels > 1 && target_plane >= 0 && target_plane < scene.levels
+                                && scene.tile_render_flags[1u64][target_x.to_u64()][target_y.to_u64()] & 2 == 2 {
+                                collision_level = target_plane - 1
+                            }
+                            let collision_level_opt: Option<i32> = if collision_level >= 0 && collision_level < scene.collision_maps.len().to_i32() {
+                                .Some(collision_level)
+                            } else {
+                                .None
+                            }
+                            let final_rotation2 = match override_ {
+                                .Some(o) => match o.new_rotation { .Some(r) => r, .None => final_rotation },
+                                .None => final_rotation,
+                            }
+                            b.add_loc(mut scene, target_plane, target_x, target_y, final_id, type_, final_rotation2, collision_level_opt, loc_load_type, match override_ { .Some(o) => o.seq_id, .None => .None }, match override_ { .Some(o) => o.seq_random_start, .None => .None }, target_plane)?
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

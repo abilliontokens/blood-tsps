@@ -1,0 +1,357 @@
+// network/serverConnection/domain/itemPrices.ts — the connected
+// world's guide prices (/api/item-prices) and alchemy values
+// (/api/item-alchemy). The TS module state becomes ItemPriceBook on
+// the game.App; the fetch() promises become host.Http requests whose
+// completions arrive through complete_item_prices (wired into the
+// tick's HTTP drain beside the content continuations). Request ids
+// come from server_conn.http_next_req_id so both channels stay unique.
+
+namespace network.server_connection.domain
+
+/// stockmarket_value statuses, as the rev 241 GE scripts read them:
+/// they retry until ready.
+pub const PRICE_LOADING: i32 = 1
+pub const PRICE_READY: i32 = 2
+
+/// Guide-price and alchemy tables, loading or loaded.
+pub struct ItemPriceBook {
+    pub prices: Option<std.Map<i32, i32>> = .None
+    pub prices_req: i32 = 0
+    pub revision: i32 = 0
+    pub alchemy: Option<std.Map<i32, (i32, i32)>> = .None
+    pub alchemy_req: i32 = 0
+}
+
+pub fn ItemPriceBook.new() -> ItemPriceBook {
+    ItemPriceBook {}
+}
+
+fn next_http_req(mut app: game.App) -> i32 {
+    let req: i32 = app.server_conn.http_next_req_id
+    app.server_conn.http_next_req_id += 1
+    req
+}
+
+/// The content API base derived from the live socket URL (the TS
+/// getContentApiBase): ws/wss become http/https, path and query drop.
+/// None over WebRTC (no plain HTTP channel) or without a usable URL.
+fn content_base(app: game.App) -> Option<str> {
+    if app.server_conn.web_rtc_config.is_some() {
+        return .None
+    }
+    let url: str = app.server_conn.last_url.clone()
+    if url.is_empty() {
+        return .None
+    }
+    let bytes: [u8] = url
+    let scheme_end: u64 = 0
+    let found: bool = false
+    let i: u64 = 0
+    while i + 2 < bytes.len() {
+        if bytes[i] == 58 && bytes[i + 1] == 47 && bytes[i + 2] == 47 {
+            scheme_end = i
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        return .None
+    }
+    let scheme: str = url[0..scheme_end].clone()
+    let http_scheme: str = if scheme == "wss" { "https" } else { "http" }
+    let rest_start: u64 = scheme_end + 3
+    let rest_end: u64 = bytes.len()
+    let j: u64 = rest_start
+    while j < bytes.len() {
+        if bytes[j] == 47 {
+            rest_end = j
+            break
+        }
+        j += 1
+    }
+    .Some("${http_scheme}://${url[rest_start..rest_end].clone()}")
+}
+
+fn parse_decimal_key(key: str) -> Option<i32> {
+    if key.is_empty() {
+        return .None
+    }
+    let bytes: [u8] = key
+    let i: u64 = 0
+    let negative: bool = false
+    if bytes[0] == 45 {
+        negative = true
+        i = 1
+        if bytes.len() == 1 {
+            return .None
+        }
+    }
+    let value: i64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 48 || b > 57 {
+            return .None
+        }
+        value = value * 10 + (b - 48).to_i64()
+        i += 1
+    }
+    if negative {
+        value = -value
+    }
+    .Some(value.to_i32())
+}
+
+fn parse_price_table(body: [u8]) -> Option<std.Map<i32, i32>> {
+    let text: str = std.text.from_utf8_lossy(body)
+    let root: std.json.Value = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => return .None
+    }
+    if !root.is_object() {
+        return .Some(std.Map.new())
+    }
+    let encoded: str = root.encode()
+    let src: [u8] = encoded
+    let cursor: std.json.Cursor = std.json.Cursor.new(src)
+    let out: std.Map<i32, i32> = std.Map.new()
+    let done: bool = false
+    while !done {
+        let field_opt = try { cursor.next_field()? } catch { std.json.Bad { .. } => return .None }
+        match field_opt {
+            .Some(field) => {
+                let key: str = try { field.key_str()? } catch { std.json.Bad { .. } => return .None }
+                let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => return .None }
+                match parse_decimal_key(key) {
+                    .Some(id) => {
+                        match try std.json.Value.parse_bytes(raw) {
+                            .Ok(v) => {
+                                match v.as_i64() {
+                                    .Some(n) => {
+                                        out.insert(id, n.to_i32())
+                                    },
+                                    .None => {}
+                                }
+                            },
+                            .Err(_) => {}
+                        }
+                    },
+                    .None => {}
+                }
+            },
+            .None => done = true
+        }
+    }
+    .Some(out)
+}
+
+fn parse_alchemy_table(body: [u8]) -> Option<std.Map<i32, (i32, i32)>> {
+    let text: str = std.text.from_utf8_lossy(body)
+    let root: std.json.Value = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => return .None
+    }
+    if !root.is_object() {
+        return .Some(std.Map.new())
+    }
+    let encoded: str = root.encode()
+    let src: [u8] = encoded
+    let cursor: std.json.Cursor = std.json.Cursor.new(src)
+    let out: std.Map<i32, (i32, i32)> = std.Map.new()
+    let done: bool = false
+    while !done {
+        let field_opt = try { cursor.next_field()? } catch { std.json.Bad { .. } => return .None }
+        match field_opt {
+            .Some(field) => {
+                let key: str = try { field.key_str()? } catch { std.json.Bad { .. } => return .None }
+                let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => return .None }
+                match parse_decimal_key(key) {
+                    .Some(id) => {
+                        match try std.json.Value.parse_bytes(raw) {
+                            .Ok(v) => {
+                                let ha: i32 = match v.at_view(0) {
+                                    .Some(x) => match x.as_i64() {
+                                        .Some(n) => n.to_i32(),
+                                        .None => 0
+                                    },
+                                    .None => 0
+                                }
+                                let la: i32 = match v.at_view(1) {
+                                    .Some(x) => match x.as_i64() {
+                                        .Some(n) => n.to_i32(),
+                                        .None => 0
+                                    },
+                                    .None => 0
+                                }
+                                out.insert(id, (ha, la))
+                            },
+                            .Err(_) => {}
+                        }
+                    },
+                    .None => {}
+                }
+            },
+            .None => done = true
+        }
+    }
+    .Some(out)
+}
+
+fn load_item_alchemy(mut app: game.App) needs { host.Http, host.Log, host.Net } {
+    app.item_prices.alchemy = .None
+    app.item_prices.alchemy_req = 0
+    if app.server_conn.web_rtc_config.is_some() {
+        if app.server_conn.conn_id != 0 {
+            let req: i32 = next_http_req(mut app)
+            app.item_prices.alchemy_req = req
+            let conn: i32 = app.server_conn.conn_id
+            host.Net.fetch_content(conn, req, "/api/item-alchemy")
+            return
+        }
+        host.Log.line("[item-alchemy] alchemy values unavailable")
+        app.item_prices.alchemy = .Some(std.Map.new())
+        return
+    }
+    match content_base(app) {
+        .Some(base) => {
+            let req: i32 = next_http_req(mut app)
+            app.item_prices.alchemy_req = req
+            host.Http.get(req, "${base}/api/item-alchemy", 0)
+        },
+        .None => {
+            host.Log.line("[item-alchemy] alchemy values unavailable")
+            app.item_prices.alchemy = .Some(std.Map.new())
+        }
+    }
+}
+
+/// Load the guide prices and alchemy values for a fresh login.
+pub fn load_item_prices(mut app: game.App) needs { host.Http, host.Log, host.Net } {
+    app.item_prices.prices = .None
+    app.item_prices.prices_req = 0
+    app.item_prices.revision += 1
+    load_item_alchemy(mut app)
+    if app.server_conn.web_rtc_config.is_some() {
+        if app.server_conn.conn_id != 0 {
+            let req: i32 = next_http_req(mut app)
+            app.item_prices.prices_req = req
+            let conn: i32 = app.server_conn.conn_id
+            host.Net.fetch_content(conn, req, "/api/item-prices")
+            return
+        }
+        host.Log.line("[item-prices] guide prices unavailable; store values are shown")
+        app.item_prices.prices = .Some(std.Map.new())
+        app.item_prices.revision += 1
+        return
+    }
+    match content_base(app) {
+        .Some(base) => {
+            let req: i32 = next_http_req(mut app)
+            app.item_prices.prices_req = req
+            host.Http.get(req, "${base}/api/item-prices", 0)
+        },
+        .None => {
+            host.Log.line("[item-prices] guide prices unavailable; store values are shown")
+            app.item_prices.prices = .Some(std.Map.new())
+            app.item_prices.revision += 1
+        }
+    }
+}
+
+/// An HTTP completion for a price/alchemy request. Returns true when
+/// the request belonged to the book.
+pub fn complete_item_prices(mut app: game.App, req: i32, status: i32, body: [u8]) -> bool needs { host.Log } {
+    if req == app.item_prices.prices_req && req != 0 {
+        app.item_prices.prices_req = 0
+        if status == 200 {
+            match parse_price_table(body) {
+                .Some(table) => {
+                    app.item_prices.prices = .Some(table)
+                },
+                .None => {
+                    host.Log.line("[item-prices] guide prices unavailable; store values are shown")
+                    app.item_prices.prices = .Some(std.Map.new())
+                }
+            }
+        } else {
+            host.Log.line("[item-prices] guide prices unavailable; store values are shown")
+            app.item_prices.prices = .Some(std.Map.new())
+        }
+        app.item_prices.revision += 1
+        return true
+    }
+    if req == app.item_prices.alchemy_req && req != 0 {
+        app.item_prices.alchemy_req = 0
+        if status == 200 {
+            match parse_alchemy_table(body) {
+                .Some(table) => {
+                    app.item_prices.alchemy = .Some(table)
+                },
+                .None => {
+                    host.Log.line("[item-alchemy] alchemy values unavailable")
+                    app.item_prices.alchemy = .Some(std.Map.new())
+                }
+            }
+        } else {
+            host.Log.line("[item-alchemy] alchemy values unavailable")
+            app.item_prices.alchemy = .Some(std.Map.new())
+        }
+        return true
+    }
+    false
+}
+
+/// Changes when a login invalidates prices and when its request finishes.
+pub fn get_item_prices_revision(app: game.App) -> i32 {
+    app.item_prices.revision
+}
+
+/// The guide price of an (unnoted) item: 0 when it has no quote, None
+/// while the table loads (starting the load when never asked).
+pub fn guide_price(mut app: game.App, item_id: i32) -> Option<i32> needs { host.Http, host.Log, host.Net } {
+    match app.item_prices.prices.clone() {
+        .Some(table) => {
+            match table.lookup(item_id) {
+                .Some(price) => .Some(price),
+                .None => .Some(0)
+            }
+        },
+        .None => {
+            if app.item_prices.prices_req == 0 {
+                load_item_prices(mut app)
+            }
+            .None
+        }
+    }
+}
+
+/// What High and Low Alchemy pay for an (unnoted) item: (0, 0) for an
+/// item they refuse, such as a bond. None while the table loads.
+pub fn alchemy_values(mut app: game.App, item_id: i32) -> Option<(i32, i32)> needs { host.Http, host.Log, host.Net } {
+    match app.item_prices.alchemy.clone() {
+        .Some(table) => {
+            match table.lookup(item_id) {
+                .Some(pair) => .Some(pair),
+                .None => .Some((0, 0))
+            }
+        },
+        .None => {
+            if app.item_prices.alchemy_req == 0 {
+                load_item_alchemy(mut app)
+            }
+            .None
+        }
+    }
+}
+
+/// True while either table is still loading (starting any load not yet
+/// asked for); false once both have landed.
+pub fn item_prices_pending(mut app: game.App) -> bool needs { host.Http, host.Log, host.Net } {
+    if app.item_prices.prices.is_none() && app.item_prices.prices_req == 0 {
+        load_item_prices(mut app)
+    }
+    if app.item_prices.alchemy.is_none() && app.item_prices.alchemy_req == 0 {
+        load_item_alchemy(mut app)
+    }
+    app.item_prices.prices.is_none() || app.item_prices.alchemy.is_none()
+}

@@ -19,6 +19,40 @@ function readInsetPx(value: string): number {
 
 export function domImports(env: WasmEnv & DomEnv) {
     const keyboard = () => document.getElementById("kb") as HTMLInputElement | null;
+    // The mobile-login hidden input is the shared #kb element (static in
+    // index.html, wired in main.ts). Only an element created here, because
+    // #kb was absent, is removed again on destroy.
+    let createdMobileLoginInput = false;
+    const ensureMobileLoginInput = (): HTMLInputElement | null => {
+        const existing = keyboard();
+        if (existing) return existing;
+        if (typeof document === "undefined" || !document.body) return null;
+        const input = document.createElement("input");
+        input.id = "kb";
+        input.type = "text";
+        input.autocomplete = "off";
+        input.autocapitalize = "none";
+        input.setAttribute("autocorrect", "off");
+        input.spellcheck = false;
+        input.inputMode = "email";
+        (input as HTMLInputElement & { enterKeyHint?: string }).enterKeyHint = "next";
+        input.tabIndex = -1;
+        input.style.position = "fixed";
+        input.style.width = "16px";
+        input.style.height = "16px";
+        input.style.opacity = "0";
+        input.style.pointerEvents = "none";
+        input.style.border = "0";
+        input.style.margin = "0";
+        input.style.padding = "0";
+        input.style.background = "transparent";
+        input.style.color = "transparent";
+        input.style.caretColor = "transparent";
+        input.style.fontSize = "16px";
+        document.body.appendChild(input);
+        createdMobileLoginInput = true;
+        return input;
+    };
     const writeText = (ptr: number, len: number, value: string): number => {
         const data = encoder.encode(value);
         bytes(env, ptr, len).set(data.subarray(0, len));
@@ -71,6 +105,101 @@ export function domImports(env: WasmEnv & DomEnv) {
         ];
         return safeAreaCache;
     };
+    // The iOS switch-label tick: WebKit plays a click when a switch checkbox
+    // is toggled through its label (game/input/Haptics.ts).
+    let switchLabel: HTMLLabelElement | null = null;
+    const iosTick = (): boolean => {
+        if (!document.body) return false;
+        if (!switchLabel) {
+            const label = document.createElement("label");
+            const input = document.createElement("input");
+            input.type = "checkbox";
+            input.setAttribute("switch", "");
+            input.setAttribute("aria-hidden", "true");
+            input.tabIndex = -1;
+            label.style.display = "none";
+            label.appendChild(input);
+            document.body.appendChild(label);
+            switchLabel = label;
+        }
+        switchLabel.click();
+        return true;
+    };
+    // The Auto GPU probe (game/performance/PerformancePolicy.ts): a fixed
+    // 512x512 fill workload; milliseconds per batch, or -1 without WebGL2.
+    // Computed once: the result is a stable device fact.
+    let gpuProbeCache: number | null = null;
+    const gpuProbeMs = (): number => {
+        if (gpuProbeCache !== null) return gpuProbeCache;
+        let result = -1;
+        try {
+            const canvas = document.createElement("canvas");
+            canvas.width = 512;
+            canvas.height = 512;
+            const gl = canvas.getContext("webgl2", {
+                alpha: false,
+                antialias: false,
+                depth: false,
+                stencil: false,
+            });
+            if (gl) {
+                const compile = (type: number, source: string): WebGLShader => {
+                    const shader = gl.createShader(type);
+                    if (!shader) throw new Error("shader");
+                    gl.shaderSource(shader, source);
+                    gl.compileShader(shader);
+                    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error("compile");
+                    return shader;
+                };
+                const program = gl.createProgram();
+                if (!program) throw new Error("program");
+                gl.attachShader(program, compile(gl.VERTEX_SHADER, `#version 300 es
+                    layout(location=0) in vec2 p;
+                    void main(){ gl_Position = vec4(p, 0.0, 1.0); }`));
+                gl.attachShader(program, compile(gl.FRAGMENT_SHADER, `#version 300 es
+                    precision mediump float;
+                    out vec4 c;
+                    void main(){
+                        vec2 p = gl_FragCoord.xy / 512.0;
+                        vec3 v = vec3(p, 0.5);
+                        for (int i = 0; i < 48; i++) { v = fract(v * 1.234 + vec3(0.1, 0.2, 0.3)); }
+                        c = vec4(v, 1.0);
+                    }`));
+                gl.linkProgram(program);
+                if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("link");
+                gl.useProgram(program);
+                const buffer = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+                gl.enableVertexAttribArray(0);
+                gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+                gl.viewport(0, 0, 512, 512);
+                const fence = (): void => {
+                    gl.finish();
+                    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+                };
+                const drawBatch = (count: number): void => {
+                    for (let i = 0; i < count; i++) gl.drawArrays(gl.TRIANGLES, 0, 3);
+                };
+                drawBatch(2);
+                fence();
+                const samples: number[] = [];
+                for (let round = 0; round < 4; round++) {
+                    const start = performance.now();
+                    drawBatch(4);
+                    fence();
+                    samples.push((performance.now() - start) / 4);
+                }
+                const measured = samples.length > 1 ? samples.slice(1) : samples;
+                const sorted = [...measured].sort((a, b) => a - b);
+                result = sorted[Math.floor(sorted.length / 2)];
+            }
+        } catch {
+            result = -1;
+        }
+        gpuProbeCache = result;
+        return result;
+    };
     const forcedLandscapeSize = (): number[] => {
         const root = document.documentElement;
         if (root?.dataset?.iosSafariForceLandscape !== "1") return [];
@@ -99,6 +228,9 @@ export function domImports(env: WasmEnv & DomEnv) {
         dom_pointer_lock: (on: number) => {
             if (on) env.canvas.requestPointerLock?.();
             else document.exitPointerLock?.();
+        },
+        dom_focus_scene_canvas: () => {
+            env.canvas.focus({ preventScroll: true });
         },
         dom_show_keyboard: (on: number) => {
             const input = keyboard();
@@ -159,5 +291,152 @@ export function domImports(env: WasmEnv & DomEnv) {
             return writeDoubles(env, outPtr, outLen, [w > 0 ? w : 0, h > 0 ? h : 0]);
         },
         dom_webgl2_supported: () => (webgl2Supported() ? 1 : 0),
+        dom_pulse_haptic: (ms: number): number => {
+            try {
+                if (typeof navigator.vibrate === "function") return navigator.vibrate(ms) ? 1 : 0;
+                return iosTick() ? 1 : 0;
+            } catch {
+                return 0;
+            }
+        },
+        dom_hardware_concurrency: () => {
+            const cores = navigator.hardwareConcurrency;
+            return typeof cores === "number" && Number.isFinite(cores) && cores > 0 ? Math.floor(cores) : -1;
+        },
+        dom_device_memory_gb: () => {
+            const memory = (navigator as Navigator & { deviceMemory?: unknown }).deviceMemory;
+            return typeof memory === "number" && Number.isFinite(memory) ? memory : -1;
+        },
+        dom_gpu_probe_ms: () => gpuProbeMs(),
+        dom_set_keyboard_field: (ptr: number, len: number, caret: number) => {
+            const input = keyboard();
+            if (!input) return;
+            input.value = text(env, ptr, len);
+            if (caret >= 0) {
+                try {
+                    input.setSelectionRange(caret, caret);
+                } catch {
+                    // The field rejects a caret outside its text; leave it be.
+                }
+            }
+        },
+        dom_pointer_lock_active: () => (document.pointerLockElement === env.canvas ? 1 : 0),
+        dom_page_hostname: (outPtr: number, outLen: number) =>
+            writeText(outPtr, outLen, location.hostname ?? ""),
+        dom_origin: (outPtr: number, outLen: number) =>
+            writeText(outPtr, outLen, location.origin ?? ""),
+        dom_delete_url_params: (ptr: number, len: number) => {
+            const names = text(env, ptr, len)
+                .split(/[\n,]+/)
+                .map((name) => name.trim())
+                .filter((name) => name.length > 0);
+            if (names.length === 0) return;
+            const url = new URL(location.href);
+            for (const name of names) url.searchParams.delete(name);
+            history.replaceState({}, "", url);
+        },
+        dom_visual_viewport: (outPtr: number, outLen: number) => {
+            const vv = window.visualViewport;
+            return writeDoubles(env, outPtr, outLen, vv ? [vv.width, vv.height, vv.offsetLeft, vv.offsetTop] : []);
+        },
+        dom_canvas_rect: (outPtr: number, outLen: number) => {
+            const rect = env.canvas.getBoundingClientRect();
+            return writeDoubles(env, outPtr, outLen, [rect.left, rect.top, rect.width, rect.height]);
+        },
+        dom_set_image_rendering: (ptr: number, len: number) => {
+            env.canvas.style.imageRendering = text(env, ptr, len);
+        },
+        dom_gamepad_state: (index: number, outPtr: number, outLen: number) => {
+            let gamepads: (Gamepad | null)[] | null = null;
+            try {
+                gamepads = typeof navigator.getGamepads === "function" ? navigator.getGamepads() : null;
+            } catch {
+                return -1;
+            }
+            const gamepad = gamepads && index >= 0 ? gamepads[index] : null;
+            if (!gamepad) return -1;
+            const values: number[] = [
+                gamepad.connected ? 1 : 0,
+                gamepad.mapping === "standard" ? 0 : gamepad.mapping === "" ? 1 : 2,
+                gamepad.buttons.length,
+                gamepad.axes.length,
+            ];
+            for (const button of gamepad.buttons) {
+                values.push(button.pressed ? 1 : 0, button.value);
+            }
+            for (const axis of gamepad.axes) {
+                values.push(axis);
+            }
+            return writeDoubles(env, outPtr, outLen, values);
+        },
+        dom_mobile_login_input_exists: () => (keyboard() ? 1 : 0),
+        dom_mobile_login_input_ensure: () => (ensureMobileLoginInput() ? 1 : 0),
+        dom_mobile_login_input_destroy: () => {
+            const input = keyboard();
+            if (!input) return;
+            input.blur();
+            if (createdMobileLoginInput) {
+                try {
+                    input.remove();
+                } catch {}
+                createdMobileLoginInput = false;
+            }
+        },
+        dom_mobile_login_input_set_position: (leftPtr: number, leftLen: number, topPtr: number, topLen: number) => {
+            const input = keyboard();
+            if (!input) return;
+            input.style.left = text(env, leftPtr, leftLen);
+            input.style.top = text(env, topPtr, topLen);
+            input.style.transform = "translate(-50%, -50%)";
+        },
+        dom_mobile_login_input_focused: () => {
+            const input = keyboard();
+            return input && document.activeElement === input ? 1 : 0;
+        },
+        dom_mobile_login_input_focus: () => {
+            const input = keyboard();
+            if (!input) return;
+            try {
+                input.focus({ preventScroll: true });
+            } catch {
+                try {
+                    input.focus();
+                } catch {}
+            }
+            try {
+                const end = input.value.length;
+                input.setSelectionRange(end, end);
+            } catch {}
+        },
+        dom_mobile_login_input_blur: () => {
+            keyboard()?.blur();
+        },
+        dom_mobile_login_input_value: (outPtr: number, outLen: number) =>
+            writeText(outPtr, outLen, keyboard()?.value ?? ""),
+        dom_mobile_login_input_set_value: (ptr: number, len: number) => {
+            const input = keyboard();
+            if (input) input.value = text(env, ptr, len);
+        },
+        dom_mobile_login_input_set_type: (password: number, textMode: number) => {
+            const input = keyboard();
+            if (!input) return;
+            input.type = password ? "password" : "text";
+            input.inputMode = textMode ? "text" : "email";
+            (input as HTMLInputElement & { enterKeyHint?: string }).enterKeyHint = textMode ? "go" : "next";
+        },
+        css_set_var: (namePtr: number, nameLen: number, valuePtr: number, valueLen: number) => {
+            document.documentElement.style.setProperty(text(env, namePtr, nameLen), text(env, valuePtr, valueLen));
+        },
+        css_remove_var: (namePtr: number, nameLen: number) => {
+            document.documentElement.style.removeProperty(text(env, namePtr, nameLen));
+        },
+        css_dataset_get: (keyPtr: number, keyLen: number, outPtr: number, outLen: number) =>
+            writeText(outPtr, outLen, document.documentElement.dataset[text(env, keyPtr, keyLen)] ?? ""),
+        css_dataset_set: (keyPtr: number, keyLen: number, valuePtr: number, valueLen: number) => {
+            document.documentElement.dataset[text(env, keyPtr, keyLen)] = text(env, valuePtr, valueLen);
+        },
+        css_dataset_delete: (keyPtr: number, keyLen: number) => {
+            delete document.documentElement.dataset[text(env, keyPtr, keyLen)];
+        },
     };
 }

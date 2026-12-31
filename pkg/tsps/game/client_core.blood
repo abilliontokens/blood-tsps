@@ -1,0 +1,661 @@
+// Constructor wiring and the first OsrsClient methods (game/OsrsClient.ts
+// lines 642-1475 in part): the constructor body, game-state and mouse-cam
+// accessors, server-path waypoints, pending-dialog activity checks, the
+// camera-target resolution, roof hiding, server-subscription tracking and
+// the burning-log ground-item mesh handoffs.
+//
+// Dropped with their features: the keydown document listener and the
+// edit-mode plugin load (the page sends keys through game.App.key; the map
+// editor is dropped), ClientState.isWorldEntityTile global assignment
+// (calls go through game.App.is_world_entity_tile in client_helm.blood),
+// spell-selection/menu/helm global handler registrations (direct game.App
+// calls instead), the RuneLite boot and sidebar construction, and the
+// DEBUG_* global flags. MapManager callbacks become game.App.on_map_added /
+// game.App.on_current_map_changed, called by the renderer.
+namespace game
+
+/// A position in 1/128-tile fine coordinates with its plane.
+pub struct CameraPosition {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub level: i32 = 0
+}
+
+/// The OsrsClient constructor: worker pool, cache list, renderer type and
+/// an optional already-loaded cache. The page shell calls this once after
+/// game.App.new(), before game.App.start.
+pub fn App.new_client(mut app: game.App, move worker_pool: Option<game.worker.RenderDataWorkerPool>, move cache_list: Option<game.CacheList>, renderer_type: i32, move loaded_cache: Option<game.LoadedCache>) needs { host.Net, host.Storage, gl.Gl, host.Canvas2d, host.Log, host.Http, host.Cache, host.Jobs, host.Dom, host.Audio, host.Clock, host.Images, host.Random, host.Timer } {
+    // The singleton page audio context (id 0) is lifecycle-managed from
+    // the start (registerManagedAudioContext in the original).
+    let _ = app.audio.contexts.register(0)
+    match move app.worker_pool {
+        .Some(existing) => game.worker.RenderDataWorkerPool.release(move existing),
+        .None => {}
+    }
+    app.worker_pool = worker_pool
+    app.cache_list = cache_list
+    app.renderer_type = renderer_type
+    // Debug logging stays opt-in (the DEBUG_* globals are dropped).
+    match move app.renderer {
+        .Some(existing) => render.WebGLOsrsRenderer.release(move existing),
+        .None => {}
+    }
+    app.renderer = game.create_renderer(renderer_type)
+    // The renderer reports map loads back through these game.App methods.
+    // Anim-debug provider (`registerAnimDebugProvider` in the TS
+    // constructor): answer server `anim_request` debug packets with a
+    // snapshot of the controlled player's animation sequence.
+    network.server_connection.register_anim_debug_provider(mut app, true)
+    app.apply_display_defaults()
+    app.bind_fullscreen()
+    app.varc_persistence.bind_page_lifecycle()
+    // If a cache is provided, initialize immediately; otherwise the client
+    // stays in the DOWNLOADING state until init_cache is called.
+    match move loaded_cache {
+        .Some(cache) => {
+            app.init_cache(move cache)
+        }
+        .None => {}
+    }
+}
+
+/// MapManager.onMapAdded: always re-mark for NPC refresh when a map is
+/// (re)loaded — a door/loc reload can replace the map after a previous NPC
+/// flush already linked entities, leaving newly created cache NPCs
+/// unlinked and invisible.
+pub fn App.on_map_added(mut app: game.App, map_x: i32, map_y: i32) {
+    let map_id: i32 = rs.map.get_map_square_id(map_x, map_y)
+    app.npc_instances.mark_map_pending_reload(map_id)
+    app.npc_instances.schedule_flush()
+}
+
+/// MapManager.onCurrentMapChanged.
+pub fn App.on_current_map_changed(mut app: game.App, map_radius: i32) needs { host.Dom } {
+    app.apply_mobile_map_cache_budget(.Some(map_radius))
+    if app.npc_instances.maps_pending_reload_len() > 0 {
+        app.npc_instances.schedule_flush()
+    }
+}
+
+/// The current game state (the original's gameState getter, now the
+/// App.game_state field the landed units write).
+pub fn App.current_game_state(app: game.App) -> game.login.GameState {
+    app.game_state
+}
+
+/// The widget manager's root interface id.
+pub fn App.root_interface_id(app: game.App) -> i32 {
+    app.widget_manager.root_interface
+}
+
+/// Mouse camera enabled (set by the MOUSECAM opcode and varbit 4134).
+pub fn App.mouse_cam_enabled(app: game.App) -> bool {
+    app.input_manager.mouse_cam_enabled
+}
+
+pub fn App.set_mouse_cam_enabled(mut app: game.App, enabled: bool) {
+    app.input_manager.mouse_cam_enabled = enabled
+    if !enabled {
+        app.input_manager.mouse_wheel_down = false
+    }
+}
+
+/// The tile-plane resolver: the plane as given, clamped.
+pub fn App.resolve_player_plane(app: game.App, tile_x: i32, tile_y: i32, plane: i32) -> i32 {
+    game.utils.clamp_plane(plane)
+}
+
+/// A copy of the server path waypoints, while the path is still being walked.
+pub fn App.get_server_path_waypoints(app: game.App) -> Option<Vec<game.Waypoint>> {
+    match app.server_path_waypoints.clone() {
+        .Some(waypoints) => .Some(waypoints),
+        .None => .None,
+    }
+}
+
+/// Removes waypoints from the front of the path that the player has already
+/// walked (running skips tiles, so remove up to the furthest reached).
+pub fn App.prune_walked_waypoints(mut app: game.App) {
+    let .Some(waypoints) = app.server_path_waypoints.clone() else {
+        return
+    }
+    if waypoints.is_empty() {
+        return
+    }
+    let server_id: i32 = app.controlled_player_server_id
+    if server_id < 0 {
+        return
+    }
+    let .Some(state) = app.player_movement_sync.get_state(server_id) else {
+        return
+    }
+    let px: i32 = state.tile_x
+    let py: i32 = state.tile_y
+    let remove_up_to: i32 = -1
+    let i: u64 = 0
+    while i < waypoints.len() {
+        let wp = waypoints[i].clone()
+        if wp.x == px && wp.y == py {
+            remove_up_to = i.to_i32()
+        }
+        i += 1
+    }
+    if remove_up_to >= 0 {
+        let rest: Vec<game.Waypoint> = waypoints.clone()
+        rest.drop_front((remove_up_to + 1).to_u64())
+        if rest.is_empty() {
+            app.server_path_waypoints = .None
+        } else {
+            app.server_path_waypoints = .Some(rest)
+        }
+    }
+}
+
+/// The input-dialog type of the pooled VM on top (0 = no dialog).
+fn top_vm_input_dialog_type(app: game.App) -> i32 {
+    let n: u64 = app.cs2_vms.len()
+    if n == 0 {
+        return 0
+    }
+    app.cs2_vms[n - 1].input_dialog_type
+}
+
+/// True while a trade quantity dialog is awaiting the player's amount.
+pub fn App.is_trade_quantity_input_active(app: game.App) -> bool {
+    app.pending_trade_quantity_action.is_some() && top_vm_input_dialog_type(app) > 0
+}
+
+/// True while any widget text input (dialog, trade quantity, spawn search)
+/// owns the keyboard.
+pub fn App.is_widget_text_input_active(app: game.App) -> bool {
+    top_vm_input_dialog_type(app) > 1
+        || app.pending_input_dialog_action.is_some()
+        || app.pending_trade_quantity_action.is_some()
+        || widgets.custom.CustomInterfaceRuntime.is_search_focused(app.custom_interfaces)
+}
+
+/// The dragged widget uid held by the interaction controller, if any.
+pub fn App.drag_source_widget(app: game.App) -> Option<i32> {
+    app.widget_interaction.drag_source_widget
+}
+
+pub fn App.set_drag_source_widget(mut app: game.App, value: Option<i32>) {
+    app.widget_interaction.drag_source_widget = value
+}
+
+/// The widget interaction controller state (always present in the port).
+pub fn App.get_widget_interaction_state(app: game.App) -> Option<game.widgets.WidgetInteractionController> {
+    .Some(app.widget_interaction.clone())
+}
+
+/// The camera target's position in 1/128 tiles, or None to follow the
+/// local player (whose position the caller then uses).
+pub fn App.get_camera_target_position(mut app: game.App) -> Option<game.CameraPosition> {
+    let .Some(target) = app.camera_target.clone() else {
+        return match content.followed_place(app) {
+            .Some(t) => .Some(game.CameraPosition { x: t.x, y: t.y, level: t.level }),
+            .None => .None,
+        }
+    }
+    match target {
+        .Player(server_id) => {
+            let .Some(index) = app.player_ecs.get_index_for_server_id(server_id) else {
+                return .None
+            }
+            let x: i32 = app.player_ecs.get_x(index)
+            let y: i32 = app.player_ecs.get_y(index)
+            // A player on a boat stands in deck coordinates: where the deck is drawn.
+            let world_view_id: i32 = app.player_ecs.get_world_view_id(index)
+            let drawn: Option<render.DeckProjectedPoint> = if world_view_id >= 0 {
+                match move app.renderer {
+                    .Some(renderer) => {
+                        let projected: Option<render.DeckProjectedPoint> = renderer.project_deck_to_world(world_view_id, x.to_f64(), y.to_f64())
+                        app.renderer = .Some(renderer)
+                        projected
+                    }
+                    .None => { app.renderer = .None; .None },
+                }
+            } else {
+                .None
+            }
+            match drawn {
+                .Some(p) => .Some(game.CameraPosition { x: p.x.to_i32(), y: p.y.to_i32(), level: app.player_ecs.get_level(index) }),
+                .None => .Some(game.CameraPosition { x: x, y: y, level: app.player_ecs.get_level(index) }),
+            }
+        }
+        .Npc(server_id) => {
+            // An NPC (a cutscene's roaming camera NPC), where it's drawn.
+            let .Some(ecs_id) = app.npc_ecs.get_ecs_id_for_server(server_id) else {
+                return .None
+            }
+            if ecs_id < 0 {
+                return .None
+            }
+            let map_id: i32 = app.npc_ecs.get_map_id(ecs_id)
+            .Some(game.CameraPosition {
+                x: js.shl(js.sar(map_id, 8), 13) + app.npc_ecs.get_x(ecs_id),
+                y: js.imul(map_id & 255, 8192) + app.npc_ecs.get_y(ecs_id),
+                level: app.npc_ecs.get_level(ecs_id),
+            })
+        }
+        .WorldEntity(world_entity_index) => {
+            // A world entity (a boat), where it's drawn.
+            let .Some(entity) = app.world_view_manager.get_world_entity(world_entity_index) else {
+                return .None
+            }
+            // The boat the player is aboard (live's camera at the helm): on
+            // the player's own floor, so the deck isn't taken for an upper floor.
+            let level: i32 = match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+                .Some(index) => {
+                    if app.player_ecs.get_world_view_id(index) == world_entity_index {
+                        app.player_ecs.get_level(index)
+                    } else {
+                        0
+                    }
+                }
+                .None => 0,
+            }
+            .Some(game.CameraPosition { x: entity.position.x.to_i32(), y: entity.position.z.to_i32(), level: level })
+        }
+        .Tile { x, y, level, glide } => {
+            let tx: i32 = x * 128 + 64
+            let ty: i32 = y * 128 + 64
+            match glide {
+                .Some(g) => {
+                    if g.cycles <= 0.0 {
+                        .Some(game.CameraPosition { x: tx, y: ty, level: level })
+                    } else {
+                        let now: f64 = app.transmit_cycles.get_client_clock().to_f64()
+                        let t: f64 = (now - g.start) / g.cycles
+                        if t < 0.0 {
+                            t = 0.0
+                        }
+                        if t > 1.0 {
+                            t = 1.0
+                        }
+                        .Some(game.CameraPosition {
+                            x: (g.from_x + (tx.to_f64() - g.from_x) * t).round().to_i32(),
+                            y: (g.from_y + (ty.to_f64() - g.from_y) * t).round().to_i32(),
+                            level: level,
+                        })
+                    }
+                }
+                .None => .Some(game.CameraPosition { x: tx, y: ty, level: level }),
+            }
+        }
+    }
+}
+
+/// Hides or shows every plane above the player's (the roofs toggle).
+pub fn App.set_roofs_hidden(mut app: game.App, roofs_hidden: bool) needs { host.Log } {
+    if app.roofs_hidden == roofs_hidden {
+        return
+    }
+    app.roofs_hidden = roofs_hidden
+    host.Log.line("[OsrsClient] Roofs hidden: $roofs_hidden")
+    match move app.renderer {
+        .Some(renderer) => {
+            renderer.invalidate_roof_state()
+            app.renderer = .Some(renderer)
+        }
+        .None => { app.renderer = .None }
+    }
+    app.widget_manager.invalidate_all()
+}
+
+/// Records a server-connection subscription to unsubscribe at teardown.
+pub fn App.track_server_subscription(mut app: game.App, sub_id: i32) {
+    app.server_subscriptions.push(sub_id)
+}
+
+/// Rebuilds the ground-item meshes from the store (plus held burning logs).
+pub fn App.refresh_ground_item_meshes(mut app: game.App) needs { host.Log, host.Jobs, host.Cache, host.Timer, host.Clock, gl.Gl } {
+    match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            let stacks: Vec<game.data.ground.ClientGroundItemStack> = app.get_ground_item_mesh_stacks()
+            let pending: bool = renderer.update_ground_item_meshes(mut app, stacks) catch { _ => false }
+            app.ground_item_meshes_pending = pending
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move renderer)
+                },
+                .None => .Some(move renderer),
+            }
+        }
+        .None => {
+            app.renderer = .None
+            app.ground_item_meshes_pending = false
+        }
+    }
+}
+
+fn convert_ground_stack(msg: network.server_connection.types.GroundItemStackMessage) -> network.packet.GroundItemStack {
+    network.packet.GroundItemStack {
+        id: msg.id,
+        item_id: msg.item_id,
+        quantity: msg.quantity,
+        tile: network.packet.LocTile { x: msg.tile.x, y: msg.tile.y },
+        level: msg.tile.level,
+        created_tick: msg.created_tick,
+        private_until_tick: msg.private_until_tick,
+        expires_tick: msg.expires_tick,
+        owner_id: msg.owner_id,
+        is_private: msg.is_private,
+        ownership: msg.ownership,
+        // Absent on the wire shape means every op enabled (0x1f).
+        enabled_ops: msg.enabled_ops ?? 31,
+    }
+}
+
+fn convert_ground_stacks(stacks: Vec<network.server_connection.types.GroundItemStackMessage>) -> Vec<network.packet.GroundItemStack> {
+    let out: Vec<network.packet.GroundItemStack> = []
+    for stack in stacks.view_of() {
+        out.push(convert_ground_stack(stack.clone()))
+    }
+    out
+}
+
+/// Applies a ground-item server update to the store, holding consumed logs
+/// as meshes until their replacement fire is built. A delta holds each
+/// removed "Light" log for pairing with its fire; a snapshot clears the
+/// holds. The store takes the packet-shaped payload, hence the convert.
+pub fn App.apply_ground_item_update(mut app: game.App, payload: network.server_connection.types.GroundItemsServerPayload) needs { host.Cache, host.Clock, host.Log, host.Jobs, host.Timer, gl.Gl } {
+    let store_payload: network.packet.GroundItemsPayload = match payload.clone() {
+        .Snapshot { serial, stacks } => {
+            app.removed_logs = .None
+            app.burning_log_meshes.clear()
+            .Snapshot { serial: serial, stacks: convert_ground_stacks(stacks) }
+        }
+        .Delta { serial, upserts, removes } => {
+            for stack_id in removes.view_of() {
+                let .Some(stack) = app.ground_items.get_stack_by_id(stack_id) else {
+                    continue
+                }
+                let has_light: bool = false
+                match try app.obj_type_loader.load_cloned(stack.item_id) {
+                    .Ok(obj_type) => {
+                        for action in obj_type.ground_actions.view_of() {
+                            match action.clone() {
+                                .Some(name) => {
+                                    if name == "Light" {
+                                        has_light = true
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+                if !has_light {
+                    continue
+                }
+                // The server sends the consumed log and its fire in one
+                // socket message; the pair is settled by the next refresh
+                // (the microtask queue becomes the next tick's handoff).
+                match app.removed_logs.clone() {
+                    .Some(logs) => {
+                        let next: Vec<game.data.ground.ClientGroundItemStack> = logs
+                        next.push(stack)
+                        app.removed_logs = .Some(next)
+                    }
+                    .None => {
+                        app.removed_logs = .Some([stack])
+                    }
+                }
+            }
+            .Delta { serial: serial, upserts: convert_ground_stacks(upserts), removes: removes }
+        }
+    }
+    app.ground_items.update(.Some(store_payload))
+    if app.removed_logs.is_none() {
+        app.refresh_ground_item_meshes()
+    }
+}
+
+/// Drops held logs whose replacement fire is in the built scene (or that
+/// timed out, or whose stack came back). True when anything changed.
+pub fn App.prune_burning_log_meshes(mut app: game.App) -> bool {
+    if app.burning_log_meshes.is_empty() {
+        return false
+    }
+    let now: f64 = app.now_ms
+    let changed: bool = false
+    let entries: Vec<(i32, game.BurningLogMesh)> = app.burning_log_meshes.entries()
+    for (stack_id, mesh) in entries {
+        let tile = mesh.stack.tile.clone()
+        let fire_ready: bool = false
+        match move app.renderer {
+            .Some(renderer) => {
+                app.renderer = .None
+                let locs = renderer.locs_at_tile(mut app, tile.x, tile.y, tile.level)
+                app.renderer = match move app.renderer {
+                    .Some(existing) => {
+                        render.WebGLOsrsRenderer.release(move existing)
+                        .Some(move renderer)
+                    },
+                    .None => .Some(move renderer),
+                }
+                let i: u64 = 0
+                while i < locs.len() {
+                    let loc = locs[i].clone()
+                    if loc.id == mesh.loc_id && loc.shape == mesh.shape && loc.rotation == mesh.rotation {
+                        fire_ready = true
+                    }
+                    i += 1
+                }
+            }
+            .None => { app.renderer = .None }
+        }
+        if fire_ready || now >= mesh.expires_at || app.ground_items.get_stack_by_id(stack_id).is_some() {
+            app.burning_log_meshes.remove(stack_id)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Before drawing, drop any held log whose replacement is in the scene.
+pub fn App.update_ground_item_mesh_handoffs(mut app: game.App) needs { host.Log, host.Jobs, host.Cache, host.Timer, host.Clock, gl.Gl } {
+    if app.prune_burning_log_meshes() {
+        app.refresh_ground_item_meshes()
+    }
+}
+
+/// Mesh input only: the store's drawn stacks plus held burning logs.
+/// (Menus, labels and plugins continue to read the ground item store.)
+pub fn App.get_ground_item_mesh_stacks(mut app: game.App) -> Vec<game.data.ground.ClientGroundItemStack> {
+    app.prune_burning_log_meshes()
+    let stacks: Vec<game.data.ground.ClientGroundItemStack> = app.ground_items.get_drawn_stacks()
+    for mesh in app.burning_log_meshes.values().view_of() {
+        stacks.push(mesh.stack.clone())
+    }
+    stacks
+}
+
+/// Holds a consumed log as a mesh at its tile until the fire loc it became
+/// is built (or the timeout passes).
+pub fn App.update_burning_log_mesh(mut app: game.App, tile: game.movement.TileCoord, level: i32, shape: i32, loc_id: Option<i32>, rotation: Option<i32>) {
+    let tile_x: i32 = tile.x
+    let tile_y: i32 = tile.y
+    let entries: Vec<(i32, game.BurningLogMesh)> = app.burning_log_meshes.entries()
+    for (stack_id, mesh) in entries {
+        let log_tile = mesh.stack.tile.clone()
+        if log_tile.x != tile_x || log_tile.y != tile_y || log_tile.level != level || mesh.shape != shape {
+            continue
+        }
+        if loc_id != .Some(mesh.loc_id) || rotation != .Some(mesh.rotation) {
+            let held: game.BurningLogMesh = match app.burning_log_meshes.get_cloned(stack_id) {
+                .Some(m) => m,
+                .None => continue,
+            }
+            held.expires_at = 0.0
+            app.burning_log_meshes.insert(stack_id, move held)
+        }
+    }
+    let .Some(logs) = app.removed_logs.clone() else {
+        return
+    }
+    let .Some(want_loc) = loc_id else {
+        return
+    }
+    let .Some(want_rotation) = rotation else {
+        return
+    }
+    if !is_player_made_fire(want_loc) {
+        return
+    }
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < logs.len() {
+        let log_tile = logs[i].tile.clone()
+        if log_tile.x == tile_x && log_tile.y == tile_y && log_tile.level == level {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(found_index) = found else {
+        return
+    }
+    let stack: game.data.ground.ClientGroundItemStack = logs[found_index].clone()
+    let rest: Vec<game.data.ground.ClientGroundItemStack> = []
+    let j: u64 = 0
+    while j < logs.len() {
+        if j != found_index {
+            rest.push(logs[j].clone())
+        }
+        j += 1
+    }
+    app.removed_logs = .Some(rest.clone())
+    app.burning_log_meshes.insert(stack.id, game.BurningLogMesh {
+        stack: stack,
+        loc_id: want_loc,
+        shape: shape,
+        rotation: want_rotation,
+        expires_at: app.now_ms + game.BURNING_LOG_MESH_TIMEOUT_MS,
+    })
+}
+
+/// The icon the cache's chat scripts show for the account type (varbit
+/// 1777, enum 1894's "<img=N>" tags), or -1.
+pub fn App.get_account_type_chat_icon(mut app: game.App) -> i32 needs { host.Log, host.Cache, host.Clock } {
+    let account_type: i32 = app.var_manager.get_varbit(game.ACCOUNT_TYPE_VARBIT)
+    let enum_loader = app.loader_factory.get_enum_type_loader() catch { _ => return -1 }
+    let enum_type: rs.config.enumtype.EnumType = match enum_loader {
+        .Some(loader) => {
+            loader.load_cloned(game.ACCOUNT_TYPE_ICON_ENUM) catch { _ => return -1 }
+        }
+        .None => return -1,
+    }
+    let index: i32 = -1
+    let i: u64 = 0
+    while i < enum_type.keys.len() {
+        if enum_type.keys[i] == account_type {
+            index = i.to_i32()
+        }
+        i += 1
+    }
+    if index < 0 {
+        return -1
+    }
+    let values: Vec<str> = match enum_type.string_values.clone() {
+        .Some(v) => v,
+        .None => return -1,
+    }
+    let tag: str = match values.get_cloned(index.to_u64()) {
+        .Some(s) => s,
+        .None => return -1,
+    }
+    parse_img_tag(tag)
+}
+
+fn is_player_made_fire(loc_id: i32) -> bool {
+    loc_id == 26185 || loc_id == 26186 || loc_id == 26575 || loc_id == 26576 || loc_id == 20000 || loc_id == 20001
+}
+
+fn parse_img_tag(tag: str) -> i32 {
+    let lower: str = std.text.lower(tag.clone())
+    if !std.text.starts_with(lower, "<img=") {
+        return -1
+    }
+    if !std.text.ends_with(lower, ">") {
+        return -1
+    }
+    let digits: str = lower[5u64..lower.len() - 1u64].clone()
+    let n: i32 = 0
+    let any: bool = false
+    for ch in digits.chars() {
+        let d: u32 = ch
+        if d < 48u32 || d > 57u32 {
+            return -1
+        }
+        n = n * 10 + (d - 48u32).to_i32()
+        any = true
+    }
+    if any { n } else { -1 }
+}
+
+/// The chatbox name line for scripts: the ECS display name (keeping any
+/// handshake crown icons), with local chat name icons/prefix applied and
+/// the account-type icon left out (script 223 adds it itself).
+pub fn App.resolve_chat_player_name_for_script(mut app: game.App, script_id: i32) -> str needs { host.Log, host.Cache, host.Clock } {
+    let handshake_name: str = app.local_player_name.clone()
+    let base_name: str = handshake_name.clone()
+    let server_id: i32 = app.controlled_player_server_id
+    if server_id >= 0 {
+        match app.player_ecs.get_index_for_server_id(server_id) {
+            .Some(ecs_index) => {
+                let ecs_name: str = match app.player_ecs.get_name(ecs_index) {
+                    .Some(n) => n.clone(),
+                    .None => "",
+                }
+                if !ecs_name.is_empty() {
+                    let handshake_has_icon: bool = starts_with_img_tag(handshake_name)
+                    let ecs_has_icon: bool = starts_with_img_tag(ecs_name)
+                    // Preserve handshake crowns when ECS sync carries a plain display name.
+                    if handshake_has_icon && !ecs_has_icon {
+                        base_name = handshake_name.clone()
+                    } else {
+                        base_name = ecs_name.clone()
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let account_type_icon: i32 = app.get_account_type_chat_icon()
+    let icon_prefix: str = ""
+    for icon in app.local_chat_name_icons.view_of() {
+        if icon >= 0 && icon != account_type_icon {
+            icon_prefix = "${icon_prefix}<img=$icon>"
+        }
+    }
+    let text_prefix: str = app.local_chat_name_prefix.clone()
+    if icon_prefix.is_empty() && text_prefix.is_empty() {
+        return base_name
+    }
+    // Deduplicate leading icon tags when the base name already carries crowns.
+    let stripped_base: str = strip_img_tags(base_name)
+    "${icon_prefix}${text_prefix}$stripped_base"
+}
+
+fn starts_with_img_tag(s: str) -> bool {
+    std.text.starts_with(std.text.lower(s.clone()), "<img=")
+}
+
+fn strip_img_tags(s: str) -> str {
+    let rest: str = s.clone()
+    while std.text.starts_with(std.text.lower(rest.clone()), "<img=") {
+        match try std.text.find(rest, ">") {
+            .Ok(end) => {
+                rest = rest[end + 1u64..].clone()
+            }
+            .Err(_) => {
+                return rest
+            }
+        }
+    }
+    rest
+}

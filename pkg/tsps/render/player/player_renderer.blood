@@ -1,0 +1,836 @@
+// PlayerRenderer (render/player/PlayerRenderer.ts): player-specific render
+// passes and instance data, split by topic into player_renderer.blood
+// (state, caches, appearance helpers), player_renderer_seq.blood
+// (sequence application), player_renderer_pose.blood (GPU label poses and
+// the dynamic buffer build), player_renderer_spot.blood (the always-on
+// spot 833) and player_renderer_draw.blood (per-map passes).
+//
+// Conventions (as in the other renderer units): methods take
+// `(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer, ...)`
+// — `app` is the original's `osrsClient`, `r` its renderer; there is no
+// renderer field stored on the struct. Dropped with their features: the
+// HD plugin (removeVertexSnapping/preserveVanillaNormals read as
+// undefined/false, HD_WIREFRAME branches deleted), the weather snow
+// actors (`frameSnowActors` writes deleted) and the gear-texture upload
+// identity cache (recomputed per call, as in GearVisualRuntime).
+namespace render.player
+
+/// Interaction id base for players (actor data texel 3).
+pub const PLAYER_INTERACT_BASE: i32 = 32768
+
+const GEOM_CACHE_MAX_ENTRIES: i32 = 384
+/// ~1,600 frames at the ~40 KB a player frame measures; a crowd of ~25 fits.
+const GPU_GEOMETRY_BUDGET_BYTES: i32 = 64 * 1024 * 1024
+const POSE_ROWS: i32 = 256
+const POSE_CACHE_MAX_ENTRIES: i32 = 4096
+const ALWAYS_SPOT_ID: i32 = 833
+
+pub fn should_use_unanimated_idle_player(active_player_count: i32, low_priority: bool, moving: bool, action_active: bool, movement_seq_id: i32, idle_seq_id: i32, mut app: game.App) -> bool needs { host.Dom, host.Storage } {
+    // When no action is active the drawn pose is the idle/movement sequence.
+    // A seated ready pose holds the chair model, so dropping to sequence -1
+    // would show the worn weapon and shield while the house still hides the seat.
+    let policy: game.performance.PerformancePolicy = game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, app.device_info.clone())
+    active_player_count > policy.unanimated_player_count && low_priority && !moving && !action_active && movement_seq_id == idle_seq_id && !rs.config.player.is_seated_ready_pose(idle_seq_id) && !rs.config.player.is_seated_ready_pose(movement_seq_id)
+}
+
+/// Draw one slot set through a draw call: a single slot via
+/// `u_drawIdOverride`, many via the instanced slot attribute.
+pub fn draw_player_slots(mut dc: picogl.DrawCall, mut state: picogl.State, mut program: picogl.Program, mut slot_buffer: picogl.VertexBuffer, mut slot_scratch: Vec<i32>, slots: [i32], element_count: i32, va: picogl.VertexArray, has_va: bool) needs { gl.Gl } {
+    if slots.len() == 1 {
+        dc.uniform_bool("u_usePlayerSlotAttribute", false)
+        dc.uniform_i32("u_drawIdOverride", slots[0])
+        dc.draw_ranges([picogl.DrawRange { offset: 0, count: element_count, instances: 1 }])
+        dc.draw(mut state, mut program, va, has_va)
+        dc.uniform_i32("u_drawIdOverride", -1)
+        return
+    }
+    if slot_scratch.len() < slots.len() {
+        let grown: Vec<i32> = Vec.filled(slots.len(), 0i32)
+        let i: u64 = 0
+        while i < slot_scratch.len() {
+            grown[i] = slot_scratch[i]
+            i += 1
+        }
+        slot_scratch = move grown
+    }
+    let index: u64 = 0
+    while index < slots.len() {
+        slot_scratch[index] = slots[index]
+        index += 1
+    }
+    let count: u64 = slots.len()
+    let upload: Vec<i32> = []
+    let j: u64 = 0
+    while j < count {
+        upload.push(slot_scratch[j])
+        j += 1
+    }
+    slot_buffer.data(mut state, 0, .I32(upload))
+    dc.uniform_bool("u_usePlayerSlotAttribute", true)
+    dc.uniform_i32("u_drawIdOverride", -1)
+    dc.draw_ranges([picogl.DrawRange { offset: 0, count: element_count, instances: slots.len().to_i32() }])
+    dc.draw(mut state, mut program, va, has_va)
+    dc.uniform_bool("u_usePlayerSlotAttribute", false)
+}
+
+pub struct PlayerGpuPass {
+    pub vao: picogl.VertexArray,
+    pub vb: picogl.VertexBuffer,
+    pub ib: picogl.VertexBuffer,
+    /// Per-vertex labels of GPU-animated (rest-pose) geometry.
+    pub lb: Option<picogl.VertexBuffer>,
+    pub draw_call: picogl.DrawCall,
+    pub count: i32
+}
+
+pub struct PlayerGpuGeometry {
+    pub geometry_key: str,
+    pub logical_height: Option<i32>,
+    pub bytes: i32,
+    pub opaque: Option<PlayerGpuPass>,
+    pub alpha: Option<PlayerGpuPass>
+}
+
+pub struct PlayerGpuPose {
+    pub geometry: PlayerGpuGeometry,
+    pub row: i32,
+    pub matrices: Vec<f32>
+}
+
+pub struct PlayerBatchInstance {
+    pub slot: i32,
+    pub pid: i32,
+    pub mode: render.PlayerAnimMode
+}
+
+pub struct PlayerBatchGroup {
+    pub appearance: rs.config.player.PlayerAppearance,
+    pub seq_id: i32,
+    pub frame_idx: i32,
+    /// Independently timed action and movement layers, when smoothing is enabled.
+    pub interpolation: Option<rs.model.seq.ActorInterpolation>,
+    pub overlay_seq_id: Option<i32>,
+    pub overlay_frame_idx: Option<i32>,
+    pub instances: Vec<PlayerBatchInstance>
+}
+
+pub struct PlayerVariant {
+    pub draw_call: Option<picogl.DrawCall>,
+    pub draw_call_alpha: Option<picogl.DrawCall>,
+    pub frames: Vec<render.DrawRange>,
+    pub frames_alpha: Option<Vec<render.DrawRange>>,
+    pub frame_count: i32,
+    pub frame_lengths: Option<Vec<i32>>,
+    pub frame_heights_tiles: Option<Vec<f64>>,
+    pub is_skeletal: bool
+}
+
+/// One cached CPU-built frame's packed geometry (the `geomCache` value).
+pub struct CachedPlayerGeom {
+    pub verts: Vec<u8>,
+    pub inds: Vec<i32>,
+    pub verts_a: Vec<u8>,
+    pub inds_a: Vec<i32>,
+    pub logical_height: i32
+}
+
+/// Stable per-base-model face metadata (index/priority/textureId); alpha
+/// values can change at runtime via alpha transforms, so the opaque/alpha
+/// buckets are rebuilt per frame from this.
+pub struct BaseFaceMeta {
+    pub faces: Vec<render.buffer.ModelFace>
+}
+
+pub struct SpotRenderRecord {
+    pub vao: picogl.VertexArray,
+    pub vb: picogl.VertexBuffer,
+    pub ib: picogl.VertexBuffer,
+    pub draw_call: picogl.DrawCall,
+    pub index_count: i32,
+    pub mid_y: i32,
+    pub bottom_y: i32
+}
+
+pub struct SpotRenderGroup {
+    pub frame_idx: i32,
+    pub y_off: i32,
+    pub slots: Vec<i32>
+}
+
+fn mode_key(mode: render.PlayerAnimMode) -> str {
+    match mode {
+        .Idle => "idle",
+        .Walk => "walk",
+        .Run => "run",
+        .Crawl => "crawl"
+    }
+}
+
+/// PlayerRenderer encapsulates player-specific render passes and instance
+/// data handling. It mirrors the NPC rendering pathway but consumes the
+/// player geometry and state assembled by the renderer (dynamic or
+/// pre-baked).
+pub struct PlayerRenderer {
+    // Reusable buffers to avoid per-frame allocations
+    pub slots_buffer: Vec<i32>,
+    pub player_slot_scratch: Vec<i32>,
+    priv frame_render_selection_id: i32,
+    priv frame_render_players_by_map: std.Map<i32, Vec<i32>>,
+    // Per-frame alpha counts captured during opaque pass; used to gate alpha pass work.
+    priv frame_player_alpha_counts: std.Map<i32, i32>,
+    // PERF: Cached Map for alpha pass batch groups to avoid per-frame allocation
+    priv alpha_batch_groups: std.OrderedMap<str, PlayerBatchGroup>,
+    // Batching optimization: track batch groups per frame
+    priv batch_groups: std.OrderedMap<str, PlayerBatchGroup>,
+    // PERF (mobile): cache face metadata per base model, keyed by the
+    // appearance cache key (the original's WeakMap keyed by the model).
+    priv base_model_face_meta_cache: std.Map<str, BaseFaceMeta>,
+    // PERF (mobile): reuse a SceneBuffer + typed index arrays for the local player.
+    priv local_scene_buf: Option<render.buffer.SceneBuffer>,
+    priv local_index_scratch: Vec<i32>,
+    priv local_index_scratch_alpha: Vec<i32>,
+    priv local_faces_opaque: Vec<render.buffer.ModelFace>,
+    priv local_faces_alpha: Vec<render.buffer.ModelFace>,
+    priv last_uploaded_opaque_geom_key: Option<str>,
+    priv last_uploaded_alpha_geom_key: Option<str>,
+    // Internal geometry/meta owned by PlayerRenderer
+    priv draw_call: Option<picogl.DrawCall>,
+    priv draw_call_alpha: Option<picogl.DrawCall>,
+    priv draw_ranges: Option<Vec<render.DrawRange>>,
+    priv draw_ranges_alpha: Option<Vec<render.DrawRange>>,
+    priv frame_count: i32,
+    priv frame_lengths: Option<Vec<i32>>,
+    priv frame_heights_tiles: Option<Vec<f64>>,
+    priv default_height_tiles: f64,
+    priv dynamic_indices_count: i32,
+    priv dynamic_indices_count_alpha: i32,
+    priv interleaved_buffer: Option<picogl.VertexBuffer>,
+    priv index_buffer: Option<picogl.VertexBuffer>,
+    priv last_logged_seq_id: i32,
+    priv last_logged_frame_index: i32,
+    priv skeletal_duration_cache: std.Map<i32, i32>,
+    // Always-on GFX (toolkit request)
+    priv spot_render_cache_limit: i32,
+    priv spot_render_cache: std.OrderedMap<str, SpotRenderRecord>,
+    priv spot_render_groups: std.OrderedMap<str, SpotRenderGroup>,
+    priv variant_cache: std.Map<str, PlayerVariant>,
+    // Per-appearance base model cache (shared)
+    priv appearance_base_cache: std.OrderedMap<str, game.ecs.PlayerBaseRecord>,
+    priv last_renderable_appearance: std.Map<i32, rs.config.player.PlayerAppearance>,
+    // Bounded geometry cache: (appearance|seqId|frameIdx) -> buffers
+    priv geom_cache: std.OrderedMap<str, CachedPlayerGeom>,
+    priv player_gpu_geometry_cache: std.OrderedMap<str, PlayerGpuGeometry>,
+    priv player_gpu_geometry_bytes: i32,
+    // GPU animation pose state (see player_renderer_pose.blood).
+    priv pose_upload: Vec<f32>,
+    priv pose_rows: std.OrderedMap<str, PlayerGpuPose>,
+    /// LRU rows stay stable across maps and opaque/alpha subsets.
+    priv pose_texture_rows: std.OrderedMap<str, i32>,
+    priv dirty_pose_rows: Vec<u8>,
+    priv pose_row_matrices: Vec<Vec<f32>>,
+    priv uploaded_pose_texture: Option<picogl.Texture>,
+    priv uploaded_pose_keys: Vec<str>,
+    priv uploaded_pose_matrices: Vec<Vec<f32>>,
+    priv pose_cache: std.OrderedMap<str, Option<Vec<f32>>>,
+    /// Rigs keyed by appearance cache key (the original's WeakMap keyed by
+    /// the base model object); `None` value = model has no rig.
+    priv rigs: std.Map<str, Option<LabelRig>>,
+    priv rest_mesh_ids: std.Map<str, i32>,
+    priv next_rest_mesh_id: i32
+}
+
+/// Consumes a just-constructed `PlayerRenderer` (every GL handle `None`,
+/// every cache empty): releases the scene-buffer slot; the remaining
+/// fields hold no live GL objects in that state.
+pub fn PlayerRenderer.release(move p: PlayerRenderer) {
+    let PlayerRenderer { local_scene_buf, draw_call, draw_call_alpha, interleaved_buffer, index_buffer, uploaded_pose_texture, .. } = move p
+    match move local_scene_buf {
+        .Some(sb) => render.buffer.SceneBuffer.release(move sb),
+        .None => {}
+    }
+    match move draw_call {
+        .Some(_) => {}
+        .None => {}
+    }
+    match move draw_call_alpha {
+        .Some(_) => {}
+        .None => {}
+    }
+    match move interleaved_buffer {
+        .Some(_) => {}
+        .None => {}
+    }
+    match move index_buffer {
+        .Some(_) => {}
+        .None => {}
+    }
+    match move uploaded_pose_texture {
+        .Some(_) => {}
+        .None => {}
+    }
+}
+
+pub fn PlayerRenderer.new() -> PlayerRenderer {
+    PlayerRenderer {
+        slots_buffer: [],
+        player_slot_scratch: Vec.filled(2048u64, 0i32),
+        frame_render_selection_id: -1,
+        frame_render_players_by_map: std.Map.new(),
+        frame_player_alpha_counts: std.Map.new(),
+        alpha_batch_groups: std.OrderedMap.new(),
+        batch_groups: std.OrderedMap.new(),
+        base_model_face_meta_cache: std.Map.new(),
+        local_scene_buf: .None,
+        local_index_scratch: [],
+        local_index_scratch_alpha: [],
+        local_faces_opaque: [],
+        local_faces_alpha: [],
+        last_uploaded_opaque_geom_key: .None,
+        last_uploaded_alpha_geom_key: .None,
+        draw_call: .None,
+        draw_call_alpha: .None,
+        draw_ranges: .None,
+        draw_ranges_alpha: .None,
+        frame_count: 0,
+        frame_lengths: .None,
+        frame_heights_tiles: .None,
+        default_height_tiles: 200.0 / 128.0,
+        dynamic_indices_count: 0,
+        dynamic_indices_count_alpha: 0,
+        interleaved_buffer: .None,
+        index_buffer: .None,
+        last_logged_seq_id: -1,
+        last_logged_frame_index: -1,
+        skeletal_duration_cache: std.Map.new(),
+        spot_render_cache_limit: 24,
+        spot_render_cache: std.OrderedMap.new(),
+        spot_render_groups: std.OrderedMap.new(),
+        variant_cache: std.Map.new(),
+        appearance_base_cache: std.OrderedMap.new(),
+        last_renderable_appearance: std.Map.new(),
+        geom_cache: std.OrderedMap.new(),
+        player_gpu_geometry_cache: std.OrderedMap.new(),
+        player_gpu_geometry_bytes: 0,
+        pose_upload: [],
+        pose_rows: std.OrderedMap.new(),
+        pose_texture_rows: std.OrderedMap.new(),
+        dirty_pose_rows: Vec.filled(256u64, 0u8),
+        pose_row_matrices: [],
+        uploaded_pose_texture: .None,
+        uploaded_pose_keys: [],
+        uploaded_pose_matrices: [],
+        pose_cache: std.OrderedMap.new(),
+        rigs: std.Map.new(),
+        rest_mesh_ids: std.Map.new(),
+        next_rest_mesh_id: 0
+    }
+}
+
+/// The HD plugin's vertex-snapping setting; HD is dropped, so this is
+/// always `undefined` exactly as with the plugin off.
+pub fn PlayerRenderer.remove_vertex_snapping(p: PlayerRenderer) -> Option<bool> {
+    .None
+}
+
+/// The HD plugin's vanilla-normals setting; HD is dropped, so false.
+pub fn PlayerRenderer.preserve_vanilla_normals(p: PlayerRenderer) -> bool {
+    false
+}
+
+// Geometry build entry: delegates to renderer's current implementation.
+pub fn PlayerRenderer.init_geometry(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer) needs { gl.Gl, host.Cache, host.Clock, host.Log } fails { rs.cache.CacheError } {
+    p.clear_player_gpu_geometry_cache(mut r)
+    // Build player geometry once using the current animation mode.
+    r.init_player_geometry()
+    p.last_uploaded_opaque_geom_key = .None
+    p.last_uploaded_alpha_geom_key = .None
+    // Capture active variant meta for quick access; no prebake variants.
+    let active: PlayerVariant = p.capture_current_variant(r)
+    p.draw_call = active.draw_call.clone()
+    p.draw_call_alpha = active.draw_call_alpha.clone()
+    p.draw_ranges = .Some(active.frames.clone())
+    p.draw_ranges_alpha = active.frames_alpha.clone()
+    p.frame_count = active.frame_count
+    p.frame_lengths = active.frame_lengths.clone()
+    p.frame_heights_tiles = active.frame_heights_tiles.clone()
+    p.default_height_tiles = match active.frame_heights_tiles.clone() {
+        .Some(heights) => if heights.is_empty() { r.player_default_height_tiles } else { heights[0] },
+        .None => r.player_default_height_tiles
+    }
+    // Get indices count from ECS for controlled player
+    match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(ecs_idx) => {
+            p.dynamic_indices_count = app.player_ecs.get_model_indices_count(ecs_idx)
+            p.dynamic_indices_count_alpha = app.player_ecs.get_model_indices_count_alpha(ecs_idx)
+        }
+        .None => {}
+    }
+    p.interleaved_buffer = r.player_interleaved_buffer.clone()
+    p.index_buffer = r.player_index_buffer.clone()
+}
+
+// Remote appearance prebake removed; dynamic-only path.
+
+/// Resolve sequence id for current mode (idle/walk/run); used by dynamic path.
+pub fn PlayerRenderer.resolve_seq_id_for_mode(p: PlayerRenderer, mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { host.Cache, host.Clock, host.Log } {
+    render.WebGLOsrsRenderer._resolve_player_seq_id_for_mode(mut r, mut app)
+}
+
+/// Build animation clip metadata for a sequence ID. Contains frame count,
+/// frame lengths, and skeletal animation info.
+pub fn PlayerRenderer.build_anim_clip_meta(mut p: PlayerRenderer, mut app: game.App, seq_id: i32) -> Option<game.actor.ActorAnimationClip> needs { host.Cache, host.Clock, host.Log } fails { rs.cache.CacheError } {
+    if seq_id < 0 { return .None }
+    let seq_type: rs.config.seqtype.SeqType = app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, seq_id)?
+
+    let is_skeletal: bool = seq_type.is_skeletal_seq()
+    let frame_count: i32 = 1
+    let frame_lengths: Option<Vec<i32>> = .None
+
+    if is_skeletal {
+        frame_count = p.get_effective_skeletal_duration(app, seq_type.clone(), seq_id)
+    } else {
+        let ids_len: i32 = seq_type.frame_ids.len().to_i32()
+        frame_count = if ids_len > 1 { ids_len } else { 1 }
+        let lens: Vec<i32> = []
+        let i: i32 = 0
+        while i < frame_count {
+            lens.push(seq_type.get_frame_length(i))
+            i += 1
+        }
+        frame_lengths = .Some(move lens)
+    }
+
+    .Some(game.actor.ActorAnimationClip {
+        frames: [],
+        frames_alpha: .None,
+        is_skeletal,
+        frame_count,
+        frame_lengths,
+        frame_step: seq_type.frame_step,
+        looping: seq_type.looping,
+        max_loops: seq_type.max_loops
+    })
+}
+
+/// Get effective duration for skeletal animations. Caches results for performance.
+pub fn PlayerRenderer.get_effective_skeletal_duration(mut p: PlayerRenderer, app: game.App, seq_type: rs.config.seqtype.SeqType, seq_id: i32) -> i32 {
+    let cached: i32 = match p.skeletal_duration_cache.get_cloned(seq_id) {
+        .Some(v) => v,
+        .None => 0
+    }
+    if cached > 0 { return cached }
+
+    // cached-seq duration is (end-start).
+    let duration: i32 = seq_type.get_skeletal_duration()
+    if !(duration > 0) { duration = 1 }
+    p.skeletal_duration_cache.insert(seq_id, duration)
+    duration
+}
+
+// ===== Internal geometry/meta owned by PlayerRenderer =====
+
+// Clean up cache entries for a deallocated player appearance
+pub fn PlayerRenderer.cleanup_appearance_cache(mut p: PlayerRenderer, mut r: render.WebGLOsrsRenderer, appearance_hash: Option<str> = .None) needs { gl.Gl } {
+    match appearance_hash.clone() {
+        .Some(hash) => {
+            p.appearance_base_cache.remove(hash.clone())
+            // Also clear any geometry cache entries that contain this appearance
+            let prefix: str = "${hash}|"
+            let geom_keys: Vec<str> = p.geom_cache.keys()
+            for key in geom_keys {
+                if key.starts_with(prefix.clone()) {
+                    p.geom_cache.remove(key.clone())
+                }
+            }
+            let gpu_entries: Vec<(str, PlayerGpuGeometry)> = p.player_gpu_geometry_cache.entries()
+            for (key, geometry) in gpu_entries {
+                if key.starts_with(prefix.clone()) {
+                    p.delete_player_gpu_geometry(mut r, geometry.clone())
+                    p.player_gpu_geometry_cache.remove(key.clone())
+                }
+            }
+            // The appearance's rig and rest-mesh id go with it (the original's
+            // WeakMaps dropped them with the model).
+            p.rigs.remove(hash.clone())
+            p.rest_mesh_ids.remove(hash.clone())
+            p.base_model_face_meta_cache.remove(hash.clone())
+            return
+        }
+        .None => {}
+    }
+    p.appearance_base_cache.clear()
+    p.last_renderable_appearance.clear()
+    p.geom_cache.clear()
+    p.clear_player_gpu_geometry_cache(mut r)
+    p.uploaded_pose_texture = .None
+    p.uploaded_pose_keys.clear()
+    p.uploaded_pose_matrices.clear()
+    p.pose_rows.clear()
+    p.pose_texture_rows.clear()
+    p.pose_row_matrices.clear()
+}
+
+// Bounded geometry cache: (appearance|seqId|frameIdx) -> buffers
+
+pub fn PlayerRenderer.ensure_base_for_appearance(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer, appearance: rs.config.player.PlayerAppearance) -> Option<game.ecs.PlayerBaseRecord> needs { gl.Gl, host.Cache, host.Clock, host.Log } {
+    let key: str = p.get_appearance_cache_key(app.gear_visuals, mut appearance.clone())
+    match p.appearance_base_cache.get_cloned(key.clone()) {
+        .Some(existing) => return .Some(existing),
+        .None => {}
+    }
+
+    // Delegate construction to PlayerEcs so renderer doesn't build models
+    let ecs: game.ecs.PlayerEcs = app.player_ecs.clone()
+    let deps: game.ecs.PlayerBaseDeps = match app.build_player_base_deps() {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let rec_opt: Option<game.ecs.PlayerBaseRecord> = ecs.ensure_base_for_appearance(appearance.clone(), mut deps)
+    let game.ecs.PlayerBaseDeps { player_model_loader, npc_model_loader, npc_type_loader, bas_type_loader } = move deps
+    rs.config.npctype.NpcModelLoader.release(move npc_model_loader)
+    rs.config.player.PlayerModelLoader.release(move player_model_loader)
+    match move npc_type_loader {
+        .Some(_) => {}
+        .None => {}
+    }
+    match move bas_type_loader {
+        .Some(_) => {}
+        .None => {}
+    }
+    app.player_ecs = ecs
+    let rec: game.ecs.PlayerBaseRecord = match rec_opt {
+        .Some(rec0) => rec0,
+        .None => return .None
+    }
+
+    // Ensure textures used by this appearance are uploaded to the texture array
+    let used: Vec<i32> = []
+    match rec.base_model.face_textures.clone() {
+        .Some(face_textures) => {
+            let i: i32 = 0
+            while i < rec.base_model.face_count {
+                let tid: i32 = if i.to_u64() < face_textures.len() { face_textures[i.to_u64()] } else { -1 }
+                if tid != -1 && !custom.items.is_gear_texture_id(tid) && app.texture_loader.is_sd(tid) && !used.contains(tid) {
+                    used.push(tid)
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    let to_upload: Vec<(i32, Vec<i32>)> = []
+    for tid in used {
+        if !r.loaded_texture_ids.contains(tid) {
+            match try app.texture_loader.get_pixels_argb(tid, 128, true, 1.0, 0) {
+                .Ok(px) => to_upload.push((tid, px)),
+                .Err(_) => {}
+            }
+        }
+    }
+    if !to_upload.is_empty() {
+        r.update_texture_array(to_upload)
+    }
+
+    p.appearance_base_cache.insert(key.clone(), rec.clone())
+    while p.appearance_base_cache.len() > 256u64 {
+        match try p.appearance_base_cache.key_at(0u64) {
+            .Ok(oldest) => {
+                p.appearance_base_cache.remove(oldest)
+            }
+            .Err(_) => break
+        }
+    }
+    .Some(rec)
+}
+
+pub fn PlayerRenderer.get_appearance_cache_key(p: PlayerRenderer, gear: custom.items.GearVisualRegistry, mut appearance: rs.config.player.PlayerAppearance) -> str {
+    appearance.get_cache_key(gear)
+}
+
+pub fn PlayerRenderer.resolve_renderable_appearance(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer, server_id: i32, appearance: rs.config.player.PlayerAppearance) -> Option<rs.config.player.PlayerAppearance> needs { gl.Gl, host.Cache, host.Clock, host.Log } {
+    match p.ensure_base_for_appearance(mut app, mut r, appearance.clone()) {
+        .Some(_) => {
+            p.last_renderable_appearance.insert(server_id, appearance.clone())
+            .Some(appearance.clone())
+        }
+        .None => p.last_renderable_appearance.get_cloned(server_id)
+    }
+}
+
+pub fn PlayerRenderer.get_first_person_appearance(p: PlayerRenderer, app: game.App, pid: i32, appearance: rs.config.player.PlayerAppearance) -> rs.config.player.PlayerAppearance {
+    if !p.is_first_person_arms_player(app, pid, .Some(appearance.clone())) {
+        return appearance.clone()
+    }
+    let arms: rs.config.player.PlayerAppearance = rs.config.player.PlayerAppearance.new(appearance.gender, appearance.colors.clone(), appearance.kits.clone(), appearance.equip.clone(), appearance.prayer_head_icon)
+    arms.npc_transformation_id = appearance.npc_transformation_id
+    arms.first_person_arms_only = true
+    arms.visual_clock_key = appearance.visual_clock_key
+    arms.skull_head_icon = appearance.skull_head_icon
+    arms.color_texture_overrides = appearance.color_texture_overrides.clone()
+    let slot: u64 = 0
+    while slot < appearance.color_texture_overrides.len() {
+        match appearance.color_texture_overrides[slot].clone() {
+            .Some(over) => {
+                if slot < arms.color_texture_overrides.len() {
+                    arms.color_texture_overrides[slot] = .Some(over)
+                }
+            }
+            .None => {}
+        }
+        slot += 1
+    }
+    arms
+}
+
+pub fn PlayerRenderer.is_first_person_arms_player(p: PlayerRenderer, app: game.App, pid: i32, appearance: Option<rs.config.player.PlayerAppearance>) -> bool {
+    let resolved: rs.config.player.PlayerAppearance = match appearance.clone() {
+        .Some(a) => a,
+        .None => match app.player_ecs.get_appearance(pid) {
+            .Some(a) => a,
+            .None => return false
+        }
+    }
+    app.first_person_arms_visible && p.is_controlled_pid(app, pid) && resolved.npc_transformation_id < 0
+}
+
+/// GPU geometry for one animation frame (appearance|seq|frame...), uploaded once and kept.
+/// Crowds cycle through thousands of frames; keeping one slot per appearance+animation
+/// re-uploaded nearly every frame step, and the 384-entry CPU cache thrashed behind it.
+pub fn PlayerRenderer.get_player_gpu_geometry(mut p: PlayerRenderer, mut r: render.WebGLOsrsRenderer, geometry_key: str) -> Option<PlayerGpuGeometry> needs { gl.Gl } {
+    match p.player_gpu_geometry_cache.get_cloned(geometry_key.clone()) {
+        .Some(hit) => {
+            p.player_gpu_geometry_cache.remove(geometry_key.clone())
+            p.player_gpu_geometry_cache.insert(geometry_key.clone(), hit.clone())
+            return .Some(hit)
+        }
+        .None => {}
+    }
+
+    let cached: CachedPlayerGeom = match p.geom_cache.get_cloned(geometry_key.clone()) {
+        .Some(c) => c,
+        .None => return .None
+    }
+
+    let opaque_program: Option<picogl.Program> = match r.player_program_opaque.clone() {
+        .Some(prog) => .Some(prog),
+        .None => r.player_program.clone()
+    }
+    let geometry: PlayerGpuGeometry = PlayerGpuGeometry {
+        geometry_key: geometry_key.clone(),
+        logical_height: .Some(cached.logical_height),
+        bytes: cached.verts.len().to_i32() + cached.inds.len().to_i32() * 4 + cached.verts_a.len().to_i32() + cached.inds_a.len().to_i32() * 4,
+        opaque: p.create_player_gpu_pass(mut r, cached.verts.clone(), cached.inds.clone(), opaque_program, .None),
+        alpha: p.create_player_gpu_pass(mut r, cached.verts_a.clone(), cached.inds_a.clone(), r.player_program.clone(), .None)
+    }
+    p.add_player_gpu_geometry(mut r, geometry.clone())
+    .Some(geometry)
+}
+
+pub fn PlayerRenderer.add_player_gpu_geometry(mut p: PlayerRenderer, mut r: render.WebGLOsrsRenderer, geometry: PlayerGpuGeometry) needs { gl.Gl } {
+    p.player_gpu_geometry_cache.insert(geometry.geometry_key.clone(), geometry.clone())
+    p.player_gpu_geometry_bytes += geometry.bytes
+
+    // ponytail: one VAO + buffer pair per frame; pack frames into shared arenas if the
+    // object count ever shows up in profiles.
+    while p.player_gpu_geometry_bytes > GPU_GEOMETRY_BUDGET_BYTES && p.player_gpu_geometry_cache.len() > 1u64 {
+        match try p.player_gpu_geometry_cache.key_at(0u64) {
+            .Ok(oldest_key) => {
+                let oldest: PlayerGpuGeometry = match p.player_gpu_geometry_cache.get_cloned(oldest_key.clone()) {
+                    .Some(g) => g,
+                    .None => break
+                }
+                p.player_gpu_geometry_cache.remove(oldest_key.clone())
+                p.delete_player_gpu_geometry(mut r, oldest)
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+pub fn PlayerRenderer.create_player_gpu_pass(p: PlayerRenderer, mut r: render.WebGLOsrsRenderer, vertices: Vec<u8>, indices: Vec<i32>, program: Option<picogl.Program>, labels: Option<Vec<u8>> = .None) -> Option<PlayerGpuPass> needs { gl.Gl } {
+    let prog: picogl.Program = match program.clone() {
+        .Some(pr) => pr,
+        .None => return .None
+    }
+    if indices.is_empty() { return .None }
+    // HD_WIREFRAME is dropped with the HD plugin: the packed path is the only path.
+
+    let stride: i32 = render.buffer.ACTOR_VERTEX_STRIDE
+    let vb: picogl.VertexBuffer = r.app.create_interleaved_buffer(stride, .U8(vertices.clone()), gl.STATIC_DRAW)
+    let ib: picogl.VertexBuffer = r.app.create_index_buffer(gl.UNSIGNED_INT, .I32(indices.clone()), gl.STATIC_DRAW)
+    let vao: picogl.VertexArray = r.app.create_vertex_array()
+    vao.vertex_attribute_buffer(mut r.app.state, 0, vb.clone(), picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(4), stride, integer: .Some(true) })
+    vao.vertex_attribute_buffer(mut r.app.state, 3, vb.clone(), picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(1), stride, offset: 16, integer: .Some(true) })
+    vao.vertex_attribute_buffer(mut r.app.state, 4, vb.clone(), picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(1), stride, offset: render.buffer.ACTOR_AUTHORED_MATERIAL_OFFSET, integer: .Some(true) })
+    match r.player_slot_buffer.clone() {
+        .Some(slot_buffer) => {
+            vao.instance_attribute_buffer(mut r.app.state, 1, slot_buffer, picogl.AttribOptions { type_: .Some(gl.INT), size: .Some(1), integer: .Some(true) })
+        }
+        .None => {}
+    }
+    vao.index_buffer(mut r.app.state, ib.clone())
+    let lb: Option<picogl.VertexBuffer> = match labels.clone() {
+        .Some(label_bytes) => .Some(r.app.create_vertex_buffer(gl.UNSIGNED_BYTE, 1, .U8(label_bytes), gl.STATIC_DRAW)),
+        .None => .None
+    }
+    // Read as a float (a_label): PicoGL would otherwise pass byte buffers as integers.
+    match lb.clone() {
+        .Some(label_buffer) => {
+            vao.vertex_attribute_buffer(mut r.app.state, 2, label_buffer, picogl.AttribOptions { type_: .Some(gl.UNSIGNED_BYTE), size: .Some(1), integer: .Some(false) })
+        }
+        .None => {}
+    }
+    let draw_call: picogl.DrawCall = r.app.create_draw_call(prog.clone(), vao.clone(), true)
+    match r.scene_uniform_buffer.clone() {
+        .Some(sb) => draw_call.uniform_block(prog, "SceneUniforms", sb),
+        .None => {}
+    }
+    draw_call.uniform_f32("u_timeLoaded", -1.0)
+    draw_call.uniform_bool("u_usePlayerSlotAttribute", false)
+    match r.texture_array.clone() {
+        .Some(tex) => draw_call.texture(prog.clone(), "u_textures", tex),
+        .None => {}
+    }
+    match r.texture_materials.clone() {
+        .Some(tex) => draw_call.texture(prog.clone(), "u_textureMaterials", tex),
+        .None => {}
+    }
+    match r.player_pose_texture.clone() {
+        .Some(tex) => draw_call.texture(prog, "u_poseTexture", tex),
+        .None => {}
+    }
+    .Some(PlayerGpuPass { vao, vb, ib, lb, draw_call, count: indices.len().to_i32() })
+}
+
+pub fn PlayerRenderer.delete_player_gpu_pass(p: PlayerRenderer, mut r: render.WebGLOsrsRenderer, mut pass: PlayerGpuPass) needs { gl.Gl } {
+    pass.vao.delete(mut r.app.state)
+    pass.vb.delete()
+    pass.ib.delete()
+    match move pass.lb.clone() {
+        .Some(label_buffer) => {
+let label_buffer = label_buffer
+label_buffer.delete()
+},
+        .None => {}
+    }
+}
+
+pub fn PlayerRenderer.delete_player_gpu_geometry(mut p: PlayerRenderer, mut r: render.WebGLOsrsRenderer, geometry: PlayerGpuGeometry) needs { gl.Gl } {
+    p.player_gpu_geometry_bytes -= geometry.bytes
+    match geometry.opaque.clone() {
+        .Some(pass) => p.delete_player_gpu_pass(mut r, mut pass),
+        .None => {}
+    }
+    match geometry.alpha.clone() {
+        .Some(pass) => p.delete_player_gpu_pass(mut r, mut pass),
+        .None => {}
+    }
+}
+
+pub fn PlayerRenderer.clear_player_gpu_geometry_cache(mut p: PlayerRenderer, mut r: render.WebGLOsrsRenderer) needs { gl.Gl } {
+    let geometries: Vec<PlayerGpuGeometry> = p.player_gpu_geometry_cache.values()
+    for geometry in geometries {
+        p.delete_player_gpu_geometry(mut r, geometry)
+    }
+    p.player_gpu_geometry_cache.clear()
+    p.player_gpu_geometry_bytes = 0
+}
+
+pub fn PlayerRenderer.capture_current_variant(p: PlayerRenderer, r: render.WebGLOsrsRenderer) -> PlayerVariant {
+    let frame_count: i32 = r.player_frame_count
+    if frame_count == 0 { frame_count = r.player_dynamic_frame_count }
+    if frame_count == 0 { frame_count = 1 }
+    let frame_lengths: Option<Vec<i32>> = match r.player_frame_lengths.clone() {
+        .Some(lengths) => .Some(lengths),
+        .None => r.player_dynamic_frame_lengths.clone()
+    }
+    // frameHeightsTiles: removed from renderer (TS), always undefined here.
+    let is_skeletal: bool = r.player_is_skeletal || r.player_dynamic_is_skeletal
+    PlayerVariant {
+        draw_call: r.player_draw_call.clone(),
+        draw_call_alpha: r.player_draw_call_alpha.clone(),
+        frames: match r.player_draw_ranges.clone() {
+            .Some(ranges) => ranges,
+            .None => []
+        },
+        frames_alpha: r.player_draw_ranges_alpha.clone(),
+        frame_count,
+        frame_lengths,
+        frame_heights_tiles: .None,
+        is_skeletal
+    }
+}
+
+pub fn PlayerRenderer.get_variant_for(p: PlayerRenderer, mode: render.PlayerAnimMode, player_id: i32) -> Option<PlayerVariant> {
+    // Universal variant lookup based on player ID
+    let key: str = "player:${player_id}:${mode_key(mode)}"
+    let candidates: Vec<str> = [key, "player:${player_id}:walk".clone(), "player:${player_id}:idle".clone(), mode_key(mode).clone(), "walk".clone(), "idle".clone()]
+    for candidate in candidates {
+        match p.variant_cache.get_cloned(candidate.clone()) {
+            .Some(variant) => return .Some(variant),
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn PlayerRenderer.get_variant_for_bot(p: PlayerRenderer, mode: render.PlayerAnimMode, player_id: i32) -> Option<PlayerVariant> {
+    let candidates: Vec<str> = ["bot:${player_id}:${mode_key(mode)}".clone(), "bot:${player_id}:walk".clone(), "bot:${player_id}:idle".clone()]
+    for candidate in candidates {
+        match p.variant_cache.get_cloned(candidate.clone()) {
+            .Some(variant) => return .Some(variant),
+            .None => {}
+        }
+    }
+    p.get_variant_for(mode, player_id)
+}
+
+pub fn PlayerRenderer.get_variant_for_appearance(p: PlayerRenderer, gear: custom.items.GearVisualRegistry, mode: render.PlayerAnimMode, player_id: i32, move appearance: Option<rs.config.player.PlayerAppearance>) -> Option<PlayerVariant> {
+    let pa: rs.config.player.PlayerAppearance = match move appearance {
+        .Some(a) => a,
+        .None => return p.get_variant_for_bot(mode, player_id)
+    }
+    let cache_key: str = pa.get_cache_key(gear)
+    let v_key: str = "player:${player_id}:${cache_key}:${mode_key(mode)}"
+    let candidates: Vec<str> = [v_key, "player:${player_id}:${cache_key}:walk".clone(), "player:${player_id}:${cache_key}:idle".clone()]
+    for candidate in candidates {
+        match p.variant_cache.get_cloned(candidate.clone()) {
+            .Some(variant) => return .Some(variant),
+            .None => {}
+        }
+    }
+    // fall back to bot variant if appearance not cached
+    p.get_variant_for_bot(mode, player_id)
+}
+
+pub fn PlayerRenderer.get_frame_count(p: PlayerRenderer) -> i32 {
+    p.frame_count
+}
+
+pub fn PlayerRenderer.get_frame_lengths(p: PlayerRenderer) -> Option<Vec<i32>> {
+    p.frame_lengths.clone()
+}
+
+pub fn PlayerRenderer.get_frame_heights(p: PlayerRenderer) -> Option<Vec<f64>> {
+    p.frame_heights_tiles.clone()
+}
+
+pub fn PlayerRenderer.get_default_height_tiles(p: PlayerRenderer) -> f64 {
+    p.default_height_tiles
+}
+
+pub fn PlayerRenderer.get_dynamic_indices_count(p: PlayerRenderer) -> i32 {
+    p.dynamic_indices_count
+}
+
+pub fn PlayerRenderer.get_dynamic_indices_count_alpha(p: PlayerRenderer) -> i32 {
+    p.dynamic_indices_count_alpha
+}
+
+pub fn PlayerRenderer.get_interleaved_buffer(p: PlayerRenderer) -> Option<picogl.VertexBuffer> {
+    p.interleaved_buffer.clone()
+}
+
+pub fn PlayerRenderer.get_index_buffer(p: PlayerRenderer) -> Option<picogl.VertexBuffer> {
+    p.index_buffer.clone()
+}

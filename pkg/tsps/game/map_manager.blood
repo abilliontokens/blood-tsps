@@ -1,0 +1,1389 @@
+// game/MapManager.ts — map-square streaming: the target grid around the
+// player (scene-base or map/radius form), the active grid actually drawn,
+// load retries with backoff, retained scenery, and the visible set.
+//
+// Blood divergences (same behaviour): the manager is concrete over
+// render.WebGLMapSquare (the TS generic); the loadMapFunction callback
+// becomes a drained request queue (take_load_requests: the renderer posts
+// the worker jobs); listener sets and the onMap* callbacks become drained
+// events (added ids, current-map-changed flag, removed squares — the
+// caller deletes squares via WebGLMapSquare.delete with its picogl app,
+// and calls game.App.on_map_added / game.App.on_current_map_changed); the static
+// lowEnd flag is an instance field; ClientState.inInstance and
+// content.Views.viewCorner are caller-passed parameters; Date.now retry
+// times use host.Clock (all compared within this port). Visible squares
+// are kept as ids (visible_map_ids) resolved through map_squares views.
+namespace game
+
+/// CHUNK_SIZE (common/instance): view-range padding in tiles.
+const CHUNK_SIZE: i32 = 8
+/// Scene.MAP_SQUARE_SIZE tiles per square.
+const MAP_SQUARE_SIZE: i32 = 64
+
+pub const MAX_MAP_X: i32 = 100
+pub const MAX_MAP_Y: i32 = 200
+/// OSRS top-level scene window is 104x104 tiles, rebased by server packets.
+pub const SCENE_STREAM_SIZE_TILES: i32 = 104
+pub const SCENE_STREAM_HALF_TILES: i32 = 52
+/// OSRS preferences use 0..5 levels; distant scenery can request a wider
+/// static window.
+pub const SCENE_EXPANDED_STEP_TILES: i32 = 8
+/// Keep the default browser view together; farther scenery streams after
+/// publication.
+pub const SCENE_READY_RANGE_TILES: i32 = 25
+pub const SCENE_MAX_EXPANDED_LEVEL: i32 = 20
+/// Scene base rebases when the local player exits [16, 88) in the window.
+pub const SCENE_REBASE_MIN_LOCAL_TILE: i32 = 16
+pub const SCENE_REBASE_MAX_LOCAL_TILE: i32 = 88
+/// The Low preset only builds squares within render distance + margin.
+pub const LOW_END_RANGE_MARGIN_TILES: i32 = 16
+/// Re-evaluate the in-range set once the player has walked this far.
+pub const LOW_END_REBUILD_MOVE_TILES: i32 = 8
+/// A walk or run moves the view a fraction of a tile per frame; more than
+/// this (in tiles, Chebyshev) is a teleport.
+pub const VIEW_JUMP_TILES: i32 = 8
+
+const MAP_LOAD_RETRY_BASE_DELAY_MS: f64 = 250.0
+const MAP_LOAD_RETRY_MAX_DELAY_MS: f64 = 5000.0
+
+/// At a rebase edge only 16 tiles remain; load the rest of the view
+/// outside the scene.
+pub fn get_scenery_padding(render_distance: i32) -> i32 {
+    let over = render_distance - SCENE_REBASE_MIN_LOCAL_TILE
+    let over = if over < 0 { 0 } else { over }
+    (over + SCENE_EXPANDED_STEP_TILES - 1) / SCENE_EXPANDED_STEP_TILES
+}
+
+/// Squared distance (no sqrt) from a tile point to a square's footprint.
+fn get_map_distance_sq(x: f64, z: f64, map_x: i32, map_y: i32) -> f64 {
+    let center_x = map_x.to_f64() * 64.0 + 32.0
+    let center_y = map_y.to_f64() * 64.0 + 32.0
+    let dx = std.f64.max((x - center_x).abs() - 32.0, 0.0)
+    let dz = std.f64.max((z - center_y).abs() - 32.0, 0.0)
+    dx * dx + dz * dz
+}
+
+fn count_maps_within_axis(position: f64, range: f64, min_map: i32, max_map: i32) -> i32 {
+    // A square touching the view at its upper edge also intersects.
+    let first = ((position - range) / 64.0).ceil().to_i32() - 1
+    let last = ((position + range) / 64.0).floor().to_i32()
+    let lo = std.num.max(first, min_map)
+    let hi = std.num.min(last, max_map)
+    std.num.max(0, hi - lo + 1)
+}
+
+fn insertion_sort_ids(mut ids: Vec<i32>, dist: (i32) -> f64) {
+    let i: u64 = 1
+    while i < ids.len() {
+        let key = ids[i]
+        let key_d = dist(key)
+        let j = i
+        while j > 0 && dist(ids[j - 1]) > key_d {
+            ids[j] = ids[j - 1]
+            j -= 1
+        }
+        ids[j] = key
+        i += 1
+    }
+}
+
+fn map_contains_tile(square: view render.WebGLMapSquare, tile_x: i32, tile_y: i32) -> bool {
+    let x = square.get_render_base_tile_x()
+    let y = square.get_render_base_tile_y()
+    let span = square.get_local_tile_span()
+    tile_x >= x && tile_x < x + span && tile_y >= y && tile_y < y + span
+}
+
+fn box3(x: f64, y: f64, z: f64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    v.push(x)
+    v.push(y)
+    v.push(z)
+    v
+}
+
+/// Streaming policy knobs (the TS MapStreamingPolicy).
+@derive(Copy, Eq, Show)
+pub struct MapStreamingPolicy {
+    /// Max concurrent loads; -1 = unlimited (the TS Infinity).
+    pub concurrency: i32 = -1
+    pub wait_for_visible: bool = false
+    pub preload_offscreen: bool = true
+    pub retain_offscreen: bool = true,
+}
+
+/// The map-square streamer. Squares are keyed by square id
+/// (rs.map.get_map_square_id) in insertion order.
+pub struct MapManager {
+    pub invalid_map_ids: std.Set<i32> = std.Set.new()
+    pub loading_map_ids: std.Set<i32> = std.Set.new()
+    priv map_load_failure_counts: std.Map<i32, i32> = std.Map.new()
+    priv map_load_retry_after: std.Map<i32, f64> = std.Map.new()
+    /// Map IDs that belong to world entity overlays — always included in
+    /// the visible set.
+    pub world_entity_map_ids: std.Set<i32> = std.Set.new()
+    /// Bounds warm scenery and the low-end square-footprint selection.
+    pub max_resident_maps: i32 = 128
+    /// The Low preset (TS static lowEnd; tests flip it).
+    pub low_end: bool = false
+    // Current map square the player is in.
+    pub current_map_x: i32 = -1
+    pub current_map_y: i32 = -1
+    pub current_map_radius: i32 = -1
+    priv range_built_x: f64 = 0.0
+    priv range_built_z: f64 = 0.0
+    priv range_built_tiles: i32 = -1
+    priv range_built_map_budget: i32 = -1
+    priv view_jumped: bool = false
+    priv view_x: f64 = 0.0
+    priv view_z: f64 = 0.0
+    priv view_range_tiles: i32 = -1
+    // Target streaming grid (what we are currently loading toward).
+    pub grid_map_ids: Vec<i32> = []
+    pub grid_map_count: i32 = 0
+    priv grid_map_id_set: std.Set<i32> = std.Set.new()
+    pub grid_min_map_x: i32 = -1
+    pub grid_max_map_x: i32 = -1
+    pub grid_min_map_y: i32 = -1
+    pub grid_max_map_y: i32 = -1
+    priv using_scene_base_streaming: bool = false
+    priv current_scene_base_x: i32 = -1
+    priv current_scene_base_y: i32 = -1
+    priv current_expanded_map_loading: i32 = 0
+    priv grid_revision: i32 = 0
+    // Active render grid (what is currently shown).
+    priv active_grid_map_count: i32 = 0
+    priv active_grid_map_ids: Vec<i32> = []
+    priv active_grid_map_id_set: std.Set<i32> = std.Set.new()
+    priv active_grid_min_map_x: i32 = -1
+    priv active_grid_max_map_x: i32 = -1
+    priv active_grid_min_map_y: i32 = -1
+    priv active_grid_max_map_y: i32 = -1
+    priv active_using_scene_base_streaming: bool = false
+    priv active_scene_base_x: i32 = -1
+    priv active_scene_base_y: i32 = -1
+    priv active_expanded_map_loading: i32 = 0
+    priv grid_transition_pending: bool = false
+    priv streaming_policy: Option<MapStreamingPolicy> = .None
+    priv retained_scenery_map_ids: std.Set<i32> = std.Set.new()
+    /// Resident squares by id, in insertion order.
+    pub map_squares: std.OrderedMap<i32, render.WebGLMapSquare> = std.OrderedMap.new()
+    /// The visible set (ids into map_squares), rebuilt by each update.
+    pub visible_map_ids: Vec<i32> = [],
+    /// The visible squares, in the same order as `visible_map_ids`
+    /// (snapshot clones taken as the set is rebuilt, as the TS array).
+    pub visible_maps: Vec<render.WebGLMapSquare> = [],
+    priv load_requests: Vec<(i32, i32, i32)> = []
+    priv removed_squares: Vec<render.WebGLMapSquare> = []
+    priv added_map_ids: Vec<i32> = []
+    priv current_map_changed_flag: bool = false,
+}
+
+pub fn MapManager.new() -> MapManager {
+    MapManager {}
+}
+
+/// Consumes the manager: every field drops (the squares' GPU handles are
+/// plain ids in this port; no GL calls are made here).
+pub fn MapManager.release(move m: MapManager) {
+    let MapManager { invalid_map_ids, loading_map_ids, map_load_failure_counts, map_load_retry_after, world_entity_map_ids, max_resident_maps, low_end, current_map_x, current_map_y, current_map_radius, range_built_x, range_built_z, range_built_tiles, range_built_map_budget, view_jumped, view_x, view_z, view_range_tiles, grid_map_ids, grid_map_count, grid_map_id_set, grid_min_map_x, grid_max_map_x, grid_min_map_y, grid_max_map_y, using_scene_base_streaming, current_scene_base_x, current_scene_base_y, current_expanded_map_loading, grid_revision, active_grid_map_count, active_grid_map_ids, active_grid_map_id_set, active_grid_min_map_x, active_grid_max_map_x, active_grid_min_map_y, active_grid_max_map_y, active_using_scene_base_streaming, active_scene_base_x, active_scene_base_y, active_expanded_map_loading, grid_transition_pending, streaming_policy, retained_scenery_map_ids, map_squares, visible_map_ids, visible_maps, load_requests, removed_squares, added_map_ids, current_map_changed_flag } = move m
+    let _ = move invalid_map_ids
+    let _ = move loading_map_ids
+    let _ = move map_load_failure_counts
+    let _ = move map_load_retry_after
+    let _ = move world_entity_map_ids
+    let _ = move max_resident_maps
+    let _ = move low_end
+    let _ = move current_map_x
+    let _ = move current_map_y
+    let _ = move current_map_radius
+    let _ = move range_built_x
+    let _ = move range_built_z
+    let _ = move range_built_tiles
+    let _ = move range_built_map_budget
+    let _ = move view_jumped
+    let _ = move view_x
+    let _ = move view_z
+    let _ = move view_range_tiles
+    let _ = move grid_map_ids
+    let _ = move grid_map_count
+    let _ = move grid_map_id_set
+    let _ = move grid_min_map_x
+    let _ = move grid_max_map_x
+    let _ = move grid_min_map_y
+    let _ = move grid_max_map_y
+    let _ = move using_scene_base_streaming
+    let _ = move current_scene_base_x
+    let _ = move current_scene_base_y
+    let _ = move current_expanded_map_loading
+    let _ = move grid_revision
+    let _ = move active_grid_map_count
+    let _ = move active_grid_map_ids
+    let _ = move active_grid_map_id_set
+    let _ = move active_grid_min_map_x
+    let _ = move active_grid_max_map_x
+    let _ = move active_grid_min_map_y
+    let _ = move active_grid_max_map_y
+    let _ = move active_using_scene_base_streaming
+    let _ = move active_scene_base_x
+    let _ = move active_scene_base_y
+    let _ = move active_expanded_map_loading
+    let _ = move grid_transition_pending
+    let _ = move streaming_policy
+    let _ = move retained_scenery_map_ids
+    let _ = move map_squares
+    let _ = move visible_map_ids
+    let _ = move visible_maps
+    let _ = move load_requests
+    let _ = move removed_squares
+    let _ = move added_map_ids
+    let _ = move current_map_changed_flag
+}
+
+pub fn MapManager.set_streaming_policy(mut m: MapManager, policy: Option<MapStreamingPolicy>) {
+    m.streaming_policy = policy
+}
+
+pub fn MapManager.set_max_resident_maps(mut m: MapManager, limit: i32) {
+    // Hard safety cap to avoid accidental multi-GB GPU/CPU memory growth.
+    m.max_resident_maps = std.num.max(0, std.num.min(limit, 256))
+}
+
+pub fn MapManager.visible_map_count(m: MapManager) -> i32 {
+    m.visible_map_ids.len().to_i32()
+}
+
+/// Marks squares with no terrain archive invalid (near existing terrain
+/// only when fill_empty_terrain), after a cleanUp whose removed squares
+/// are returned for the caller to delete.
+pub fn MapManager.init(mut m: MapManager, index: rs.map.MapFileIndex, fill_empty_terrain: bool) -> Vec<render.WebGLMapSquare> needs { host.Log } {
+    let removed = m.clean_up()
+    let x: i32 = 0
+    while x < MAX_MAP_X {
+        let y: i32 = 0
+        while y < MAX_MAP_Y {
+            let exists = rs.map.MapFileIndex.get_terrain_archive_id(index, x, y) != -1
+            if exists {
+                y += 1
+                continue
+            }
+            if y < 100 && fill_empty_terrain {
+                let has_neighbour = false
+                let nx = x - 2
+                while nx <= x + 2 && !has_neighbour {
+                    let ny = y - 2
+                    while ny <= y + 2 && !has_neighbour {
+                        if rs.map.MapFileIndex.get_terrain_archive_id(index, nx, ny) != -1 {
+                            has_neighbour = true
+                        }
+                        ny += 1
+                    }
+                    nx += 1
+                }
+                if has_neighbour {
+                    y += 1
+                    continue
+                }
+            }
+            m.invalid_map_ids.insert(rs.map.get_map_square_id(x, y))
+            y += 1
+        }
+        x += 1
+    }
+    host.Log.line("Invalid map count ${m.invalid_map_ids.len()}")
+    removed
+}
+
+pub fn MapManager.is_map_visible(m: MapManager, camera: Camera, map_x: i32, map_y: i32) -> bool {
+    let base_x = map_x.to_f64() * 64.0
+    let base_y = map_y.to_f64() * 64.0
+    let end_x = base_x + 64.0
+    let end_y = base_y + 64.0
+    // Scene.UNITS_LEVEL_HEIGHT (240): the box spans -10..3 level heights.
+    camera.frustum.intersects_box_xyz(
+        box3(base_x, -240.0 * 10.0 / 128.0, base_y),
+        box3(end_x, 240.0 * 3.0 / 128.0, end_y),
+    )
+}
+
+/// Clears all streaming state and resident squares; the removed squares
+/// are returned for the caller to delete (and notify about).
+pub fn MapManager.clear_maps(mut m: MapManager) -> Vec<render.WebGLMapSquare> {
+    m.invalid_map_ids.clear()
+    m.loading_map_ids.clear()
+    m.map_load_failure_counts.clear()
+    m.map_load_retry_after.clear()
+    m.retained_scenery_map_ids.clear()
+    m.grid_map_id_set.clear()
+    m.grid_min_map_x = -1
+    m.grid_max_map_x = -1
+    m.grid_min_map_y = -1
+    m.grid_max_map_y = -1
+    m.active_grid_map_count = 0
+    m.active_grid_map_ids.clear()
+    m.active_grid_map_id_set.clear()
+    m.active_grid_min_map_x = -1
+    m.active_grid_max_map_x = -1
+    m.active_grid_min_map_y = -1
+    m.active_grid_max_map_y = -1
+    m.active_using_scene_base_streaming = false
+    m.active_scene_base_x = -1
+    m.active_scene_base_y = -1
+    m.current_expanded_map_loading = 0
+    m.active_expanded_map_loading = 0
+    m.grid_transition_pending = false
+    let removed: Vec<render.WebGLMapSquare> = []
+    for id in m.map_squares.keys() {
+        match m.map_squares.remove(id) {
+            .Some(square) => removed.push(square),
+            .None => {}
+        }
+    }
+    m.visible_map_ids.clear()
+    m.visible_maps.clear()
+    removed
+}
+
+pub fn MapManager.get_map(m: MapManager, map_x: i32, map_y: i32) -> Option<view render.WebGLMapSquare> from { m } {
+    m.map_squares.get_view(rs.map.get_map_square_id(map_x, map_y))
+}
+
+/// Resolve world tiles against scene bounds; instances span multiple
+/// map squares. World-entity squares are selected by world view, not
+/// coordinates, so they never match here.
+pub fn MapManager.get_map_for_world_tile(m: MapManager, tile_x: i32, tile_y: i32) -> Option<view render.WebGLMapSquare> from { m } {
+    let id = rs.map.get_map_square_id(rs.map.get_map_index_from_tile(tile_x), rs.map.get_map_index_from_tile(tile_y))
+    match m.map_squares.get_view(id) {
+        .Some(direct) => {
+            if !m.world_entity_map_ids.contains(id) && map_contains_tile(direct, tile_x, tile_y) {
+                return .Some(direct)
+            }
+        }
+        .None => {}
+    }
+    let i: u64 = 0
+    while i < m.map_squares.len() {
+        match m.map_squares.value_view_at(i) {
+            .Some(square) => {
+                let map_id = match m.map_squares.key_view_at(i) {
+                    .Some(k) => k,
+                    .None => 0,
+                }
+                if !m.world_entity_map_ids.contains(map_id) && map_contains_tile(square, tile_x, tile_y) {
+                    return .Some(square)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn MapManager.get_grid_revision(m: MapManager) -> i32 {
+    m.grid_revision
+}
+
+pub fn MapManager.get_grid_map_ids_snapshot(m: MapManager) -> Vec<i32> {
+    m.grid_map_ids.clone()
+}
+
+pub fn MapManager.is_map_in_current_grid(m: MapManager, map_x: i32, map_y: i32) -> bool {
+    let map_id = rs.map.get_map_square_id(map_x, map_y)
+    if m.active_grid_map_id_set.contains(map_id) {
+        return true
+    }
+    m.grid_transition_pending && m.grid_map_id_set.contains(map_id)
+}
+
+pub fn MapManager.is_map_in_target_grid(m: MapManager, map_x: i32, map_y: i32) -> bool {
+    m.grid_map_id_set.contains(rs.map.get_map_square_id(map_x, map_y))
+}
+
+pub fn MapManager.is_retained_scenery_map(m: MapManager, map_id: i32) -> bool {
+    m.retained_scenery_map_ids.contains(map_id) && !m.grid_map_id_set.contains(map_id)
+}
+
+pub fn MapManager.resolve_grid_tile_bounds(m: MapManager, use_scene_base_streaming: bool, scene_base_x: i32, scene_base_y: i32, expanded_map_loading: i32, min_map_x: i32, max_map_x: i32, min_map_y: i32, max_map_y: i32) -> Option<(i32, i32, i32, i32)> {
+    if use_scene_base_streaming && scene_base_x >= 0 && scene_base_y >= 0 {
+        let expanded_tiles = m.resolve_expanded_map_loading(expanded_map_loading, .Some(m.view_range_tiles)) * SCENE_EXPANDED_STEP_TILES
+        return .Some((
+            scene_base_x - expanded_tiles,
+            scene_base_x + SCENE_STREAM_SIZE_TILES + expanded_tiles,
+            scene_base_y - expanded_tiles,
+            scene_base_y + SCENE_STREAM_SIZE_TILES + expanded_tiles,
+        ))
+    }
+    if min_map_x < 0 || min_map_y < 0 || max_map_x < min_map_x || max_map_y < min_map_y {
+        return .None
+    }
+    .Some((
+        min_map_x * 64,
+        (max_map_x + 1) * 64,
+        min_map_y * 64,
+        (max_map_y + 1) * 64,
+    ))
+}
+
+/// Active grid tile bounds (minX, maxX, minY, maxY), None when unset.
+pub fn MapManager.get_grid_tile_bounds(m: MapManager) -> Option<(i32, i32, i32, i32)> {
+    m.resolve_grid_tile_bounds(
+        m.active_using_scene_base_streaming,
+        m.active_scene_base_x,
+        m.active_scene_base_y,
+        m.active_expanded_map_loading,
+        m.active_grid_min_map_x,
+        m.active_grid_max_map_x,
+        m.active_grid_min_map_y,
+        m.active_grid_max_map_y,
+    )
+}
+
+/// Install a built square; returns the replaced square for the caller to
+/// delete (its add notifications go through take_added_map_ids).
+pub fn MapManager.add_map(mut m: MapManager, map_x: i32, map_y: i32, move square: render.WebGLMapSquare) -> Option<render.WebGLMapSquare> {
+    let map_id = rs.map.get_map_square_id(map_x, map_y)
+    m.loading_map_ids.remove(map_id)
+    m.map_load_failure_counts.remove(map_id)
+    m.map_load_retry_after.remove(map_id)
+    m.invalid_map_ids.remove(map_id)
+    let prev = m.map_squares.remove(map_id)
+    m.map_squares.insert(map_id, move square)
+    m.added_map_ids.push(map_id)
+    prev
+}
+
+/// Remove a square, returning it for the caller to delete.
+pub fn MapManager.remove_map(mut m: MapManager, map_x: i32, map_y: i32) -> Option<render.WebGLMapSquare> {
+    let map_id = rs.map.get_map_square_id(map_x, map_y)
+    m.retained_scenery_map_ids.remove(map_id)
+    m.map_squares.remove(map_id)
+}
+
+pub fn MapManager.add_invalid_map(mut m: MapManager, map_x: i32, map_y: i32) {
+    let map_id = rs.map.get_map_square_id(map_x, map_y)
+    m.invalid_map_ids.insert(map_id)
+    m.loading_map_ids.remove(map_id)
+    m.map_load_failure_counts.remove(map_id)
+    let _ = m.map_load_retry_after.remove(map_id)
+}
+
+/// Record a failed load with exponential backoff (250ms doubling to 5s,
+/// at most 6 failures counted).
+pub fn MapManager.defer_failed_map_load(mut m: MapManager, map_x: i32, map_y: i32) needs { host.Clock } {
+    let map_id = rs.map.get_map_square_id(map_x, map_y)
+    let failures = std.num.min(6, (m.map_load_failure_counts.get_cloned(map_id) ?? 0) + 1)
+    let delay = std.f64.min(MAP_LOAD_RETRY_MAX_DELAY_MS, MAP_LOAD_RETRY_BASE_DELAY_MS * std.f64.pow(2.0, (failures - 1).to_f64()))
+    m.loading_map_ids.remove(map_id)
+    m.map_load_failure_counts.insert(map_id, failures)
+    m.map_load_retry_after.insert(map_id, host.Clock.now_ms() + delay)
+}
+
+/// Queue a square load (drained by the renderer via take_load_requests).
+/// False when resident, invalid, already loading, over the policy
+/// concurrency, or backing off after failures.
+pub fn MapManager.load_map(mut m: MapManager, map_x: i32, map_y: i32, force_reload: bool) -> bool needs { host.Clock } {
+    let map_id = rs.map.get_map_square_id(map_x, map_y)
+    if (!force_reload && m.map_squares.contains(map_id))
+        || m.invalid_map_ids.contains(map_id)
+        || m.loading_map_ids.contains(map_id) {
+        return false
+    }
+    match m.streaming_policy {
+        .Some(policy) => {
+            if policy.concurrency >= 0 && m.loading_map_ids.len() >= policy.concurrency.to_u64() {
+                return false
+            }
+        }
+        .None => {}
+    }
+    match m.map_load_retry_after.get_cloned(map_id) {
+        .Some(retry_after) => {
+            if host.Clock.now_ms() < retry_after {
+                return false
+            }
+        }
+        .None => {}
+    }
+    m.map_load_retry_after.remove(map_id)
+    m.loading_map_ids.insert(map_id)
+    m.load_requests.push((map_x, map_y, m.grid_revision))
+    true
+}
+
+/// Queued (mapX, mapY, streamGeneration) loads for the renderer to post.
+pub fn MapManager.take_load_requests(mut m: MapManager) -> Vec<(i32, i32, i32)> {
+    let requests = m.load_requests.clone()
+    m.load_requests.clear()
+    requests
+}
+
+/// Squares removed by update/prune for the caller to delete.
+pub fn MapManager.take_removed_squares(mut m: MapManager) -> Vec<render.WebGLMapSquare> {
+    let removed = m.removed_squares.clone()
+    m.removed_squares.clear()
+    removed
+}
+
+/// Queue squares removed outside `update` (cleanUp/init returns) for the
+/// same delete-and-purge drain the pruned squares get.
+pub fn MapManager.push_removed_squares(mut m: MapManager, removed: Vec<render.WebGLMapSquare>) {
+    for square in removed.view_of() {
+        m.removed_squares.push(square.clone())
+    }
+}
+
+/// Square ids added since the last drain (game.App.on_map_added inputs).
+pub fn MapManager.take_added_map_ids(mut m: MapManager) -> Vec<i32> {
+    let ids = m.added_map_ids.clone()
+    m.added_map_ids.clear()
+    ids
+}
+
+/// Whether the current map changed since the last drain
+/// (game.App.on_current_map_changed input; read current_map_radius after).
+pub fn MapManager.take_current_map_changed(mut m: MapManager) -> bool {
+    let changed = m.current_map_changed_flag
+    m.current_map_changed_flag = false
+    changed
+}
+
+/// Drop squares (and stale load bookkeeping) outside the grid; removed
+/// squares queue for take_removed_squares. In instance mode nothing is
+/// pruned — the instance map is not in the normal grid.
+pub fn MapManager.prune_outside_grid(mut m: MapManager, grid_set: std.Set<i32>, in_instance: bool) {
+    if in_instance {
+        return
+    }
+    let retain_offscreen_off = match m.streaming_policy {
+        .Some(policy) => !policy.retain_offscreen,
+        .None => false,
+    }
+    let stale: Vec<i32> = []
+    for map_id in m.map_squares.keys() {
+        // A world entity's map (a boat deck) is never in the grid: it lives
+        // as long as the entity, or every move of the grid while sailing
+        // would drop the deck and rebuild it.
+        let outside_view = retain_offscreen_off && !m.is_map_in_view(map_id)
+        if (!grid_set.contains(map_id) || outside_view)
+            && !m.world_entity_map_ids.contains(map_id)
+            && !m.retained_scenery_map_ids.contains(map_id) {
+            stale.push(map_id)
+        }
+    }
+    for id in stale.view_of() {
+        match m.map_squares.remove(id) {
+            .Some(square) => m.removed_squares.push(square),
+            .None => {}
+        }
+    }
+    let stale_loading: Vec<i32> = []
+    for id in m.loading_map_ids.items_view() {
+        if !grid_set.contains(id) {
+            stale_loading.push(id)
+        }
+    }
+    for id in stale_loading.view_of() {
+        m.loading_map_ids.remove(id)
+    }
+    let stale_retries: Vec<i32> = []
+    for id in m.map_load_retry_after.keys() {
+        if !grid_set.contains(id) {
+            stale_retries.push(id)
+        }
+    }
+    for id in stale_retries.view_of() {
+        m.map_load_failure_counts.remove(id)
+        m.map_load_retry_after.remove(id)
+    }
+}
+
+/// Reserve the last percent for the scene swap and a valid ground height.
+pub fn MapManager.login_progress(m: MapManager, frame_count: i32, in_instance: bool) -> i32 {
+    if in_instance {
+        return if m.is_scene_ready(frame_count, in_instance) { 99 } else { 0 }
+    }
+    let required: i32 = 0
+    let ready: i32 = 0
+    for id in m.grid_map_ids.view_of() {
+        if !m.gates_scene(id) {
+            continue
+        }
+        required += 1
+        if m.is_target_map_ready(id, frame_count) {
+            ready += 1
+        }
+    }
+    if required > 0 {
+        let progress = (100 * ready) / required
+        if progress < 99 { progress } else { 99 }
+    } else {
+        0
+    }
+}
+
+pub fn MapManager.is_scene_ready(m: MapManager, frame_count: i32, in_instance: bool) -> bool {
+    if in_instance {
+        // Applying an instance clears the normal grid before installing
+        // its composed scene.
+        if m.grid_map_ids.len() > 0 || m.active_grid_map_count > 0 {
+            return false
+        }
+        let i: u64 = 0
+        while i < m.map_squares.len() {
+            match m.map_squares.key_view_at(i) {
+                .Some(k) => {
+                    let map_id = k
+                    match m.map_squares.value_view_at(i) {
+                        .Some(map) => {
+                            if !m.world_entity_map_ids.contains(map_id) && map.can_render(frame_count) {
+                                return true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            i += 1
+        }
+        return false
+    }
+    m.grid_revision > 0 && !m.grid_transition_pending && m.is_target_grid_ready(frame_count)
+}
+
+/// Whether the square the view is centred on, the player's, can be drawn.
+/// A teleport leaves it unbuilt for a moment; walking over a square edge
+/// streams the next squares in while it stays.
+pub fn MapManager.is_view_square_ready(m: MapManager, frame_count: i32, in_instance: bool) -> bool {
+    m.is_square_ready_at(m.view_x.floor().to_i32(), m.view_z.floor().to_i32(), frame_count, in_instance)
+}
+
+/// Whether the square holding the tile is drawn: built, and in the active
+/// grid, which switches once the required near view of the new one is
+/// built. A frame asks this of the player's tile before streaming has
+/// caught up with it (the view is last frame's).
+pub fn MapManager.is_square_ready_at(m: MapManager, tile_x: i32, tile_z: i32, frame_count: i32, in_instance: bool) -> bool {
+    if in_instance {
+        return m.is_scene_ready(frame_count, in_instance)
+    }
+    // Walking can bring an unfinished optional neighbor into the required
+    // near group. The loading UI must wait for that group, not only our
+    // own map. The frame holds ask is_square_drawn_at.
+    if !m.is_target_grid_ready(frame_count) {
+        return false
+    }
+    let map_id = rs.map.get_map_square_id(rs.map.get_map_index_from_tile(tile_x), rs.map.get_map_index_from_tile(tile_z))
+    if m.invalid_map_ids.contains(map_id) {
+        return true
+    }
+    match m.map_squares.get_view(map_id) {
+        .Some(map) => m.active_grid_map_id_set.contains(map_id) && !map.far_only && map.can_render(frame_count),
+        .None => false,
+    }
+}
+
+/// Whether the square holding the tile is on screen now: built, and in
+/// the grid being drawn. The frame holds ask this, not
+/// is_square_ready_at. Walking brings an unbuilt neighbour into the
+/// required near group while the player's own square is still drawn;
+/// holding the last frame for that froze the world on every square edge
+/// where neighbours are not built ahead. A teleport is still held: its
+/// square is not in the drawn grid until its near group is built, and
+/// one that lands inside the drawn grid is held by the view's jump until
+/// that group is.
+pub fn MapManager.is_square_drawn_at(m: MapManager, tile_x: i32, tile_z: i32, frame_count: i32, in_instance: bool) -> bool {
+    if in_instance {
+        return m.is_scene_ready(frame_count, in_instance)
+    }
+    if m.view_jumped || m.jumped_since_update(tile_x, tile_z) {
+        return false
+    }
+    let map_id = rs.map.get_map_square_id(rs.map.get_map_index_from_tile(tile_x), rs.map.get_map_index_from_tile(tile_z))
+    if m.invalid_map_ids.contains(map_id) {
+        return true
+    }
+    match m.map_squares.get_view(map_id) {
+        .Some(map) => m.active_grid_map_id_set.contains(map_id) && !map.far_only && map.can_render(frame_count),
+        .None => false,
+    }
+}
+
+/// WebGL asks about the player's tile before this frame's update(), so on
+/// the frame of a teleport the view is still last frame's: the jump is
+/// measured here as well. A tile outside the streamed scene is left out,
+/// since update() keeps such a view at the scene's centre.
+pub fn MapManager.jumped_since_update(m: MapManager, tile_x: i32, tile_z: i32) -> bool {
+    if m.grid_revision <= 0 {
+        return false
+    }
+    if m.using_scene_base_streaming
+        && (tile_x.to_f64() < m.current_scene_base_x.to_f64()
+            || tile_z.to_f64() < m.current_scene_base_y.to_f64()
+            || tile_x.to_f64() >= m.current_scene_base_x.to_f64() + SCENE_STREAM_SIZE_TILES.to_f64()
+            || tile_z.to_f64() >= m.current_scene_base_y.to_f64() + SCENE_STREAM_SIZE_TILES.to_f64()) {
+        return false
+    }
+    let dx = (tile_x.to_f64() - m.view_x).abs()
+    let dz = (tile_z.to_f64() - m.view_z).abs()
+    std.f64.max(dx, dz) > VIEW_JUMP_TILES.to_f64()
+}
+
+pub fn MapManager.is_target_grid_ready(m: MapManager, frame_count: i32) -> bool {
+    for id in m.grid_map_ids.view_of() {
+        if !m.gates_scene(id) {
+            continue
+        }
+        if !m.is_target_map_ready(id, frame_count) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn MapManager.is_target_map_ready(m: MapManager, map_id: i32, frame_count: i32) -> bool {
+    if m.invalid_map_ids.contains(map_id) {
+        return true
+    }
+    match m.map_squares.get_view(map_id) {
+        .Some(map) => map.can_render(frame_count) && (!map.far_only || !m.requires_full_detail(map_id)),
+        .None => false,
+    }
+}
+
+/// The near squares a view centred on the tile needs in full detail and
+/// that aren't resident, nearest first. (mapX, mapY) pairs.
+pub fn MapManager.squares_to_prepare(m: MapManager, tile_x: f64, tile_y: f64, range_tiles: f64) -> Vec<(i32, i32)> {
+    let reach = std.f64.min(range_tiles, SCENE_READY_RANGE_TILES.to_f64()) + CHUNK_SIZE.to_f64()
+    let squares: Vec<(i32, i32)> = []
+    let map_x = ((tile_x - reach) / 64.0).floor().to_i32()
+    let end_x = ((tile_x + reach) / 64.0).floor().to_i32()
+    while map_x <= end_x {
+        let map_y = ((tile_y - reach) / 64.0).floor().to_i32()
+        let end_y = ((tile_y + reach) / 64.0).floor().to_i32()
+        while map_y <= end_y {
+            if map_x >= 0 && map_y >= 0 && map_x < MAX_MAP_X && map_y < MAX_MAP_Y {
+                let id = rs.map.get_map_square_id(map_x, map_y)
+                let resident_far = match m.map_squares.get_view(id) {
+                    .Some(sq) => sq.far_only,
+                    .None => true,
+                }
+                let resident_missing = match m.map_squares.get_view(id) {
+                    .Some(_) => false,
+                    .None => true,
+                }
+                if !m.invalid_map_ids.contains(id) && (resident_missing || resident_far) {
+                    squares.push((map_x, map_y))
+                }
+            }
+            map_y += 1
+        }
+        map_x += 1
+    }
+    // Nearest first (insertion sort; the lists are a few dozen squares).
+    let i: u64 = 1
+    while i < squares.len() {
+        let key = squares[i]
+        let key_d = get_map_distance_sq(tile_x, tile_y, key.0, key.1)
+        let j = i
+        while j > 0 && get_map_distance_sq(tile_x, tile_y, squares[j - 1].0, squares[j - 1].1) > key_d {
+            squares[j] = squares[j - 1]
+            j -= 1
+        }
+        squares[j] = key
+        i += 1
+    }
+    squares
+}
+
+pub fn MapManager.is_waiting_for_full_scene(m: MapManager, frame_count: i32, in_instance: bool) -> bool {
+    match m.streaming_policy {
+        .Some(policy) => policy.wait_for_visible && !in_instance && !m.is_target_grid_ready(frame_count),
+        .None => false,
+    }
+}
+
+pub fn MapManager.has_pending_map_loads(m: MapManager, frame_count: i32) -> bool {
+    let preload_off = match m.streaming_policy {
+        .Some(policy) => !policy.preload_offscreen,
+        .None => false,
+    }
+    for id in m.grid_map_ids.view_of() {
+        let map_id = id
+        if preload_off && !m.is_map_in_view(map_id) {
+            continue
+        }
+        if !m.invalid_map_ids.contains(map_id) {
+            match m.map_squares.get_view(map_id) {
+                .Some(map) => {
+                    if !map.can_render(frame_count) {
+                        return true
+                    }
+                }
+                .None => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Quality recovery depends on the visible footprint, independently of
+/// warm scenery preloads.
+pub fn MapManager.has_pending_visible_map_loads(m: MapManager, frame_count: i32, in_instance: bool) -> bool {
+    if in_instance {
+        return !m.is_scene_ready(frame_count, in_instance)
+    }
+    for id in m.grid_map_ids.view_of() {
+        if m.is_map_in_view(id) && !m.is_target_map_ready(id, frame_count) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn MapManager.gates_scene(m: MapManager, map_id: i32) -> bool {
+    match m.streaming_policy {
+        .Some(policy) => {
+            if policy.wait_for_visible { m.is_map_in_view(map_id) } else { m.requires_full_detail(map_id) }
+        }
+        .None => m.requires_full_detail(map_id),
+    }
+}
+
+pub fn MapManager.requires_full_detail(m: MapManager, map_id: i32) -> bool {
+    if !m.using_scene_base_streaming || m.view_range_tiles < 0 {
+        return m.is_map_in_view(map_id)
+    }
+    m.is_map_within(map_id, std.num.min(m.view_range_tiles, SCENE_READY_RANGE_TILES))
+}
+
+pub fn MapManager.is_map_in_view(m: MapManager, map_id: i32) -> bool {
+    m.is_map_within(map_id, m.view_range_tiles)
+}
+
+pub fn MapManager.is_map_within(m: MapManager, map_id: i32, range: i32) -> bool {
+    if range < 0 {
+        return true
+    }
+    let x = js.sar(map_id, 8).to_f64() * 64.0 + 32.0
+    let z = (map_id & 0xff).to_f64() * 64.0 + 32.0
+    let dx = (m.view_x - x).abs() - 32.0
+    let dz = (m.view_z - z).abs() - 32.0
+    std.f64.max(std.f64.max(dx, dz), 0.0) <= (range + CHUNK_SIZE).to_f64()
+}
+
+pub fn MapManager.commit_target_grid_as_active(mut m: MapManager) {
+    let active: Vec<i32> = []
+    for id in m.grid_map_ids.view_of() {
+        if m.is_map_in_view(id) {
+            active.push(id)
+        }
+    }
+    m.active_grid_map_count = active.len().to_i32()
+    m.active_grid_map_ids = active.clone()
+    let active_set: std.Set<i32> = std.Set.new()
+    for id in active.view_of() {
+        active_set.insert(id)
+    }
+    m.active_grid_map_id_set = active_set
+    m.active_grid_min_map_x = m.grid_min_map_x
+    m.active_grid_max_map_x = m.grid_max_map_x
+    m.active_grid_min_map_y = m.grid_min_map_y
+    m.active_grid_max_map_y = m.grid_max_map_y
+    m.active_using_scene_base_streaming = m.using_scene_base_streaming
+    m.active_scene_base_x = m.current_scene_base_x
+    m.active_scene_base_y = m.current_scene_base_y
+    m.active_expanded_map_loading = m.current_expanded_map_loading
+    let grid_set = m.grid_map_id_set.clone()
+    m.prune_outside_grid(grid_set, false)
+    m.grid_transition_pending = false
+}
+
+pub fn MapManager.resolve_expanded_map_loading(m: MapManager, expanded_map_loading: i32, distance: Option<i32>) -> i32 {
+    let distance = match distance {
+        .Some(d) => std.num.min(1024, d),
+        .None => 0,
+    }
+    let cap = std.num.max(SCENE_MAX_EXPANDED_LEVEL, get_scenery_padding(distance))
+    std.num.max(0, std.num.min(cap, expanded_map_loading))
+}
+
+/// Sort the active grid front-to-back from a camera anchor (the TS
+/// collectRenderGridMapIds, which sorts in place).
+pub fn MapManager.collect_render_grid_map_ids(mut m: MapManager, pos_x: f64, pos_z: f64) {
+    insertion_sort_ids(mut m.active_grid_map_ids, { id => get_map_distance_sq(pos_x, pos_z, js.sar(id, 8), id & 0xff) })
+}
+
+pub fn MapManager.retain_ready_scenery(mut m: MapManager, outgoing: [i32], frame_count: i32) {
+    // Reserve room for the new target even if its workers have yet to finish.
+    let capacity = std.num.max(0, m.max_resident_maps - m.grid_map_ids.len().to_i32() - m.world_entity_map_ids.len().to_i32())
+    let candidates: Vec<i32> = []
+    let seen: std.Set<i32> = std.Set.new()
+    for id in m.retained_scenery_map_ids.items_view() {
+        if !seen.contains(id) {
+            seen.insert(id)
+            candidates.push(id)
+        }
+    }
+    for id in outgoing {
+        if !seen.contains(id) {
+            seen.insert(id)
+            candidates.push(id)
+        }
+    }
+    let ready: Vec<i32> = []
+    for id in candidates.view_of() {
+        let map_id = id
+        if m.grid_map_id_set.contains(map_id) || m.world_entity_map_ids.contains(map_id) {
+            continue
+        }
+        match m.map_squares.get_view(map_id) {
+            .Some(map) => {
+                if map.can_render(frame_count) {
+                    ready.push(map_id)
+                }
+            }
+            .None => {}
+        }
+    }
+    let view_x = m.view_x
+    let view_z = m.view_z
+    insertion_sort_ids(mut ready, { id => get_map_distance_sq(view_x, view_z, js.sar(id, 8), id & 0xff) })
+    let retained: std.Set<i32> = std.Set.new()
+    let i: u64 = 0
+    while i < ready.len() && i < capacity.to_u64() {
+        retained.insert(ready[i])
+        i += 1
+    }
+    m.retained_scenery_map_ids = retained
+}
+
+pub fn MapManager.release_retained_scenery(mut m: MapManager) {
+    let ids: Vec<i32> = []
+    for id in m.retained_scenery_map_ids.items_view() {
+        ids.push(id)
+    }
+    for id in ids.view_of() {
+        let map_id = id
+        if !m.grid_map_id_set.contains(map_id) && !m.world_entity_map_ids.contains(map_id) {
+            match m.map_squares.remove(map_id) {
+                .Some(square) => m.removed_squares.push(square),
+                .None => {}
+            }
+        }
+    }
+    m.retained_scenery_map_ids.clear()
+}
+
+/// Per-frame streaming update. `scene_base` is the authoritative scene
+/// base tile (None = the TS undefined, Number|0 = 0 but not finite-positive
+/// so map/radius streaming is used); `looked_corner` is content.Views'
+/// viewCorner() when someone looks from afar (it overrides scene_base);
+/// `in_instance` is ClientState.inInstance. Removed squares queue for
+/// take_removed_squares; loads queue for take_load_requests.
+pub fn MapManager.update(mut m: MapManager, pos_x_in: f64, pos_z_in: f64, camera: Camera, frame_count: i32, map_radius: i32, in_instance: bool, scene_base: Option<(i32, i32)>, expanded_map_loading: Option<i32>, stream_range_tiles: Option<i32>, retain_reduced_scenery_until: Option<f64>, looked_corner: Option<(i32, i32)>) needs { host.Clock } {
+    // In instance mode, skip grid rebuild entirely — only render the
+    // instance scene.
+    if in_instance {
+        if m.retained_scenery_map_ids.len() > 0 {
+            m.release_retained_scenery()
+        }
+        m.visible_map_ids.clear()
+        m.visible_maps.clear()
+        let i: u64 = 0
+        while i < m.map_squares.len() {
+            match m.map_squares.key_view_at(i) {
+                .Some(k) => {
+                    match m.map_squares.value_view_at(i) {
+                        .Some(map_square) => {
+                            if map_square.can_render(frame_count) {
+                                m.visible_map_ids.push(k)
+                                m.visible_maps.push(map_square.to_owned())
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            i += 1
+        }
+        return
+    }
+    // Who looks from afar gets the map there.
+    let scene_base = match looked_corner {
+        .Some(corner) => std.Option.Some(corner),
+        .None => scene_base,
+    }
+    let base: Option<(i32, i32)> = match scene_base {
+        .Some(b) => {
+            if b.0 >= 0 && b.1 >= 0 { std.Option.Some(b) } else { .None }
+        }
+        .None => .None,
+    }
+    let pos_x = pos_x_in
+    let pos_z = pos_z_in
+    let base_x = match base {
+        .Some(b) => b.0,
+        .None => 0,
+    }
+    let base_y = match base {
+        .Some(b) => b.1,
+        .None => 0,
+    }
+    // A rebuild can arrive before this renderer frame has the new player
+    // coordinates. Anchor loading to its authoritative target rather
+    // than publishing an empty view.
+    if base.is_some()
+        && (pos_x < base_x.to_f64()
+            || pos_z < base_y.to_f64()
+            || pos_x >= base_x.to_f64() + SCENE_STREAM_SIZE_TILES.to_f64()
+            || pos_z >= base_y.to_f64() + SCENE_STREAM_SIZE_TILES.to_f64()) {
+        pos_x = base_x.to_f64() + SCENE_STREAM_HALF_TILES.to_f64()
+        pos_z = base_y.to_f64() + SCENE_STREAM_HALF_TILES.to_f64()
+    }
+    let previous_view_range = m.view_range_tiles
+    // A teleport can land in a square the drawn grid already holds, next
+    // to ones that are not built: unlike a walk, the view arrives there
+    // in one frame.
+    if m.grid_revision > 0
+        && std.f64.max((pos_x - m.view_x).abs(), (pos_z - m.view_z).abs()) > VIEW_JUMP_TILES.to_f64() {
+        m.view_jumped = true
+    }
+    m.view_x = pos_x
+    m.view_z = pos_z
+    m.view_range_tiles = match stream_range_tiles {
+        .Some(t) => std.num.max(0, t),
+        .None => -1,
+    }
+    let player_map_x = (pos_x / 64.0).floor().to_i32()
+    let player_map_y = (pos_z / 64.0).floor().to_i32()
+    let expanded_loading_level = m.resolve_expanded_map_loading(expanded_map_loading ?? 0, stream_range_tiles)
+    let use_scene_base_streaming = base.is_some()
+    let same_focus = use_scene_base_streaming == m.using_scene_base_streaming
+        && (if use_scene_base_streaming {
+            base_x == m.current_scene_base_x && base_y == m.current_scene_base_y
+        } else {
+            player_map_x == m.current_map_x && player_map_y == m.current_map_y
+        })
+    let retain_offscreen_off = match m.streaming_policy {
+        .Some(policy) => !policy.retain_offscreen,
+        .None => false,
+    }
+    let retain_until_ok = match retain_reduced_scenery_until {
+        .Some(until) => host.Clock.now_ms() < until,
+        .None => false,
+    }
+    let retain_scenery = same_focus && !retain_offscreen_off && !m.low_end && retain_until_ok
+    let sort_x = camera.get_pos_x()
+    let sort_z = camera.get_pos_z()
+    // Recalculate the grid when the authoritative scene base changes
+    // (OSRS-style) or, when unavailable, when player map/radius changes.
+    let radius_changed = map_radius != m.current_map_radius
+    let cull_range = if m.low_end {
+        match stream_range_tiles {
+            .Some(t) => t + LOW_END_RANGE_MARGIN_TILES,
+            .None => -1,
+        }
+    } else {
+        -1
+    }
+    let resident_map_budget = std.num.max(0, m.max_resident_maps - m.world_entity_map_ids.len().to_i32())
+    let range_stale = cull_range >= 0
+        && (cull_range != m.range_built_tiles
+            || resident_map_budget != m.range_built_map_budget
+            || std.f64.max((pos_x - m.range_built_x).abs(), (pos_z - m.range_built_z).abs()) > LOW_END_REBUILD_MOVE_TILES.to_f64())
+    let map_square_changed = range_stale
+        || (if use_scene_base_streaming {
+            !m.using_scene_base_streaming
+                || base_x != m.current_scene_base_x
+                || base_y != m.current_scene_base_y
+                || expanded_loading_level != m.current_expanded_map_loading
+        } else {
+            m.using_scene_base_streaming
+                || player_map_x != m.current_map_x
+                || player_map_y != m.current_map_y
+                || radius_changed
+        })
+    if map_square_changed {
+        let outgoing: Vec<i32> = if retain_scenery && m.view_range_tiles >= 0 && m.view_range_tiles < previous_view_range {
+            m.grid_map_ids.clone()
+        } else {
+            []
+        }
+        m.grid_revision = js.to_int32(m.grid_revision.to_f64() + 1.0)
+        let min_map_x: i32 = 0
+        let max_map_x: i32 = -1
+        let min_map_y: i32 = 0
+        let max_map_y: i32 = -1
+        if use_scene_base_streaming {
+            m.using_scene_base_streaming = true
+            m.current_scene_base_x = base_x
+            m.current_scene_base_y = base_y
+            m.current_expanded_map_loading = expanded_loading_level
+            let expanded_tiles = expanded_loading_level * SCENE_EXPANDED_STEP_TILES
+            let scene_min_x = base_x - expanded_tiles
+            let scene_min_y = base_y - expanded_tiles
+            let scene_max_x = base_x + SCENE_STREAM_SIZE_TILES - 1 + expanded_tiles
+            let scene_max_y = base_y + SCENE_STREAM_SIZE_TILES - 1 + expanded_tiles
+            min_map_x = (scene_min_x.to_f64() / 64.0).floor().to_i32()
+            max_map_x = (scene_max_x.to_f64() / 64.0).floor().to_i32()
+            min_map_y = (scene_min_y.to_f64() / 64.0).floor().to_i32()
+            max_map_y = (scene_max_y.to_f64() / 64.0).floor().to_i32()
+            let center_tile_x = base_x + SCENE_STREAM_HALF_TILES
+            let center_tile_y = base_y + SCENE_STREAM_HALF_TILES
+            let center_map_x = (center_tile_x.to_f64() / 64.0).floor().to_i32()
+            let center_map_y = (center_tile_y.to_f64() / 64.0).floor().to_i32()
+            m.current_map_x = center_map_x
+            m.current_map_y = center_map_y
+            m.current_map_radius = std.num.max(
+                std.num.max(std.i32.abs(center_map_x - min_map_x), std.i32.abs(max_map_x - center_map_x)),
+                std.num.max(std.i32.abs(center_map_y - min_map_y), std.i32.abs(max_map_y - center_map_y)),
+            )
+        } else {
+            m.using_scene_base_streaming = false
+            m.current_scene_base_x = -1
+            m.current_scene_base_y = -1
+            m.current_expanded_map_loading = 0
+            m.current_map_x = player_map_x
+            m.current_map_y = player_map_y
+            m.current_map_radius = map_radius
+            min_map_x = player_map_x - map_radius
+            max_map_x = player_map_x + map_radius
+            min_map_y = player_map_y - map_radius
+            max_map_y = player_map_y + map_radius
+        }
+        m.current_map_changed_flag = true
+        m.range_built_x = pos_x
+        m.range_built_z = pos_z
+        m.range_built_tiles = cull_range
+        m.range_built_map_budget = resident_map_budget
+        let cull_sq = cull_range.to_f64() * cull_range.to_f64()
+        let own_map_id = rs.map.get_map_square_id(player_map_x, player_map_y)
+        // Both draw backends use a square radius in tile space. Its chunk
+        // padding covers the eight tiles of player travel between low-end
+        // grid rebuilds.
+        let footprint = m.view_range_tiles + CHUNK_SIZE
+        let use_square_footprint = cull_range >= 0
+            && count_maps_within_axis(pos_x, footprint.to_f64(), std.num.max(0, min_map_x), std.num.min(MAX_MAP_X - 1, max_map_x))
+                * count_maps_within_axis(pos_z, footprint.to_f64(), std.num.max(0, min_map_y), std.num.min(MAX_MAP_Y - 1, max_map_y))
+                <= resident_map_budget
+        // Build the streaming grid.
+        m.grid_map_ids.clear()
+        m.grid_map_id_set.clear()
+        m.grid_min_map_x = -1
+        m.grid_max_map_x = -1
+        m.grid_min_map_y = -1
+        m.grid_max_map_y = -1
+        let mx = min_map_x
+        while mx <= max_map_x {
+            let my = min_map_y
+            while my <= max_map_y {
+                if mx >= 0 && my >= 0 && mx < MAX_MAP_X && my < MAX_MAP_Y {
+                    let map_id = rs.map.get_map_square_id(mx, my)
+                    if !m.invalid_map_ids.contains(map_id) {
+                        let culled = cull_range >= 0
+                            && map_id != own_map_id
+                            && (if use_square_footprint {
+                                !m.is_map_in_view(map_id)
+                            } else {
+                                get_map_distance_sq(pos_x, pos_z, mx, my) > cull_sq
+                            })
+                        if !culled {
+                            m.grid_map_ids.push(map_id)
+                            m.grid_map_id_set.insert(map_id)
+                            if m.grid_min_map_x == -1 || mx < m.grid_min_map_x {
+                                m.grid_min_map_x = mx
+                            }
+                            if m.grid_max_map_x == -1 || mx > m.grid_max_map_x {
+                                m.grid_max_map_x = mx
+                            }
+                            if m.grid_min_map_y == -1 || my < m.grid_min_map_y {
+                                m.grid_min_map_y = my
+                            }
+                            if m.grid_max_map_y == -1 || my > m.grid_max_map_y {
+                                m.grid_max_map_y = my
+                            }
+                        }
+                    }
+                }
+                my += 1
+            }
+            mx += 1
+        }
+        m.grid_map_count = m.grid_map_ids.len().to_i32()
+        // Sort front-to-back based on the camera anchor (matches RS scene
+        // traversal intent), precomputing distances as the TS did.
+        let distances: std.Map<i32, f64> = std.Map.new()
+        for id in m.grid_map_ids.view_of() {
+            distances.insert(id, get_map_distance_sq(sort_x, sort_z, js.sar(id, 8), id & 0xff))
+        }
+        insertion_sort_ids(mut m.grid_map_ids, { id => distances.get_cloned(id) ?? 0.0 })
+        // Always prioritize the player's own map square first. When
+        // scene-base streaming triggers the rebuild, posX/posZ may still
+        // reflect the previous frame; the priority is the current map.
+        let priority_map_id = if cull_range >= 0 {
+            own_map_id
+        } else {
+            rs.map.get_map_square_id(m.current_map_x, m.current_map_y)
+        }
+        let pi: u64 = 1
+        while pi < m.grid_map_ids.len() {
+            if m.grid_map_ids[pi] == priority_map_id {
+                let tmp = m.grid_map_ids[0]
+                m.grid_map_ids[0] = priority_map_id
+                m.grid_map_ids[pi] = tmp
+                break
+            }
+            pi += 1
+        }
+        // Publish the near foreground together, including initial loads
+        // and teleports.
+        m.grid_transition_pending = true
+        if retain_scenery {
+            m.retain_ready_scenery(outgoing.view_of(), frame_count)
+        }
+    }
+    if !retain_scenery && m.retained_scenery_map_ids.len() > 0 {
+        m.release_retained_scenery()
+    }
+    // Required near squares build before optional foreground and
+    // off-screen scenery.
+    let view_map_count: i32 = 0
+    let grid_ids = m.grid_map_ids.clone()
+    for id in grid_ids.view_of() {
+        let map_id = id
+        if !m.is_map_in_view(map_id) {
+            continue
+        }
+        view_map_count += 1
+        if !m.active_grid_map_id_set.contains(map_id) {
+            m.grid_transition_pending = true
+        }
+        if m.requires_full_detail(map_id) {
+            let far_only = match m.map_squares.get_view(map_id) {
+                .Some(map) => map.far_only,
+                .None => false,
+            }
+            m.load_map(js.sar(map_id, 8), map_id & 0xff, far_only)
+        }
+    }
+    for id in grid_ids.view_of() {
+        let map_id = id
+        if m.is_map_in_view(map_id) && !m.requires_full_detail(map_id) {
+            m.load_map(js.sar(map_id, 8), map_id & 0xff, false)
+        }
+    }
+    if view_map_count != m.active_grid_map_count {
+        m.grid_transition_pending = true
+    }
+    let foreground_ready = m.is_target_grid_ready(frame_count)
+    if foreground_ready {
+        m.view_jumped = false
+    }
+    if m.grid_transition_pending && foreground_ready {
+        m.commit_target_grid_as_active()
+    } else if foreground_ready {
+        let retain_off = match m.streaming_policy {
+            .Some(policy) => !policy.retain_offscreen,
+            .None => false,
+        }
+        if retain_off {
+            let grid_set = m.grid_map_id_set.clone()
+            m.prune_outside_grid(grid_set, false)
+        }
+    }
+    let preload_on = match m.streaming_policy {
+        .Some(policy) => policy.preload_offscreen,
+        .None => true,
+    }
+    if foreground_ready && preload_on {
+        let background_loading = false
+        for id in m.loading_map_ids.items_view() {
+            if m.grid_map_id_set.contains(id) && !m.is_map_in_view(id) {
+                background_loading = true
+            }
+        }
+        if !background_loading {
+            for id in grid_ids.view_of() {
+                let map_id = id
+                if m.is_map_in_view(map_id) || m.map_squares.contains(map_id) {
+                    continue
+                }
+                m.load_map(js.sar(map_id, 8), map_id & 0xff, false)
+                if m.loading_map_ids.contains(map_id) || m.map_squares.contains(map_id) {
+                    break
+                }
+            }
+        }
+    }
+    // Collect visible maps from the active grid only.
+    m.visible_map_ids.clear()
+    m.visible_maps.clear()
+    m.collect_render_grid_map_ids(sort_x, sort_z)
+    for id in m.active_grid_map_ids.view_of() {
+        let map_id = id
+        if !m.is_map_in_view(map_id) {
+            continue
+        }
+        match m.map_squares.get_view(map_id) {
+            .Some(map_square) => {
+                if map_square.can_render(frame_count) {
+                    m.visible_map_ids.push(map_id)
+                    m.visible_maps.push(map_square.to_owned())
+                }
+            }
+            .None => {}
+        }
+    }
+    // World entity overlays are always visible on top of the normal world.
+    let world_ids: Vec<i32> = []
+    for id in m.world_entity_map_ids.items_view() {
+        world_ids.push(id)
+    }
+    for id in world_ids.view_of() {
+        match m.map_squares.get_view(id) {
+            .Some(map_square) => {
+                if map_square.can_render(frame_count) {
+                    m.visible_map_ids.push(id)
+                    m.visible_maps.push(map_square.to_owned())
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Reset all streaming state; removed squares are returned for deletion.
+pub fn MapManager.clean_up(mut m: MapManager) -> Vec<render.WebGLMapSquare> {
+    m.view_jumped = false
+    m.grid_revision = 0
+    m.current_map_x = -1
+    m.current_map_y = -1
+    m.current_map_radius = -1
+    m.using_scene_base_streaming = false
+    m.current_scene_base_x = -1
+    m.current_scene_base_y = -1
+    m.current_expanded_map_loading = 0
+    m.grid_map_ids.clear()
+    m.grid_map_count = 0
+    m.grid_map_id_set.clear()
+    m.grid_min_map_x = -1
+    m.grid_max_map_x = -1
+    m.grid_min_map_y = -1
+    m.grid_max_map_y = -1
+    m.active_grid_map_count = 0
+    m.active_grid_map_ids.clear()
+    m.active_grid_map_id_set.clear()
+    m.active_grid_min_map_x = -1
+    m.active_grid_max_map_x = -1
+    m.active_grid_min_map_y = -1
+    m.active_grid_max_map_y = -1
+    m.active_using_scene_base_streaming = false
+    m.active_scene_base_x = -1
+    m.active_scene_base_y = -1
+    m.active_expanded_map_loading = 0
+    m.grid_transition_pending = false
+    m.clear_maps()
+}
+

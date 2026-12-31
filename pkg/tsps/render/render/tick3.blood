@@ -1,0 +1,403 @@
+// Port of render/render/tick3.ts: per-client-tick NPC facing, rotation
+// and sequence stepping for one map square's batched (and just-spawned
+// unbatched) NPCs. Methods on render.WebGLOsrsRenderer (TS `host.`);
+// `host.osrsClient.*` becomes `app.*`. TS try/catch around loader loads
+// becomes try matches answering None.
+namespace render
+
+fn extra_anim_for_seq(pairs: Vec<(i32, render.AnimationFrames)>, seq_id: i32) -> Option<render.AnimationFrames> {
+    for pair in pairs.view_of() {
+        if pair.0 == seq_id {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+fn extra_lengths_for_seq(pairs: Vec<(i32, Option<Vec<i32>>)>, seq_id: i32) -> Option<Vec<i32>> {
+    for pair in pairs.view_of() {
+        if pair.0 == seq_id {
+            return pair.1.clone()
+        }
+    }
+    .None
+}
+
+fn frame_count_of(anim: Option<render.AnimationFrames>) -> i32 {
+    match anim {
+        .Some(a) => {
+            let n: i32 = a.frames.len().to_i32()
+            if n < 1 { 1 } else { n }
+        }
+        .None => 1
+    }
+}
+
+fn max_one(value: i32) -> i32 {
+    if value < 1 { 1 } else { value }
+}
+
+/// TS _ecsUpdateNpcClient.
+pub fn WebGLOsrsRenderer._ecs_update_npc_client(mut r: render.WebGLOsrsRenderer, mut app: game.App, map: render.WebGLMapSquare, client_ticks_elapsed: i32) needs { host.Cache, host.Log, host.Clock, host.Audio, host.Random } {
+    if client_ticks_elapsed <= 0 {
+        return
+    }
+    let batch: Vec<i32> = map.npc_entity_ids.clone()
+    let batch_count: i32 = batch.len().to_i32()
+
+    // The dynamic draw path can display live NPCs before a map's
+    // worker-built batch catches up; advance those during the gap.
+    let unbatched: Vec<i32> = []
+    let queried: Vec<i32> = app.npc_ecs.query_by_map(map.map_x, map.map_y)
+    for id in queried.view_of() {
+        if !app.npc_ecs.is_linked(id) || app.npc_ecs.get_world_view_id(id) >= 0 || batch.contains(id) {
+            continue
+        }
+        // A neighbouring square can still own the old batch during a crossing.
+        let has_visible_batch: bool = false
+        let visible_ids: Vec<i32> = r.map_manager.visible_map_ids.clone()
+        let other_idx: u64 = 0
+        while other_idx < visible_ids.len() {
+            let other_id: i32 = visible_ids[other_idx]
+            other_idx += 1
+            if other_id == map.id {
+                continue
+            }
+            match r.map_manager.map_squares.get_cloned(other_id) {
+                .Some(other) => {
+                    if other.npc_entity_ids.contains(id) && r.should_render_npc_ownership_from_map(mut app, other, id) {
+                        has_visible_batch = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !has_visible_batch {
+            unbatched.push(id)
+        }
+    }
+    let npc_count: i32 = batch_count + unbatched.len().to_i32()
+    if npc_count == 0 {
+        return
+    }
+
+    // The client cycle each step of this batch stands for, so a sequence
+    // that arrived partway through only steps from its own start.
+    let batch_end_cycle: i32 = app.player_ecs.get_client_cycle()
+
+    let t: i32 = 0
+    while t < client_ticks_elapsed {
+        let step_cycle: i32 = js.to_int32(batch_end_cycle.to_f64() - (client_ticks_elapsed - 1 - t).to_f64())
+        let j: i32 = 0
+        while j < npc_count {
+            let batch_index: i32 = if j < batch_count { j } else { -1 }
+            let id: i32 = if batch_index >= 0 { batch[batch_index.to_u64()] } else { unbatched[(j - batch_count).to_u64()] }
+            j += 1
+            if !app.npc_ecs.is_active(id) || !app.npc_ecs.is_linked(id) {
+                continue
+            }
+            if !r.should_render_npc_ownership_from_map(mut app, map, id) {
+                continue
+            }
+            r.step_one_npc_client_tick(mut app, map, id, batch_index, step_cycle)
+        }
+        t += 1
+    }
+}
+
+pub fn WebGLOsrsRenderer.step_one_npc_client_tick(mut r: render.WebGLOsrsRenderer, mut app: game.App, map: render.WebGLMapSquare, id: i32, batch_index: i32, step_cycle: i32) needs { host.Cache, host.Log, host.Clock, host.Audio, host.Random } {
+    let walking_now: bool = app.npc_ecs.should_use_walk_anim(id)
+    let movement_orientation: Option<i32> = if walking_now { app.npc_ecs.get_current_step_rot(id) } else { .None }
+    app.npc_ecs.set_walking(id, walking_now)
+
+    let npc_world_x: i32 = app.npc_ecs.get_world_x(id)
+    let npc_world_y: i32 = app.npc_ecs.get_world_y(id)
+    let desired_facing: Option<i32> = .None
+
+    let npc_interaction_index: i32 = app.npc_ecs.get_interaction_index(id)
+    if npc_interaction_index >= 0 {
+        match rs.interaction.decode_interaction_index(npc_interaction_index) {
+            .Some(interaction) => {
+                match interaction.target_type {
+                    .Player => {
+                        match app.player_ecs.get_index_for_server_id(interaction.id) {
+                            .Some(target_idx) => {
+                                let px: i32 = app.player_ecs.get_x(target_idx)
+                                let py: i32 = app.player_ecs.get_y(target_idx)
+                                match game.utils.compute_facing_rotation(npc_world_x - px, npc_world_y - py) {
+                                    .Some(facing) => {
+                                        desired_facing = .Some(facing)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .Npc => {
+                        match app.npc_ecs.get_ecs_id_for_server(interaction.id) {
+                            .Some(target_ecs) => {
+                                if app.npc_ecs.is_linked(target_ecs) {
+                                    let target_map_id: i32 = app.npc_ecs.get_map_id(target_ecs)
+                                    let target_map_x: i32 = js.sar(target_map_id, 8) & 255
+                                    let target_map_y: i32 = target_map_id & 255
+                                    let target_world_x: i32 = js.to_int32(js.shl(target_map_x, 13).to_f64() + app.npc_ecs.get_x(target_ecs).to_f64())
+                                    let target_world_y: i32 = js.to_int32(js.imul(target_map_y, 8192).to_f64() + app.npc_ecs.get_y(target_ecs).to_f64())
+                                    match game.utils.compute_facing_rotation(npc_world_x - target_world_x, npc_world_y - target_world_y) {
+                                        .Some(facing) => {
+                                            desired_facing = .Some(facing)
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    match desired_facing {
+        .Some(_) => {}
+        .None => {
+            match movement_orientation {
+                .Some(orientation) => {
+                    if walking_now {
+                        desired_facing = .Some(orientation)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    match desired_facing {
+        .Some(facing) => app.npc_ecs.set_target_rot(id, facing),
+        .None => {}
+    }
+
+    // Rotate toward the target orientation with the rotation speed.
+    let rot: i32 = app.npc_ecs.get_rotation(id)
+    let target_rot: i32 = app.npc_ecs.get_target_rot(id)
+    if rot != target_rot {
+        let step: i32 = app.npc_ecs.get_rotation_speed(id)
+        let new_rot: i32 = game.movement.interpolate_rotation(rot, target_rot, step)
+        app.npc_ecs.set_rotation(id, new_rot)
+    }
+
+    let seq_id: i32 = app.npc_ecs.get_seq_id(id)
+    let seq_delay: i32 = app.npc_ecs.get_seq_delay(id)
+    let extra_anim_map: Option<Vec<(i32, render.AnimationFrames)>> = if batch_index >= 0 && batch_index.to_u64() < map.npc_extra_anims.len() {
+        map.npc_extra_anims[batch_index.to_u64()].clone()
+    } else {
+        .None
+    }
+    let extra_len_map: Option<Vec<(i32, Option<Vec<i32>>)>> = if batch_index >= 0 && batch_index.to_u64() < map.npc_extra_frame_lengths.len() {
+        map.npc_extra_frame_lengths[batch_index.to_u64()].clone()
+    } else {
+        .None
+    }
+    let movement_ids: render.render.anim.NpcMovementSeqIds = r.resolve_npc_movement_sequence_ids(mut app, id)
+    let movement_seq_id: i32 = movement_ids.movement_seq_id
+    let idle_seq_id: i32 = movement_ids.idle_seq_id
+    let walk_seq_id: i32 = movement_ids.walk_seq_id
+
+    let idle_anim: Option<render.AnimationFrames> = if batch_index >= 0 && batch_index.to_u64() < map.npc_idle_frames.len() {
+        .Some(map.npc_idle_frames[batch_index.to_u64()].clone())
+    } else {
+        .None
+    }
+    let walk_anim: Option<render.AnimationFrames> = if batch_index >= 0 && batch_index.to_u64() < map.npc_walk_frames.len() {
+        map.npc_walk_frames[batch_index.to_u64()].clone()
+    } else {
+        .None
+    }
+    let movement_anim: Option<render.AnimationFrames> = if movement_seq_id == idle_seq_id {
+        idle_anim.clone()
+    } else if movement_seq_id == walk_seq_id {
+        match walk_anim.clone() {
+            .Some(w) => .Some(w),
+            .None => idle_anim.clone()
+        }
+    } else {
+        .None
+    }
+    let idle_lengths: Option<Vec<i32>> = if batch_index >= 0 && batch_index.to_u64() < map.npc_idle_frame_lengths.len() {
+        .Some(map.npc_idle_frame_lengths[batch_index.to_u64()].clone())
+    } else {
+        .None
+    }
+    let walk_lengths: Option<Vec<i32>> = if batch_index >= 0 && batch_index.to_u64() < map.npc_walk_frame_lengths.len() {
+        map.npc_walk_frame_lengths[batch_index.to_u64()].clone()
+    } else {
+        .None
+    }
+    let movement_lengths: Option<Vec<i32>> = if movement_seq_id == idle_seq_id {
+        idle_lengths.clone()
+    } else if movement_seq_id == walk_seq_id {
+        match walk_lengths.clone() {
+            .Some(w) => .Some(w),
+            .None => idle_lengths.clone()
+        }
+    } else {
+        .None
+    }
+
+    let next_movement_seq_id: i32 = movement_seq_id
+    let current_movement_seq_id: i32 = app.npc_ecs.get_movement_seq_id(id)
+    if next_movement_seq_id != current_movement_seq_id {
+        // Movement frames are NOT reset on seq change between valid
+        // sequences; bounds checks in stepping reset if needed.
+        app.npc_ecs.set_movement_seq_id(id, next_movement_seq_id)
+    }
+
+    if next_movement_seq_id < 0 {
+        if app.npc_ecs.get_movement_frame_index(id) != 0 || app.npc_ecs.get_movement_anim_tick(id) != 0 || app.npc_ecs.get_movement_loop_count(id) != 0 {
+            app.npc_ecs.set_movement_frame_index(id, 0)
+            app.npc_ecs.set_movement_anim_tick(id, 0)
+            app.npc_ecs.set_movement_loop_count(id, 0)
+        }
+    } else {
+        let movement_seq_type: Option<rs.config.seqtype.SeqType> = match try app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, next_movement_seq_id) {
+            .Ok(t) => .Some(t),
+            .Err(_) => .None
+        }
+        let movement_frame_count: i32 = frame_count_of(movement_anim)
+        if movement_frame_count <= 1 {
+            match movement_seq_type.clone() {
+                .Some(seq_t) => {
+                    if seq_t.is_skeletal_seq() || seq_t.skeletal_id >= 0 {
+                        movement_frame_count = max_one(seq_t.get_skeletal_duration())
+                    } else {
+                        movement_frame_count = max_one(seq_t.frame_ids.len().to_i32())
+                        let lengths_short: bool = match movement_lengths.clone() {
+                            .Some(lengths) => lengths.len().to_i32() < movement_frame_count,
+                            .None => true
+                        }
+                        if lengths_short {
+                            // Share SeqType.frameLengths directly so batched
+                            // 1-frame placeholders do not allocate per NPC
+                            // per cycle.
+                            if !seq_t.frame_lengths.is_empty() {
+                                movement_lengths = .Some(seq_t.frame_lengths.clone())
+                            } else {
+                                let filled: Vec<i32> = []
+                                let k: i32 = 0
+                                while k < movement_frame_count {
+                                    filled.push(seq_t.get_frame_length(k))
+                                    k += 1
+                                }
+                                movement_lengths = .Some(move filled)
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let movement_step: render.render.anim.NpcSequenceTrackStep = r.step_npc_sequence_track(app.npc_ecs.get_movement_frame_index(id), app.npc_ecs.get_movement_anim_tick(id), app.npc_ecs.get_movement_loop_count(id), movement_frame_count, movement_lengths.clone(), movement_seq_type.clone(), false)
+        app.npc_ecs.set_movement_frame_index(id, movement_step.frame_index)
+        app.npc_ecs.set_movement_anim_tick(id, movement_step.anim_tick)
+        app.npc_ecs.set_movement_loop_count(id, movement_step.loop_count)
+
+        if movement_step.frame_advanced {
+            match movement_seq_type.clone() {
+                .Some(seq_t) => {
+                    let has_sounds: bool = match seq_t.frame_sounds.clone() {
+                        .Some(sounds) => !sounds.is_empty(),
+                        .None => false
+                    }
+                    if has_sounds {
+                        let level: i32 = app.npc_ecs.get_level(id)
+                        app.handle_seq_frame_sounds(seq_t, movement_step.frame_index, game.audio.SequenceSoundContext {
+                            position: .Some(game.audio.SoundPosition { x: npc_world_x.to_f64(), y: npc_world_y.to_f64(), z: (js.imul(level, 128)).to_f64() }),
+                            is_local_player: false
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    if seq_id >= 0 && seq_delay == 0 && app.npc_ecs.has_seq_started_by(id, step_cycle) {
+        let action_lengths: Option<Vec<i32>> = match extra_len_map.clone() {
+            .Some(pairs) => extra_lengths_for_seq(pairs, seq_id),
+            .None => .None
+        }
+        let action_frame_count: i32 = 1
+        let action_seq_type: Option<rs.config.seqtype.SeqType> = match try app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, seq_id) {
+            .Ok(t) => .Some(t),
+            .Err(_) => .None
+        }
+        let seq_anim: Option<render.AnimationFrames> = match extra_anim_map.clone() {
+            .Some(pairs) => extra_anim_for_seq(pairs, seq_id),
+            .None => .None
+        }
+        match seq_anim {
+            .Some(anim) => {
+                action_frame_count = max_one(anim.frames.len().to_i32())
+            }
+            .None => {
+                match action_seq_type.clone() {
+                    .Some(seq_t) => {
+                        if seq_t.is_skeletal_seq() || seq_t.skeletal_id >= 0 {
+                            action_frame_count = max_one(seq_t.get_skeletal_duration())
+                        } else {
+                            action_frame_count = max_one(seq_t.frame_ids.len().to_i32())
+                            if action_lengths.is_none() {
+                                let filled: Vec<i32> = []
+                                let k: i32 = 0
+                                while k < action_frame_count {
+                                    filled.push(seq_t.get_frame_length(k))
+                                    k += 1
+                                }
+                                action_lengths = .Some(move filled)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        let action_step: render.render.anim.NpcSequenceTrackStep = r.step_npc_sequence_track(app.npc_ecs.get_frame_index(id), app.npc_ecs.get_anim_tick(id), app.npc_ecs.get_loop_count(id), action_frame_count, action_lengths.clone(), action_seq_type.clone(), true)
+
+        // The sequence stops the moment it finishes (actor animation
+        // state reverts to none); corpse poses persist via the death
+        // seq's own frame lengths and the server despawning the NPC at
+        // the animation's end.
+        if action_step.cleared {
+            app.npc_ecs.clear_seq(id)
+        } else {
+            app.npc_ecs.set_frame_index(id, action_step.frame_index)
+            app.npc_ecs.set_anim_tick(id, action_step.anim_tick)
+            app.npc_ecs.set_loop_count(id, action_step.loop_count)
+        }
+
+        if action_step.frame_advanced {
+            match action_seq_type.clone() {
+                .Some(seq_t) => {
+                    let has_sounds: bool = match seq_t.frame_sounds.clone() {
+                        .Some(sounds) => !sounds.is_empty(),
+                        .None => false
+                    }
+                    if has_sounds {
+                        let level: i32 = app.npc_ecs.get_level(id)
+                        app.handle_seq_frame_sounds(seq_t, action_step.frame_index, game.audio.SequenceSoundContext {
+                            position: .Some(game.audio.SoundPosition { x: npc_world_x.to_f64(), y: npc_world_y.to_f64(), z: (js.imul(level, 128)).to_f64() }),
+                            is_local_player: false
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+/// TS _ecsUpdatePlayerServer: server-side player updates live in the
+/// client tick loop; this pass is a deliberate no-op.
+pub fn WebGLOsrsRenderer._ecs_update_player_server(mut r: render.WebGLOsrsRenderer, mut app: game.App) {
+}

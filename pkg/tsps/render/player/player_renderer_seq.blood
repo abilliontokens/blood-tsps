@@ -1,0 +1,388 @@
+// Sequence application for player models (TS PlayerRenderer.getSeqMeta,
+// computeFrameIndex, resolveControlledIdleSeqOverride,
+// applySingleSequenceToModel, applySequenceTransformationsToModel),
+// generic over the pose target so both the CPU Model path and the GPU
+// LabelPose path run the same code (rs.model.PoseTarget drivers).
+namespace render.player
+
+/// Sequence stepping metadata (the original's `getSeqMeta` return).
+pub struct SeqMeta {
+    pub is_skeletal: bool,
+    pub frame_count: i32,
+    pub frame_lengths: Option<Vec<i32>>,
+    pub looping: Option<bool>
+}
+
+fn player_frame_loader(app: game.App) -> Option<rs.model.seq.SeqFrameLoader> {
+    rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader)
+}
+
+fn load_frame(app: game.App, frame_id: i32) -> Option<rs.model.seq.SeqFrame> needs { host.Cache } fails { rs.cache.CacheError } {
+    match move player_frame_loader(app) {
+        .Some(loader) => {
+            let result = try loader.load(frame_id)
+            rs.model.seq.SeqFrameLoader.release(move loader)
+            match result {
+                .Ok(frame) => frame,
+                .Err(e) => fail e,
+            }
+        },
+        .None => .None
+    }
+}
+
+fn interpolation_frame_for(app: game.App, seq_type: rs.config.seqtype.SeqType, blend: Option<rs.model.seq.FrameInterpolation>) -> Option<rs.model.seq.SeqFrame> needs { host.Cache } fails { rs.cache.CacheError } {
+    match move player_frame_loader(app) {
+        .Some(loader) => {
+            let result = try rs.model.seq.interpolation_frame(seq_type, blend, mut loader)
+            rs.model.seq.SeqFrameLoader.release(move loader)
+            match result {
+                .Ok(frame) => frame,
+                .Err(e) => fail e,
+            }
+        },
+        .None => .None
+    }
+}
+
+fn base_blend(interpolation: Option<rs.model.seq.ActorInterpolation>) -> Option<rs.model.seq.FrameInterpolation> {
+    match interpolation {
+        .Some(i) => i.base.clone(),
+        .None => .None
+    }
+}
+
+fn overlay_blend(interpolation: Option<rs.model.seq.ActorInterpolation>) -> Option<rs.model.seq.FrameInterpolation> {
+    match interpolation {
+        .Some(i) => i.overlay.clone(),
+        .None => .None
+    }
+}
+
+fn base_alpha(interpolation: Option<rs.model.seq.ActorInterpolation>) -> Option<f64> {
+    match base_blend(interpolation.clone()) {
+        .Some(b) => .Some(b.alpha),
+        .None => .None
+    }
+}
+
+fn overlay_alpha(interpolation: Option<rs.model.seq.ActorInterpolation>) -> Option<f64> {
+    match overlay_blend(interpolation.clone()) {
+        .Some(b) => .Some(b.alpha),
+        .None => .None
+    }
+}
+
+fn has_masks(masks: Option<Vec<i32>>) -> bool {
+    match masks {
+        .Some(list) => !list.is_empty(),
+        .None => false
+    }
+}
+
+pub fn PlayerRenderer.get_seq_meta(mut p: PlayerRenderer, mut app: game.App, seq_id: i32) -> Option<SeqMeta> needs { host.Cache, host.Clock, host.Log } fails { rs.cache.CacheError } {
+    let seq_type: rs.config.seqtype.SeqType = app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, seq_id)?
+    if seq_type.is_skeletal_seq() {
+        return .Some(SeqMeta {
+            is_skeletal: true,
+            frame_count: p.get_effective_skeletal_duration(app, seq_type.clone(), seq_id),
+            frame_lengths: .None,
+            looping: .Some(seq_type.looping)
+        })
+    }
+    let fc: i32 = if seq_type.frame_ids.len().to_i32() > 1 { seq_type.frame_ids.len().to_i32() } else { 1 }
+    let lens: Vec<i32> = []
+    let i: i32 = 0
+    while i < fc {
+        lens.push(seq_type.get_frame_length(i))
+        i += 1
+    }
+    .Some(SeqMeta {
+        is_skeletal: false,
+        frame_count: fc,
+        frame_lengths: .Some(move lens),
+        looping: .Some(seq_type.looping)
+    })
+}
+
+pub fn PlayerRenderer.compute_frame_index(mut p: PlayerRenderer, mut app: game.App, seq_id: i32, pid: i32) -> i32 needs { host.Cache, host.Clock, host.Log } fails { rs.cache.CacheError } {
+    let meta: SeqMeta = match p.get_seq_meta(mut app, seq_id)? {
+        .Some(m) => m,
+        .None => return 0
+    }
+    let tick: i32 = app.player_ecs.get_anim_tick(pid)
+    let fc: i32 = if meta.frame_count < 1 { 1 } else { meta.frame_count }
+    if meta.is_skeletal { return tick % fc }
+    match meta.frame_lengths.clone() {
+        .Some(lens) => {
+            if lens.len().to_i32() == fc {
+                let total: i32 = 0
+                for len in lens.view_of() {
+                    total += len
+                }
+                let t: i32 = if total > 0 { tick % total } else { tick % fc }
+                let acc: i32 = 0
+                let i: i32 = 0
+                while i < fc {
+                    acc += lens[i.to_u64()]
+                    if t < acc { return i }
+                    i += 1
+                }
+            }
+        }
+        .None => {}
+    }
+    tick % fc
+}
+
+pub fn PlayerRenderer.resolve_controlled_idle_seq_override(mut p: PlayerRenderer, mut app: game.App, r: render.WebGLOsrsRenderer, pid: i32) -> Option<(i32, i32)> needs { host.Cache, host.Clock, host.Log } fails { rs.cache.CacheError } {
+    let override_seq_id: i32 = r.player_idle_seq_id
+    if override_seq_id < 0 || !p.is_controlled_pid(app, pid) {
+        return .None
+    }
+    let frame_idx: i32 = p.compute_frame_index(mut app, override_seq_id, pid)?
+    .Some((override_seq_id, frame_idx))
+}
+
+fn apply_single_sequence_to_model<T: rs.model.PoseTarget>(mut p: PlayerRenderer, mut model: T, seq_type: rs.config.seqtype.SeqType, seq_id: i32, frame_idx: i32, mut app: game.App, interpolation: Option<rs.model.seq.ActorInterpolation>) -> bool needs { host.Cache, host.Clock, host.Log } fails { rs.cache.CacheError } {
+    if seq_type.is_skeletal_seq() {
+        let loader: rs.model.skeletal.SkeletalSeqLoader = match rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(app.skeletal_seq_loader) {
+            .Some(l) => l,
+            .None => return false
+        }
+        let load_result = try loader.load(seq_type.skeletal_id)
+        let owned: Option<rs.model.skeletal.SkeletalSeq> = match load_result {
+            .Ok(.Some(s)) => .Some(s.to_owned()),
+            .Ok(.None) => .None,
+            .Err(e) => {
+                rs.model.skeletal.SkeletalSeqLoader.release(move loader)
+                fail e
+            },
+        }
+        rs.model.skeletal.SkeletalSeqLoader.release(move loader)
+        let .Some(skeletal) = owned else { return false }
+        let duration: i32 = p.get_effective_skeletal_duration(app, seq_type.clone(), seq_id)
+        let local: i32 = if frame_idx < 0 { 0 } else { frame_idx } % if duration < 1 { 1 } else { duration }
+        // cached sequences use the local frame index (no start offset at render time).
+        model.pose_skeletal(skeletal, local)
+        return true
+    }
+
+    if !seq_type.frame_ids.is_empty() {
+        let idx: i32 = (if frame_idx < 0 { 0 } else { frame_idx }) % seq_type.frame_ids.len().to_i32()
+        let key: i32 = seq_type.frame_ids[idx.to_u64()]
+        match load_frame(app, key)? {
+            .Some(frame0) => {
+                match interpolation.clone() {
+                    .Some(interp) => {
+                        match move player_frame_loader(app) {
+                            .Some(loader) => {
+                                let loader = loader
+                                let result = try rs.model.seq.apply_interpolated_frames(mut model, mut loader, seq_type.clone(), idx, interp, .None, 0)
+                                rs.model.seq.SeqFrameLoader.release(move loader)
+                                return match result {
+                                    .Ok(v) => v,
+                                    .Err(e) => fail e,
+                                }
+                            }
+                            .None => return false
+                        }
+                    }
+                    .None => {
+                        rs.model.pose_animate(mut model, frame0, .None, seq_type.op14)
+                    }
+                }
+                return true
+            }
+            .None => return false
+        }
+    }
+    false
+}
+
+/// Apply action and movement masks, with independent interpolation for keyframe layers.
+fn apply_sequence_transformations_to_model<T: rs.model.PoseTarget>(mut p: PlayerRenderer, mut model: T, base_type: Option<rs.config.seqtype.SeqType>, base_seq_id: i32, base_frame_idx: i32, overlay_type: Option<rs.config.seqtype.SeqType>, overlay_seq_id: i32, overlay_frame_idx: i32, mut app: game.App, interpolation: Option<rs.model.seq.ActorInterpolation>) -> bool needs { host.Cache, host.Clock, host.Log } fails { rs.cache.CacheError } {
+    let base: rs.config.seqtype.SeqType = match base_type.clone() {
+        .Some(b) => b,
+        .None => return false
+    }
+    match overlay_type.clone() {
+        .None => {
+            return apply_single_sequence_to_model(mut p, mut model, base, base_seq_id, base_frame_idx, mut app, interpolation.clone())?
+        }
+        .Some(overlay) => {
+            if interpolation.is_some() && !base.is_skeletal_seq() && !overlay.is_skeletal_seq() {
+                let interp: rs.model.seq.ActorInterpolation = match interpolation.clone() {
+                    .Some(i) => i,
+                    .None => return false
+                }
+                match move player_frame_loader(app) {
+                    .Some(loader) => {
+                        let loader = loader
+                        let result = try rs.model.seq.apply_interpolated_frames(mut model, mut loader, base.clone(), base_frame_idx, interp, .Some(overlay.clone()), overlay_frame_idx)
+                        rs.model.seq.SeqFrameLoader.release(move loader)
+                        return match result {
+                            .Ok(v) => v,
+                            .Err(e) => fail e,
+                        }
+                    }
+                    .None => return false
+                }
+            }
+
+            let base_cached: bool = base.is_skeletal_seq()
+            let overlay_cached: bool = overlay.is_skeletal_seq()
+
+            if base_cached {
+                let base_loader: rs.model.skeletal.SkeletalSeqLoader = match rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(app.skeletal_seq_loader) {
+                    .Some(l) => l,
+                    .None => return false
+                }
+                let base_result = try base_loader.load(base.skeletal_id)
+                let owned_base: Option<rs.model.skeletal.SkeletalSeq> = match base_result {
+                    .Ok(.Some(s)) => .Some(s.to_owned()),
+                    .Ok(.None) => .None,
+                    .Err(e) => {
+                        rs.model.skeletal.SkeletalSeqLoader.release(move base_loader)
+                        fail e
+                    },
+                }
+                rs.model.skeletal.SkeletalSeqLoader.release(move base_loader)
+                let .Some(base_skeletal) = owned_base else { return false }
+
+                let base_duration: i32 = p.get_effective_skeletal_duration(app, base.clone(), base_seq_id)
+                let base_local: i32 = (if base_frame_idx < 0 { 0 } else { base_frame_idx }) % if base_duration < 1 { 1 } else { base_duration }
+                let base_anim_frame: i32 = base_local
+
+                if overlay_cached {
+                    match base.skeletal_masks.clone() {
+                        .None => {
+                            model.pose_skeletal(base_skeletal, base_anim_frame)
+                            return true
+                        }
+                        .Some(masks) => {
+                            let overlay_loader: rs.model.skeletal.SkeletalSeqLoader = match rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(app.skeletal_seq_loader) {
+                                .Some(l) => l,
+                                .None => {
+                                    model.pose_skeletal(base_skeletal, base_anim_frame)
+                                    return false
+                                }
+                            }
+                            let overlay_result = try overlay_loader.load(overlay.skeletal_id)
+                            let owned_overlay: Option<rs.model.skeletal.SkeletalSeq> = match overlay_result {
+                                .Ok(.Some(s)) => .Some(s.to_owned()),
+                                .Ok(.None) => .None,
+                                .Err(e) => {
+                                    rs.model.skeletal.SkeletalSeqLoader.release(move overlay_loader)
+                                    fail e
+                                },
+                            }
+                            rs.model.skeletal.SkeletalSeqLoader.release(move overlay_loader)
+                            let .Some(overlay_skeletal) = owned_overlay else {
+                                model.pose_skeletal(base_skeletal, base_anim_frame)
+                                return false
+                            }
+                            let overlay_duration: i32 = p.get_effective_skeletal_duration(app, overlay.clone(), overlay_seq_id)
+                            let overlay_local: i32 = (if overlay_frame_idx < 0 { 0 } else { overlay_frame_idx }) % if overlay_duration < 1 { 1 } else { overlay_duration }
+                            let overlay_anim_frame: i32 = overlay_local
+                            model.pose_skeletal_composite(base_skeletal, base_anim_frame, .Some(masks.clone()), overlay_skeletal, overlay_anim_frame)
+                            return true
+                        }
+                    }
+                }
+
+                // Cached base + frame overlay
+                match base.skeletal_masks.clone() {
+                    .Some(masks) => {
+                        model.pose_skeletal_masked(base_skeletal, base_anim_frame, .Some(masks.clone()), false, .None)
+                    }
+                    .None => {
+                        model.pose_skeletal(base_skeletal, base_anim_frame)
+                    }
+                }
+
+                if !overlay.frame_ids.is_empty() {
+                    let idx: i32 = (if overlay_frame_idx < 0 { 0 } else { overlay_frame_idx }) % overlay.frame_ids.len().to_i32()
+                    let key: i32 = overlay.frame_ids[idx.to_u64()]
+                    let .Some(frame0) = load_frame(app, key)? else { return false }
+                    let interleave: Option<Vec<i32>> = base.masks.clone()
+                    let next_frame: Option<rs.model.seq.SeqFrame> = interpolation_frame_for(app, overlay.clone(), overlay_blend(interpolation.clone()))?
+                    rs.model.pose_animate_interleaved_frame(mut model, frame0, overlay.op14, interleave, true, next_frame, overlay_alpha(interpolation.clone()))
+                }
+                return true
+            }
+
+            // Frame base
+            if base.frame_ids.is_empty() { return false }
+            let base_idx: i32 = (if base_frame_idx < 0 { 0 } else { base_frame_idx }) % base.frame_ids.len().to_i32()
+            let base_key: i32 = base.frame_ids[base_idx.to_u64()]
+            let .Some(base_frame0) = load_frame(app, base_key)? else { return false }
+
+            let interleave: Option<Vec<i32>> = base.masks.clone()
+
+            if overlay_cached {
+                // OSRS: requires an interleave array; otherwise overlay is ignored.
+                if !has_masks(interleave.clone()) {
+                    let next_frame: Option<rs.model.seq.SeqFrame> = interpolation_frame_for(app, base.clone(), base_blend(interpolation.clone()))?
+                    rs.model.pose_animate_interleaved_frame(mut model, base_frame0.clone(), base.op14, .None, false, next_frame, base_alpha(interpolation.clone()))
+                    return true
+                }
+
+                let overlay_loader: rs.model.skeletal.SkeletalSeqLoader = match rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(app.skeletal_seq_loader) {
+                    .Some(l) => l,
+                    .None => {
+                        let next_frame: Option<rs.model.seq.SeqFrame> = interpolation_frame_for(app, base.clone(), base_blend(interpolation.clone()))?
+                        rs.model.pose_animate_interleaved_frame(mut model, base_frame0.clone(), base.op14, .None, false, next_frame, base_alpha(interpolation.clone()))
+                        return false
+                    }
+                }
+                let overlay_result = try overlay_loader.load(overlay.skeletal_id)
+                let owned_overlay: Option<rs.model.skeletal.SkeletalSeq> = match overlay_result {
+                    .Ok(.Some(s)) => .Some(s.to_owned()),
+                    .Ok(.None) => .None,
+                    .Err(e) => {
+                        rs.model.skeletal.SkeletalSeqLoader.release(move overlay_loader)
+                        fail e
+                    },
+                }
+                rs.model.skeletal.SkeletalSeqLoader.release(move overlay_loader)
+                let .Some(overlay_skeletal) = owned_overlay else {
+                    let next_frame: Option<rs.model.seq.SeqFrame> = interpolation_frame_for(app, base.clone(), base_blend(interpolation.clone()))?
+                    rs.model.pose_animate_interleaved_frame(mut model, base_frame0.clone(), base.op14, .None, false, next_frame, base_alpha(interpolation.clone()))
+                    return false
+                }
+
+                let overlay_duration: i32 = p.get_effective_skeletal_duration(app, overlay.clone(), overlay_seq_id)
+                let overlay_local: i32 = (if overlay_frame_idx < 0 { 0 } else { overlay_frame_idx }) % if overlay_duration < 1 { 1 } else { overlay_duration }
+                let overlay_anim_frame: i32 = overlay_local
+
+                model.pose_skeletal_masked(overlay_skeletal, overlay_anim_frame, base.skeletal_masks.clone(), true, .Some(false))
+                let next_frame2: Option<rs.model.seq.SeqFrame> = interpolation_frame_for(app, base.clone(), base_blend(interpolation.clone()))?
+                rs.model.pose_animate_interleaved_frame(mut model, base_frame0.clone(), base.op14, interleave.clone(), false, next_frame2, base_alpha(interpolation.clone()))
+                return true
+            }
+
+            // Frame base + frame overlay
+            if overlay.frame_ids.is_empty() || !has_masks(interleave.clone()) {
+                let next_frame: Option<rs.model.seq.SeqFrame> = interpolation_frame_for(app, base.clone(), base_blend(interpolation.clone()))?
+                rs.model.pose_animate_interleaved_frame(mut model, base_frame0.clone(), base.op14, .None, false, next_frame, base_alpha(interpolation.clone()))
+                return true
+            }
+
+            let overlay_idx: i32 = (if overlay_frame_idx < 0 { 0 } else { overlay_frame_idx }) % overlay.frame_ids.len().to_i32()
+            let overlay_key: i32 = overlay.frame_ids[overlay_idx.to_u64()]
+            let .Some(overlay_frame0) = load_frame(app, overlay_key)? else {
+                let next_frame: Option<rs.model.seq.SeqFrame> = interpolation_frame_for(app, base.clone(), base_blend(interpolation.clone()))?
+                rs.model.pose_animate_interleaved_frame(mut model, base_frame0.clone(), base.op14, .None, false, next_frame, base_alpha(interpolation.clone()))
+                return false
+            }
+
+            let interleave_list: Vec<i32> = match interleave.clone() {
+                .Some(list) => list,
+                .None => []
+            }
+            rs.model.pose_animate_interleaved_frames(mut model, base_frame0.clone(), base.op14, overlay_frame0.clone(), overlay.op14, interleave_list.view_of())
+            true
+        }
+    }
+}

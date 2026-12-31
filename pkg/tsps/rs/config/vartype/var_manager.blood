@@ -1,0 +1,710 @@
+namespace rs.config.vartype
+
+/// `CustomVarbitDef` from `rs/config/vartype/VarManager.ts`: a varbit
+/// definition for varbits not in the cache (endBit exclusive).
+pub struct CustomVarbitDef {
+    pub base_var: i32,
+    pub start_bit: i32,
+    pub end_bit: i32
+}
+
+/// `PersistedVarcsState` from `VarManager.ts`: the persistent varc ints
+/// and strings a snapshot keeps across logins.
+pub struct PersistedVarcsState {
+    pub ints: Vec<(i32, i32)>,
+    pub strings: Vec<(i32, str)>
+}
+
+/// What a varc string slot holds here (the original's map holds a string
+/// or a script array object): plain text, or an array varc's elements.
+/// Conversion to/from the CS2 script value types lives in
+/// `var_manager_varc_string.blood`, keeping this file Stage-1 standalone.
+@derive(Eq, Show)
+pub enum VarcStoredValue {
+    Text(str),
+    IntArray(Vec<i32>),
+    ObjectArray(Vec<str>)
+}
+
+/// One var-read recording session (`VarReadRecorder` in the worker's
+/// square cache): insertion ordered by first read, latest value per
+/// (kind, id). Kind 0 is a varbit read, kind 1 a varp read, mirroring
+/// the original's monkey-patched getters in `MapSquareCache.ts`.
+pub struct VarReadRecorder {
+    pub reads: std.OrderedMap<i64, (i32, i32, i32)>
+}
+
+pub fn VarReadRecorder.new() -> VarReadRecorder {
+    VarReadRecorder { reads: std.OrderedMap.new() }
+}
+
+pub fn VarReadRecorder.record(mut r: VarReadRecorder, kind: i32, id: i32, value: i32) {
+    let key: i64 = (kind.to_i64() << 32i64) | (id.to_i64() & 4294967295i64)
+    r.reads.insert(key, (kind, id, value))
+}
+
+pub fn VarReadRecorder.values(r: VarReadRecorder) -> Vec<(i32, i32, i32)> {
+    r.reads.values()
+}
+
+/// `VarManager` from `rs/config/vartype/VarManager.ts`: varps (with the
+/// server mirror), varbits, varc ints/strings/longs, varp longs and the
+/// five script array slots. Varbit definitions and persistent-varc
+/// metadata are primed with `prime_varbit_defs` /
+/// `load_persistent_metadata` (callers loop their loaders, whose loads
+/// need host services and fail, so priming stays out of the pure
+/// getters/setters other units call). Every setter returns whether the
+/// value changed. The original's change callbacks are not stored here:
+/// a stored `fn` value would make the manager non-Portable, and no
+/// caller registers one (change notification goes through direct calls
+/// at the call sites that need it, as in `App.on_varp_change`).
+pub struct VarManager {
+    pub values: Vec<i32> = Vec.filled(8000, 0),
+    pub server_values: Vec<i32> = Vec.filled(8000, 0),
+    pub varbit_definition_revision: i32 = 0,
+    pub varc_ints: std.Map<i32, i32> = std.Map.new(),
+    pub varc_strings: std.Map<i32, VarcStoredValue> = std.Map.new(),
+    pub varc_longs: std.Map<i32, i64> = std.Map.new(),
+    pub varp_longs: std.Map<i32, i64> = std.Map.new(),
+    pub arrays: Vec<Vec<i32>> = [],
+    pub string_arrays: Vec<Vec<str>> = [],
+    pub array_lengths: Vec<i32> = Vec.filled(5, 0),
+    pub array_is_string: Vec<bool> = Vec.filled(5, false),
+    pub custom_varbits: std.OrderedMap<i32, CustomVarbitDef> = std.OrderedMap.new(),
+    pub read_recorders: Shared<Mutex<Vec<Shared<Mutex<VarReadRecorder>>>>> = Shared.new_mutex([]),
+    /// Mirrors the caller's server-sync guard (game.App.server_varp_sync is
+    /// set alongside this one at every guarded batch): captured into each
+    /// pending change so a later drain replays the guard the original's
+    /// synchronous callback observed.
+    pub server_sync: bool = false,
+    /// Changed varps since the last drain: (id, new value, server-sync at
+    /// the moment of the set). Stored fn pointers cannot capture the App
+    /// the original's phase-7 callbacks close over, so `game.App` drains
+    /// these into its loaded-var handlers instead.
+    priv pending_varp_changes: Vec<(i32, i32, bool)> = [],
+    /// Changed varc ids (int or string) since the last drain.
+    priv pending_varc_changes: Vec<i32> = [],
+    priv varbit_defs: std.Map<i32, rs.config.vartype.bit.VarBitType> = std.Map.new(),
+    priv persistent_varcs: Vec<bool> = [],
+    priv array_varcs: std.Map<i32, i32> = std.Map.new()
+}
+
+pub const MAX_ARRAY_SLOTS: i32 = 5
+pub const MAX_ARRAY_LENGTH: i32 = 5000
+pub const VARP_COUNT: i32 = 8000
+
+pub fn VarManager.new() -> VarManager {
+    let vm = VarManager {}
+    let arrays: Vec<Vec<i32>> = []
+    let string_arrays: Vec<Vec<str>> = []
+    let i: i32 = 0
+    while i < MAX_ARRAY_SLOTS {
+        arrays.push(Vec.filled(MAX_ARRAY_LENGTH.to_u64(), 0))
+        string_arrays.push(Vec.filled(MAX_ARRAY_LENGTH.to_u64(), ""))
+        i += 1
+    }
+    vm.arrays = arrays
+    vm.string_arrays = string_arrays
+    vm.register_varbit(10046, 2612, 0, 16)
+    vm.register_varbit(10037, 2606, 13, 18)
+    vm.register_varbit(10032, 2606, 1, 5)
+    vm
+}
+
+/// Clones the manager's value state. The recorder list is shared with
+/// the original (cloned managers report reads into the same
+/// sessions).
+pub fn VarManager.duplicate(vm: VarManager) -> VarManager {
+    let varc_ints: std.Map<i32, i32> = std.Map.new()
+    for id in vm.varc_ints.keys() {
+        match vm.varc_ints.get_cloned(id) {
+            .Some(v) => { varc_ints.insert(id, v) }
+            .None => {}
+        }
+    }
+    let varc_strings: std.Map<i32, VarcStoredValue> = std.Map.new()
+    for id in vm.varc_strings.keys() {
+        match vm.varc_strings.get_cloned(id) {
+            .Some(v) => { varc_strings.insert(id, v) }
+            .None => {}
+        }
+    }
+    let varc_longs: std.Map<i32, i64> = std.Map.new()
+    for id in vm.varc_longs.keys() {
+        match vm.varc_longs.get_cloned(id) {
+            .Some(v) => { varc_longs.insert(id, v) }
+            .None => {}
+        }
+    }
+    let varp_longs: std.Map<i32, i64> = std.Map.new()
+    for id in vm.varp_longs.keys() {
+        match vm.varp_longs.get_cloned(id) {
+            .Some(v) => { varp_longs.insert(id, v) }
+            .None => {}
+        }
+    }
+    let custom_varbits: std.OrderedMap<i32, CustomVarbitDef> = std.OrderedMap.new()
+    for entry in vm.custom_varbits.entries() {
+        custom_varbits.insert(entry.0, entry.1.clone())
+    }
+    let varbit_defs: std.Map<i32, rs.config.vartype.bit.VarBitType> = std.Map.new()
+    for id in vm.varbit_defs.keys() {
+        match vm.varbit_defs.get_cloned(id) {
+            .Some(v) => { varbit_defs.insert(id, v) }
+            .None => {}
+        }
+    }
+    let array_varcs: std.Map<i32, i32> = std.Map.new()
+    for id in vm.array_varcs.keys() {
+        match vm.array_varcs.get_cloned(id) {
+            .Some(v) => { array_varcs.insert(id, v) }
+            .None => {}
+        }
+    }
+    VarManager {
+        values: vm.values.clone(),
+        server_values: vm.server_values.clone(),
+        varbit_definition_revision: vm.varbit_definition_revision,
+        varc_ints,
+        varc_strings,
+        varc_longs,
+        varp_longs,
+        arrays: vm.arrays.clone(),
+        string_arrays: vm.string_arrays.clone(),
+        array_lengths: vm.array_lengths.clone(),
+        array_is_string: vm.array_is_string.clone(),
+        custom_varbits,
+        read_recorders: vm.read_recorders.share(),
+        server_sync: vm.server_sync,
+        pending_varp_changes: vm.pending_varp_changes.clone(),
+        pending_varc_changes: vm.pending_varc_changes.clone(),
+        varbit_defs,
+        persistent_varcs: vm.persistent_varcs.clone(),
+        array_varcs,
+    }
+}
+
+/// Primes the cache varbit definitions (by id; blanks with no base var are
+/// stored but never win over custom definitions).
+pub fn VarManager.prime_varbit_defs(mut vm: VarManager, defs: Vec<rs.config.vartype.bit.VarBitType>) {
+    for def in defs.view_of() {
+        let id = def.id
+        vm.varbit_defs.insert(id, def.clone())
+    }
+}
+
+/// `loadPersistentVarcMetadata`: persistent flags and array element types
+/// by varc id position in `types`.
+pub fn VarManager.load_persistent_metadata(mut vm: VarManager, types: Vec<VarcIntType>) {
+    let persistent: Vec<bool> = Vec.filled(types.len(), false)
+    let i: u64 = 0
+    while i < types.len() {
+        let t = types[i].clone()
+        persistent[i] = t.persist
+        if t.array_type >= 0 {
+            vm.array_varcs.insert(i.to_i32(), t.array_type)
+        }
+        i += 1
+    }
+    vm.persistent_varcs = persistent
+}
+
+/// The array element script var type of a varc, when it holds an array.
+pub fn VarManager.array_varc_type(vm: VarManager, id: i32) -> Option<i32> {
+    vm.array_varcs.get_cloned(id)
+}
+
+pub fn VarManager.register_varbit(mut vm: VarManager, id: i32, base_var: i32, start_bit: i32, end_bit: i32) {
+    vm.custom_varbits.insert(id, CustomVarbitDef { base_var, start_bit, end_bit })
+    vm.varbit_definition_revision += 1
+}
+
+fn varbit_mask(start_bit: i32, end_bit: i32) -> i32 {
+    let width = end_bit - start_bit
+    if width >= 32 { return -1 }
+    if width <= 0 { return 0 }
+    let one: i64 = 1
+    ((one << width.to_i64()) - 1).to_i32()
+}
+
+pub fn VarManager.get_varbit_def(vm: VarManager, id: i32) -> Option<CustomVarbitDef> {
+    match vm.varbit_defs.get_cloned(id) {
+        .Some(def) => {
+            if def.base_var >= 0 {
+                return .Some(CustomVarbitDef { base_var: def.base_var, start_bit: def.start_bit, end_bit: def.end_bit })
+            }
+        },
+        .None => {},
+    }
+    vm.custom_varbits.get_cloned(id)
+}
+
+/// Changed varps since the last drain, in set order: (id, new value,
+/// server-sync guard captured at the set). Drained by `game.App` into
+/// its loaded-varp handler (the original's phase-7 `onVarpChange`).
+pub fn VarManager.take_pending_varp_changes(mut vm: VarManager) -> Vec<(i32, i32, bool)> {
+    let out = vm.pending_varp_changes.clone()
+    vm.pending_varp_changes.clear()
+    out
+}
+
+/// Changed varc ids since the last drain, in set order (the original's
+/// phase-7 `onVarChange` inputs).
+pub fn VarManager.take_pending_varc_changes(mut vm: VarManager) -> Vec<i32> {
+    let out = vm.pending_varc_changes.clone()
+    vm.pending_varc_changes.clear()
+    out
+}
+
+fn fill_zero(mut xs: Vec<i32>) {
+    let i: u64 = 0
+    while i < xs.len() {
+        xs[i] = 0
+        i += 1
+    }
+}
+
+pub fn VarManager.clear(mut vm: VarManager) {
+    vm.pending_varp_changes.clear()
+    vm.pending_varc_changes.clear()
+    fill_zero(mut vm.values)
+    fill_zero(mut vm.server_values)
+    vm.varc_ints.clear()
+    vm.varc_strings.clear()
+    vm.varc_longs.clear()
+    vm.varp_longs.clear()
+    let i: i32 = 0
+    while i < MAX_ARRAY_SLOTS {
+        fill_zero(mut vm.arrays[i.to_u64()])
+        let j: u64 = 0
+        while j < MAX_ARRAY_LENGTH.to_u64() {
+            vm.string_arrays[i.to_u64()][j] = ""
+            j += 1
+        }
+        vm.array_lengths[i.to_u64()] = 0
+        vm.array_is_string[i.to_u64()] = false
+        i += 1
+    }
+}
+
+pub fn VarManager.is_persistent_varc(vm: VarManager, id: i32) -> bool {
+    if id < 0 { return false }
+    match vm.persistent_varcs.get_cloned(id.to_u64()) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+pub fn VarManager.restore_persistent_varcs(mut vm: VarManager, state: Option<PersistedVarcsState>) {
+    let .Some(state) = state else { return }
+    for (id, value) in state.ints.view_of() {
+        if vm.is_persistent_varc(id) {
+            vm.varc_ints.insert(id, value)
+        }
+    }
+    for (id, value) in state.strings.view_of() {
+        if vm.is_persistent_varc(id) {
+            vm.varc_strings.insert(id, .Text(value.clone()))
+        }
+    }
+}
+
+pub fn VarManager.snapshot_persistent_varcs(vm: VarManager) -> PersistedVarcsState {
+    let ints: Vec<(i32, i32)> = []
+    for id in vm.varc_ints.keys().view_of() {
+        if vm.is_persistent_varc(id) {
+            match vm.varc_ints.get_cloned(id) {
+                .Some(v) => ints.push((id, v)),
+                .None => {},
+            }
+        }
+    }
+    let strings: Vec<(i32, str)> = []
+    for id in vm.varc_strings.keys().view_of() {
+        if vm.is_persistent_varc(id) {
+            match vm.varc_strings.get_cloned(id) {
+                .Some(.Text(s)) => strings.push((id, s)),
+                _ => {},
+            }
+        }
+    }
+    PersistedVarcsState { ints, strings }
+}
+
+pub fn VarManager.clear_transient_varcs(mut vm: VarManager) {
+    if vm.persistent_varcs.is_empty() {
+        vm.varc_ints.clear()
+        vm.varc_strings.clear()
+        return
+    }
+    let int_ids = vm.varc_ints.keys()
+    for id in int_ids.view_of() {
+        if !vm.is_persistent_varc(id) {
+            let _ = vm.varc_ints.remove(id)
+        }
+    }
+    let string_ids = vm.varc_strings.keys()
+    for id in string_ids.view_of() {
+        if !vm.is_persistent_varc(id) {
+            let _ = vm.varc_strings.remove(id)
+        }
+    }
+}
+
+/// Back to the login screen: varps zeroed, transient varcs cleared,
+/// persistent varcs kept, no change callbacks.
+pub fn VarManager.reset_for_logout(mut vm: VarManager) {
+    vm.reset_varps()
+    vm.varc_longs.clear()
+    vm.clear_transient_varcs()
+}
+
+/// Every varp back to 0, varcs untouched (VARP_RESET at login).
+pub fn VarManager.reset_varps(mut vm: VarManager) {
+    fill_zero(mut vm.values)
+    fill_zero(mut vm.server_values)
+    vm.varp_longs.clear()
+}
+
+pub fn VarManager.set(mut vm: VarManager, values: [i32]) {
+    let i: u64 = 0
+    while i < values.len() && i < vm.values.len() {
+        vm.values[i] = values[i]
+        i += 1
+    }
+}
+
+/// Reports one read to every active recorder (the original's one-time
+/// `trackVarReads` patch, as a recorder list consulted here so cloned
+/// managers share it through the `Shared` list handle).
+priv fn record_var_read(vm: VarManager, kind: i32, id: i32, value: i32) {
+    vm.read_recorders.with_mutex() { mut list => {
+        for recorder in list.view_of() {
+            recorder.with_mutex() { mut r => r.record(kind, id, value) }
+        }
+    } }
+}
+
+/// Consumes the manager: releases the shared recorder list (the linear
+/// field); the value state drops with it.
+pub fn VarManager.release(move vm: VarManager) {
+    Shared.release_mutex_with(move vm.read_recorders, |move recorders| {
+        for recorder in move recorders {
+            Shared.release_mutex(move recorder)
+        }
+    })
+}
+
+/// Starts reporting reads to `recorder` until `pop_read_recorder`.
+pub fn VarManager.push_read_recorder(vm: VarManager, move recorder: Shared<Mutex<VarReadRecorder>>) {
+    vm.read_recorders.with_mutex() { mut list => { list.push(move recorder) } }
+}
+
+/// Stops the most recently pushed recorder (builds nest LIFO on the
+/// single worker thread; a `track_var_reads` registration sits below
+/// them and is never popped by a build).
+pub fn VarManager.pop_read_recorder(vm: VarManager) {
+    vm.read_recorders.with_mutex() { mut list => {
+        match try list.pop() {
+            .Ok(recorder) => Shared.release_mutex(move recorder),
+            .Err(_) => {},
+        }
+    } }
+}
+
+pub fn VarManager.get_varp(vm: VarManager, id: i32) -> i32 {
+    let value: i32 = if id < 0 {
+        0
+    } else {
+        match vm.values.get_cloned(id.to_u64()) {
+            .Some(v) => v,
+            .None => 0,
+        }
+    }
+    record_var_read(vm, 1, id, value)
+    value
+}
+
+/// Packet writes keep the server mirror distinct from predicted values.
+pub fn VarManager.set_server_varp(mut vm: VarManager, id: i32, value: i32) -> bool {
+    if id < 0 || id.to_u64() >= vm.server_values.len() { return false }
+    vm.server_values[id.to_u64()] = value
+    vm.set_varp(id, value)
+}
+
+pub fn VarManager.set_server_varp_long(mut vm: VarManager, id: i32, value: i64) -> bool {
+    if id < 0 || id.to_u64() >= vm.server_values.len() { return false }
+    vm.server_values[id.to_u64()] = value.to_i32()
+    vm.set_varp_long(id, value)
+}
+
+pub fn VarManager.set_server_varbit(mut vm: VarManager, id: i32, value: i32) -> bool {
+    let .Some(def) = vm.get_varbit_def(id) else { return false }
+    if def.base_var < 0 || def.base_var.to_u64() >= vm.server_values.len() { return false }
+    let v = value
+    let value_mask = varbit_mask(def.start_bit, def.end_bit)
+    if v < 0 || (value_mask != -1 && v > value_mask) { v = 0 }
+    let mask = js.shl(value_mask, def.start_bit & 31)
+    let at = def.base_var.to_u64()
+    vm.server_values[at] = (js.shl(v, def.start_bit & 31) & mask) | (vm.server_values[at] & ~mask)
+    vm.set_varbit(id, value)
+}
+
+pub fn VarManager.set_varp(mut vm: VarManager, id: i32, value: i32) -> bool {
+    if id < 0 || id.to_u64() >= vm.values.len() { return false }
+    let old_value = vm.values[id.to_u64()]
+    if old_value == value { return false }
+    vm.values[id.to_u64()] = value
+    vm.pending_varp_changes.push((id, value, vm.server_sync))
+    true
+}
+
+/// A 64-bit varp.
+pub fn VarManager.set_varp_long(mut vm: VarManager, id: i32, value: i64) -> bool {
+    let old: i64 = match vm.varp_longs.get_cloned(id) {
+        .Some(v) => v,
+        .None => 0,
+    }
+    if old == value { return false }
+    vm.varp_longs.insert(id, value)
+    vm.pending_varp_changes.push((id, value.to_i32(), vm.server_sync))
+    true
+}
+
+pub fn VarManager.get_varbit(vm: VarManager, id: i32) -> i32 {
+    let value: i32 = match vm.get_varbit_def(id) {
+        .Some(def) => {
+            if def.base_var < 0 || def.base_var.to_u64() >= vm.values.len() {
+                0
+            } else {
+                let mask = varbit_mask(def.start_bit, def.end_bit)
+                js.sar(vm.values[def.base_var.to_u64()], def.start_bit & 31) & mask
+            }
+        }
+        .None => 0,
+    }
+    record_var_read(vm, 0, id, value)
+    value
+}
+
+pub fn VarManager.set_varbit(mut vm: VarManager, id: i32, value: i32) -> bool {
+    let .Some(def) = vm.get_varbit_def(id) else { return false }
+    if def.base_var < 0 || def.base_var.to_u64() >= vm.values.len() { return false }
+    let v = value
+    let mask = varbit_mask(def.start_bit, def.end_bit)
+    if v < 0 || (mask != -1 && v > mask) { v = 0 }
+    if vm.get_varbit(id) == v { return false }
+    let at = def.base_var.to_u64()
+    let old_varp_value = vm.values[at]
+    mask = js.shl(mask, def.start_bit & 31)
+    vm.values[at] = (js.shl(v, def.start_bit & 31) & mask) | (vm.values[at] & ~mask)
+    vm.pending_varp_changes.push((def.base_var, vm.values[at], vm.server_sync))
+    true
+}
+
+/// Has the scripts that wait for this varbit run, as when it changes.
+/// The original fires its change callback here; no callback is stored
+/// (see the struct note), so this queues the varp change for the drain.
+pub fn VarManager.announce_varbit(mut vm: VarManager, id: i32) {
+    let .Some(def) = vm.get_varbit_def(id) else { return }
+    if def.base_var < 0 || def.base_var.to_u64() >= vm.values.len() { return }
+    vm.pending_varp_changes.push((def.base_var, vm.values[def.base_var.to_u64()], vm.server_sync))
+}
+
+/// An unset varc int reads -1, as in the OSRS client.
+pub fn VarManager.get_varc_int(vm: VarManager, id: i32) -> i32 {
+    match vm.varc_ints.get_cloned(id) {
+        .Some(v) => v,
+        .None => -1,
+    }
+}
+
+pub fn VarManager.set_varc_int(mut vm: VarManager, id: i32, value: i32) {
+    let old_value = vm.get_varc_int(id)
+    if old_value == value { return }
+    vm.varc_ints.insert(id, value)
+    vm.pending_varc_changes.push(id)
+}
+
+fn stored_varc_text(vm: VarManager, id: i32) -> str {
+    match vm.varc_strings.get_cloned(id) {
+        .Some(.Text(s)) => s,
+        _ => "",
+    }
+}
+
+/// The text a varc string slot holds ("" when unset or holding an array).
+pub fn VarManager.get_varc_string_text(vm: VarManager, id: i32) -> str {
+    stored_varc_text(vm, id)
+}
+
+pub fn VarManager.set_varc_string_text(mut vm: VarManager, id: i32, value: str) {
+    let old_value = stored_varc_text(vm, id)
+    let unchanged: bool = match vm.varc_strings.get_cloned(id) {
+        .Some(.Text(s)) => s == value,
+        _ => false,
+    }
+    if unchanged { return }
+    vm.varc_strings.insert(id, .Text(value.clone()))
+    vm.pending_varc_changes.push(id)
+}
+
+fn array_slot_ok(id: i32) -> bool {
+    id >= 0 && id < MAX_ARRAY_SLOTS
+}
+
+pub fn VarManager.define_array(mut vm: VarManager, id: i32, length: i32, is_string: bool) {
+    if !array_slot_ok(id) { return }
+    let clamped = length
+    if clamped > MAX_ARRAY_LENGTH { clamped = MAX_ARRAY_LENGTH }
+    if clamped < 0 { clamped = 0 }
+    vm.array_lengths[id.to_u64()] = clamped
+    vm.array_is_string[id.to_u64()] = is_string
+    if is_string {
+        let i: i32 = 0
+        while i < clamped {
+            vm.string_arrays[id.to_u64()][i.to_u64()] = ""
+            i += 1
+        }
+    } else {
+        fill_zero(mut vm.arrays[id.to_u64()])
+    }
+}
+
+pub fn VarManager.get_array_int(vm: VarManager, id: i32, index: i32) -> i32 {
+    if !array_slot_ok(id) { return 0 }
+    if index >= 0 && index < vm.array_lengths[id.to_u64()] {
+        return vm.arrays[id.to_u64()][index.to_u64()]
+    }
+    0
+}
+
+pub fn VarManager.set_array_int(mut vm: VarManager, id: i32, index: i32, value: i32) {
+    if !array_slot_ok(id) { return }
+    if index >= 0 && index < vm.array_lengths[id.to_u64()] {
+        vm.arrays[id.to_u64()][index.to_u64()] = value
+    }
+}
+
+pub fn VarManager.get_array_string(vm: VarManager, id: i32, index: i32) -> str {
+    if !array_slot_ok(id) { return "" }
+    if index >= 0 && index < vm.array_lengths[id.to_u64()] {
+        return vm.string_arrays[id.to_u64()][index.to_u64()].clone()
+    }
+    ""
+}
+
+pub fn VarManager.set_array_string(mut vm: VarManager, id: i32, index: i32, value: str) {
+    if !array_slot_ok(id) { return }
+    if index >= 0 && index < vm.array_lengths[id.to_u64()] {
+        vm.string_arrays[id.to_u64()][index.to_u64()] = value.clone()
+    }
+}
+
+pub fn VarManager.is_string_array(vm: VarManager, id: i32) -> bool {
+    if !array_slot_ok(id) { return false }
+    vm.array_is_string[id.to_u64()]
+}
+
+/// Sorts the used portion of an int array ascending (numeric, as the
+/// original's typed-array sort).
+pub fn VarManager.sort_array(mut vm: VarManager, id: i32) {
+    if !array_slot_ok(id) { return }
+    let length = vm.array_lengths[id.to_u64()]
+    if length <= 1 { return }
+    let at = id.to_u64()
+    let i: i32 = 1
+    while i < length {
+        let key = vm.arrays[at][i.to_u64()]
+        let j: i32 = i - 1
+        while j >= 0 && vm.arrays[at][j.to_u64()] > key {
+            vm.arrays[at][(j + 1).to_u64()] = vm.arrays[at][j.to_u64()]
+            j -= 1
+        }
+        vm.arrays[at][(i).to_u64()] = key
+        i += 1
+    }
+}
+
+/// Sorts the primary array, applying the same permutation to the secondary
+/// (music sorting). String primaries compare as text (the original's
+/// `localeCompare`; bytewise here, which matches for the ASCII titles it
+/// sorts); ties keep slot order (stable insertion sort, as JS's sort).
+pub fn VarManager.sort_array_paired(mut vm: VarManager, primary_id: i32, secondary_id: i32) {
+    if !array_slot_ok(primary_id) { return }
+    if !array_slot_ok(secondary_id) { return }
+    let length = vm.array_lengths[primary_id.to_u64()]
+    if length <= 1 { return }
+    let is_primary_string = vm.array_is_string[primary_id.to_u64()]
+    let is_secondary_string = vm.array_is_string[secondary_id.to_u64()]
+    let indices: Vec<i32> = []
+    let i: i32 = 0
+    while i < length {
+        indices.push(i)
+        i += 1
+    }
+    let a: i32 = 1
+    while a < length {
+        let b: i32 = a
+        while b > 0 {
+            let left = indices[(b - 1).to_u64()]
+            let right = indices[b.to_u64()]
+            let gt: bool = if is_primary_string {
+                vm.string_arrays[primary_id.to_u64()][left.to_u64()] > vm.string_arrays[primary_id.to_u64()][right.to_u64()]
+            } else {
+                vm.arrays[primary_id.to_u64()][left.to_u64()] > vm.arrays[primary_id.to_u64()][right.to_u64()]
+            }
+            if !gt { break }
+            indices[b.to_u64()] = left
+            indices[(b - 1).to_u64()] = right
+            b -= 1
+        }
+        a += 1
+    }
+    let int_primary: Vec<i32> = if is_primary_string { [] } else { vm.arrays[primary_id.to_u64()].clone() }
+    let str_primary: Vec<str> = if is_primary_string { vm.string_arrays[primary_id.to_u64()].clone() } else { [] }
+    let int_secondary: Vec<i32> = if is_secondary_string { [] } else { vm.arrays[secondary_id.to_u64()].clone() }
+    let str_secondary: Vec<str> = if is_secondary_string { vm.string_arrays[secondary_id.to_u64()].clone() } else { [] }
+    let i: i32 = 0
+    while i < length {
+        let src = indices[i.to_u64()].to_u64()
+        if is_primary_string {
+            let v = str_primary[src].clone()
+            vm.string_arrays[primary_id.to_u64()][i.to_u64()] = v
+        } else {
+            vm.arrays[primary_id.to_u64()][i.to_u64()] = int_primary[src]
+        }
+        if is_secondary_string {
+            let v = str_secondary[src].clone()
+            vm.string_arrays[secondary_id.to_u64()][i.to_u64()] = v
+        } else {
+            vm.arrays[secondary_id.to_u64()][i.to_u64()] = int_secondary[src]
+        }
+        i += 1
+    }
+}
+
+/// The used portion of an int array slot, owned; `None` for a bad slot.
+pub fn VarManager.get_array(vm: VarManager, id: i32) -> Option<Vec<i32>> {
+    if !array_slot_ok(id) { return .None }
+    let length = vm.array_lengths[id.to_u64()].to_u64()
+    let src = vm.arrays[id.to_u64()].view_of()
+    .Some(std.slice.to_vec(src[0u64..length]))
+}
+
+pub fn VarManager.get_array_length(vm: VarManager, id: i32) -> i32 {
+    if !array_slot_ok(id) { return 0 }
+    vm.array_lengths[id.to_u64()]
+}
+
+/// `OpVarReader` (CfgEntity's conditional-option reader in
+/// `rs/config/entity_ops.blood`): the varp/varbit reads EntityOps needs,
+/// delegating to the accessors above.
+impl rs.config.OpVarReader for VarManager {
+    fn get_varp(r: VarManager, id: i32) -> i32 {
+        r.get_varp(id)
+    }
+    fn get_varbit(r: VarManager, id: i32) -> i32 {
+        r.get_varbit(id)
+    }
+}

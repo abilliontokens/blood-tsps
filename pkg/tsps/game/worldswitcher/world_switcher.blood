@@ -1,0 +1,669 @@
+// Port of game/worldswitcher/WorldSwitcher.ts: the World Switcher as OSRS
+// has it — the cache's own interface (69) in the side panel, where the
+// logout tab is, built by the cache's own scripts from the client's world
+// list (worldList.ts).
+//
+// In OSRS the server opens it and answers its buttons. Here the client
+// does: the list of worlds is the client's to know (the login screen's
+// server list), not the world's. So nothing pressed in it is sent to the
+// world: Switch hops as choosing a world always has, Close puts the logout
+// tab back, Logout logs out, and the sort column and the two favourites
+// (varbits 4596 to 4598, which the scripts read) are kept in this browser,
+// per account, with each favourite kept as the world itself and not its
+// number.
+//
+// The TS WorldSwitcherHost callbacks become game.App calls (the game.App integration
+// in game.worldswitcher owns them): servers/current/listLoaded read
+// app.login_renderer / app.login_state; refreshList is
+// app.begin_world_list_refresh() with WorldSwitcher.refresh_list_complete
+// as its completion; the chatbox answer callback becomes
+// WorldSwitcher.answer_question. Storage is host.Storage under the TS key.
+namespace game.worldswitcher
+
+pub const WORLDSWITCHER_GROUP: i32 = 69
+pub const LOGOUT_GROUP: i32 = 182
+/// logout:world_switcher (182:3).
+pub const LOGOUT_WORLD_SWITCHER_UID: i32 = (LOGOUT_GROUP << 16) | 3
+/// The members-only notice's own "World Switcher" button (interface 805:5).
+pub const MEMBERSHIP_NOTICE_WORLD_UID: i32 = (805 << 16) | 5
+/// The members-only notice's "Close" button (interface 805:6).
+pub const MEMBERSHIP_NOTICE_CLOSE_UID: i32 = (805 << 16) | 6
+/// The side panel's logout tab.
+pub const LOGOUT_TAB: i32 = 10
+
+pub const VARBIT_WORLDSWITCHER_SORT: i32 = 4596
+pub const VARBIT_WORLDSWITCHER_FAVOURITE_1: i32 = 4597
+pub const VARBIT_WORLDSWITCHER_FAVOURITE_2: i32 = 4598
+
+pub const CONFIRM_YES: str = "Yes"
+pub const CONFIRM_YES_ALWAYS: str = "Yes, and don't ask again"
+pub const CONFIRM_NO: str = "No"
+
+// Interface 69's components (script 747's arguments say which is which).
+const COMPONENT_CONFIGURE: i32 = 4
+const COMPONENT_CLOSE: i32 = 5
+const COMPONENT_SORT_FIRST: i32 = 12
+const COMPONENT_SORT_LAST: i32 = 16
+const COMPONENT_WORLD_CLICKZONES: i32 = 18
+const COMPONENT_FAVOURITE_1: i32 = 23
+const COMPONENT_FAVOURITE_2: i32 = 24
+const COMPONENT_LOGOUT: i32 = 25
+
+/// worldswitcher_sort's values run from 0 (by number) to 9.
+const SORT_MAX: i32 = 9
+
+/// The interface click, as the cache's own op script (970) plays it for
+/// Switch and Favourite.
+const SOUND_INTERFACE_CLICK: i32 = 2266
+
+const OP_FIRST: i32 = 1
+const OP_SECOND: i32 = 2
+
+/// The logout tab's stone (stone10) in the modern, classic and fixed
+/// layouts (rsprox captures). (TS LOGOUT_STONE_UIDS set.)
+pub fn logout_stone_uids() -> Vec<i32> {
+    let out: Vec<i32> = []
+    out.push((161 << 16) | 46)
+    out.push((164 << 16) | 34)
+    out.push((548 << 16) | 51)
+    out
+}
+
+fn is_logout_stone_uid(uid: i32) -> bool {
+    uid == ((161 << 16) | 46) || uid == ((164 << 16) | 34) || uid == ((548 << 16) | 51)
+}
+
+/// A widget in a switcher action (the fields the switcher reads).
+pub struct SwitcherWidget {
+    pub uid: i32 = 0,
+    /// A component made by a script carries its parent's id here.
+    pub id: Option<i32> = .None,
+    pub group_id: Option<i32> = .None,
+    pub file_id: Option<i32> = .None,
+    pub child_index: Option<i32> = .None
+}
+
+/// A click or menu option on a component.
+pub struct SwitcherAction {
+    pub widget: Option<SwitcherWidget> = .None,
+    pub option: str = "",
+    pub op_index: Option<i32> = .None
+}
+
+/// What a world is remembered by: its id on the list, else how it is reached.
+pub fn world_key(server: view game.login.renderer.ServerListEntry) -> str {
+    match server.id.clone() {
+        .Some(id) => {
+            if id.len() > 0u64 {
+                return "id:${id}"
+            }
+            "${game.login.renderer.ServerTransport.value(game.login.renderer.ServerListEntry.transport_or_default(server))}|${server.address}|"
+        },
+        .None => {
+            let world_id: str = match server.world_id.clone() {
+                .Some(w) => w,
+                .None => "".clone()
+            }
+            "${game.login.renderer.ServerTransport.value(game.login.renderer.ServerListEntry.transport_or_default(server))}|${server.address}|${world_id}"
+        }
+    }
+}
+
+const NO_MISSING_FAVOURITES: (bool, bool) = (false, false)
+
+/// The World Switcher state (held in game.App by the integrator).
+pub struct WorldSwitcher {
+    /// The list the cache's scripts read (Cs2Context.worldList).
+    pub world_list: WorldList,
+    pub loaded_once: bool = false,
+    /// A remembered favourite the list does not have just now: shown as
+    /// none, and still remembered.
+    pub missing: (bool, bool) = NO_MISSING_FAVOURITES,
+    /// A refresh started by open() whose completion has not arrived.
+    pub refresh_pending: bool = false,
+    priv asking: Option<game.login.renderer.ServerListEntry> = .None
+}
+
+pub fn WorldSwitcher.new() -> WorldSwitcher {
+    WorldSwitcher {
+        world_list: WorldList.new(),
+        loaded_once: false,
+        missing: (false, false),
+        refresh_pending: false,
+        asking: .None
+    }
+}
+
+struct SavedWorldSwitcher {
+    sort: i32 = 0,
+    favourite_1: str = "",
+    favourite_2: str = ""
+}
+
+fn current_server(app: view game.App) -> CurrentServer {
+    CurrentServer {
+        hide_world_list: app.login_state.hide_world_list,
+        server_address: app.login_state.server_address.clone(),
+        server_secure: app.login_state.server_secure,
+        server_transport: app.login_state.server_transport,
+        server_signal_url: app.login_state.server_signal_url.clone(),
+        server_world_id: app.login_state.server_world_id.clone(),
+        server_name: .Some(app.login_state.server_name.clone()),
+        server_world_flags: app.login_state.server_world_flags
+    }
+}
+
+fn list_loaded(app: view game.App) -> bool {
+    app.login_renderer.server_list_fetched && app.login_renderer.probed
+}
+
+fn worlds_of(app: view game.App) -> SwitcherWorldsResult {
+    let current: CurrentServer = current_server(app)
+    switcher_worlds(app.login_renderer.server_list.view_of(), current)
+}
+
+fn storage_key(app: view game.App) -> str {
+    let account: str = app.login_state.username.trim().lower()
+    "worldswitcher:${account}"
+}
+
+fn opt_str_len(v: Option<str>) -> u64 {
+    match v {
+        .Some(s) => s.len(),
+        .None => 0u64
+    }
+}
+
+fn parsed_favourite(v: view std.json.Value, index: u64) -> str {
+    match v.at_view(index) {
+        .Some(item) => {
+            match item.as_str_view() {
+                .Some(s) => {
+                    if s.len() <= 400u64 { s.to_owned() } else { "".clone() }
+                },
+                .None => "".clone()
+            }
+        },
+        .None => "".clone()
+    }
+}
+
+fn saved_world_switcher(app: view game.App) -> SavedWorldSwitcher needs { host.Storage } {
+    let empty: SavedWorldSwitcher = SavedWorldSwitcher { sort: 0, favourite_1: "".clone(), favourite_2: "".clone() }
+    let key: str = storage_key(app)
+    if !host.Storage.has(key) {
+        return empty
+    }
+    let bytes: Vec<u8> = host.Storage.get(key)
+    match try std.json.Value.parse_bytes(bytes.view_of()) {
+        .Err(_) => empty,
+        .Ok(v) => {
+            if !v.is_object() {
+                return empty
+            }
+            let sort_raw: Option<i64> = match v.get_view("sort") {
+                .Some(x) => x.as_i64(),
+                .None => .None
+            }
+            let sort: i32 = match sort_raw {
+                .Some(n) => {
+                    let s32: i32 = n.to_i32()
+                    if s32 >= 0 && s32 <= SORT_MAX { s32 } else { 0 }
+                },
+                .None => 0
+            }
+            let favourite_1: str = "".clone()
+            let favourite_2: str = "".clone()
+            match v.get_view("favourites") {
+                .Some(arr) => {
+                    if arr.is_array() {
+                        favourite_1 = parsed_favourite(arr, 0u64)
+                        favourite_2 = parsed_favourite(arr, 1u64)
+                    }
+                },
+                .None => {}
+            }
+            SavedWorldSwitcher { sort: sort, favourite_1: favourite_1, favourite_2: favourite_2 }
+        }
+    }
+}
+
+fn favourite_key(mut app: game.App, kept: view SavedWorldSwitcher, worlds: [SwitcherWorld], slot: i32, varbit: i32) -> str {
+    let number: i32 = app.var_manager.get_varbit(varbit)
+    if number <= 0 {
+        let is_missing: bool = if slot == 0 { app.world_switcher.missing.0 } else { app.world_switcher.missing.1 }
+        if is_missing {
+            return if slot == 0 { kept.favourite_1.clone() } else { kept.favourite_2.clone() }
+        }
+        return "".clone()
+    }
+    let i: u64 = 0
+    while i < worlds.len() {
+        let world: view SwitcherWorld = worlds[i]
+        if world.id == number && world.index >= 0 && world.index.to_u64() < app.login_renderer.server_list.len() {
+            return world_key(app.login_renderer.server_list[world.index.to_u64()])
+        }
+        i += 1u64
+    }
+    if slot == 0 { kept.favourite_1.clone() } else { kept.favourite_2.clone() }
+}
+
+fn save_world_switcher(mut app: game.App) needs { host.Storage } {
+    let kept: SavedWorldSwitcher = saved_world_switcher(app)
+    let result: SwitcherWorldsResult = worlds_of(app)
+    let favourite_1: str = favourite_key(mut app, kept, result.worlds.view_of(), 0, VARBIT_WORLDSWITCHER_FAVOURITE_1)
+    let favourite_2: str = favourite_key(mut app, kept, result.worlds.view_of(), 1, VARBIT_WORLDSWITCHER_FAVOURITE_2)
+    let sort_value: i32 = app.var_manager.get_varbit(VARBIT_WORLDSWITCHER_SORT)
+
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(.Str { value: favourite_1.clone() })
+    items.push(.Str { value: favourite_2.clone() })
+    let obj: std.json.ObjectBuilder = std.json.object()
+    obj.push("sort", std.json.Value.from_i64(sort_value.to_i64()))
+    obj.push("favourites", .List { items: move items })
+    let text: str = obj.finish().encode()
+    // TS catches storage failures (storage off: choices last until the page
+    // is left); the host layer's set is the equivalent boundary.
+    let key: str = storage_key(app)
+    host.Storage.set(key, text)
+}
+
+fn favourite_number(app: view game.App, worlds: [SwitcherWorld], key: str) -> i32 {
+    if key.len() == 0u64 {
+        return 0
+    }
+    let i: u64 = 0
+    while i < worlds.len() {
+        let world: view SwitcherWorld = worlds[i]
+        if world.index >= 0 && world.index.to_u64() < app.login_renderer.server_list.len() {
+            if world_key(app.login_renderer.server_list[world.index.to_u64()]) == key {
+                return world.id
+            }
+        }
+        i += 1u64
+    }
+    0
+}
+
+fn apply_saved(mut app: game.App) needs { host.Storage } {
+    let kept: SavedWorldSwitcher = saved_world_switcher(app)
+    let result: SwitcherWorldsResult = worlds_of(app)
+    let number_1: i32 = favourite_number(app, result.worlds.view_of(), kept.favourite_1)
+    let number_2: i32 = favourite_number(app, result.worlds.view_of(), kept.favourite_2)
+    app.world_switcher.missing = (kept.favourite_1.len() > 0u64 && number_1 == 0, kept.favourite_2.len() > 0u64 && number_2 == 0)
+    if app.var_manager.get_varbit(VARBIT_WORLDSWITCHER_SORT) != kept.sort {
+        app.var_manager.set_varbit(VARBIT_WORLDSWITCHER_SORT, kept.sort)
+    }
+    if app.var_manager.get_varbit(VARBIT_WORLDSWITCHER_FAVOURITE_1) != number_1 {
+        app.var_manager.set_varbit(VARBIT_WORLDSWITCHER_FAVOURITE_1, number_1)
+    }
+    if app.var_manager.get_varbit(VARBIT_WORLDSWITCHER_FAVOURITE_2) != number_2 {
+        let _: bool = app.var_manager.set_varbit(VARBIT_WORLDSWITCHER_FAVOURITE_2, number_2)
+    }
+}
+
+fn switch_to_world(mut app: game.App, number: i32) needs { host.Net, host.Storage, host.Log, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Clock, host.Timer, gl.Gl, host.Random } {
+    let result: SwitcherWorldsResult = worlds_of(app)
+    let i: u64 = 0
+    while i < result.worlds.len() {
+        let world: view SwitcherWorld = result.worlds[i]
+        if world.id == number {
+            // The world we are on and a number the list no longer has:
+            // nothing, as on their rows.
+            if world.index < 0 || number == result.current_number {
+                return
+            }
+            app.switch_to_server(world.index, false)
+            return
+        }
+        i += 1u64
+    }
+}
+
+fn add_favourite(mut app: game.App, number: i32) needs { host.Storage } {
+    let result: SwitcherWorldsResult = worlds_of(app)
+    let found: bool = false
+    let i: u64 = 0
+    while i < result.worlds.len() {
+        if result.worlds[i].id == number {
+            found = true
+        }
+        i += 1u64
+    }
+    if !found {
+        return
+    }
+    let first: i32 = app.var_manager.get_varbit(VARBIT_WORLDSWITCHER_FAVOURITE_1)
+    let second: i32 = app.var_manager.get_varbit(VARBIT_WORLDSWITCHER_FAVOURITE_2)
+    if number == first || number == second {
+        return
+    }
+    // A slot showing none is free, also when it is remembering a world the
+    // list lacks just now.
+    if first <= 0 {
+        app.world_switcher.missing.0 = false
+        app.var_manager.set_varbit(VARBIT_WORLDSWITCHER_FAVOURITE_1, number)
+    } else if second <= 0 {
+        app.world_switcher.missing.1 = false
+        app.var_manager.set_varbit(VARBIT_WORLDSWITCHER_FAVOURITE_2, number)
+    } else {
+        // Both taken: the older one makes way.
+        app.var_manager.set_varbit(VARBIT_WORLDSWITCHER_FAVOURITE_1, second)
+        app.var_manager.set_varbit(VARBIT_WORLDSWITCHER_FAVOURITE_2, number)
+    }
+    save_world_switcher(mut app)
+}
+
+fn same_server_fields(a: view game.login.renderer.ServerListEntry, b: view game.login.renderer.ServerListEntry) -> bool {
+    a.name == b.name
+        && a.address == b.address
+        && a.secure == b.secure
+        && a.player_count == b.player_count
+        && a.max_players == b.max_players
+        && a.transport == b.transport
+        && a.signal_url == b.signal_url
+        && a.world_id == b.world_id
+        && a.owner_username == b.owner_username
+        && a.relay_discovered == b.relay_discovered
+        && a.id == b.id
+        && a.number == b.number
+        && a.location == b.location
+        && a.ice_servers.len() == b.ice_servers.len()
+}
+
+fn hop_match(a: view game.login.renderer.ServerListEntry, b: view game.login.renderer.ServerListEntry) -> bool {
+    if same_server_fields(a, b) {
+        return true
+    }
+    a.name == b.name
+        && a.address == b.address
+        && a.world_id == b.world_id
+        && a.signal_url == b.signal_url
+}
+
+fn hop_to_asked_server(mut app: game.App, asked: view game.login.renderer.ServerListEntry) needs { host.Net, host.Storage, host.Log, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Clock, host.Timer, gl.Gl, host.Random } {
+    let i: u64 = 0
+    while i < app.login_renderer.server_list.len() {
+        if hop_match(app.login_renderer.server_list[i], asked) {
+            app.switch_to_server(i.to_i32(), true)
+            return
+        }
+        i += 1u64
+    }
+}
+
+fn strip_option_tags(option: str) -> str {
+    // The TS (event.option ?? "").replace(/<[^>]*>/g, "").trim().
+    let out: str = "".clone()
+    let i: u64 = 0
+    while i < option.len() {
+        let b: u8 = option.byte(i)
+        if b == 60u8 {
+            // '<': skip through the next '>' if there is one.
+            let j: u64 = i + 1u64
+            let found: bool = false
+            while j < option.len() {
+                if option.byte(j) == 62u8 {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found {
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.trim().clone()
+}
+
+pub fn WorldSwitcher.is_open(mut app: game.App) -> bool needs { host.Log, host.Cache, host.Clock } {
+    match app.world_switcher_mounted_group() {
+        .Some(group) => group == WORLDSWITCHER_GROUP,
+        .None => false
+    }
+}
+
+/// "World Switcher" on the logout tab or its stone. Starts the list refresh;
+/// its completion is WorldSwitcher.refresh_list_complete.
+pub fn WorldSwitcher.open(mut app: game.App) needs { host.Storage, host.Http, host.Log, host.Cache, host.Net, host.Clock, host.Random, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    if app.login_state.hide_world_list {
+        return
+    }
+    if list_loaded(app) {
+        app.world_switcher.loaded_once = true
+    }
+    apply_saved(mut app)
+    app.show_logout_tab()
+    if app.world_switcher_mounted_group() is .None {
+        return
+    }
+    // The cog opens OSRS's filters (world types and a search), which the
+    // server runs and our handful of like worlds has no use for: no button
+    // rather than one that does nothing.
+    if !WorldSwitcher.is_open(mut app) {
+        let hidden: Vec<i32> = []
+        hidden.push((WORLDSWITCHER_GROUP << 16) | COMPONENT_CONFIGURE)
+        app.mount_world_switcher(move hidden)
+    }
+    app.begin_world_list_refresh()
+    app.world_switcher.refresh_pending = true
+}
+
+/// The refresh open() started has finished (the TS refreshList().then).
+pub fn WorldSwitcher.refresh_list_complete(mut app: game.App) needs { host.Storage, host.Log, host.Cache, host.Clock } {
+    app.world_switcher.loaded_once = true
+    app.world_switcher.refresh_pending = false
+    // A list that has been shown before is shown again at once; the new
+    // answers follow.
+    if !WorldSwitcher.is_open(mut app) {
+        return
+    }
+    apply_saved(mut app)
+    app.rebuild_world_switcher()
+}
+
+/// The refresh failed: the TS rejection handler does nothing.
+pub fn WorldSwitcher.refresh_list_failed(mut app: game.App) {
+    app.world_switcher.refresh_pending = false
+}
+
+/// The switcher's own Close button: back to the logout tab.
+pub fn WorldSwitcher.close(mut app: game.App) needs { host.Log, host.Cache, host.Net, host.Clock, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    WorldSwitcher.dismiss_question(mut app)
+    if WorldSwitcher.is_open(mut app) {
+        app.mount_logout_tab()
+    }
+}
+
+/// Whether the switch question is in the chatbox.
+pub fn WorldSwitcher.is_asking(app: view game.App) -> bool {
+    app.world_switcher.asking.is_some()
+}
+
+/// Take the question away unanswered (the switcher closed, the player
+/// walked off or logged out).
+pub fn WorldSwitcher.dismiss_question(mut app: game.App) needs { host.Log, host.Cache, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    if app.world_switcher.asking is .None {
+        return
+    }
+    app.world_switcher.asking = .None
+    app.close_chatbox_question()
+}
+
+/// Something else took the chatbox: the question is gone, and nothing is
+/// to be closed.
+pub fn WorldSwitcher.question_replaced(mut app: game.App) {
+    app.world_switcher.asking = .None
+}
+
+/// "Are you sure you want to switch to world N?", as OSRS asks in the
+/// chatbox. Yes hops to the server it named, wherever the list has it by
+/// then; "Yes, and don't ask again" turns the question off and hops once
+/// the world has kept the setting. The answer arrives through
+/// WorldSwitcher.answer_question.
+pub fn WorldSwitcher.confirm(mut app: game.App, move server: game.login.renderer.ServerListEntry) needs { host.Net, host.Log, host.Cache, host.Clock, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let result: SwitcherWorldsResult = worlds_of(app)
+    let number_text: str = server.name.clone()
+    let i: u64 = 0
+    while i < result.worlds.len() {
+        let world: view SwitcherWorld = result.worlds[i]
+        if world.index >= 0 && world.index.to_u64() < app.login_renderer.server_list.len() {
+            if same_server_fields(app.login_renderer.server_list[world.index.to_u64()], server) {
+                number_text = "${world.id}"
+            }
+        }
+        i += 1u64
+    }
+    // A world that did not answer can still be chosen, as it always could:
+    // the question says so.
+    let title: str = if server.player_count is .None {
+        "World ${number_text} is not answering. Switch to it anyway?"
+    } else {
+        "Are you sure you want to switch to world ${number_text}?"
+    }
+    let options: Vec<str> = []
+    options.push(CONFIRM_YES.clone())
+    options.push(CONFIRM_YES_ALWAYS.clone())
+    options.push(CONFIRM_NO.clone())
+    app.ask_in_chatbox(title, options)
+    // After it is shown: showing it takes the place of whatever was asked
+    // before.
+    app.world_switcher.asking = .Some(move server)
+}
+
+/// The chatbox answer to the switch question, by option index (0 Yes,
+/// 1 Yes and don't ask again, 2 No).
+pub fn WorldSwitcher.answer_question(mut app: game.App, option: i32) needs { host.Net, host.Storage, host.Log, host.Http, host.Cache, host.Jobs, host.Clock, host.Audio, host.Dom, host.Timer, gl.Gl, host.Random } {
+    let asked: game.login.renderer.ServerListEntry = match app.world_switcher.asking.clone() {
+        .Some(s) => s,
+        .None => return
+    }
+    WorldSwitcher.dismiss_question(mut app)
+    if option == 0 {
+        hop_to_asked_server(mut app, asked)
+    } else if option == 1 {
+        // The hop's logout waits for the world to have kept the setting
+        // (the game.App helper persists it, then hops).
+        app.stop_confirming_world_switch(move asked)
+    }
+}
+
+/// A click or menu option on a component. True when it was the button that
+/// opens the World Switcher or one of the switcher's own, and so is not for
+/// the world.
+pub fn WorldSwitcher.handle_action(mut app: game.App, event: view SwitcherAction) -> bool needs { host.Storage, host.Net, host.Log, host.Http, host.Cache, host.Audio, host.Clock, host.Random, host.Jobs, host.Dom, host.Timer, gl.Gl } {
+    let uid: i32 = match event.widget {
+        .Some(w) => w.uid,
+        .None => 0
+    }
+    let option: str = strip_option_tags(event.option)
+    // The members-only notice's two buttons: it closes, and its "World
+    // Switcher" opens the tab.
+    if event.widget is .Some(_) && (uid == MEMBERSHIP_NOTICE_WORLD_UID || uid == MEMBERSHIP_NOTICE_CLOSE_UID) {
+        app.close_modal_interface()
+        if uid == MEMBERSHIP_NOTICE_WORLD_UID {
+            WorldSwitcher.open(mut app)
+        }
+        return true
+    }
+    if event.widget is .Some(_) && (uid == LOGOUT_WORLD_SWITCHER_UID || (option == "World Switcher" && is_logout_stone_uid(uid))) {
+        WorldSwitcher.open(mut app)
+        return true
+    }
+    WorldSwitcher.handle_switcher_action(mut app, event)
+}
+
+/// A click or menu option on one of the switcher's buttons: answered here,
+/// in place of the button's own script (which, for a world's row as for
+/// Logout, starts a logout: in OSRS the server then says where to) and of
+/// telling the world. False for anything else, the list's scrollbar
+/// included.
+pub fn WorldSwitcher.handle_switcher_action(mut app: game.App, event: view SwitcherAction) -> bool needs { host.Storage, host.Net, host.Log, host.Cache, host.Audio, host.Clock, host.Http, host.Random, host.Jobs, host.Dom, host.Timer, gl.Gl } {
+    let widget: SwitcherWidget = match event.widget.clone() {
+        .Some(w) => w,
+        .None => return false
+    }
+    let uid: i32 = widget.uid
+    let option: str = strip_option_tags(event.option)
+    // A script-made component (a world's click zone) is known by its parent
+    // and its place in it.
+    let dynamic: bool = match widget.file_id {
+        .Some(fid) => fid < 0,
+        .None => false
+    }
+    let component_uid: i32 = if dynamic {
+        match widget.id {
+            .Some(v) => v,
+            .None => uid
+        }
+    } else {
+        uid
+    }
+    if js.ushr(component_uid, 16) != WORLDSWITCHER_GROUP {
+        return false
+    }
+    let component: i32 = component_uid & 0xffff
+    let op: i32 = if option == "Favourite" || option == "Clear" {
+        OP_SECOND
+    } else if option == "Switch" {
+        OP_FIRST
+    } else {
+        match event.op_index {
+            .Some(v) => v,
+            .None => OP_FIRST
+        }
+    }
+
+    if dynamic && component != COMPONENT_WORLD_CLICKZONES {
+        return false
+    }
+    if component == COMPONENT_CONFIGURE {
+        // Hidden (see open): nothing to do, and nothing to tell the world.
+    } else if component == COMPONENT_CLOSE {
+        WorldSwitcher.close(mut app)
+    } else if component == COMPONENT_LOGOUT {
+        WorldSwitcher.dismiss_question(mut app)
+        app.perform_logout(.None)
+    } else if component >= COMPONENT_SORT_FIRST && component <= COMPONENT_SORT_LAST {
+        // The header's own script sets the sort column and builds the rows
+        // again.
+        app.run_world_switcher_op(uid, OP_FIRST)
+        save_world_switcher(mut app)
+    } else if component == COMPONENT_WORLD_CLICKZONES {
+        if !dynamic {
+            return false
+        }
+        let number: i32 = match widget.child_index {
+            .Some(v) => v,
+            .None => -1
+        }
+        app.play_world_switcher_sound(SOUND_INTERFACE_CLICK)
+        if op == OP_SECOND {
+            add_favourite(mut app, number)
+        } else {
+            switch_to_world(mut app, number)
+        }
+    } else if component == COMPONENT_FAVOURITE_1 || component == COMPONENT_FAVOURITE_2 {
+        let varbit: i32 = if component == COMPONENT_FAVOURITE_1 { VARBIT_WORLDSWITCHER_FAVOURITE_1 } else { VARBIT_WORLDSWITCHER_FAVOURITE_2 }
+        app.play_world_switcher_sound(SOUND_INTERFACE_CLICK)
+        if op == OP_SECOND {
+            if component == COMPONENT_FAVOURITE_1 {
+                app.world_switcher.missing.0 = false
+            } else {
+                app.world_switcher.missing.1 = false
+            }
+            app.var_manager.set_varbit(varbit, 0)
+            save_world_switcher(mut app)
+        } else {
+            let favourite_number: i32 = app.var_manager.get_varbit(varbit)
+            switch_to_world(mut app, favourite_number)
+        }
+    } else {
+        return false
+    }
+    true
+}

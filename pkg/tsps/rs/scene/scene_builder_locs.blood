@@ -1,0 +1,504 @@
+namespace rs.scene
+
+// Loc decoding and placement, from `rs/scene/SceneBuilder.ts`.
+
+priv struct MovedLoc {
+    pub level: i32 = 0,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub id: i32 = 0,
+    pub type_: rs.config.loctype.LocModelType = .Normal,
+    pub rotation: i32 = 0,
+    pub seq_id: Option<i32> = .None,
+    pub seq_random_start: Option<bool> = .None,
+}
+
+pub fn SceneBuilder.decode_locs(mut b: SceneBuilder, mut scene: Scene, move data: Vec<u8>, offset_x: i32, offset_y: i32, loc_load_type: LocLoadType) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let buffer = rs.io.ByteBuffer { data: move data }
+    let moved_locs: Vec<MovedLoc> = []
+
+    let id: i32 = -1
+    let exhausted = false
+    loop () {
+        let id_delta = match try buffer.read_smart3() {
+            .Ok(v) => v,
+            .Err(.Truncated) => { exhausted = true; break },
+            .Err(e) => fail e,
+        }
+        if id_delta == 0 { break }
+        id += id_delta
+
+        let pos: i32 = 0
+        loop () {
+            let pos_delta = match try buffer.read_unsigned_smart() {
+                .Ok(v) => v,
+                .Err(.Truncated) => { exhausted = true; break },
+                .Err(e) => fail e,
+            }
+            if pos_delta == 0 { break }
+            pos += pos_delta - 1
+
+            let local_x = (pos >> 6) & 0x3f
+            let local_y = pos & 0x3f
+            let level = pos >> 12
+
+            let attributes = match try buffer.read_unsigned_byte() {
+                .Ok(v) => v,
+                .Err(.Truncated) => { exhausted = true; break },
+                .Err(e) => fail e,
+            }
+            let type_value = attributes >> 2
+            let rotation = attributes & 3
+
+            let scene_x = local_x + offset_x
+            let scene_y = local_y + offset_y
+
+            if scene_x > 0 && scene_y > 0 && scene_x < scene.size_x - 1 && scene_y < scene.size_y - 1 {
+                let type_: rs.config.loctype.LocModelType = match rs.config.loctype.LocModelType.from_value(type_value) {
+                    .Some(t) => t,
+                    .None => continue,
+                }
+                // Corrupt level: the original traps here; failing keeps the build alive.
+                if level < 0 || level >= scene.levels { continue }
+
+                // Check for dynamic loc override, which the server sends on its plane.
+                let override_ = get_loc_override(b, scene_x, scene_y, server_level(scene, scene_x, scene_y, level), id, type_, rotation)
+                let final_id = resolve_loc_override_id(override_, id)
+                let final_rotation = match override_ {
+                    .Some(o) => match o.new_rotation { .Some(r) => r, .None => rotation },
+                    .None => rotation,
+                }
+
+                // Loc id 0 is a real loc; a removal resolves to -1.
+                if final_id < 0 { continue }
+
+                let move_to_x = match override_ { .Some(o) => o.move_to_x, .None => Option<i32>.None }
+                let move_to_y = match override_ { .Some(o) => o.move_to_y, .None => Option<i32>.None }
+                let moved = match (move_to_x, move_to_y) {
+                    (.Some(mx), .Some(my)) => mx != scene_x || my != scene_y,
+                    _ => false,
+                }
+                if moved {
+                    moved_locs.push(MovedLoc {
+                        level,
+                        x: match move_to_x { .Some(v) => v, .None => scene_x },
+                        y: match move_to_y { .Some(v) => v, .None => scene_y },
+                        id: final_id,
+                        type_,
+                        rotation: final_rotation & 3,
+                        seq_id: match override_ { .Some(o) => o.seq_id, .None => .None },
+                        seq_random_start: match override_ { .Some(o) => o.seq_random_start, .None => .None },
+                    })
+                    continue
+                }
+
+                let collision_level: Option<i32> = if level < scene.collision_maps.len().to_i32() { .Some(level) } else { .None }
+                b.add_loc(mut scene, level, scene_x, scene_y, final_id, type_, final_rotation, collision_level, loc_load_type, match override_ { .Some(o) => o.seq_id, .None => .None }, match override_ { .Some(o) => o.seq_random_start, .None => .None }, level)?
+            }
+        }
+        if exhausted { break }
+    }
+
+    // Process loc spawns (locs not present in base map data, e.g. fires placed on empty ground).
+    let spawns: Vec<(LocSpawnKey, rs.config.loctype.LocModelType)> = []
+    for (key, type_) in b.loc_spawns.entries() {
+        spawns.push((key.clone(), type_.clone()))
+    }
+    for (key, type_) in spawns.view_of() {
+        let sx = key.x
+        let sy = key.y
+        let sl = key.level
+        if sx > 0 && sy > 0 && sx < scene.size_x - 1 && sy < scene.size_y - 1 && sl >= 0 && sl < scene.levels {
+            // Spawns come on the server's plane; a bridge's are a map plane up.
+            let lvl = map_level(scene, sx, sy, sl)
+            let collision_level: Option<i32> = if lvl < scene.collision_maps.len().to_i32() { .Some(lvl) } else { .None }
+            b.add_loc(mut scene, lvl, sx, sy, key.id, type_.clone(), key.rotation, collision_level, loc_load_type, .None, .None, lvl)?
+        }
+    }
+
+    for moved in moved_locs.view_of() {
+        if moved.level < 0 || moved.level >= scene.levels || moved.x <= 0 || moved.y <= 0 || moved.x >= scene.size_x - 1 || moved.y >= scene.size_y - 1 {
+            continue
+        }
+        let collision_level: Option<i32> = if moved.level < scene.collision_maps.len().to_i32() { .Some(moved.level) } else { .None }
+        b.add_loc(mut scene, moved.level, moved.x, moved.y, moved.id, moved.type_, moved.rotation & 3, collision_level, loc_load_type, moved.seq_id, moved.seq_random_start, moved.level)?
+    }
+}
+
+/// Adds a loc the server spawned (LOC_ADD_CHANGE) to a scene already built. Bridges are
+/// demoted by then, so the server's plane is the one it is drawn on, but its heights are still
+/// the map plane's: the Motherlode Mine's upper veins stand on plane 1's heights, not on the
+/// cave floor 320 units below.
+pub fn SceneBuilder.add_loc_to_built_scene(mut b: SceneBuilder, mut scene: Scene, level: i32, tile_x: i32, tile_y: i32, id: i32, type_: rs.config.loctype.LocModelType, rotation: i32, loc_load_type: LocLoadType, seq_override: Option<i32>, seq_random_start_override: Option<bool>) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let collision_level: Option<i32> = if level >= 0 && level < scene.collision_maps.len().to_i32() { .Some(level) } else { .None }
+    let height_level = map_level(scene, tile_x, tile_y, level)
+    b.add_loc(mut scene, level, tile_x, tile_y, id, type_, rotation, collision_level, loc_load_type, seq_override, seq_random_start_override, height_level)?
+
+    // A trapdoor opened in a reload is injected after terrain: drop the pit below its shaft.
+    let tile_opt: Option<SceneTile> = match scene.is_within_bounds(level, tile_x, tile_y) {
+        true => scene.tiles[level.to_u64()][tile_x.to_u64()][tile_y.to_u64()].clone(),
+        false => .None,
+    }
+    match tile_opt {
+        .Some(tile) => {
+            match tile.tile_model.clone() {
+                .Some(pit) => {
+                    if pit.floor_hole_rim_y.is_some() {
+                        let depth = SceneBuilder.loc_depth_below_floor(mut b, id, type_, rotation)?
+                        let pit = deepen_floor_hole(move pit, depth)
+                        match Scene.take_tile(mut scene, level, tile_x, tile_y) {
+                            .Some(t) => {
+                                let t = SceneTile { tile_model: .Some(move pit), ..t }
+                                scene.put_tile(level, tile_x, tile_y, .Some(t))
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn make_loc_entity(id: i32, type_: rs.config.loctype.LocModelType, rotation: i32, height_level: i32, tile_x: i32, tile_y: i32, seq_id: i32, seq_random_start: bool, seq_override: Option<i32>, seq_random_start_override: Option<bool>) -> rs.scene.entity.Entity {
+    .Loc(Box.new(rs.scene.entity.LocEntity.new(id, type_, rotation, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override)))
+}
+
+priv fn loc_model_entity(mut b: SceneBuilder, move loc_type: rs.config.loctype.LocType, model_type: rs.config.loctype.LocModelType, rotation: i32, contour: rs.config.loctype.ContourGroundInfo, height_map: [Vec<i32>], height_map_above: Option<[Vec<i32>]>) -> (Option<rs.scene.entity.Entity>, i32, bool) needs { host.Cache } fails { rs.cache.CacheError, rs.io.DataError } {
+    let result = b.loc_model_loader.get_model_contoured(loc_type, model_type, rotation, contour, height_map, height_map_above)?
+    match result {
+        .None => (.None, 0, false),
+        .Some(.Lit(m)) => {
+            let m = m
+            rs.model.Model.calculate_bounds_cylinder(mut m)
+            let radius = rs.model.Model.get_xz_radius(mut m)
+            (.Some(.Model(Box.new(m))), radius, true)
+        },
+        .Some(.Raw(d)) => (.Some(.ModelData(Box.new(d))), 0, false),
+    }
+}
+
+pub fn SceneBuilder.add_loc(mut b: SceneBuilder, mut scene: Scene, level: i32, tile_x: i32, tile_y: i32, id: i32, type_: rs.config.loctype.LocModelType, rotation: i32, collision_level: Option<i32>, loc_load_type: LocLoadType, seq_override: Option<i32>, seq_random_start_override: Option<bool>, height_level: i32) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    if id < 0 { return }
+    if tile_x < 0 || tile_y < 0 || tile_x >= scene.size_x || tile_y >= scene.size_y { return }
+    let loc_type = b.loc_type_loader.load_cloned(id)?
+
+    let size_x = loc_type.size_x
+    let size_y = loc_type.size_y
+    if rotation == 1 || rotation == 3 {
+        size_x = loc_type.size_y
+        size_y = loc_type.size_x
+    }
+    let start_x = if tile_x + size_x <= scene.size_x { (size_x >> 1) + tile_x } else { tile_x }
+    let end_x = if tile_x + size_x <= scene.size_x { ((size_x + 1) >> 1) + tile_x } else { tile_x + 1 }
+    let start_y = if tile_y + size_y <= scene.size_y { (size_y >> 1) + tile_y } else { tile_y }
+    let end_y = if tile_y + size_y <= scene.size_y { tile_y + ((size_y + 1) >> 1) } else { tile_y + 1 }
+
+    let start_x = if b.center_loc_height_with_size { start_x } else { tile_x }
+    let end_x = if b.center_loc_height_with_size { end_x } else { tile_x + 1 }
+    let start_y = if b.center_loc_height_with_size { start_y } else { tile_y }
+    let end_y = if b.center_loc_height_with_size { end_y } else { tile_y + 1 }
+
+    if height_level < 0 || height_level >= scene.tile_heights.len().to_i32() { return }
+
+    // Heights come from the map plane: after bridge demotion a bridge's locs are drawn a
+    // plane below the heights they stand on (`height_level`, see add_loc_to_built_scene).
+    let center_height = (scene.tile_heights[height_level.to_u64()][end_x.to_u64()][end_y.to_u64()]
+        + scene.tile_heights[height_level.to_u64()][start_x.to_u64()][end_y.to_u64()]
+        + scene.tile_heights[height_level.to_u64()][start_x.to_u64()][start_y.to_u64()]
+        + scene.tile_heights[height_level.to_u64()][end_x.to_u64()][start_y.to_u64()]) >> 2
+    let entity_x = (tile_x << 7) + (size_x << 6)
+    let entity_y = (tile_y << 7) + (size_y << 6)
+
+    let tag = rs.scene.entity.calculate_entity_tag(tile_x, tile_y, .Loc, loc_type.is_interactive == 0, id)
+
+    let flags = (rotation << 6) | type_.value()
+    let flags = if loc_type.support_items == 1 { flags + 256 } else { flags }
+
+    let contour = rs.config.loctype.ContourGroundInfo {
+        ground_type: loc_type.contour_ground_type,
+        param: loc_type.contour_ground_param,
+        entity_x,
+        entity_y: center_height,
+        entity_z: entity_y,
+    }
+
+    // Loc-type fields copied out before the owned LocType moves into the model loader.
+    let seq_id = match seq_override {
+        .Some(s) => s,
+        .None => if loc_type.seq_id == -1 {
+            match loc_type.random_seq_ids.clone() {
+                .Some(ids) => if ids.len() > 0 { ids[0u64] } else { -1 },
+                .None => -1,
+            }
+        } else { loc_type.seq_id },
+    }
+    let seq_random_start = match seq_random_start_override {
+        .Some(v) => v,
+        .None => loc_type.seq_random_start,
+    }
+    let is_entity = seq_id != -1
+        || prepared_loc_sequence(id, type_).is_some()
+        || loc_type.transforms.is_some()
+        || loc_load_type == .NoModels
+    let clip_type = loc_type.clip_type
+    let clipped = loc_type.clipped
+    let blocks_projectile = loc_type.blocks_projectile
+    let decor_displacement = loc_type.decor_displacement
+
+    let height_map = scene.tile_heights[height_level.to_u64()].view_of()
+    let height_map_above: Option<[Vec<i32>]> = if height_level < scene.levels - 1 {
+        .Some(scene.tile_heights[(height_level + 1).to_u64()].view_of())
+    } else {
+        .None
+    }
+
+    let type_value = type_.value()
+    if type_value == 22 {
+        // FLOOR_DECORATION
+        let entity: Option<rs.scene.entity.Entity> = if is_entity {
+            .Some(make_loc_entity(id, type_, rotation, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override))
+        } else {
+            loc_model_entity(mut b, move loc_type, type_, rotation, contour, height_map, height_map_above)?.0
+        }
+        scene.new_floor_decoration(level, tile_x, tile_y, center_height, move entity, tag, flags)
+        if clip_type == 1 {
+            match collision_level {
+                .Some(cl) => scene.collision_maps[cl.to_u64()].set_blocked_by_floor_dec(tile_x, tile_y),
+                .None => {},
+            }
+        }
+    } else if type_value == 10 || type_value == 11 {
+        // NORMAL / NORMAL_DIAGIONAL
+        let loc_rotation = if type_value == 10 { rotation } else { rotation + 4 }
+        let (entity, xz_radius, entity_is_model): (Option<rs.scene.entity.Entity>, i32, bool) = if is_entity {
+            (.Some(make_loc_entity(id, .Normal, loc_rotation, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override)), 0, false)
+        } else {
+            loc_model_entity(mut b, move loc_type, .Normal, loc_rotation, contour, height_map, height_map_above)?
+        }
+        if entity.is_some() {
+            let added = scene.new_loc(level, tile_x, tile_y, center_height, size_x, size_y, move entity, 0, tag, flags)
+            if added && clipped {
+                let light_occlusion: i32 = 15
+                if entity_is_model {
+                    light_occlusion = xz_radius / 4
+                    if light_occlusion > 30 { light_occlusion = 30 }
+                }
+                let sx: i32 = tile_x
+                while sx <= tile_x + size_x {
+                    let sy: i32 = tile_y
+                    while sy <= tile_y + size_y {
+                        if level >= 0 && level < scene.levels && sx >= 0 && sx <= scene.size_x && sy >= 0 && sy <= scene.size_y {
+                            let current = scene.tile_light_occlusions[level.to_u64()][sx.to_u64()][sy.to_u64()].to_i32()
+                            if light_occlusion > current {
+                                scene.tile_light_occlusions[level.to_u64()][sx.to_u64()][sy.to_u64()] = light_occlusion.to_u8()
+                            }
+                        }
+                        sy += 1
+                    }
+                    sx += 1
+                }
+            }
+        }
+        if clip_type != 0 {
+            match collision_level {
+                .Some(cl) => scene.collision_maps[cl.to_u64()].add_loc(tile_x, tile_y, size_x, size_y, blocks_projectile),
+                .None => {},
+            }
+        }
+    } else if type_value >= 12 {
+        // ROOF_SLOPED and above
+        let entity: Option<rs.scene.entity.Entity> = if is_entity {
+            .Some(make_loc_entity(id, type_, rotation, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override))
+        } else {
+            loc_model_entity(mut b, move loc_type, type_, rotation, contour, height_map, height_map_above)?.0
+        }
+        let _ = scene.new_loc(level, tile_x, tile_y, center_height, 1, 1, move entity, 0, tag, flags)
+    } else if type_value == 0 {
+        // WALL
+        let entity: Option<rs.scene.entity.Entity> = if is_entity {
+            .Some(make_loc_entity(id, type_, rotation, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override))
+        } else {
+            loc_model_entity(mut b, move loc_type, type_, rotation, contour, height_map, height_map_above)?.0
+        }
+        scene.new_wall(level, tile_x, tile_y, center_height, move entity, .None, tag, flags)
+        if clip_type != 0 {
+            match collision_level {
+                .Some(cl) => scene.collision_maps[cl.to_u64()].add_wall(tile_x, tile_y, type_, rotation, blocks_projectile),
+                .None => {},
+            }
+        }
+        if clipped {
+            set_wall_light_occlusion(mut scene, level, tile_x, tile_y, rotation)
+        }
+    } else if type_value == 1 {
+        // WALL_TRI_CORNER
+        let entity: Option<rs.scene.entity.Entity> = if is_entity {
+            .Some(make_loc_entity(id, type_, rotation, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override))
+        } else {
+            loc_model_entity(mut b, move loc_type, type_, rotation, contour, height_map, height_map_above)?.0
+        }
+        scene.new_wall(level, tile_x, tile_y, center_height, move entity, .None, tag, flags)
+        if clip_type != 0 {
+            match collision_level {
+                .Some(cl) => scene.collision_maps[cl.to_u64()].add_wall(tile_x, tile_y, type_, rotation, blocks_projectile),
+                .None => {},
+            }
+        }
+        if clipped {
+            set_corner_light_occlusion(mut scene, level, tile_x, tile_y, rotation)
+        }
+    } else if type_value == 2 {
+        // WALL_CORNER
+        let (entity0, entity1): (Option<rs.scene.entity.Entity>, Option<rs.scene.entity.Entity>) = if is_entity {
+            (
+                .Some(make_loc_entity(id, type_, rotation + 4, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override)),
+                .Some(make_loc_entity(id, type_, (rotation + 1) & 3, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override)),
+            )
+        } else {
+            let e0 = loc_model_entity(mut b, loc_type.clone(), type_, rotation + 4, contour, height_map, height_map_above)?.0
+            let e1 = loc_model_entity(mut b, move loc_type, type_, (rotation + 1) & 3, contour, height_map, height_map_above)?.0
+            (e0, e1)
+        }
+        scene.new_wall(level, tile_x, tile_y, center_height, move entity0, move entity1, tag, flags)
+        if clip_type != 0 {
+            match collision_level {
+                .Some(cl) => scene.collision_maps[cl.to_u64()].add_wall(tile_x, tile_y, type_, rotation, blocks_projectile),
+                .None => {},
+            }
+        }
+    } else if type_value == 3 {
+        // WALL_RECT_CORNER
+        let entity: Option<rs.scene.entity.Entity> = if is_entity {
+            .Some(make_loc_entity(id, type_, rotation, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override))
+        } else {
+            loc_model_entity(mut b, move loc_type, type_, rotation, contour, height_map, height_map_above)?.0
+        }
+        scene.new_wall(level, tile_x, tile_y, center_height, move entity, .None, tag, flags)
+        if clip_type != 0 {
+            match collision_level {
+                .Some(cl) => scene.collision_maps[cl.to_u64()].add_wall(tile_x, tile_y, type_, rotation, blocks_projectile),
+                .None => {},
+            }
+        }
+        if clipped {
+            set_corner_light_occlusion(mut scene, level, tile_x, tile_y, rotation)
+        }
+    } else if type_value == 9 {
+        // WALL_DIAGONAL
+        let entity: Option<rs.scene.entity.Entity> = if is_entity {
+            .Some(make_loc_entity(id, type_, rotation, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override))
+        } else {
+            loc_model_entity(mut b, move loc_type, type_, rotation, contour, height_map, height_map_above)?.0
+        }
+        scene.new_loc(level, tile_x, tile_y, center_height, 1, 1, move entity, 0, tag, flags)
+        if clip_type != 0 {
+            match collision_level {
+                .Some(cl) => scene.collision_maps[cl.to_u64()].add_loc(tile_x, tile_y, size_x, size_y, blocks_projectile),
+                .None => {},
+            }
+        }
+    } else if type_value == 4 {
+        // WALL_DECORATION_INSIDE
+        let entity: Option<rs.scene.entity.Entity> = if is_entity {
+            .Some(make_loc_entity(id, .WallDecorationInside, rotation, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override))
+        } else {
+            loc_model_entity(mut b, move loc_type, .WallDecorationInside, rotation, contour, height_map, height_map_above)?.0
+        }
+        // Straight decorations use their model position; shape 5 adds wall displacement.
+        scene.new_wall_decoration(level, tile_x, tile_y, center_height, move entity, .None, 0, 0, tag, flags)
+    } else if type_value == 5 {
+        // WALL_DECORATION_OUTSIDE
+        let displacement = wall_decor_displacement(mut b, scene, level, tile_x, tile_y, decor_displacement, false)?
+        let entity: Option<rs.scene.entity.Entity> = if is_entity {
+            .Some(make_loc_entity(id, .WallDecorationInside, rotation, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override))
+        } else {
+            loc_model_entity(mut b, move loc_type, .WallDecorationInside, rotation, contour, height_map, height_map_above)?.0
+        }
+        let displacement_x = displacement * DISPLACEMENT_X[rotation.to_u64()]
+        let displacement_y = displacement * DISPLACEMENT_Y[rotation.to_u64()]
+        scene.new_wall_decoration(level, tile_x, tile_y, center_height, move entity, .None, displacement_x, displacement_y, tag, flags)
+    } else if type_value == 6 {
+        // WALL_DECORATION_DIAGONAL_OUTSIDE
+        let displacement = wall_decor_displacement(mut b, scene, level, tile_x, tile_y, decor_displacement / 2, true)?
+        let entity: Option<rs.scene.entity.Entity> = if is_entity {
+            .Some(make_loc_entity(id, .WallDecorationInside, rotation + 4, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override))
+        } else {
+            loc_model_entity(mut b, move loc_type, .WallDecorationInside, rotation + 4, contour, height_map, height_map_above)?.0
+        }
+        let displacement_x = displacement * DIAGONAL_DISPLACEMENT_X[rotation.to_u64()]
+        let displacement_y = displacement * DIAGONAL_DISPLACEMENT_Y[rotation.to_u64()]
+        scene.new_wall_decoration(level, tile_x, tile_y, center_height, move entity, .None, displacement_x, displacement_y, tag, flags)
+    } else if type_value == 7 {
+        // WALL_DECORATION_DIAGONAL_INSIDE
+        let inside_rotation = (rotation + 2) & 3
+        let entity: Option<rs.scene.entity.Entity> = if is_entity {
+            .Some(make_loc_entity(id, .WallDecorationInside, inside_rotation + 4, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override))
+        } else {
+            loc_model_entity(mut b, move loc_type, .WallDecorationInside, inside_rotation + 4, contour, height_map, height_map_above)?.0
+        }
+        scene.new_wall_decoration(level, tile_x, tile_y, center_height, move entity, .None, 0, 0, tag, flags)
+    } else if type_value == 8 {
+        // WALL_DECORATION_DIAGONAL_DOUBLE
+        let displacement = wall_decor_displacement(mut b, scene, level, tile_x, tile_y, decor_displacement / 2, true)?
+        let inside_rotation = (rotation + 2) & 3
+        let (entity0, entity1): (Option<rs.scene.entity.Entity>, Option<rs.scene.entity.Entity>) = if is_entity {
+            (
+                .Some(make_loc_entity(id, .WallDecorationInside, rotation + 4, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override)),
+                .Some(make_loc_entity(id, .WallDecorationInside, inside_rotation + 4, height_level, tile_x, tile_y, seq_id, seq_random_start, seq_override, seq_random_start_override)),
+            )
+        } else {
+            let e0 = loc_model_entity(mut b, loc_type.clone(), .WallDecorationInside, rotation + 4, contour, height_map, height_map_above)?.0
+            let e1 = loc_model_entity(mut b, move loc_type, .WallDecorationInside, inside_rotation + 4, contour, height_map, height_map_above)?.0
+            (e0, e1)
+        }
+        let displacement_x = displacement * DIAGONAL_DISPLACEMENT_X[rotation.to_u64()]
+        let displacement_y = displacement * DIAGONAL_DISPLACEMENT_Y[rotation.to_u64()]
+        scene.new_wall_decoration(level, tile_x, tile_y, center_height, move entity0, move entity1, displacement_x, displacement_y, tag, flags)
+    }
+}
+
+priv fn wall_decor_displacement(mut b: SceneBuilder, scene: Scene, level: i32, tile_x: i32, tile_y: i32, fallback: i32, halved: bool) -> i32 needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let wall_tag = scene.get_wall_tag(level, tile_x, tile_y)
+    if wall_tag != 0 {
+        let wall_type = b.loc_type_loader.load_cloned(rs.scene.entity.get_id_from_tag(wall_tag))?
+        if halved { wall_type.decor_displacement / 2 } else { wall_type.decor_displacement }
+    } else {
+        fallback
+    }
+}
+
+priv fn set_wall_light_occlusion(mut scene: Scene, level: i32, tile_x: i32, tile_y: i32, rotation: i32) {
+    if rotation == 0 {
+        set_light_occlusion(mut scene, level, tile_x, tile_y, 50)
+        set_light_occlusion(mut scene, level, tile_x, tile_y + 1, 50)
+    } else if rotation == 1 {
+        set_light_occlusion(mut scene, level, tile_x, tile_y + 1, 50)
+        set_light_occlusion(mut scene, level, tile_x + 1, tile_y + 1, 50)
+    } else if rotation == 2 {
+        set_light_occlusion(mut scene, level, tile_x + 1, tile_y, 50)
+        set_light_occlusion(mut scene, level, tile_x + 1, tile_y + 1, 50)
+    } else if rotation == 3 {
+        set_light_occlusion(mut scene, level, tile_x, tile_y, 50)
+        set_light_occlusion(mut scene, level, tile_x + 1, tile_y, 50)
+    }
+}
+
+priv fn set_corner_light_occlusion(mut scene: Scene, level: i32, tile_x: i32, tile_y: i32, rotation: i32) {
+    if rotation == 0 {
+        set_light_occlusion(mut scene, level, tile_x, tile_y + 1, 50)
+    } else if rotation == 1 {
+        set_light_occlusion(mut scene, level, tile_x + 1, tile_y + 1, 50)
+    } else if rotation == 2 {
+        set_light_occlusion(mut scene, level, tile_x + 1, tile_y, 50)
+    } else if rotation == 3 {
+        set_light_occlusion(mut scene, level, tile_x, tile_y, 50)
+    }
+}
+
+priv fn set_light_occlusion(mut scene: Scene, level: i32, x: i32, y: i32, value: i32) {
+    if level < 0 || level >= scene.levels || x < 0 || x > scene.size_x || y < 0 || y > scene.size_y { return }
+    scene.tile_light_occlusions[level.to_u64()][x.to_u64()][y.to_u64()] = value.to_u8()
+}

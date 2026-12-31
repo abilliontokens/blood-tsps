@@ -1,0 +1,744 @@
+namespace game.movement
+
+// Continuous (free) movement: the local player predicts sub-tile movement
+// from input, the server confirms with snapshots, and remote players are
+// interpolated between their snapshots. The collision sweep mirrors the
+// server's ContinuousMotion.FreeMovement math (128 units per tile).
+//
+// The original's constructor collaborators arrive per call: the player ECS,
+// the local server id, the input sender, the collision flags lookup, and
+// the tile plane resolver.
+
+/// Walk speed in fine units per millisecond (128 units per 600 ms tick).
+pub const WALK_SPEED: f64 = 128.0 / 600.0
+
+/// Unacknowledged input the client may run ahead, in milliseconds.
+pub const MAX_PREDICTION_MS: i32 = 600
+
+const CONTINUOUS_RADIUS: i32 = 18
+const CONTINUOUS_WORLD_LIMIT: f64 = 2097152.0
+
+/// A tile edge the local player's own walk was refused: from one tile to
+/// the next, at the page clock time of the refusal.
+pub struct ContinuousMovementRefusal {
+    pub from_x: i32
+    pub from_y: i32
+    pub to_x: i32
+    pub to_y: i32
+    pub level: i32
+    pub at: f64
+}
+
+/// The current continuous input direction (normalized to 32767).
+pub struct ContinuousInputState {
+    pub dx: i32 = 0
+    pub dy: i32 = 0
+    pub running: bool = false
+    pub rotation: i32 = 0
+}
+
+/// The local player's predicted continuous state.
+pub struct ContinuousLocalMovement {
+    pub server_id: i32
+    pub x: f64
+    pub y: f64
+    pub level: i32
+    pub correction_x: f64
+    pub correction_y: f64
+    pub pending: Vec<common.movement.ContinuousMovementInput>
+    pub blocked: bool
+    pub ack: i32
+}
+
+/// A remote player's latest snapshot and where the interpolation started.
+pub struct ContinuousRemoteMovement {
+    pub position: common.movement.ContinuousMovementPosition
+    pub from_x: f64
+    pub from_y: f64
+    pub elapsed: i32
+}
+
+/// Continuous movement predictor/interpolator for the local and remote
+/// players.
+pub struct ContinuousMovement {
+    pub last_refusal: Option<ContinuousMovementRefusal> = .None
+    pub seq: i32 = 0
+    pub clock_at: f64 = 0.0
+    pub credit: f64 = 20.0
+    pub local: Option<ContinuousLocalMovement> = .None
+    pub input: ContinuousInputState = ContinuousInputState {}
+    pub remote: std.Map<i32, ContinuousRemoteMovement> = std.Map.new()
+}
+
+pub fn ContinuousMovement.new() -> ContinuousMovement needs { host.Clock } {
+    ContinuousMovement {
+        last_refusal: .None,
+        seq: 0,
+        clock_at: host.Clock.now_ms(),
+        credit: 20.0,
+        local: .None,
+        input: ContinuousInputState {},
+        remote: std.Map.new(),
+    }
+}
+
+/// Set the continuous input direction from the keyboard/joystick.
+@overflow(wrap)
+pub fn ContinuousMovement.set_input(
+    mut c: ContinuousMovement,
+    mut player_ecs: game.ecs.PlayerEcs,
+    local_server_id: i32,
+    dx: i32,
+    dy: i32,
+    running: bool,
+    rotation: i32,
+    send: (common.movement.ContinuousMovementInput) -> (),
+    flags: (i32, i32, i32) -> i32,
+    resolve_plane: (i32, i32, i32) -> i32,
+    has_resolve_plane: bool,
+) needs { host.Cache, host.Log, host.Clock } {
+    let index = match player_ecs.get_index_for_server_id(local_server_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if !player_ecs.can_continuous_move(index) {
+        return
+    }
+    let local_present = c.local.is_some()
+    let local_matches = match c.local.clone() {
+        .Some(local) => local.server_id == local_server_id,
+        .None => false,
+    }
+    if !local_present && dx.to_f64().hypot(dy.to_f64()) == 0.0 {
+        return
+    }
+    if !local_matches {
+        c.clock_at = host.Clock.now_ms()
+        c.credit = 20.0
+        c.local = .Some(ContinuousLocalMovement {
+            server_id: local_server_id,
+            x: player_ecs.get_x(index).to_f64(),
+            y: player_ecs.get_y(index).to_f64(),
+            level: player_ecs.get_level(index),
+            correction_x: 0.0,
+            correction_y: 0.0,
+            pending: [],
+            blocked: false,
+            ack: -1,
+        })
+    }
+    let length = dx.to_f64().hypot(dy.to_f64())
+    let next_dx = if length != 0.0 {
+        continuous_round_i32(dx.to_f64() / length * 32767.0)
+    } else {
+        0
+    }
+    let next_dy = if length != 0.0 {
+        continuous_round_i32(dy.to_f64() / length * 32767.0)
+    } else {
+        0
+    }
+    let next_rotation = rotation & 2047
+    let turned = next_rotation != c.input.rotation
+    let stopped = next_dx == 0 && next_dy == 0 && (c.input.dx != 0 || c.input.dy != 0)
+    c.input = ContinuousInputState {
+        dx: next_dx,
+        dy: next_dy,
+        running,
+        rotation: next_rotation,
+    }
+    if stopped || (turned && next_dx == 0 && next_dy == 0) {
+        let local = match c.local.clone() {
+            .Some(l) => l,
+            .None => return,
+        }
+        let updated = c.command(mut local, 0, true, send, flags, resolve_plane, has_resolve_plane)
+        c.local = .Some(updated)
+        c.apply_local(mut player_ecs, resolve_plane, has_resolve_plane)
+    }
+}
+
+/// Stop continuous movement input (and, when deactivating, drop the local
+/// continuous state entirely).
+pub fn ContinuousMovement.stop(
+    mut c: ContinuousMovement,
+    mut player_ecs: game.ecs.PlayerEcs,
+    deactivate: bool,
+    send: (common.movement.ContinuousMovementInput) -> (),
+    flags: (i32, i32, i32) -> i32,
+    resolve_plane: (i32, i32, i32) -> i32,
+    has_resolve_plane: bool,
+) needs { host.Clock } {
+    let local = match c.local.clone() {
+        .Some(l) => l,
+        .None => return,
+    }
+    if !deactivate && c.input.dx == 0 && c.input.dy == 0 {
+        return
+    }
+    c.input.dx = 0
+    c.input.dy = 0
+    let local_arg = local.clone()
+    let updated = c.command(mut local_arg, 0, !deactivate, send, flags, resolve_plane, has_resolve_plane)
+    c.local = .Some(updated)
+    c.apply_local(mut player_ecs, resolve_plane, has_resolve_plane)
+    if deactivate {
+        match player_ecs.get_index_for_server_id(local.server_id) {
+            .Some(index) => {
+                player_ecs.clear_continuous_position(index)
+            }
+            .None => {}
+        }
+        c.local = .None
+    }
+}
+
+/// Forget a player's continuous state (local or remote).
+pub fn ContinuousMovement.remove(mut c: ContinuousMovement, mut player_ecs: game.ecs.PlayerEcs, server_id: i32) {
+    c.remote.remove(server_id)
+    let is_local = match c.local.clone() {
+        .Some(local) => local.server_id == server_id,
+        .None => false,
+    }
+    if is_local {
+        ContinuousMovement.reset(mut c, mut player_ecs)
+    }
+}
+
+/// Clear all continuous state (local and remote).
+pub fn ContinuousMovement.reset(mut c: ContinuousMovement, mut player_ecs: game.ecs.PlayerEcs) {
+    match c.local.clone() {
+        .Some(local) => {
+            match player_ecs.get_index_for_server_id(local.server_id) {
+                .Some(index) => {
+                    player_ecs.clear_continuous_position(index)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    c.local = .None
+    c.input.dx = 0
+    c.input.dy = 0
+    for server_id in c.remote.keys() {
+        match player_ecs.get_index_for_server_id(server_id) {
+            .Some(index) => {
+                player_ecs.clear_continuous_position(index)
+            }
+            .None => {}
+        }
+    }
+    c.remote.clear()
+}
+
+/// Send one input command and (for timed commands) predict its motion.
+@overflow(wrap)
+fn ContinuousMovement.command(
+    mut c: ContinuousMovement,
+    mut local: ContinuousLocalMovement,
+    duration: i32,
+    active: bool,
+    send: (common.movement.ContinuousMovementInput) -> (),
+    flags: (i32, i32, i32) -> i32,
+    resolve_plane: (i32, i32, i32) -> i32,
+    has_resolve_plane: bool,
+) -> ContinuousLocalMovement needs { host.Clock } {
+    c.seq += 1
+    let command = common.movement.ContinuousMovementInput {
+        seq: c.seq,
+        dx: c.input.dx,
+        dy: c.input.dy,
+        rotation: c.input.rotation,
+        duration,
+        running: c.input.running,
+        active,
+    }
+    local.pending.push(command.clone())
+    let prediction_limit = MAX_PREDICTION_MS / 20
+    if duration != 0 && !local.blocked && local.pending.len().to_i32() <= prediction_limit {
+        let distance = WALK_SPEED * duration.to_f64() * (if command.running { 2.0 } else { 1.0 })
+        let moved = c.move_position(
+            (local.x, local.y),
+            command.dx.to_f64(),
+            command.dy.to_f64(),
+            distance,
+            local.level,
+            flags,
+            resolve_plane,
+            has_resolve_plane,
+            true,
+        )
+        local.x = moved.0
+        local.y = moved.1
+    }
+    send(command)
+    local.clone()
+}
+
+/// Draw the local predicted position (with correction) into the ECS.
+fn ContinuousMovement.apply_local(
+    c: ContinuousMovement,
+    mut player_ecs: game.ecs.PlayerEcs,
+    resolve_plane: (i32, i32, i32) -> i32,
+    has_resolve_plane: bool,
+) {
+    let local = match c.local.clone() {
+        .Some(l) => l,
+        .None => return,
+    }
+    let index = match player_ecs.get_index_for_server_id(local.server_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let raw_length = c.input.dx.to_f64().hypot(c.input.dy.to_f64())
+    let length = if raw_length != 0.0 { raw_length } else { 1.0 }
+    let tile_x = js.to_int32((local.x / 128.0).floor())
+    let tile_y = js.to_int32((local.y / 128.0).floor())
+    let plane = if has_resolve_plane {
+        resolve_plane(tile_x, tile_y, local.level)
+    } else {
+        local.level
+    }
+    player_ecs.set_level(index, plane)
+    let prediction_limit = MAX_PREDICTION_MS / 20
+    player_ecs.set_continuous_position(
+        index,
+        local.x + local.correction_x,
+        local.y + local.correction_y,
+        c.input.dx.to_f64() / length,
+        c.input.dy.to_f64() / length,
+        c.input.running,
+        !local.blocked && (c.input.dx != 0 || c.input.dy != 0) && local.pending.len().to_i32() <= prediction_limit,
+        c.input.rotation,
+    )
+}
+
+/// Move a fine position along (dx, dy) by `distance`, collision-checked
+/// per substep. `local` records the refusal when the local walk is blocked.
+fn ContinuousMovement.move_position(
+    mut c: ContinuousMovement,
+    position: (f64, f64),
+    dx: f64,
+    dy: f64,
+    distance: f64,
+    level: i32,
+    flags: (i32, i32, i32) -> i32,
+    resolve_plane: (i32, i32, i32) -> i32,
+    has_resolve_plane: bool,
+    local: bool,
+) -> (f64, f64) needs { host.Clock } {
+    continuous_move(
+        position,
+        dx,
+        dy,
+        distance,
+        { ax, ay, bx, by =>
+            let tile_dx = bx - ax
+            let tile_dy = by - ay
+            let allowed = match common.delta_to_direction(tile_dx, tile_dy) {
+                .Some(direction) => {
+                    let plane = if has_resolve_plane {
+                        resolve_plane(bx, by, level)
+                    } else {
+                        level
+                    }
+                    let mask = continuous_mask_for(direction)
+                    let blocked_center = (flags(plane, bx, by) & mask) != 0
+                    let blocked_side = tile_dx != 0 && tile_dy != 0 && ((flags(plane, bx, ay)
+                        & (if tile_dx < 0 { common.BLOCK_WEST } else { common.BLOCK_EAST })) != 0
+                        || (flags(plane, ax, by) & (if tile_dy < 0 { common.BLOCK_SOUTH } else { common.BLOCK_NORTH })) != 0)
+                    !blocked_center && !blocked_side
+                }
+                .None => false,
+            }
+            if !allowed && local {
+                c.last_refusal = .Some(ContinuousMovementRefusal {
+                    from_x: ax,
+                    from_y: ay,
+                    to_x: bx,
+                    to_y: by,
+                    level,
+                    at: host.Clock.now_ms(),
+                })
+            }
+            allowed
+        },
+    )
+}
+
+fn continuous_mask_for(direction: common.MovementDirection) -> i32 {
+    match direction {
+        .SouthWest => common.BLOCK_SOUTH_WEST,
+        .South => common.BLOCK_SOUTH,
+        .SouthEast => common.BLOCK_SOUTH_EAST,
+        .West => common.BLOCK_WEST,
+        .East => common.BLOCK_EAST,
+        .NorthWest => common.BLOCK_NORTH_WEST,
+        .North => common.BLOCK_NORTH,
+        .NorthEast => common.BLOCK_NORTH_EAST,
+    }
+}
+
+/// Advance one client tick: predict the local player from elapsed wall time
+/// and interpolate every remote player toward its latest snapshot.
+pub fn ContinuousMovement.tick(
+    mut c: ContinuousMovement,
+    mut player_ecs: game.ecs.PlayerEcs,
+    send: (common.movement.ContinuousMovementInput) -> (),
+    flags: (i32, i32, i32) -> i32,
+    resolve_plane: (i32, i32, i32) -> i32,
+    has_resolve_plane: bool,
+) needs { host.Cache, host.Log, host.Clock } {
+    let now = host.Clock.now_ms()
+    let elapsed = now - c.clock_at
+    let gained = if elapsed > 0.0 { elapsed } else { 0.0 }
+    let credited = c.credit + gained
+    c.credit = if credited > MAX_PREDICTION_MS.to_f64() {
+        MAX_PREDICTION_MS.to_f64()
+    } else {
+        credited
+    }
+    c.clock_at = now
+
+    match c.local.clone() {
+        .Some(local_snapshot) => {
+            let server_id = local_snapshot.server_id
+            let index = player_ecs.get_index_for_server_id(server_id)
+            match index {
+                .None => {
+                    ContinuousMovement.reset(mut c, mut player_ecs)
+                }
+                .Some(idx) => {
+                    if !player_ecs.can_continuous_move(idx) {
+                        ContinuousMovement.stop(mut c, mut player_ecs, true, send, flags, resolve_plane, has_resolve_plane)
+                    } else {
+                        let local = local_snapshot
+                        // Client-cycle catch-up can run many ticks at one
+                        // wall-clock instant. Predict only real elapsed time,
+                        // with the same bound as the server.
+                        let prediction_limit = MAX_PREDICTION_MS / 20
+                        if (c.input.dx != 0 || c.input.dy != 0)
+                            && c.credit >= 20.0
+                            && local.pending.len().to_i32() < prediction_limit
+                        {
+                            c.credit -= 20.0
+                            let local_arg = local.clone()
+                            let updated = c.command(mut local_arg, 20, true, send, flags, resolve_plane, has_resolve_plane)
+                            c.local = .Some(updated)
+                        }
+                        match c.local.clone() {
+                            .Some(current) => {
+                                current.correction_x *= 0.75
+                                current.correction_y *= 0.75
+                                c.local = .Some(current)
+                            }
+                            .None => {}
+                        }
+                        c.apply_local(mut player_ecs, resolve_plane, has_resolve_plane)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    for (server_id, remote_snapshot) in c.remote.entries() {
+        let index = match player_ecs.get_index_for_server_id(server_id) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        if !player_ecs.can_continuous_move(index) {
+            c.remote.remove(server_id)
+            continue
+        }
+        let elapsed = std.num.min(100, remote_snapshot.elapsed + 20)
+        let t = elapsed.to_f64() / 100.0
+        let position = remote_snapshot.position.clone()
+        let dx = position.x - remote_snapshot.from_x
+        let dy = position.y - remote_snapshot.from_y
+        let raw_length = dx.hypot(dy)
+        let length = if raw_length != 0.0 { raw_length } else { 1.0 }
+        let current_x = player_ecs.get_x(index).to_f64()
+        let current_y = player_ecs.get_y(index).to_f64()
+        let target_x = remote_snapshot.from_x + dx * t
+        let target_y = remote_snapshot.from_y + dy * t
+        let draw_dx = target_x - current_x
+        let draw_dy = target_y - current_y
+        let draw_distance = draw_dx.hypot(draw_dy)
+        let draw = c.move_position(
+            (current_x, current_y),
+            draw_dx,
+            draw_dy,
+            draw_distance,
+            position.level,
+            flags,
+            resolve_plane,
+            has_resolve_plane,
+            false,
+        )
+        let draw_plane = if has_resolve_plane {
+            resolve_plane(
+                js.to_int32((draw.0 / 128.0).floor()),
+                js.to_int32((draw.1 / 128.0).floor()),
+                position.level,
+            )
+        } else {
+            position.level
+        }
+        player_ecs.set_level(index, draw_plane)
+        player_ecs.set_continuous_position(
+            index,
+            draw.0,
+            draw.1,
+            dx / length,
+            dy / length,
+            position.running,
+            position.moving || (t < 1.0 && length > 1.0),
+            position.rotation,
+        )
+        c.remote.insert(
+            server_id,
+            ContinuousRemoteMovement {
+                position: position.clone(),
+                from_x: remote_snapshot.from_x,
+                from_y: remote_snapshot.from_y,
+                elapsed,
+            },
+        )
+    }
+}
+
+/// Receive one continuous position snapshot (local confirmation or remote
+/// interpolation update).
+pub fn ContinuousMovement.receive(
+    mut c: ContinuousMovement,
+    mut player_ecs: game.ecs.PlayerEcs,
+    local_server_id: i32,
+    position: common.movement.ContinuousMovementPosition,
+    flags: (i32, i32, i32) -> i32,
+    resolve_plane: (i32, i32, i32) -> i32,
+    has_resolve_plane: bool,
+) needs { host.Clock } {
+    if position.index != local_server_id {
+        let index = player_ecs.get_index_for_server_id(position.index)
+        if !position.active {
+            c.remote.remove(position.index)
+            match index {
+                .Some(idx) => {
+                    continuous_release(mut player_ecs, idx, position.clone())
+                }
+                .None => {}
+            }
+        } else {
+            let previous = c.remote.get_cloned(position.index)
+            let stale = match previous {
+                .Some(prev) => position.seq < prev.position.seq,
+                .None => false,
+            }
+            if stale {
+                return
+            }
+            let from_x = match index {
+                .Some(idx) => player_ecs.get_x(idx).to_f64(),
+                .None => position.x,
+            }
+            let from_y = match index {
+                .Some(idx) => player_ecs.get_y(idx).to_f64(),
+                .None => position.y,
+            }
+            c.remote.insert(
+                position.index,
+                ContinuousRemoteMovement {
+                    position: position.clone(),
+                    from_x,
+                    from_y,
+                    elapsed: 0,
+                },
+            )
+            match index {
+                .Some(idx) => {
+                    player_ecs.set_continuous_position(
+                        idx,
+                        player_ecs.get_x(idx).to_f64(),
+                        player_ecs.get_y(idx).to_f64(),
+                        0.0,
+                        0.0,
+                        position.running,
+                        position.moving,
+                        position.rotation,
+                    )
+                }
+                .None => {}
+            }
+        }
+        return
+    }
+
+    let index = match player_ecs.get_index_for_server_id(position.index) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let local_snapshot = c.local.clone()
+    let stale_local = match local_snapshot.clone() {
+        .Some(local) => position.seq < local.ack,
+        .None => false,
+    }
+    if stale_local {
+        return
+    }
+    if position.snap {
+        c.local = .None
+        c.input.dx = 0
+        c.input.dy = 0
+        continuous_release(mut player_ecs, index, position.clone())
+        return
+    }
+    let local = match local_snapshot {
+        .Some(l) => l,
+        .None => {
+            if !position.active {
+                continuous_release(mut player_ecs, index, position.clone())
+            }
+            return
+        }
+    }
+    let updated_local = local.clone()
+    updated_local.ack = position.seq
+    let kept: Vec<common.movement.ContinuousMovementInput> = []
+    for command in updated_local.pending.view_of() {
+        if command.seq > position.seq {
+            kept.push(command.clone())
+        }
+    }
+    updated_local.pending = kept
+    let any_active = false
+    for command in updated_local.pending.view_of() {
+        if command.active {
+            any_active = true
+        }
+    }
+    if !position.active && !position.blocked && !any_active {
+        c.local = .None
+        continuous_release(mut player_ecs, index, position.clone())
+        return
+    }
+    let draw_x = updated_local.x + updated_local.correction_x
+    let draw_y = updated_local.y + updated_local.correction_y
+    let target = (position.x, position.y)
+    updated_local.level = position.level
+    updated_local.blocked = position.blocked
+    if !position.blocked {
+        let prediction_limit = (MAX_PREDICTION_MS / 20).to_u64()
+        let n: u64 = 0
+        while n < updated_local.pending.len() && n < prediction_limit {
+            let command = updated_local.pending[n].clone()
+            let distance = WALK_SPEED * command.duration.to_f64() * (if command.running { 2.0 } else { 1.0 })
+            target = c.move_position(
+                target,
+                command.dx.to_f64(),
+                command.dy.to_f64(),
+                distance,
+                position.level,
+                flags,
+                resolve_plane,
+                has_resolve_plane,
+                false,
+            )
+            n += 1
+        }
+    }
+    updated_local.x = target.0
+    updated_local.y = target.1
+    updated_local.correction_x = draw_x - target.0
+    updated_local.correction_y = draw_y - target.1
+    if updated_local.correction_x.hypot(updated_local.correction_y) > 128.0 || position.blocked {
+        updated_local.correction_x = 0.0
+        updated_local.correction_y = 0.0
+    }
+    c.local = .Some(updated_local)
+    c.apply_local(mut player_ecs, resolve_plane, has_resolve_plane)
+}
+
+fn continuous_release(mut player_ecs: game.ecs.PlayerEcs, index: i32, position: common.movement.ContinuousMovementPosition) {
+    player_ecs.clear_continuous_position(index)
+    player_ecs.clear_server_queue(index)
+    let dx = player_ecs.get_x(index).to_f64() - position.x
+    let dy = player_ecs.get_y(index).to_f64() - position.y
+    if position.snap || dx.hypot(dy) > 128.0 {
+        // Keep the real stop position for the close case below; teleport
+        // only on snap or a far jump.
+        player_ecs.teleport(index, js.to_int32((position.x / 128.0).floor()), js.to_int32((position.y / 128.0).floor()), .Some(position.level))
+    } else {
+        // Tile routes start at the real stop position rather than a
+        // free half-tile jump when the camera mode changes.
+        player_ecs.set_continuous_position(index, position.x, position.y, 0.0, 0.0, false, false, position.rotation)
+        player_ecs.clear_continuous_position(index)
+    }
+}
+
+/// The shared continuous sweep: step the position toward (dx, dy) by
+/// `distance`, sliding along walls, collision-checked at each footprint
+/// corner. `can_cross` decides tile-edge crossings.
+fn continuous_move(
+    from: (f64, f64),
+    dx: f64,
+    dy: f64,
+    distance: f64,
+    can_cross: (i32, i32, i32, i32) -> bool,
+) -> (f64, f64) {
+    let length = dx.hypot(dy)
+    if length == 0.0 || distance == 0.0 {
+        return from
+    }
+    let steps_f = (distance / 8.0).ceil()
+    let steps = steps_f.to_i32()
+    let sx = dx / length * distance / steps_f
+    let sy = dy / length * distance / steps_f
+    let pos_x = from.0
+    let pos_y = from.1
+    let step: i32 = 0
+    while step < steps {
+        let next_x = pos_x + sx
+        let next_y = pos_y + sy
+        if continuous_allowed(pos_x, pos_y, next_x, next_y, can_cross) {
+            pos_x = next_x
+            pos_y = next_y
+        } else {
+            if sx != 0.0 && continuous_allowed(pos_x, pos_y, pos_x + sx, pos_y, can_cross) {
+                pos_x += sx
+            }
+            if sy != 0.0 && continuous_allowed(pos_x, pos_y, pos_x, pos_y + sy, can_cross) {
+                pos_y += sy
+            }
+        }
+        step += 1
+    }
+    (pos_x, pos_y)
+}
+
+fn continuous_allowed(x: f64, y: f64, nx: f64, ny: f64, can_cross: (i32, i32, i32, i32) -> bool) -> bool {
+    let radius = CONTINUOUS_RADIUS.to_f64()
+    if nx < radius || ny < radius || nx >= CONTINUOUS_WORLD_LIMIT - radius || ny >= CONTINUOUS_WORLD_LIMIT - radius {
+        return false
+    }
+    // Sweep each corner of the footprint, including diagonal wall crossings.
+    let offsets: Vec<i32> = [-CONTINUOUS_RADIUS, CONTINUOUS_RADIUS]
+    for ox in offsets.view_of() {
+        for oy in offsets.view_of() {
+            let ax = js.to_int32(((x + ox.to_f64()) / 128.0).floor())
+            let ay = js.to_int32(((y + oy.to_f64()) / 128.0).floor())
+            let bx = js.to_int32(((nx + ox.to_f64()) / 128.0).floor())
+            let by = js.to_int32(((ny + oy.to_f64()) / 128.0).floor())
+            if (ax != bx || ay != by) && !can_cross(ax, ay, bx, by) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// JavaScript Math.round (half toward +infinity) to i32.
+fn continuous_round_i32(value: f64) -> i32 {
+    js.to_int32((value + 0.5).floor())
+}

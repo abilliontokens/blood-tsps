@@ -91,7 +91,9 @@ function resolveFile(urlPath) {
 
 function cacheControl(urlPath) {
     if (urlPath.startsWith("/caches/")) return "public, max-age=86400";
-    return "no-cache";
+    // Dist code (html/js/wasm) is fetched versioned (`?v=`) by the host, and
+    // no-store keeps an unversioned stale copy from ever being served either.
+    return "no-store";
 }
 
 function respond(req, res, status, headers, body) {

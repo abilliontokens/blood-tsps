@@ -1,0 +1,145 @@
+namespace render
+
+/// One geometry section of a worker result to upload: byte range in the
+/// retained blob, vertex stride for interleaved buffers (4 for index
+/// buffers), and whether it binds as the element array buffer.
+pub struct GeometrySource {
+    pub section: render.loader.Section = render.loader.Section {},
+    pub stride: i32 = 0,
+    pub index: bool = false,
+}
+
+/// Geometry only: textures and publication still finish together after these
+/// copies complete. Sources are the terrain, door, loc and (optionally) NPC
+/// vertex/index sections of a square header, in the TS `mapGeometrySources`
+/// order.
+pub fn map_geometry_sources(header: render.loader.SdMapData, npcs: bool) -> Vec<GeometrySource> {
+    let sources: Vec<GeometrySource> = []
+    add_geometry_source(mut sources, header.terrain.vertices, header.terrain.indices, header.terrain.vertex_stride, render.buffer.STRIDE)
+    add_geometry_source(mut sources, header.door.vertices, header.door.indices, header.terrain.vertex_stride, render.buffer.STRIDE)
+    add_geometry_source(mut sources, header.loc.vertices, header.loc.indices, header.loc.vertex_stride, render.buffer.STRIDE)
+    if npcs {
+        add_geometry_source(mut sources, header.npc_vertices, header.npc_indices, render.buffer.ACTOR_VERTEX_STRIDE, render.buffer.ACTOR_VERTEX_STRIDE)
+    }
+    sources
+}
+
+fn add_geometry_source(mut sources: Vec<GeometrySource>, vertices: render.loader.Section, indices: render.loader.Section, stride: i32, fallback_stride: i32) {
+    if vertices.len == 0 || indices.len == 0 { return }
+    let use_stride: i32 = if stride == 0 { fallback_stride } else { stride }
+    sources.push(GeometrySource { section: vertices, stride: use_stride, index: false })
+    sources.push(GeometrySource { section: indices, stride: 4, index: true })
+}
+
+/// Total bytes `map_geometry_sources` would upload.
+pub fn geometry_source_bytes(sources: [GeometrySource]) -> i32 {
+    let total: i32 = 0
+    for source in sources {
+        total += source.section.len
+    }
+    total
+}
+
+/// What one frame may spend on new squares: bytes and time per square's copy,
+/// and time over all of them.
+pub struct MapUploadBudget {
+    pub bytes: i32 = 0,
+    pub copy_ms: f64 = 0.0,
+    pub apply_ms: f64 = 0.0,
+}
+
+pub const MAP_UPLOAD_CHUNK_BYTES: i32 = 262144
+pub const MAP_UPLOAD_FRAME_BYTES: i32 = 2097152
+
+/// A frame that draws the scene copies little, so that walking stays smooth.
+/// While the last scene is held after a teleport (SceneFrameHold) nothing
+/// moves, and the copy is all the player waits for. `held_map_upload_bytes`
+/// is the performance policy's held-frame budget, passed in by the renderer.
+pub fn map_upload_budget(held_map_upload_bytes: i32, scene_held: bool) -> MapUploadBudget {
+    if scene_held {
+        MapUploadBudget { bytes: held_map_upload_bytes, copy_ms: 12.0, apply_ms: 16.0 }
+    } else {
+        MapUploadBudget { bytes: MAP_UPLOAD_FRAME_BYTES, copy_ms: 2.0, apply_ms: 4.0 }
+    }
+}
+
+/// Uploads a square's geometry sections into GL buffers a chunk at a time
+/// across frames (`MapGeometryUpload` in `render/MapGeometryUpload.ts`). The
+/// create/write/release callbacks become the blob ops: buffers are created
+/// at full size and filled with `buffer_sub_data_blob`, so no section bytes
+/// pass through Blood.
+pub struct MapGeometryUpload {
+    pub sources: Vec<GeometrySource> = [],
+    /// GL buffer ids parallel to `sources`; 0 until created.
+    pub buffers: Vec<u32> = [],
+    pub source_index: i32 = 0,
+    pub offset: i32 = 0,
+}
+
+pub fn MapGeometryUpload.new(move sources: Vec<GeometrySource>) -> MapGeometryUpload {
+    let count: u64 = sources.len()
+    MapGeometryUpload { sources: move sources, buffers: Vec.filled(count, 0u32) }
+}
+
+pub fn MapGeometryUpload.is_complete(upload: MapGeometryUpload) -> bool {
+    upload.source_index >= upload.sources.len().to_i32()
+}
+
+/// Copies until this call's budget of bytes or milliseconds is spent.
+/// Returns whether every source is fully uploaded. `blob_id` is the host id
+/// of the retained worker result the sections index into.
+pub fn MapGeometryUpload.step(mut upload: MapGeometryUpload, blob_id: u32, budget: MapUploadBudget) -> bool needs { gl.Gl, host.Clock } {
+    let start: f64 = host.Clock.now_ms()
+    let copied: i32 = 0
+    while upload.source_index < upload.sources.len().to_i32() {
+        let remaining: i32 = ((budget.bytes - copied) / 4) * 4
+        if remaining == 0 { break }
+        let source = upload.sources[upload.source_index.to_u64()].clone()
+        let target: u32 = if source.index { gl.ELEMENT_ARRAY_BUFFER } else { gl.ARRAY_BUFFER }
+        let buffer: u32 = upload.buffers[upload.source_index.to_u64()]
+        if buffer == 0 {
+            buffer = gl.Gl.create_buffer()
+            upload.buffers[upload.source_index.to_u64()] = buffer
+        }
+        gl.Gl.bind_buffer(target, buffer)
+        if upload.offset == 0 {
+            gl.Gl.buffer_data_size(target, source.section.len, gl.STATIC_DRAW)
+        }
+        let size: i32 = MAP_UPLOAD_CHUNK_BYTES
+        if remaining < size { size = remaining }
+        let left: i32 = source.section.len - upload.offset
+        if left < size { size = left }
+        if size > 0 {
+            gl.Gl.buffer_sub_data_blob(target, upload.offset, blob_id, source.section.offset + upload.offset, size)
+        }
+        gl.Gl.bind_buffer(target, 0)
+        upload.offset += size
+        copied += size
+        if upload.offset == source.section.len {
+            upload.source_index += 1
+            upload.offset = 0
+        }
+        if copied >= budget.bytes { break }
+        if host.Clock.now_ms() - start >= budget.copy_ms { break }
+    }
+    upload.is_complete()
+}
+
+/// The uploaded buffer ids, parallel to `sources`. `None` while incomplete.
+pub fn MapGeometryUpload.take(mut upload: MapGeometryUpload) -> Option<Vec<u32>> {
+    if !upload.is_complete() { return .None }
+    let buffers = upload.buffers.clone()
+    upload.sources = []
+    upload.buffers = []
+    .Some(buffers)
+}
+
+pub fn MapGeometryUpload.dispose(mut upload: MapGeometryUpload) needs { gl.Gl } {
+    for buffer in upload.buffers.view_of() {
+        if buffer != 0 { gl.Gl.delete_buffer(buffer) }
+    }
+    upload.buffers = []
+    upload.sources = []
+    upload.source_index = 0
+    upload.offset = 0
+}

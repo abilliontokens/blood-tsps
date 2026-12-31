@@ -1,0 +1,355 @@
+// GPU label poses for players (TS PlayerRenderer rigFor/poseFor/
+// restMeshFor/preparePoses): players posed by one matrix per label in the
+// vertex shader, from a rest-pose mesh per appearance, instead of a
+// CPU-built mesh per animation frame. Poses that need the CPU (skeletal
+// animations, alpha/colour transforms) fall back to the per-frame cache.
+namespace render.player
+
+pub fn PlayerRenderer.rig_for(mut p: PlayerRenderer, base_model: rs.model.Model, appearance_key: str) -> Option<LabelRig> {
+    match p.rigs.get_cloned(appearance_key.clone()) {
+        .Some(rig) => rig,
+        .None => {
+            let rig: Option<LabelRig> = LabelRig.of(base_model.clone())
+            p.rigs.insert(appearance_key.clone(), rig.clone())
+            rig
+        }
+    }
+}
+
+pub fn PlayerRenderer.pose_for(mut p: PlayerRenderer, mut app: game.App, base_rec: game.ecs.PlayerBaseRecord, group: PlayerBatchGroup, batch_key: str) -> Option<Vec<f32>> needs { host.Cache, host.Clock, host.Log } fails { rs.cache.CacheError } {
+    let remove_vertex_snapping: Option<bool> = p.remove_vertex_snapping()
+    // HD is dropped: remove_vertex_snapping is always undefined, so the
+    // `=== false` guard never fires and the `!== true` guard is the
+    // whole-number-pose check below.
+    match remove_vertex_snapping {
+        .Some(false) => {
+            match group.interpolation.clone() {
+                .Some(interp) => {
+                    if interp.base.is_none() { return .None }
+                }
+                .None => return .None
+            }
+        }
+        _ => {}
+    }
+    if remove_vertex_snapping != .Some(true) && needs_whole_number_pose(group.seq_id) {
+        return .None
+    }
+    if p.preserve_vanilla_normals() && base_rec.base_model.face_colors3.contains(-1) {
+        return .None
+    }
+    match p.pose_cache.get_cloned(batch_key.clone()) {
+        .Some(cached) => {
+            p.pose_cache.remove(batch_key.clone())
+            p.pose_cache.insert(batch_key.clone(), cached.clone())
+            return cached.clone()
+        }
+        .None => {}
+    }
+    let matrices: Option<Vec<f32>> = .None
+    // A frame still streaming in leaves the rest pose: draw it, but don't keep it.
+    let keep: bool = true
+    let appearance_key: str = p.get_appearance_cache_key(app.gear_visuals, mut group.appearance.clone())
+    match p.rig_for(base_rec.base_model.clone(), appearance_key.clone()) {
+        .Some(rig) => {
+            // The CPU path re-centres the posed model on the base centre; GPU poses assume none.
+            if base_rec.base_center_x == 0 && base_rec.base_center_z == 0 {
+                let seq_type: Option<rs.config.seqtype.SeqType> = if group.seq_id >= 0 {
+                    .Some(app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, group.seq_id)?)
+                } else {
+                    .None
+                }
+                let overlay_type: Option<rs.config.seqtype.SeqType> = match (group.overlay_seq_id.clone(), group.overlay_frame_idx.clone()) {
+                    (.Some(overlay_id), .Some(_)) => .Some(app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, overlay_id)?),
+                    _ => .None
+                }
+                let seq_skeletal: bool = match seq_type.clone() {
+                    .Some(s) => s.is_skeletal_seq(),
+                    .None => false
+                }
+                let overlay_skeletal: bool = match overlay_type.clone() {
+                    .Some(s) => s.is_skeletal_seq(),
+                    .None => false
+                }
+                if !seq_skeletal && !overlay_skeletal {
+                    let pose: LabelPose = LabelPose.new(rig.clone())
+                    if remove_vertex_snapping == .Some(true) {
+                        pose.pose_enable_fractional()
+                    }
+                    let applied: bool = apply_sequence_transformations_to_model(mut p, mut pose, seq_type.clone(), group.seq_id, group.frame_idx, overlay_type.clone(), match group.overlay_seq_id.clone() {
+                        .Some(v) => v,
+                        .None => -1
+                    }, match group.overlay_frame_idx.clone() {
+                        .Some(v) => v,
+                        .None => -1
+                    }, mut app, group.interpolation.clone())?
+                    keep = applied || group.seq_id < 0
+                    if !pose.needs_cpu {
+                        matrices = .Some(pose.finish(0.0, 0.0))
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    if !keep { return matrices }
+    p.pose_cache.insert(batch_key.clone(), matrices.clone())
+    while p.pose_cache.len() > 4096u64 {
+        match try p.pose_cache.key_at(0u64) {
+            .Ok(oldest) => {
+                p.pose_cache.remove(oldest)
+            }
+            .Err(_) => break
+        }
+    }
+    matrices
+}
+
+/// The appearance's rest-pose mesh with per-vertex labels, built once.
+pub fn PlayerRenderer.rest_mesh_for(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer, base_model: rs.model.Model, rig: LabelRig, appearance_key: str) -> Option<PlayerGpuGeometry> needs { gl.Gl } {
+    let id: i32 = match p.rest_mesh_ids.get_cloned(appearance_key.clone()) {
+        .Some(existing) => existing,
+        .None => {
+            let assigned: i32 = p.next_rest_mesh_id
+            p.next_rest_mesh_id += 1
+            p.rest_mesh_ids.insert(appearance_key.clone(), assigned)
+            assigned
+        }
+    }
+    let key: str = "rest:${id}"
+    match p.player_gpu_geometry_cache.get_cloned(key.clone()) {
+        .Some(hit) => {
+            p.player_gpu_geometry_cache.remove(key.clone())
+            p.player_gpu_geometry_cache.insert(key.clone(), hit.clone())
+            return .Some(hit)
+        }
+        .None => {}
+    }
+
+    let texture_id_index_map: std.Map<i32, i32> = r.texture_id_index_map.clone()
+    let faces: Vec<render.buffer.ModelFace> = render.buffer.get_model_faces(base_model.clone())
+    let vertex_label: Vec<i32> = rig.vertex_label_of().to_vec()
+    let normals: render.buffer.ActorNormalData = render.buffer.build_actor_normal_data(base_model.clone(), base_model.clone(), false)
+    let opaque_faces: Vec<render.buffer.ModelFace> = []
+    let alpha_faces: Vec<render.buffer.ModelFace> = []
+    for face in faces.view_of() {
+        if render.buffer.is_model_face_transparent(app.texture_loader, face.clone()) {
+            alpha_faces.push(face.clone())
+        } else {
+            opaque_faces.push(face.clone())
+        }
+    }
+    let opaque_built: (Vec<u8>, Vec<i32>, Vec<u8>) = build_rest_pass(custom.items.clone_texture_loader(app.texture_loader), move texture_id_index_map.clone(), base_model.clone(), opaque_faces.view_of(), vertex_label.view_of(), normals.clone())
+    let alpha_built: (Vec<u8>, Vec<i32>, Vec<u8>) = build_rest_pass(custom.items.clone_texture_loader(app.texture_loader), move texture_id_index_map.clone(), base_model.clone(), alpha_faces.view_of(), vertex_label.view_of(), normals.clone())
+    let opaque_program: Option<picogl.Program> = match r.player_program_opaque.clone() {
+        .Some(prog) => .Some(prog),
+        .None => r.player_program.clone()
+    }
+    let geometry: PlayerGpuGeometry = PlayerGpuGeometry {
+        geometry_key: key.clone(),
+        logical_height: .None,
+        bytes: opaque_built.0.len().to_i32() + opaque_built.1.len().to_i32() * 4 + opaque_built.2.len().to_i32() + alpha_built.0.len().to_i32() + alpha_built.1.len().to_i32() * 4 + alpha_built.2.len().to_i32(),
+        opaque: p.create_player_gpu_pass(mut r, opaque_built.0.clone(), opaque_built.1.clone(), opaque_program, .Some(opaque_built.2.clone())),
+        alpha: p.create_player_gpu_pass(mut r, alpha_built.0.clone(), alpha_built.1.clone(), r.player_program.clone(), .Some(alpha_built.2.clone()))
+    }
+    p.add_player_gpu_geometry(mut r, geometry.clone())
+    .Some(geometry)
+}
+
+fn label_plus_one(vertex_label: [i32], vertex: i32) -> u8 {
+    if vertex < 0 || vertex.to_u64() >= vertex_label.len() { return 0 }
+    let label: i32 = vertex_label[vertex.to_u64()] + 1
+    if label < 0 { 0 } else if label > 255 { 255 } else { label.to_u8() }
+}
+
+fn build_rest_pass(move texture_loader: rs.texture.TextureLoader, move texture_id_index_map: std.Map<i32, i32>, base_model: rs.model.Model, pass_faces: [render.buffer.ModelFace], vertex_label: [i32], normals: render.buffer.ActorNormalData) -> (Vec<u8>, Vec<i32>, Vec<u8>) {
+    // Unshared vertices: each face corner is its own vertex, so it carries its label.
+    let scene_buf: render.buffer.SceneBuffer = render.buffer.SceneBuffer.new(texture_loader, texture_id_index_map, pass_faces.len().to_i32() * 3 + 16, true, false)
+    if !pass_faces.is_empty() {
+        scene_buf.add_model(base_model.clone(), pass_faces, .None, false, .Some(normals.clone()), false, -1, render.buffer.MODEL_KIND_LOC, .None, .None)
+    }
+    let labels: Vec<u8> = []
+    for face in pass_faces {
+        let index: u64 = if face.index < 0 { 0 } else { face.index.to_u64() }
+        let v1: i32 = if index < base_model.indices1.len() { base_model.indices1[index] } else { -1 }
+        let v2: i32 = if index < base_model.indices2.len() { base_model.indices2[index] } else { -1 }
+        let v3: i32 = if index < base_model.indices3.len() { base_model.indices3[index] } else { -1 }
+        labels.push(label_plus_one(vertex_label, v1))
+        labels.push(label_plus_one(vertex_label, v2))
+        labels.push(label_plus_one(vertex_label, v3))
+    }
+    let vertices: Vec<u8> = scene_buf.vertex_buf.byte_array()
+    let indices: Vec<i32> = scene_buf.indices.to_array()
+    render.buffer.SceneBuffer.release(move scene_buf)
+    (vertices, indices, labels)
+}
+
+// Poses this pass's GPU-animatable groups and uploads them, one texture row each.
+// Returns the rest mesh and row per batch key; groups left out draw from the frame cache.
+pub fn PlayerRenderer.prepare_poses(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer, groups: Vec<(str, PlayerBatchGroup)>) -> std.OrderedMap<str, PlayerGpuPose> needs { gl.Gl, host.Cache, host.Clock, host.Log } fails { rs.cache.CacheError } {
+    p.pose_rows.clear()
+    let texture: picogl.Texture = match r.player_pose_texture.clone() {
+        .Some(t) => t,
+        .None => return std.OrderedMap.new()
+    }
+    let same_texture: bool = match p.uploaded_pose_texture.clone() {
+        .Some(uploaded) => uploaded.texture == texture.texture && uploaded.binding == texture.binding,
+        .None => false
+    }
+    if !same_texture {
+        p.uploaded_pose_texture = .Some(texture.clone())
+        p.uploaded_pose_keys.clear()
+        p.uploaded_pose_matrices.clear()
+        p.pose_texture_rows.clear()
+        p.pose_row_matrices.clear()
+    }
+    for (batch_key, group) in groups {
+        if p.pose_rows.len() >= 256u64 { break }
+        let base_rec: game.ecs.PlayerBaseRecord = match p.ensure_base_for_appearance(mut app, mut r, group.appearance.clone()) {
+            .Some(rec) => rec,
+            .None => continue
+        }
+        let matrices: Vec<f32> = match p.pose_for(mut app, base_rec.clone(), group.clone(), batch_key.clone())? {
+            .Some(m) => m,
+            .None => continue
+        }
+        let appearance_key: str = p.get_appearance_cache_key(app.gear_visuals, mut group.appearance.clone())
+        let rig: LabelRig = match p.rig_for(base_rec.base_model.clone(), appearance_key.clone()) {
+            .Some(r0) => r0,
+            .None => continue
+        }
+        let geometry: PlayerGpuGeometry = match p.rest_mesh_for(mut app, mut r, base_rec.base_model.clone(), rig.clone(), appearance_key.clone()) {
+            .Some(g) => g,
+            .None => continue
+        }
+        let height: f64 = rig.height(matrices.view_of())
+        for inst in group.instances.view_of() {
+            app.player_ecs.set_animated_height(inst.pid, js.to_int32(height))
+        }
+        p.pose_rows.insert(batch_key.clone(), PlayerGpuPose { geometry, row: -1, matrices: matrices.clone() })
+    }
+    let entries: Vec<(str, PlayerGpuPose)> = p.pose_rows.entries()
+    for (key, entry0) in entries {
+        let entry: PlayerGpuPose = entry0.clone()
+        let row: i32 = match p.pose_texture_rows.get_cloned(key.clone()) {
+            .Some(existing) => existing,
+            .None => {
+                let fresh: i32 = p.pose_texture_rows.len().to_i32()
+                if fresh == POSE_ROWS {
+                    // Reserve the whole pass before eviction, including groups visited later.
+                    let replacement: i32 = fresh
+                    let evicted: bool = false
+                    for (previous, previous_row) in p.pose_texture_rows.entries() {
+                        if p.pose_rows.get_cloned(previous.clone()).is_some() { continue }
+                        p.pose_texture_rows.remove(previous.clone())
+                        replacement = previous_row
+                        evicted = true
+                        break
+                    }
+                    if evicted { replacement } else { fresh }
+                } else {
+                    fresh
+                }
+            }
+        }
+        p.pose_texture_rows.remove(key.clone())
+        p.pose_texture_rows.insert(key.clone(), row)
+        entry.row = row
+        if row.to_u64() >= p.pose_row_matrices.len() {
+            let grown: Vec<Vec<f32>> = []
+            let i: u64 = 0
+            while i < p.pose_row_matrices.len() {
+                grown.push(p.pose_row_matrices[i].clone())
+                i += 1
+            }
+            while grown.len() <= row.to_u64() {
+                grown.push([])
+            }
+            p.pose_row_matrices = move grown
+        }
+        p.pose_row_matrices[row.to_u64()] = entry.matrices.clone()
+        p.pose_rows.insert(key.clone(), entry)
+    }
+    let first: i32 = POSE_ROWS
+    let last: i32 = -1
+    let d: u64 = 0
+    while d < p.dirty_pose_rows.len() {
+        p.dirty_pose_rows[d] = 0
+        d += 1
+    }
+    for (key, entry) in p.pose_rows.entries() {
+        let row_u: u64 = entry.row.to_u64()
+        // A streamed frame can replace the rest pose under the same animation key.
+        let key_matches: bool = row_u < p.uploaded_pose_keys.len() && p.uploaded_pose_keys[row_u] == key
+        let matrices_match: bool = row_u < p.uploaded_pose_matrices.len() && matrices_same(p.uploaded_pose_matrices[row_u].view_of(), p.pose_row_matrices[row_u].view_of())
+        if !key_matches || !matrices_match {
+            if entry.row < first { first = entry.row }
+            if entry.row > last { last = entry.row }
+            if row_u < p.dirty_pose_rows.len() {
+                p.dirty_pose_rows[row_u] = 1
+            }
+        }
+    }
+    if last >= 0 {
+        let tex: picogl.Texture = texture.clone()
+        tex.bind(mut r.app.state, 0)
+        // LRU wrap must not upload the unchanged rows between distant dirty rows.
+        let start: i32 = first
+        while start <= last {
+            if start.to_u64() >= p.dirty_pose_rows.len() || p.dirty_pose_rows[start.to_u64()] == 0 {
+                start += 1
+                continue
+            }
+            let end: i32 = start
+            let max_labels: i32 = p.pose_row_matrices[start.to_u64()].len().to_i32() / POSE_FLOATS_PER_LABEL
+            while end < last && (end + 1).to_u64() < p.dirty_pose_rows.len() && p.dirty_pose_rows[(end + 1).to_u64()] == 1 {
+                end += 1
+                let labels_here: i32 = p.pose_row_matrices[end.to_u64()].len().to_i32() / POSE_FLOATS_PER_LABEL
+                if labels_here > max_labels { max_labels = labels_here }
+            }
+            let width: i32 = max_labels * 3
+            let row_floats: i32 = width * 4
+            let height: i32 = end - start + 1
+            let needed: i32 = row_floats * height
+            if p.pose_upload.len().to_i32() < needed {
+                p.pose_upload = Vec.filled((row_floats * POSE_ROWS).to_u64(), 0.0f32)
+            }
+            let i: i32 = start
+            while i <= end {
+                let src: [f32] = p.pose_row_matrices[i.to_u64()].view_of()
+                let dst_base: u64 = ((i - start) * row_floats).to_u64()
+                let c: u64 = 0
+                while c < src.len() {
+                    p.pose_upload[dst_base + c] = src[c]
+                    c += 1
+                }
+                i += 1
+            }
+            let upload_data: Vec<f32> = p.pose_upload.view_of()[0..needed.to_u64()].to_vec()
+            gl.Gl.tex_sub_image_2d_f32(texture.binding, 0, 0, start, width, height, gl.RGBA, gl.FLOAT, upload_data.view_of())
+            start = end + 1
+        }
+        for (key, entry) in p.pose_rows.entries() {
+            let row_u: u64 = entry.row.to_u64()
+            while p.uploaded_pose_keys.len() <= row_u {
+                p.uploaded_pose_keys.push("".clone())
+            }
+            while p.uploaded_pose_matrices.len() <= row_u {
+                p.uploaded_pose_matrices.push([])
+            }
+            p.uploaded_pose_keys[row_u] = key.clone()
+            p.uploaded_pose_matrices[row_u] = p.pose_row_matrices[row_u].clone()
+        }
+    }
+    p.pose_rows.clone()
+}
+
+fn matrices_same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i].to_bits() != b[i].to_bits() { return false }
+        i += 1
+    }
+    true
+}

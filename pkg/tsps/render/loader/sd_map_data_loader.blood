@@ -1,0 +1,1080 @@
+namespace render.loader
+
+/// How a map square build can fail. A missing group is the ordinary sparse
+/// path: the caller requests it and reruns the build when it arrives.
+pub enum MapLoadError {
+    GroupMissing { index: i32, archive: i32 },
+    Cache(rs.cache.CacheError),
+    Data(rs.io.DataError),
+    InvalidMinimapLevel,
+}
+
+/// The outcome of one build: a packed square, one minimap floor, or an
+/// incomplete build (a sparse group was missing model data; rerun it when
+/// the group arrives).
+pub enum MapLoadResult {
+    Square(PackedSdMapData),
+    Minimap(game.worker.MinimapData),
+    Incomplete,
+}
+
+/// The loader state kept between jobs in one worker.
+pub struct SdMapDataLoader {
+    pub model_hash_buf: Option<render.buffer.ModelHashBuffer>,
+    pub scene_chunks: SceneChunkCache,
+}
+
+pub fn SdMapDataLoader.new() -> SdMapDataLoader {
+    SdMapDataLoader { model_hash_buf: .None, scene_chunks: SceneChunkCache.new() }
+}
+
+pub fn SdMapDataLoader.init(mut loader: SdMapDataLoader) {
+    if loader.model_hash_buf.is_none() {
+        loader.model_hash_buf = .Some(render.buffer.ModelHashBuffer.new(5000))
+    }
+}
+
+pub fn SdMapDataLoader.reset(mut loader: SdMapDataLoader) {
+    loader.model_hash_buf = .None
+}
+
+/// The input of a standalone NPC geometry build for one square.
+pub struct NpcGeometryInput {
+    pub map_x: i32,
+    pub map_y: i32,
+    pub max_level: i32,
+    pub loaded_texture_ids: std.Set<i32> = std.Set.new(),
+    /// Where the map is drawn from, when not its corner (an instance's base).
+    pub render_base_tile: Option<(i32, i32)> = .None,
+}
+
+priv fn map_load_error_from(mut loader: SdMapDataLoader, mut state: game.worker.WorkerState, input: SdMapLoaderInput) -> MapLoadResult needs { host.Cache, host.Log, host.Clock } fails { MapLoadError } {
+    loader.load_inner(mut state, input) catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+        rs.cache.CacheError.ArchiveNotFound { index, archive } => fail .Cache(.ArchiveNotFound { index, archive }),
+        rs.cache.CacheError.IndexNotFound { index } => fail .Cache(.IndexNotFound { index }),
+        rs.cache.CacheError.Data(e) => fail .Data(e),
+        rs.io.DataError.Truncated => fail .Data(.Truncated),
+        rs.io.DataError.BadOpcode { opcode } => fail .Data(.BadOpcode { opcode }),
+        rs.io.DataError.BadFormat => fail .Data(.BadFormat),
+        rs.io.DataError.SizeMismatch => fail .Data(.SizeMismatch),
+        rs.io.DataError.UnsupportedCompression { value } => fail .Data(.UnsupportedCompression { value }),
+        MapLoadError.InvalidMinimapLevel => fail .InvalidMinimapLevel,
+        _ => ?,
+    }
+}
+
+/// Builds one map square (or one minimap floor) from the worker's cache.
+pub fn SdMapDataLoader.load(mut loader: SdMapDataLoader, mut state: game.worker.WorkerState, input: SdMapLoaderInput) -> MapLoadResult needs { host.Cache, host.Log, host.Clock } fails { MapLoadError } {
+    map_load_error_from(mut loader, mut state, input)?
+}
+
+/// Releases the three terrain/loc scene buffers of one square build
+/// (error exits of `load_inner`, where the `?` paths must not leak them).
+fn release_scene_bufs3(move scene_buf: render.buffer.SceneBuffer, move loc_scene_buf: render.buffer.SceneBuffer, move door_scene_buf: render.buffer.SceneBuffer) {
+    render.buffer.SceneBuffer.release(move scene_buf)
+    render.buffer.SceneBuffer.release(move loc_scene_buf)
+    render.buffer.SceneBuffer.release(move door_scene_buf)
+}
+
+/// As `release_scene_bufs3`, plus the NPC scene buffer.
+fn release_scene_bufs4(move scene_buf: render.buffer.SceneBuffer, move loc_scene_buf: render.buffer.SceneBuffer, move door_scene_buf: render.buffer.SceneBuffer, move npc_scene_buf: render.buffer.SceneBuffer) {
+    render.buffer.SceneBuffer.release(move scene_buf)
+    render.buffer.SceneBuffer.release(move loc_scene_buf)
+    render.buffer.SceneBuffer.release(move door_scene_buf)
+    render.buffer.SceneBuffer.release(move npc_scene_buf)
+}
+
+priv fn SdMapDataLoader.load_inner(mut loader: SdMapDataLoader, mut state: game.worker.WorkerState, input: SdMapLoaderInput) -> MapLoadResult needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError, MapLoadError } {
+    let misses_before = state.miss_count()
+    state.scene_builder.map_file_loader.set_region_replacements(convert_region_replacements(input.map_region_replacements))?
+
+    let border_size: i32 = 6
+    let is_instance = input.instance.is_some()
+    // Partial loc updates apply to a map square (or instance scene) already
+    // on screen. They only need one loc group, collision, and interaction data.
+    let should_load_door_only = input.door_only
+    let should_load_loc_only = input.loc_only && !should_load_door_only
+    let should_load_partial = should_load_door_only || should_load_loc_only
+    // Partial updates must preserve interaction metadata on an existing full square.
+    let far_only = input.far_only && !should_load_partial && !input.minimap_only && !is_instance && input.override_render_pos.is_none()
+    let chunk_size: i32 = 8
+    let instance_size = 13 * chunk_size
+
+    // Instance scenes use the full 13x13 chunk grid (104 tiles) with no border.
+    // Normal scenes use MAP_SQUARE_SIZE + 2*border (76 tiles).
+    let used_border_size = if is_instance { 0 } else { border_size }
+    let map_size = if is_instance { instance_size } else { rs.scene.MAP_SQUARE_SIZE + border_size * 2 }
+
+    let base_x: i32 = 0
+    let base_y: i32 = 0
+    let render_pos_x: Option<f64> = .None
+    let render_pos_y: Option<f64> = .None
+    match input.instance.clone() {
+        .Some(instance) => {
+            // Scene is in instance-local coordinates.
+            // sceneX=0 corresponds to instance world origin.
+            let instance_base_x = (instance.region_x - 6) * chunk_size
+            let instance_base_y = (instance.region_y - 6) * chunk_size
+            base_x = instance_base_x
+            base_y = instance_base_y
+            match input.override_render_pos.clone() {
+                .Some(pos) => {
+                    // World entity overlay: scene built at source coordinates,
+                    // rendered at the entity's world position.
+                    render_pos_x = .Some(pos.x / rs.scene.MAP_SQUARE_SIZE.to_f64())
+                    render_pos_y = .Some(pos.y / rs.scene.MAP_SQUARE_SIZE.to_f64())
+                },
+                .None => {
+                    // Normal instance: renderPos matches scene base.
+                    // Shader: worldX = vertexLocalX + renderPosX * 64
+                    render_pos_x = .Some(instance_base_x.to_f64() / rs.scene.MAP_SQUARE_SIZE.to_f64())
+                    render_pos_y = .Some(instance_base_y.to_f64() / rs.scene.MAP_SQUARE_SIZE.to_f64())
+                },
+            }
+        },
+        .None => {
+            base_x = input.map_x * rs.scene.MAP_SQUARE_SIZE - border_size
+            base_y = input.map_y * rs.scene.MAP_SQUARE_SIZE - border_size
+        },
+    }
+
+    apply_loc_overrides(mut state, input.loc_overrides.clone(), base_x, base_y)
+    apply_loc_spawns(mut state, input.loc_spawns.clone(), base_x, base_y)
+    apply_terrain_overrides(mut state, input.terrain_overrides.clone(), base_x, base_y)
+
+    let loc_load_type = if should_load_door_only || input.minimap_only { rs.scene.LocLoadType.NoModels } else { rs.scene.LocLoadType.Models }
+    let scene = match input.instance.clone() {
+        .Some(instance) => state.scene_builder.build_instance_scene(instance.template_chunks.clone(), base_x, base_y, instance_size, instance_size, input.smooth_terrain, loc_load_type, state.palette)?,
+        .None => state.scene_builder.build_scene(base_x, base_y, map_size, map_size, input.smooth_terrain, loc_load_type, state.palette)?,
+    }
+    // Inject extra locs (from LOC_ADD_CHANGE) into the built scene
+    for loc in input.extra_locs.view_of() {
+        let scene_x = loc.x - base_x
+        let scene_y = loc.y - base_y
+        if scene_x > 0 && scene_y > 0 && scene_x < scene.size_x - 1 && scene_y < scene.size_y - 1 {
+            // A LOC_ANIM on an added loc is an override keyed by the loc's own tile and id.
+            let animated = input.loc_overrides.get_cloned("${loc.x},${loc.y},${loc.level},${loc.id}")
+            match rs.config.loctype.LocModelType.from_value(loc.shape) {
+                .Some(shape) => {
+                    let seq_override: Option<i32> = match animated.clone() {
+                        .Some(o) => o.seq_id.clone(),
+                        .None => Option.None,
+                    }
+                    let seq_random_start: Option<bool> = match animated.clone() {
+                        .Some(o) => o.seq_random_start.clone(),
+                        .None => Option.None,
+                    }
+                    state.scene_builder.add_loc_to_built_scene(mut scene, loc.level, scene_x, scene_y, loc.id, shape, loc.rotation, loc_load_type, seq_override, seq_random_start)?
+                },
+                .None => {},
+            }
+        }
+    }
+    // Dynamic locs are added after SceneBuilder's normal lighting pass.
+    // Light them before extracting render geometry so merge-normal locs
+    // are converted from ModelData to Model.
+    if !input.extra_locs.is_empty() && !input.minimap_only {
+        scene.light(state.texture_loader, -50, -10, -50)?
+    }
+    // Sparse model misses return incomplete; wait before packing a scene we'll discard.
+    if state.miss_count() != misses_before {
+        return .Incomplete
+    }
+
+    if input.minimap_only {
+        let level = match input.minimap_level.clone() {
+            .Some(level) => level,
+            .None => -1,
+        }
+        if level < 0 || level >= rs.scene.MAX_LEVELS { fail .InvalidMinimapLevel }
+        let terrain: Vec<Option<Vec<i32>>> = Vec.filled(rs.scene.MAX_LEVELS.to_u64(), .None)
+        terrain[level.to_u64()] = .Some(state.minimap_image_renderer.render_terrain(scene, level, used_border_size).map { v => v.to_i32() })
+        let placements: Vec<Option<rs.map.MinimapPlacements>> = Vec.filled(rs.scene.MAX_LEVELS.to_u64(), .None)
+        placements[level.to_u64()] = .Some(state.minimap_image_renderer.collect_placements(scene, level, used_border_size)?)
+        return .Minimap(game.worker.MinimapData { map_x: input.map_x, map_y: input.map_y, terrain, placements })
+    }
+
+    loader.init()
+    let hash_buf = match loader.model_hash_buf.clone() {
+        .Some(buf) => buf,
+        .None => render.buffer.ModelHashBuffer.new(5000),
+    }
+    let texture_ids = sd_texture_ids(state.texture_loader)
+    let texture_id_index_map = texture_id_index_map(texture_ids.view_of())
+
+    // Terrain does not change for LOC_ADD_CHANGE packets. Keep it in the
+    // primary mesh and put mutable non-door locs in their own mesh.
+    let scene_buf = render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(state.texture_loader), texture_id_index_map.clone(), 100000, false, false)
+    let loc_scene_buf = render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(state.texture_loader), texture_id_index_map.clone(), 100000, false, false)
+    let door_scene_buf = render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(state.texture_loader), texture_id_index_map.clone(), 20000, false, false)
+    loc_scene_buf.set_height_bounds(scene)
+    door_scene_buf.set_height_bounds(scene)
+    let core_size = if is_instance { instance_size } else { rs.scene.MAP_SQUARE_SIZE }
+
+    let scene_locs_result = try render.loc.get_scene_locs(mut state.loc_type_loader, scene, used_border_size, input.max_level, core_size, used_border_size)
+    let scene_locs = match scene_locs_result {
+        .Ok(v) => v,
+        .Err(e) => {
+            release_scene_bufs3(move scene_buf, move loc_scene_buf, move door_scene_buf)
+            fail e
+        },
+    }
+    let scene_models: Vec<render.buffer.SceneModel> = []
+    let door_scene_models: Vec<render.buffer.SceneModel> = []
+    if !should_load_door_only {
+        for loc_model in scene_locs.locs.view_of() {
+            let loc_type_result = try state.loc_type_loader.load_cloned(loc_model.info.interact_id)
+            let loc_type = match loc_type_result {
+                .Ok(v) => v,
+                .Err(e) => {
+                    release_scene_bufs3(move scene_buf, move loc_scene_buf, move door_scene_buf)
+                    fail e
+                },
+            }
+            if render.loc.is_door_loc_type(loc_type) {
+                door_scene_models.push(loc_model.clone())
+            } else {
+                scene_models.push(loc_model.clone())
+            }
+        }
+    }
+    // Split as add_loc_entities draws them: a multiloc by the variant it shows.
+    let loc_entities: Vec<render.loc.SceneLocEntity> = []
+    if should_load_door_only {
+        for loc in scene_locs.loc_entities.view_of() {
+            let door_result = try is_door_entity(mut state, loc.clone())
+            let is_door = match door_result {
+                .Ok(v) => v,
+                .Err(e) => {
+                    release_scene_bufs3(move scene_buf, move loc_scene_buf, move door_scene_buf)
+                    fail e
+                },
+            }
+            if is_door { loc_entities.push(loc.clone()) }
+        }
+    } else if should_load_loc_only {
+        for loc in scene_locs.loc_entities.view_of() {
+            let door_result = try is_door_entity(mut state, loc.clone())
+            let is_door = match door_result {
+                .Ok(v) => v,
+                .Err(e) => {
+                    release_scene_bufs3(move scene_buf, move loc_scene_buf, move door_scene_buf)
+                    fail e
+                },
+            }
+            if !is_door { loc_entities.push(loc.clone()) }
+        }
+    } else {
+        for loc in scene_locs.loc_entities.view_of() { loc_entities.push(loc.clone()) }
+    }
+
+    // Create loc animated groups and add transformed locs
+    let loc_animated_groups = add_loc_entities(
+        state.scene_builder.center_loc_height_with_size,
+        mut state.loc_model_loader,
+        state.var_manager,
+        scene,
+        mut scene_models,
+        mut door_scene_models,
+        mut loc_scene_buf,
+        loc_entities.view_of(),
+        far_only,
+    ) catch { e => {
+        release_scene_bufs3(move scene_buf, move loc_scene_buf, move door_scene_buf)
+        fail e
+    } }
+
+    // Npcs
+    let npc_instances: Vec<render.npc.NpcInstance> = []
+    if !should_load_partial && input.load_npcs {
+        for npc in square_npc_instances(state.npc_instances.view_of(), input.map_x, input.map_y, input.max_level) {
+            npc_instances.push(npc.clone())
+        }
+    }
+    if !should_load_partial {
+        for npc in input.extra_npcs.view_of() {
+            npc_instances.push(render.npc.NpcInstance {
+                server_id: .None,
+                type_id: npc.id,
+                x: npc.x,
+                y: npc.y,
+                level: npc.level,
+                world_view_id: .None,
+                name: .None,
+                owner_map_id: .None,
+                model_override: .None,
+            })
+        }
+    }
+    let (npc_scene_buf, npcs): (render.buffer.SceneBuffer, Vec<render.npc.NpcData>) = if should_load_partial {
+        (render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(state.texture_loader), texture_id_index_map.clone(), 1, true, false), [])
+    } else {
+        let base_tile_x = match render_pos_x.clone() {
+            .Some(x) => (x * rs.scene.MAP_SQUARE_SIZE.to_f64()).floor().to_i32(),
+            .None => input.map_x * rs.scene.MAP_SQUARE_SIZE,
+        }
+        let base_tile_y = match render_pos_y.clone() {
+            .Some(y) => (y * rs.scene.MAP_SQUARE_SIZE.to_f64()).floor().to_i32(),
+            .None => input.map_y * rs.scene.MAP_SQUARE_SIZE,
+        }
+        build_npc_geometry(mut state.npc_model_loader, state.texture_loader, texture_id_index_map.clone(), npc_instances.view_of(), base_tile_x, base_tile_y) catch { e => {
+            release_scene_bufs3(move scene_buf, move loc_scene_buf, move door_scene_buf)
+            fail e
+        } }
+    }
+
+    // A late animation/NPC miss makes every packed output from this pass disposable.
+    if state.miss_count() != misses_before {
+        loader.model_hash_buf = .Some(hash_buf)
+        release_scene_bufs4(move scene_buf, move loc_scene_buf, move door_scene_buf, move npc_scene_buf)
+        return .Incomplete
+    }
+
+    if !should_load_partial {
+        scene_buf.add_terrain(scene, used_border_size, input.max_level, core_size, used_border_size, far_only)
+    }
+
+    if !should_load_door_only {
+        // Seed the initial square too: its first tree/stall change must already find chunks.
+        if !is_instance && !far_only && input.override_render_pos.is_none() {
+            add_scene_models_by_chunk(mut hash_buf, state.texture_loader, mut loc_scene_buf, scene_models.view_of(), input.minimize_draw_calls, mut loader.scene_chunks, rs.map.get_map_square_id(input.map_x, input.map_y))
+        } else {
+            add_scene_models(mut hash_buf, state.texture_loader, mut loc_scene_buf, scene_models.view_of(), input.minimize_draw_calls, false, far_only)
+        }
+    }
+    if !should_load_loc_only && !far_only {
+        add_scene_models(mut hash_buf, state.texture_loader, mut door_scene_buf, door_scene_models.view_of(), input.minimize_draw_calls, false, false)
+    }
+    loader.model_hash_buf = .Some(hash_buf)
+
+    // Animated locs
+    let locs_animated = if should_load_door_only { [] } else { loc_scene_buf.add_loc_animated_groups(loc_animated_groups.view_of()) }
+
+    // Per-level CSR mappings of loc IDs per interior tile (64x64 region) at
+    // tile origin, plus bridge surface flags.
+    let tile_size = if is_instance { instance_size } else { rs.scene.MAP_SQUARE_SIZE }
+    let csr = build_tile_loc_csr(scene, used_border_size, tile_size)
+
+    let terrain_build = build_loc_geometry_data(scene_buf)
+    let loc_build = build_loc_geometry_data(loc_scene_buf)
+    let door_build = build_loc_geometry_data(door_scene_buf)
+
+    let height_map_texture_data = if should_load_partial { [] } else { load_height_map_texture_data(scene) }
+    let water_mask_texture_data = if should_load_partial { [] } else { load_water_mask_texture_data(scene) }
+    let terrain_pick = if should_load_partial || far_only {
+        TerrainPickData { tile_offsets: [], vertices: [], planes: [] }
+    } else {
+        build_terrain_pick_data(scene, used_border_size, input.max_level, core_size, used_border_size)
+    }
+
+    let minimap_terrain_owned: Vec<Option<Vec<i32>>> = minimap_terrain_planes(mut state, scene, input.minimap_level.clone(), used_border_size, is_instance, input.override_render_pos.is_some(), far_only, should_load_partial)
+    let minimap_placements_owned: Vec<Option<rs.map.MinimapPlacements>> = if far_only {
+        []
+    } else {
+        let placements: Vec<Option<rs.map.MinimapPlacements>> = []
+        let level: i32 = 0
+        while level < rs.scene.MAX_LEVELS {
+            let placement_result = try state.minimap_image_renderer.collect_placements(scene, level, used_border_size)
+            let placement = match placement_result {
+                .Ok(v) => v,
+                .Err(e) => {
+                    release_scene_bufs4(move scene_buf, move loc_scene_buf, move door_scene_buf, move npc_scene_buf)
+                    fail e
+                },
+            }
+            placements.push(.Some(placement))
+            level += 1
+        }
+        placements
+    }
+
+    // Extract dynamic minimap icons for ordinary loc changes as well: map
+    // function icons need to appear/disappear with their locs.
+    let minimap_icons: Vec<Vec<MinimapIcon>> = []
+    let world_map_icons: Vec<Vec<MinimapIcon>> = []
+    if !should_load_door_only {
+        let resolver_result = try MapFunctionResolver.new(state)
+        let resolver = match resolver_result {
+            .Ok(v) => v,
+            .Err(e) => {
+                release_scene_bufs4(move scene_buf, move loc_scene_buf, move door_scene_buf, move npc_scene_buf)
+                fail e
+            },
+        }
+        let level: i32 = 0
+        while level < rs.scene.MAX_LEVELS {
+            let minimap_icons_result = try extract_minimap_icons(scene, mut state.loc_type_loader, state.var_manager, used_border_size, level, mut resolver)
+            let minimap_icon = match minimap_icons_result {
+                .Ok(v) => v,
+                .Err(e) => {
+                    release_scene_bufs4(move scene_buf, move loc_scene_buf, move door_scene_buf, move npc_scene_buf)
+                    fail e
+                },
+            }
+            minimap_icons.push(minimap_icon)
+            let world_map_icons_result = try extract_world_map_icons(scene, mut state.loc_type_loader, state.var_manager, used_border_size, level, mut resolver)
+            let world_map_icon = match world_map_icons_result {
+                .Ok(v) => v,
+                .Err(e) => {
+                    release_scene_bufs4(move scene_buf, move loc_scene_buf, move door_scene_buf, move npc_scene_buf)
+                    fail e
+                },
+            }
+            world_map_icons.push(world_map_icon)
+            level += 1
+        }
+    }
+
+    let loaded_textures_result = try collect_loaded_textures(mut state, input.loaded_texture_ids.clone(), [scene_buf.used_texture_ids.clone(), loc_scene_buf.used_texture_ids.clone()], door_scene_buf.used_texture_ids.clone(), npc_scene_buf.used_texture_ids.clone(), should_load_door_only, should_load_partial)
+    let loaded_textures = match loaded_textures_result {
+        .Ok(v) => v,
+        .Err(e) => {
+            release_scene_bufs4(move scene_buf, move loc_scene_buf, move door_scene_buf, move npc_scene_buf)
+            fail e
+        },
+    }
+
+    let obj_surface_heights = rs.scene.collect_obj_surface_heights(mut scene)
+
+    let parts = FarMapParts {
+        terrain: terrain_build,
+        loc: loc_build,
+        door: door_build,
+        tile_presence_by_level: csr.presence,
+        tile_loc_offsets_by_level: csr.offsets,
+        tile_loc_ids_by_level: csr.ids,
+        tile_loc_type_rot_by_level: csr.type_rots,
+        terrain_pick_tile_offsets: terrain_pick.tile_offsets.clone(),
+        terrain_pick_vertices: terrain_pick.vertices.clone(),
+        terrain_pick_planes: terrain_pick.planes.clone(),
+        locs_animated,
+        npcs,
+        npc_vertices: npc_scene_buf.vertex_buf.bytes.slice(0u64, npc_scene_buf.vertex_buf.byte_offset().to_u64()),
+        npc_indices: npc_scene_buf.indices.to_array(),
+        minimap_terrain: minimap_terrain_owned,
+        minimap_placements: minimap_placements_owned,
+        minimap_icons,
+        world_map_icons,
+    }
+    release_scene_bufs4(move scene_buf, move loc_scene_buf, move door_scene_buf, move npc_scene_buf)
+    if far_only {
+        parts = compact_far_map(move parts)
+    }
+
+    let packed = pack_square(PackSquareInput {
+        far_only,
+        door_only: should_load_door_only,
+        loc_only: should_load_loc_only,
+        map_x: input.map_x,
+        map_y: input.map_y,
+        max_level: input.max_level,
+        load_npcs: input.load_npcs,
+        smooth_terrain: input.smooth_terrain,
+        cache_name: state.cache_info.name.clone(),
+        border_size: used_border_size,
+        height_map_size: map_size,
+        render_pos_x,
+        render_pos_y,
+        tile_render_flags: scene.tile_render_flags.clone(),
+        obj_surface_heights: if far_only { .None } else { .Some(obj_surface_heights) },
+        tile_overlays: scene.tile_overlays.clone(),
+        collision_maps: scene.collision_maps.clone(),
+        height_map_texture_data,
+        water_mask_texture_data,
+        bridge_surface_flags: csr.bridge_flags,
+        loaded_textures,
+    }, parts)
+    .Square(packed)
+}
+
+/// Builds a square's standalone NPC geometry.
+pub fn SdMapDataLoader.load_npc_geometry(mut loader: SdMapDataLoader, mut state: game.worker.WorkerState, input: NpcGeometryInput) -> PackedNpcGeometryData needs { host.Cache, host.Log, host.Clock } fails { MapLoadError } {
+    loader.load_npc_geometry_inner(mut state, input) catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+        rs.cache.CacheError.ArchiveNotFound { index, archive } => fail .Cache(.ArchiveNotFound { index, archive }),
+        rs.cache.CacheError.IndexNotFound { index } => fail .Cache(.IndexNotFound { index }),
+        rs.cache.CacheError.Data(e) => fail .Data(e),
+        rs.io.DataError.Truncated => fail .Data(.Truncated),
+        rs.io.DataError.BadOpcode { opcode } => fail .Data(.BadOpcode { opcode }),
+        rs.io.DataError.BadFormat => fail .Data(.BadFormat),
+        rs.io.DataError.SizeMismatch => fail .Data(.SizeMismatch),
+        rs.io.DataError.UnsupportedCompression { value } => fail .Data(.UnsupportedCompression { value }),
+    }
+}
+
+priv fn SdMapDataLoader.load_npc_geometry_inner(mut loader: SdMapDataLoader, mut state: game.worker.WorkerState, input: NpcGeometryInput) -> PackedNpcGeometryData needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    loader.init()
+    let texture_ids = sd_texture_ids(state.texture_loader)
+    let texture_id_index_map = texture_id_index_map(texture_ids.view_of())
+
+    let border_size: i32 = 6
+    let max_plane = if input.max_level > 0 { input.max_level } else { 0 }
+    let owner_map_id = rs.map.get_map_square_id(input.map_x, input.map_y)
+    let npc_instances: Vec<render.npc.NpcInstance> = []
+    for instance in state.npc_instances.view_of() {
+        if instance.level <= max_plane && render.npc.npc_owner_map_id(instance.clone()) == owner_map_id {
+            npc_instances.push(instance.clone())
+        }
+    }
+
+    let (base_x, base_y) = match input.render_base_tile.clone() {
+        .Some(tile) => tile,
+        .None => (input.map_x * rs.scene.MAP_SQUARE_SIZE, input.map_y * rs.scene.MAP_SQUARE_SIZE),
+    }
+    let (npc_scene_buf, npcs) = build_npc_geometry(mut state.npc_model_loader, state.texture_loader, texture_id_index_map, npc_instances.view_of(), base_x, base_y)?
+
+    let loaded_textures = collect_loaded_textures_from(mut state, input.loaded_texture_ids.clone(), npc_scene_buf.used_texture_ids.view_of()) catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .GroupMissing { index, archive } },
+        rs.cache.CacheError.ArchiveNotFound { index, archive } => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .ArchiveNotFound { index, archive } },
+        rs.cache.CacheError.IndexNotFound { index } => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .IndexNotFound { index } },
+        rs.cache.CacheError.Data(e) => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .Data(e) },
+    }
+
+    let builder = PackBuilder.new()
+    let vertices = builder.add_u8s(npc_scene_buf.vertex_buf.bytes.slice(0u64, npc_scene_buf.vertex_buf.byte_offset().to_u64()).view_of())
+    let indices = builder.add_i32s(npc_scene_buf.indices.to_array().view_of())
+    let loaded: Vec<TextureSection> = []
+    for (id, pixels) in loaded_textures.view_of() {
+        loaded.push(TextureSection { id, pixels: builder.add_i32s(pixels.view_of()) })
+    }
+    render.buffer.SceneBuffer.release(move npc_scene_buf)
+    PackedNpcGeometryData {
+        data: NpcGeometryData {
+            blob_id: -1,
+            map_x: input.map_x,
+            map_y: input.map_y,
+            border_size,
+            npcs,
+            vertices,
+            indices,
+            loaded_textures: loaded,
+        },
+        sections: builder.into_bytes(),
+    }
+}
+
+priv fn sd_texture_ids(texture_loader: rs.texture.TextureLoader) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for id in texture_loader.get_texture_ids() {
+        if texture_loader.is_sd(id) && out.len() < 2047 {
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn texture_id_index_map(texture_ids: [i32]) -> std.Map<i32, i32> {
+    let map: std.Map<i32, i32> = std.Map.new()
+    let index: i32 = 0
+    while index < texture_ids.len().to_i32() {
+        map.insert(texture_ids[index.to_u64()], index + 1)
+        index += 1
+    }
+    map
+}
+
+priv fn convert_region_replacements(replacements: std.Map<i32, render.MapRegionReplacement>) -> std.OrderedMap<i32, rs.map.MapRegionReplacement> {
+    let out: std.OrderedMap<i32, rs.map.MapRegionReplacement> = std.OrderedMap.new()
+    for (region_id, replacement) in replacements.entries() {
+        let terrain_data: Vec<u8> = []
+        for b in replacement.terrain_data.view_of() { terrain_data.push(b.to_u8()) }
+        let object_data: Option<Vec<u8>> = match replacement.object_data.clone() {
+            .Some(data) => {
+                let bytes: Vec<u8> = []
+                for b in data.view_of() { bytes.push(b.to_u8()) }
+                .Some(bytes)
+            },
+            .None => .None,
+        }
+        out.insert(region_id, rs.map.MapRegionReplacement { terrain_data, object_data })
+    }
+    out
+}
+
+/// `parseInt` of a key field: leading integer, 0 when there is none.
+priv fn parse_marker_int(s: str) -> i32 {
+    let len = s.len()
+    let index: u64 = 0
+    while index < len && (s.byte(index) == 32u8 || s.byte(index) == 9u8) { index += 1 }
+    let negative: bool = false
+    if index < len && s.byte(index) == 45u8 {
+        negative = true
+        index += 1
+    } else if index < len && s.byte(index) == 43u8 {
+        index += 1
+    }
+    let value: i64 = 0
+    let digits: i32 = 0
+    while index < len && s.byte(index) >= 48u8 && s.byte(index) <= 57u8 {
+        if digits < 18 {
+            value = value * 10 + (s.byte(index) - 48u8).to_i64()
+            digits += 1
+        }
+        index += 1
+    }
+    if digits == 0 { return 0 }
+    if negative { (-value).to_i32() } else { value.to_i32() }
+}
+
+priv fn apply_loc_overrides(mut state: game.worker.WorkerState, overrides: std.Map<str, render.LocOverride>, base_x: i32, base_y: i32) needs { host.Log } {
+    if overrides.len() == 0 {
+        state.scene_builder.clear_loc_overrides()
+        return
+    }
+    state.scene_builder.clear_loc_overrides()
+    for (key, value) in overrides.entries() {
+        let parts = key.split(",")
+        if parts.len() == 4 || parts.len() == 5 {
+            let world_x = parse_marker_int(parts[0].clone())
+            let world_y = parse_marker_int(parts[1].clone())
+            let level = parse_marker_int(parts[2].clone())
+            let old_id = parse_marker_int(parts[3].clone())
+            let move_to_scene_x: Option<i32> = match value.move_to_x.clone() {
+                .Some(x) => Option.Some(x - base_x),
+                .None => Option.None,
+            }
+            let move_to_scene_y: Option<i32> = match value.move_to_y.clone() {
+                .Some(y) => Option.Some(y - base_y),
+                .None => Option.None,
+            }
+            state.scene_builder.set_loc_override(
+                world_x - base_x,
+                world_y - base_y,
+                level,
+                old_id,
+                value.new_id,
+                match value.new_rotation.clone() { .Some(r) => .Some(r & 3), .None => .None },
+                move_to_scene_x,
+                move_to_scene_y,
+                value.seq_id.clone(),
+                value.seq_random_start.clone(),
+                value.match_type.clone(),
+                match value.match_rotation.clone() { .Some(r) => .Some(r & 3), .None => .None },
+            )
+        }
+    }
+}
+
+priv fn apply_loc_spawns(mut state: game.worker.WorkerState, spawns: std.Map<str, render.LocSpawn>, base_x: i32, base_y: i32) {
+    if spawns.len() == 0 {
+        state.scene_builder.clear_loc_spawns()
+        return
+    }
+    state.scene_builder.clear_loc_spawns()
+    for (key, value) in spawns.entries() {
+        let parts = key.split(",")
+        if parts.len() < 3 { continue }
+        let world_x = parse_marker_int(parts[0].clone())
+        let world_y = parse_marker_int(parts[1].clone())
+        let level = parse_marker_int(parts[2].clone())
+        match rs.config.loctype.LocModelType.from_value(value.type_) {
+            .Some(type_) => state.scene_builder.set_loc_spawn(world_x - base_x, world_y - base_y, level, value.id, type_, value.rotation & 3),
+            .None => {},
+        }
+    }
+}
+
+priv fn apply_terrain_overrides(mut state: game.worker.WorkerState, overrides: std.Map<str, render.TerrainOverride>, base_x: i32, base_y: i32) {
+    if overrides.len() == 0 {
+        state.scene_builder.clear_terrain_overrides()
+        return
+    }
+    state.scene_builder.clear_terrain_overrides()
+    for (key, value) in overrides.entries() {
+        let parts = key.split(",")
+        if parts.len() != 3 { continue }
+        let world_x = parse_marker_int(parts[0].clone())
+        let world_y = parse_marker_int(parts[1].clone())
+        let level = parse_marker_int(parts[2].clone())
+        state.scene_builder.set_terrain_override(world_x - base_x, world_y - base_y, level, rs.scene.TerrainOverride {
+            underlay: value.underlay.clone(),
+            overlay: value.overlay.clone(),
+            shape: value.shape.clone(),
+            rotation: match value.rotation.clone() { .Some(r) => .Some(r & 3), .None => .None },
+            render_flags: match value.render_flags.clone() { .Some(f) => .Some(f & 255), .None => .None },
+        })
+    }
+}
+
+priv fn is_door_entity(mut state: game.worker.WorkerState, loc: render.loc.SceneLocEntity) -> bool needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let loc_type = state.loc_type_loader.load_cloned(loc.info.interact_id)?
+    let has_transforms = loc_type.transforms.is_some()
+    render.loc.is_door_loc(loc_type, if has_transforms { .Some(state.var_manager.duplicate()) } else { .None }, mut state.loc_type_loader)?
+}
+
+priv fn minimap_terrain_planes(mut state: game.worker.WorkerState, scene: rs.scene.Scene, minimap_level: Option<i32>, used_border_size: i32, is_instance: bool, has_render_pos: bool, far_only: bool, should_load_partial: bool) -> Vec<Option<Vec<i32>>> {
+    if should_load_partial { return [] }
+    let planes: Vec<Option<Vec<i32>>> = Vec.filled(rs.scene.MAX_LEVELS.to_u64(), .None)
+    if far_only { return planes }
+    let levels: Vec<i32> = match minimap_level.clone() {
+        .Some(level) => {
+            if is_instance || has_render_pos { [0, 1, 2, 3] } else {
+                let clamped = if level < 0 { 0 } else if level > rs.scene.MAX_LEVELS - 1 { rs.scene.MAX_LEVELS - 1 } else { level }
+                [clamped]
+            }
+        },
+        .None => [0, 1, 2, 3],
+    }
+    for level in levels.view_of() {
+        planes[level.to_u64()] = .Some(state.minimap_image_renderer.render_terrain(scene, level, used_border_size).map { v => v.to_i32() })
+    }
+    planes
+}
+
+priv fn load_texture_pixels(mut state: game.worker.WorkerState, texture_id: i32) -> Option<Vec<i32>> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    try { Option.Some(state.texture_loader.get_pixels_argb(texture_id, 128, true, 1.0, 0)?) } catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+        _ => {
+            host.Log.line("SdMapDataLoader: failed to load texture $texture_id")
+            Option.None
+        },
+    }
+}
+
+priv fn collect_loaded_textures_from(mut state: game.worker.WorkerState, loaded_texture_ids: std.Set<i32>, used: [i32]) -> Vec<(i32, Vec<i32>)> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let loaded: Vec<(i32, Vec<i32>)> = []
+    let loaded_ids: std.Set<i32> = std.Set.new()
+    for texture_id in used {
+        if loaded_texture_ids.contains(texture_id) || loaded_ids.contains(texture_id) { continue }
+        match load_texture_pixels(mut state, texture_id)? {
+            .Some(pixels) => {
+                loaded.push((texture_id, move pixels))
+                loaded_ids.insert(texture_id)
+            },
+            .None => {},
+        }
+    }
+    loaded
+}
+
+priv fn collect_loaded_textures(mut state: game.worker.WorkerState, loaded_texture_ids: std.Set<i32>, primary_and_loc: Vec<Vec<i32>>, door_used: Vec<i32>, npc_used: Vec<i32>, should_load_door_only: bool, should_load_partial: bool) -> Vec<(i32, Vec<i32>)> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let loaded: Vec<(i32, Vec<i32>)> = []
+    let loaded_ids: std.Set<i32> = std.Set.new()
+    if !should_load_door_only {
+        for used in primary_and_loc.view_of() {
+            collect_used_textures(mut loaded, mut loaded_ids, mut state, loaded_texture_ids.clone(), used)?
+        }
+    }
+    collect_used_textures(mut loaded, mut loaded_ids, mut state, loaded_texture_ids.clone(), door_used.view_of())?
+    if !should_load_partial {
+        collect_used_textures(mut loaded, mut loaded_ids, mut state, loaded_texture_ids.clone(), npc_used.view_of())?
+    }
+    loaded
+}
+
+priv fn collect_used_textures(mut loaded: Vec<(i32, Vec<i32>)>, mut loaded_ids: std.Set<i32>, mut state: game.worker.WorkerState, loaded_texture_ids: std.Set<i32>, used: [i32]) needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    for texture_id in used {
+        if loaded_texture_ids.contains(texture_id) || loaded_ids.contains(texture_id) { continue }
+        match load_texture_pixels(mut state, texture_id)? {
+            .Some(pixels) => {
+                loaded.push((texture_id, move pixels))
+                loaded_ids.insert(texture_id)
+            },
+            .None => {},
+        }
+    }
+}
+
+priv struct TileLocCsr {
+    presence: Vec<Vec<u8>>,
+    offsets: Vec<Vec<u32>>,
+    ids: Vec<Vec<i32>>,
+    type_rots: Vec<Vec<u8>>,
+    bridge_flags: Vec<Vec<Vec<u8>>>,
+}
+
+priv fn build_tile_loc_csr(scene: rs.scene.Scene, interior_min: i32, tile_size: i32) -> TileLocCsr {
+    let presence: Vec<Vec<u8>> = []
+    let offsets: Vec<Vec<u32>> = []
+    let ids: Vec<Vec<i32>> = []
+    let type_rots: Vec<Vec<u8>> = []
+    let bridge_flags: Vec<Vec<Vec<u8>>> = []
+    let level: i32 = 0
+    while level < rs.scene.MAX_LEVELS {
+        let level_presence: Vec<u8> = Vec.filled((tile_size * tile_size).to_u64(), 0u8)
+        let per_tile_ids: Vec<Vec<i32>> = []
+        let per_tile_type_rots: Vec<Vec<i32>> = []
+        let ty: i32 = 0
+        while ty < tile_size {
+            let tx: i32 = 0
+            while tx < tile_size {
+                let scene_x = interior_min + tx
+                let scene_y = interior_min + ty
+                let tile_ids: Vec<i32> = []
+                let tile_type_rots: Vec<i32> = []
+                match tile_option(scene, level, scene_x, scene_y) {
+                    .Some(tile) => {
+                        level_presence[(ty * tile_size + tx).to_u64()] = 1
+                        if tile.wall is .Some(wall) {
+                            push_tile_loc(mut tile_ids, mut tile_type_rots, rs.scene.entity.get_id_from_tag(wall.tag), wall.flags)
+                        }
+                        if tile.wall_decoration is .Some(decoration) {
+                            push_tile_loc(mut tile_ids, mut tile_type_rots, rs.scene.entity.get_id_from_tag(decoration.tag), decoration.flags)
+                        }
+                        if tile.floor_decoration is .Some(decoration) {
+                            push_tile_loc(mut tile_ids, mut tile_type_rots, rs.scene.entity.get_id_from_tag(decoration.tag), decoration.flags)
+                        }
+                        for loc_id in tile.locs.view_of() {
+                            if loc_id < scene.locs.len() {
+                                let loc = scene.locs[loc_id].clone()
+                                if loc.start_x == scene_x && loc.start_y == scene_y {
+                                    push_tile_loc(mut tile_ids, mut tile_type_rots, rs.scene.entity.get_id_from_tag(loc.tag), loc.flags)
+                                }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                per_tile_ids.push(tile_ids)
+                per_tile_type_rots.push(tile_type_rots)
+                tx += 1
+            }
+            ty += 1
+        }
+        let level_offsets: Vec<u32> = Vec.filled((tile_size * tile_size + 1).to_u64(), 0u32)
+        let total: i32 = 0
+        let i: i32 = 0
+        while i < tile_size * tile_size {
+            level_offsets[i.to_u64()] = total.to_u32()
+            total += per_tile_ids[i.to_u64()].len().to_i32()
+            i += 1
+        }
+        level_offsets[(tile_size * tile_size).to_u64()] = total.to_u32()
+        let level_ids: Vec<i32> = Vec.filled(total.to_u64(), 0)
+        let level_type_rots: Vec<u8> = Vec.filled(total.to_u64(), 0u8)
+        let p: i32 = 0
+        let i: i32 = 0
+        while i < tile_size * tile_size {
+            let j: i32 = 0
+            while j < per_tile_ids[i.to_u64()].len().to_i32() {
+                level_ids[p.to_u64()] = per_tile_ids[i.to_u64()][j.to_u64()]
+                level_type_rots[p.to_u64()] = per_tile_type_rots[i.to_u64()][j.to_u64()].to_u8()
+                p += 1
+                j += 1
+            }
+            i += 1
+        }
+        presence.push(move level_presence)
+        offsets.push(move level_offsets)
+        ids.push(move level_ids)
+        type_rots.push(move level_type_rots)
+
+        let level_bridge_flags: Vec<Vec<u8>> = []
+        let x: i32 = 0
+        while x < scene.size_x {
+            let column: Vec<u8> = Vec.filled(scene.size_y.to_u64(), 0u8)
+            let y: i32 = 0
+            while y < scene.size_y {
+                match tile_option(scene, level, x, y) {
+                    .Some(tile) => {
+                        if tile.is_bridge_surface { column[y.to_u64()] = 1 }
+                    },
+                    .None => {},
+                }
+                y += 1
+            }
+            level_bridge_flags.push(move column)
+            x += 1
+        }
+        bridge_flags.push(move level_bridge_flags)
+        level += 1
+    }
+    TileLocCsr { presence, offsets, ids, type_rots, bridge_flags }
+}
+
+priv fn push_tile_loc(mut ids: Vec<i32>, mut type_rots: Vec<i32>, id: i32, flags: i32) {
+    // Loc id 0 is a real loc (a multiloc, rebuilt when its varp changes).
+    if id < 0 { return }
+    let packed = ((((flags >> 6) & 3) << 6) | (flags & 63)) & 255
+    let i: i32 = 0
+    while i < ids.len().to_i32() {
+        if ids[i.to_u64()] == id && type_rots[i.to_u64()] == packed { return }
+        i += 1
+    }
+    ids.push(id)
+    type_rots.push(packed)
+}
+
+priv struct PackSquareInput {
+    far_only: bool,
+    door_only: bool,
+    loc_only: bool,
+    map_x: i32,
+    map_y: i32,
+    max_level: i32,
+    load_npcs: bool,
+    smooth_terrain: bool,
+    cache_name: str,
+    border_size: i32,
+    height_map_size: i32,
+    render_pos_x: Option<f64>,
+    render_pos_y: Option<f64>,
+    tile_render_flags: Vec<Vec<Vec<u8>>>,
+    obj_surface_heights: Option<Vec<Vec<Vec<i16>>>>,
+    tile_overlays: Vec<Vec<Vec<i16>>>,
+    collision_maps: Vec<rs.scene.CollisionMap>,
+    height_map_texture_data: Vec<i16>,
+    water_mask_texture_data: Vec<u8>,
+    bridge_surface_flags: Vec<Vec<Vec<u8>>>,
+    loaded_textures: Vec<(i32, Vec<i32>)>,
+}
+
+priv fn geometry_header(mut builder: PackBuilder, g: GeometryBuild) -> LocGeometryData {
+    let vertices = builder.add_u8s(g.vertices.view_of())
+    let indices = builder.add_i32s(g.indices.view_of())
+    let tex: Vec<Section> = []
+    for slot in g.model_texture_data.view_of() {
+        tex.push(builder.add_u16_texels(slot.view_of()))
+    }
+    while tex.len() < 8 { tex.push(Section {}) }
+    LocGeometryData {
+        vertex_stride: g.vertex_stride,
+        vertices,
+        indices,
+        model_texture_data: tex[0].clone(),
+        model_texture_data_alpha: tex[1].clone(),
+        model_texture_data_lod: tex[2].clone(),
+        model_texture_data_lod_alpha: tex[3].clone(),
+        model_texture_data_interact: tex[4].clone(),
+        model_texture_data_interact_alpha: tex[5].clone(),
+        model_texture_data_interact_lod: tex[6].clone(),
+        model_texture_data_interact_lod_alpha: tex[7].clone(),
+        draw_ranges: g.draw_ranges.clone(),
+        draw_ranges_alpha: g.draw_ranges_alpha.clone(),
+        draw_ranges_planes: builder.add_u8s(g.draw_ranges_planes.view_of()),
+        draw_ranges_alpha_planes: builder.add_u8s(g.draw_ranges_alpha_planes.view_of()),
+        draw_ranges_lod: g.draw_ranges_lod.clone(),
+        draw_ranges_lod_alpha: g.draw_ranges_lod_alpha.clone(),
+        draw_ranges_lod_planes: builder.add_u8s(g.draw_ranges_lod_planes.view_of()),
+        draw_ranges_lod_alpha_planes: builder.add_u8s(g.draw_ranges_lod_alpha_planes.view_of()),
+        draw_ranges_interact: g.draw_ranges_interact.clone(),
+        draw_ranges_interact_alpha: g.draw_ranges_interact_alpha.clone(),
+        draw_ranges_interact_planes: builder.add_u8s(g.draw_ranges_interact_planes.view_of()),
+        draw_ranges_interact_alpha_planes: builder.add_u8s(g.draw_ranges_interact_alpha_planes.view_of()),
+        draw_ranges_interact_lod: g.draw_ranges_interact_lod.clone(),
+        draw_ranges_interact_lod_alpha: g.draw_ranges_interact_lod_alpha.clone(),
+        draw_ranges_interact_lod_planes: builder.add_u8s(g.draw_ranges_interact_lod_planes.view_of()),
+        draw_ranges_interact_lod_alpha_planes: builder.add_u8s(g.draw_ranges_interact_lod_alpha_planes.view_of()),
+    }
+}
+
+priv fn pack_square(input: PackSquareInput, parts: FarMapParts) -> PackedSdMapData {
+    let builder = PackBuilder.new()
+    let terrain = geometry_header(mut builder, parts.terrain)
+    let loc = geometry_header(mut builder, parts.loc)
+    let door = geometry_header(mut builder, parts.door)
+    let npc_vertices = builder.add_u8s(parts.npc_vertices.view_of())
+    let npc_indices = builder.add_i32s(parts.npc_indices.view_of())
+    let height_map_texture_data = builder.add_i16s(input.height_map_texture_data.view_of())
+    let water_mask_texture_data = builder.add_u8s(input.water_mask_texture_data.view_of())
+    let terrain_pick_tile_offsets = builder.add_u32s(parts.terrain_pick_tile_offsets.view_of())
+    let terrain_pick_vertices = builder.add_f32s(parts.terrain_pick_vertices.view_of())
+    let terrain_pick_planes = builder.add_u8s(parts.terrain_pick_planes.view_of())
+    let tile_render_flags = builder.add_u8_grid(input.tile_render_flags.clone())
+    let obj_surface_heights: Option<Section> = match input.obj_surface_heights.clone() {
+        .Some(grid) => Option.Some(builder.add_i16_grid(grid)),
+        .None => Option.None,
+    }
+    let tile_overlays = Option.Some(builder.add_i16_grid(input.tile_overlays.clone()))
+    let bridge_surface_flags = builder.add_u8_grid(input.bridge_surface_flags.clone())
+
+    let collision_datas: Vec<CollisionSection> = []
+    for collision in input.collision_maps.view_of() {
+        collision_datas.push(CollisionSection {
+            size_x: collision.size_x,
+            size_y: collision.size_y,
+            flags: builder.add_i32s(collision.flags.view_of()),
+        })
+    }
+
+    let minimap_terrain: Vec<Option<Section>> = []
+    for plane in parts.minimap_terrain.view_of() {
+        match plane.clone() {
+            .Some(terrain) => minimap_terrain.push(.Some(builder.add_i32s(terrain.view_of()))),
+            .None => minimap_terrain.push(.None),
+        }
+    }
+    let minimap_placements: Vec<Option<MinimapPlacementSections>> = []
+    for placements in parts.minimap_placements.view_of() {
+        match placements.clone() {
+            .Some(p) => minimap_placements.push(.Some(MinimapPlacementSections {
+                walls: builder.add_u8s(p.walls.view_of()),
+                sprites: builder.add_i16s(p.sprites.view_of()),
+            })),
+            .None => minimap_placements.push(.None),
+        }
+    }
+
+    let loaded_textures: Vec<TextureSection> = []
+    for (id, pixels) in input.loaded_textures.view_of() {
+        loaded_textures.push(TextureSection { id, pixels: builder.add_i32s(pixels.view_of()) })
+    }
+
+    let tile_presence_by_level: Vec<Section> = []
+    for level in parts.tile_presence_by_level.view_of() {
+        tile_presence_by_level.push(builder.add_u8s(level))
+    }
+    let tile_loc_offsets_by_level: Vec<Section> = []
+    for level in parts.tile_loc_offsets_by_level.view_of() {
+        tile_loc_offsets_by_level.push(builder.add_u32s(level))
+    }
+    let tile_loc_ids_by_level: Vec<Section> = []
+    for level in parts.tile_loc_ids_by_level.view_of() {
+        tile_loc_ids_by_level.push(builder.add_i32s(level))
+    }
+    let tile_loc_type_rot_by_level: Vec<Section> = []
+    for level in parts.tile_loc_type_rot_by_level.view_of() {
+        tile_loc_type_rot_by_level.push(builder.add_u8s(level))
+    }
+
+    PackedSdMapData {
+        data: SdMapData {
+            blob_id: -1,
+            far_only: input.far_only,
+            map_x: input.map_x,
+            map_y: input.map_y,
+            minimap_input: .None,
+            var_reads: [],
+            loc_reload_version: .None,
+            map_profile: .None,
+            cache_name: input.cache_name.clone(),
+            max_level: input.max_level,
+            load_npcs: input.load_npcs,
+            smooth_terrain: input.smooth_terrain,
+            door_only: input.door_only,
+            loc_only: input.loc_only,
+            border_size: input.border_size,
+            height_map_size: input.height_map_size,
+            render_pos_x: input.render_pos_x.clone(),
+            render_pos_y: input.render_pos_y.clone(),
+            tile_render_flags,
+            obj_surface_heights,
+            tile_overlays,
+            collision_datas,
+            minimap_terrain,
+            minimap_placements,
+            minimap_icons: parts.minimap_icons.clone(),
+            world_map_icons: parts.world_map_icons.clone(),
+            terrain,
+            loc,
+            door,
+            npc_vertices,
+            npc_indices,
+            height_map_texture_data,
+            water_mask_texture_data,
+            terrain_pick_tile_offsets,
+            terrain_pick_vertices,
+            terrain_pick_planes,
+            locs_animated: parts.locs_animated.clone(),
+            npcs: parts.npcs.clone(),
+            loaded_textures,
+            bridge_surface_flags,
+            tile_presence_by_level,
+            tile_loc_offsets_by_level,
+            tile_loc_ids_by_level,
+            tile_loc_type_rot_by_level,
+        },
+        sections: builder.into_bytes(),
+    }
+}

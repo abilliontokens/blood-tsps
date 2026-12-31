@@ -1,0 +1,716 @@
+namespace render.buffer
+
+/// Model kinds for `add_model` (HD's `HdModelKind` string union, as codes).
+pub const MODEL_KIND_LOC: i32 = 0
+pub const MODEL_KIND_NPC: i32 = 1
+pub const MODEL_KIND_OBJ: i32 = 2
+pub const MODEL_KIND_PLAYER: i32 = 3
+
+/// How a model's vertices sit on the ground (ContourGroundType).
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum ContourGroundType {
+    CenterTile,
+    Vertex,
+    None,
+    Terrain
+}
+
+pub fn ContourGroundType.value(t: ContourGroundType) -> i32 {
+    match t {
+        .CenterTile => 0,
+        .Vertex => 1,
+        .None => 2,
+        .Terrain => 3,
+    }
+}
+
+pub fn ContourGroundType.from_value(v: i32) -> Option<ContourGroundType> {
+    match v {
+        0 => .Some(.CenterTile),
+        1 => .Some(.Vertex),
+        2 => .Some(.None),
+        3 => .Some(.Terrain),
+        _ => .None,
+    }
+}
+
+/// Placement metadata for one baked model (ModelInfo). HD-only fields
+/// (ground colour, face profile) are dropped with HD materials. Packed
+/// into persisted scene chunk snapshots, hence `@derive(bind.Pack)`.
+@derive(bind.Pack)
+pub struct ModelInfo {
+    pub scene_x: i32,
+    pub scene_z: i32,
+    pub height_offset: i32,
+    pub level: i32,
+    pub plane_cull_level: Option<i32>,
+    // Roof undersides must occlude the sky when viewed below the eaves.
+    pub roof_tile: Option<(i32, i32)>,
+    pub contour_ground: ContourGroundType,
+    pub priority: i32,
+    pub interact_type: render.InteractType,
+    pub interact_id: i32,
+    pub double_sided: bool = false,
+}
+
+/// The placement tile of an instance: its recorded roofTile, else its centre tile.
+pub fn model_roof_tile(info: ModelInfo) -> (i32, i32) {
+    match info.roof_tile {
+        .Some(t) => t,
+        .None => (js.sar(info.scene_x, 7), js.sar(info.scene_z, 7)),
+    }
+}
+
+/// One baked span of the buffer (DrawCommand). HD routing fields are dropped.
+/// Packed into persisted scene chunk snapshots, hence `@derive(bind.Pack)`.
+@derive(bind.Pack)
+pub struct DrawCommand {
+    pub offset: i32,
+    pub elements: i32,
+    pub instances: Vec<ModelInfo>,
+    pub chunk: Option<(i32, i32)>,
+    pub roof_tile: Option<(i32, i32)>,
+    // Union of every baked animation frame, in model units (min XYZ, max XYZ).
+    pub bounds: Option<Vec<f64>>,
+}
+
+/// A model with its placement (SceneModel = ModelInfo & { model, ... }).
+pub struct SceneModel {
+    pub model: rs.model.Model,
+    pub info: ModelInfo,
+    pub scene_height: i32,
+    pub low_detail: bool,
+    pub force_merge: bool,
+    pub ground_conforming: bool,
+}
+
+/// Models merged into one draw command (ModelMergeGroup).
+pub struct ModelMergeGroup {
+    pub transparent: bool,
+    pub low_detail: bool,
+    pub level: i32,
+    pub priority: i32,
+    pub plane_cull_level: i32,
+    pub models: Vec<SceneModel>,
+}
+
+/// A stored fragment of a buffer: a compact copy of its geometry and
+/// placement commands (SceneFragment), kept after the buffer is handed off.
+pub struct SceneFragment {
+    pub vertices: Vec<u8>,
+    pub vertex_count: i32,
+    pub indices: Vec<i32>,
+    pub index_base: Option<i32>,
+    pub used_texture_ids: Vec<i32>,
+    /// One list per draw command list, in SceneBuffer list order.
+    pub commands: Vec<Vec<DrawCommand>>,
+    pub byte_length: i32,
+}
+
+/// Where a chunk lies in its SceneBuffer, and what a stored fragment of it
+/// keeps beside the geometry (SceneChunk).
+pub struct SceneChunk {
+    pub vertex_offset: i32,
+    pub vertex_count: i32,
+    /// In index elements, not bytes.
+    pub index_offset: i32,
+    pub index_count: i32,
+    pub used_texture_ids: Vec<i32>,
+    /// One list per draw command list: offsets relative to the chunk.
+    pub commands: Vec<Vec<DrawCommand>>,
+}
+
+/// The swapped-out outer state while `build_chunk` runs (see begin_chunk).
+pub struct ChunkContext {
+    outer_commands: Vec<Vec<DrawCommand>>,
+    outer_textures: Vec<i32>,
+    outer_vertex_indices: common.utils.Int32IndexMap,
+    vertex_offset: i32,
+    index_offset: i32,
+}
+
+/// The packed geometry builder for one map square / actor batch (SceneBuffer).
+/// HD materials and HD scenery routing are dropped: `hd_materials` is kept
+/// only so existing constructor calls keep their shape, and is ignored.
+pub struct SceneBuffer {
+    pub texture_loader: rs.texture.TextureLoader,
+    pub texture_id_index_map: std.Map<i32, i32>,
+    pub smooth_actor: bool,
+    pub hd_materials: bool,
+    pub vertex_buf: VertexBuffer,
+    pub indices: IndexBuffer,
+    pub draw_commands: Vec<DrawCommand>,
+    pub draw_commands_alpha: Vec<DrawCommand>,
+    pub draw_commands_lod: Vec<DrawCommand>,
+    pub draw_commands_lod_alpha: Vec<DrawCommand>,
+    pub draw_commands_interact: Vec<DrawCommand>,
+    pub draw_commands_interact_alpha: Vec<DrawCommand>,
+    pub draw_commands_interact_lod: Vec<DrawCommand>,
+    pub draw_commands_interact_lod_alpha: Vec<DrawCommand>,
+    pub used_texture_ids: Vec<i32>,
+    height_bounds: Vec<(i32, i32)>,
+    chunk_vertex_indices: common.utils.Int32IndexMap,
+    face_scratch: ModelFaceScratch,
+}
+
+pub fn SceneBuffer.new(
+    move texture_loader: rs.texture.TextureLoader,
+    move texture_id_index_map: std.Map<i32, i32>,
+    init_vertex_count: i32,
+    smooth_actor: bool,
+    hd_materials: bool,
+) -> SceneBuffer {
+    let world_stride = STRIDE
+    SceneBuffer {
+        texture_loader,
+        texture_id_index_map,
+        smooth_actor,
+        hd_materials,
+        vertex_buf: VertexBuffer.new(init_vertex_count, if smooth_actor { ACTOR_VERTEX_STRIDE } else { world_stride }),
+        indices: IndexBuffer.new(init_vertex_count),
+        draw_commands: [],
+        draw_commands_alpha: [],
+        draw_commands_lod: [],
+        draw_commands_lod_alpha: [],
+        draw_commands_interact: [],
+        draw_commands_interact_alpha: [],
+        draw_commands_interact_lod: [],
+        draw_commands_interact_lod_alpha: [],
+        used_texture_ids: [],
+        height_bounds: [],
+        chunk_vertex_indices: common.utils.Int32IndexMap.new(),
+        face_scratch: ModelFaceScratch.new(),
+    }
+}
+
+pub fn SceneBuffer.vertex_count(b: SceneBuffer) -> i32 {
+    b.vertex_buf.offset
+}
+
+pub fn SceneBuffer.index_byte_offset(b: SceneBuffer) -> i32 {
+    b.indices.length() * 4
+}
+
+pub fn SceneBuffer.add_used_texture(mut b: SceneBuffer, texture_id: i32) {
+    let seen = false
+    let i: u64 = 0
+    while i < b.used_texture_ids.len() {
+        if b.used_texture_ids[i] == texture_id { seen = true }
+        i += 1
+    }
+    if !seen { b.used_texture_ids.push(texture_id) }
+}
+
+pub fn SceneBuffer.set_height_bounds(mut b: SceneBuffer, scene: rs.scene.Scene) {
+    let bounds: Vec<(i32, i32)> = []
+    let level: i32 = 0
+    while level < scene.tile_heights.len().to_i32() {
+        let min: i32 = 2147483647
+        let max: i32 = -2147483648
+        let x: i32 = 0
+        while x < scene.tile_heights[level.to_u64()].len().to_i32() {
+            let column = scene.tile_heights[level.to_u64()][x.to_u64()].view_of()
+            let y: u64 = 0
+            while y < column.len() {
+                let h = column[y]
+                if h < min { min = h }
+                if h > max { max = h }
+                y += 1
+            }
+            x += 1
+        }
+        bounds.push((min, max))
+        level += 1
+    }
+    b.height_bounds = bounds
+}
+
+fn height_range(b: SceneBuffer, level: i32) -> (i32, i32) {
+    if level < 0 || level.to_u64() >= b.height_bounds.len() { return (-16384, 16384) }
+    b.height_bounds[level.to_u64()]
+}
+
+/// Decodes the packed vertices of [offset, offset+elements) index bytes into
+/// model-unit bounds; None when the span is empty or outside the indices.
+pub fn SceneBuffer.geometry_bounds(b: SceneBuffer, offset: i32, elements: i32) -> Option<Vec<f64>> {
+    let bounds: Vec<f64> = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let any = geometry_bounds_into(b, offset, elements, mut bounds)
+    if !any { return .None }
+    .Some(bounds)
+}
+
+fn geometry_bounds_into(b: SceneBuffer, offset: i32, elements: i32, mut bounds: Vec<f64>) -> bool {
+    if offset % 4 != 0 { return false }
+    let first = offset / 4
+    if first < 0 || elements < 0 || first + elements > b.indices.length() { return false }
+    if elements == 0 { return false }
+    let stride = b.vertex_buf.stride
+    let i: i32 = first
+    while i < first + elements {
+        let vertex = (b.indices.get(i) * stride).to_u64()
+        let x = ((b.vertex_buf.get_uint32_le(vertex) >> 17).to_i32() - 16384).to_f64()
+        let y = (16384 - (b.vertex_buf.get_uint32_le(vertex + 4u64) & 32767u32).to_i32()).to_f64()
+        let z = ((b.vertex_buf.get_uint32_le(vertex + 8u64) >> 17).to_i32() - 16384).to_f64()
+        if x < bounds[0] { bounds[0] = x }
+        if y < bounds[1] { bounds[1] = y }
+        if z < bounds[2] { bounds[2] = z }
+        if x > bounds[3] { bounds[3] = x }
+        if y > bounds[4] { bounds[4] = y }
+        if z > bounds[5] { bounds[5] = z }
+        i += 1
+    }
+    true
+}
+
+pub fn SceneBuffer.create_draw_range(b: SceneBuffer, command: DrawCommand) -> render.DrawRange {
+    let range = render.new_draw_range(command.offset, command.elements, command.instances.len().to_i32())
+    if command.instances.is_empty() {
+        range.chunk = .Some([0, 0])
+        return range
+    }
+    let instance = command.instances[0].clone()
+    // Upper-floor scenery batches share a placement tile. Merged batches and
+    // terrain record it explicitly, while instanced and animated locs retain it.
+    match command.roof_tile {
+        .Some(t) => range.roof_tile = .Some([t.0, t.1]),
+        .None => {},
+    }
+    // Terrain ranges share identical instance data within each plane, so
+    // contiguous visible chunks may be coalesced on the single-draw backend.
+    if command.instances.len() == 1u64 && instance.contour_ground == .Terrain {
+        range.batch_key = .Some(instance.level)
+    }
+    range.chunk = match command.chunk {
+        .Some(c) => .Some([c.0, c.1]),
+        .None => .Some([
+            js.to_int32((instance.scene_x.to_f64() / 1024.0).floor()) * 8,
+            js.to_int32((instance.scene_z.to_f64() / 1024.0).floor()) * 8]),
+    }
+    if command.bounds.is_some() || command.elements > 0 {
+        let base: Vec<f64> = match command.bounds {
+            .Some(bs) => bs,
+            .None => match b.geometry_bounds(command.offset, command.elements) {
+                .Some(bs) => bs,
+                .None => return range,
+            },
+        }
+        let bounds: Vec<f64> = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+        let margin = 0.05
+        let ii: u64 = 0
+        while ii < command.instances.len() {
+            let inst = command.instances[ii].clone()
+let heights: (i32, i32) = if inst.contour_ground.value() < 2 { height_range(b, inst.level) } else { (0, 0) }
+            let height = (inst.height_offset.to_f64() / 8.0).round() * 8.0
+            let shift: [f64; 3] = [inst.scene_x.to_f64(), -height, inst.scene_z.to_f64()]
+            let axis: i32 = 0
+            while axis < 3 {
+                let a = axis.to_u64()
+                let lo_extra = if axis == 1 { heights.0.to_f64() } else { 0.0 }
+                let hi_extra = if axis == 1 { heights.1.to_f64() } else { 0.0 }
+                let lo = (base[a] + shift[a] + lo_extra) / 128.0 - margin
+                let hi = (base[a + 3u64] + shift[a] + hi_extra) / 128.0 + margin
+                if lo < bounds[a] { bounds[a] = lo }
+                if hi > bounds[a + 3u64] { bounds[a + 3u64] = hi }
+                axis += 1
+            }
+            ii += 1
+        }
+        let finite = bounds[0].is_finite() && bounds[1].is_finite() && bounds[2].is_finite()
+            && bounds[3].is_finite() && bounds[4].is_finite() && bounds[5].is_finite()
+        if finite { range.bounds = .Some(bounds) }
+    }
+    range
+}
+pub fn SceneBuffer.add_terrain_tile(mut b: SceneBuffer, tile: rs.scene.SceneTile, offset_x: i32, offset_y: i32, render_level: i32) {
+    match tile.tile_model {
+        .Some(tile_model) => {
+            let faces = tile_model.faces.clone()
+            let fi: u64 = 0
+            while fi < faces.len() {
+                b.add_terrain_face(faces[fi].vertices.view_of(), offset_x, offset_y)
+                fi += 1
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn SceneBuffer.add_terrain_face(mut b: SceneBuffer, vertices: [rs.scene.SceneTileVertex], offset_x: i32, offset_y: i32) {
+    let corner: i32 = 0
+    while corner < vertices.len().to_i32() {
+        let vertex = vertices[corner.to_u64()].clone()
+        let texture_index = match b.texture_id_index_map.lookup(vertex.texture_id) {
+            .Some(t) => t,
+            .None => -1,
+        }
+        if texture_index != -1 {
+            b.add_used_texture(vertex.texture_id)
+        }
+        let index = b.vertex_buf.add_vertex(
+            (vertex.x + offset_x).to_f64(), vertex.y.to_f64(), (vertex.z + offset_y).to_f64(),
+            vertex.hsl, 255, vertex.u, vertex.v, texture_index,
+            true, 0, false, 0, 0, 0)
+        b.indices.push(index)
+        corner += 1
+    }
+}
+
+/// Builds the square's terrain (near and far detail, or far only when
+/// `far_only`), returning the vertices added. Synchronous: the original's
+/// generator yields are worker pacing only.
+pub fn SceneBuffer.add_terrain(mut b: SceneBuffer, scene: rs.scene.Scene, border_size: i32, max_level: i32, core_size: i32, world_tile_offset: i32, far_only: bool) -> i32 {
+    b.set_height_bounds(scene)
+    let before = b.vertex_count()
+    let offset = -world_tile_offset * 128
+    let end_x = border_size + core_size
+    let end_y = border_size + core_size
+    let chunk_size = render.loader.SCENERY_CHUNK_SIZE
+    let level: i32 = 0
+    while level < scene.levels {
+        let detail: i32 = if far_only { 1 } else { 0 }
+        while detail < 2 {
+            let cx: i32 = border_size
+            while cx < end_x {
+                let cy: i32 = border_size
+                while cy < end_y {
+                    let ex = if cx + chunk_size < end_x { cx + chunk_size } else { end_x }
+                    let ey = if cy + chunk_size < end_y { cy + chunk_size } else { end_y }
+                    let instance = ModelInfo {
+                        scene_x: 0, scene_z: 0, height_offset: 0, level,
+                        plane_cull_level: .None, roof_tile: .None,
+                        contour_ground: .Terrain, priority: 0,
+                        interact_type: .None, interact_id: 65535,
+                    }
+                    let chunk = (cx - world_tile_offset, cy - world_tile_offset)
+                    let start = b.index_byte_offset()
+                    if detail == 0 {
+                        let x: i32 = cx
+                        while x < ex {
+                            let y: i32 = cy
+                            while y < ey {
+                                render.loader.add_terrain_cell(mut b, scene, level, x, y, max_level, offset)
+                                y += 1
+                            }
+                            x += 1
+                        }
+                        emit_terrain(mut b, move instance.clone(), chunk, start, detail)
+                    } else {
+                        render.loader.add_far_terrain_chunk(mut b, scene, level, cx, cy, ex, ey, max_level, offset)
+                        emit_terrain(mut b, move instance.clone(), chunk, start, detail)
+                    }
+                    cy += chunk_size
+                }
+                cx += chunk_size
+            }
+            detail += 1
+        }
+        level += 1
+    }
+    b.vertex_count() - before
+}
+
+fn emit_terrain(mut b: SceneBuffer, move instance: ModelInfo, chunk: (i32, i32), start: i32, detail: i32) {
+    let elements = (b.index_byte_offset() - start) / 4
+    if elements == 0 { return }
+    let command = DrawCommand {
+        offset: start,
+        elements,
+        instances: [instance],
+        chunk: .Some(chunk),
+        roof_tile: .None,
+        bounds: .None,
+    }
+    if detail == 0 {
+        b.draw_commands.push(command.clone())
+        b.draw_commands_interact.push(command)
+    } else {
+        b.draw_commands_lod.push(command.clone())
+        b.draw_commands_interact_lod.push(command)
+    }
+}
+fn all_lists(b: SceneBuffer) -> Vec<Vec<DrawCommand>> {
+    [
+        b.draw_commands.clone(),
+        b.draw_commands_alpha.clone(),
+        b.draw_commands_lod.clone(),
+        b.draw_commands_lod_alpha.clone(),
+        b.draw_commands_interact.clone(),
+        b.draw_commands_interact_alpha.clone(),
+        b.draw_commands_interact_lod.clone(),
+        b.draw_commands_interact_lod_alpha.clone(),
+    ]
+}
+
+fn set_all_lists(mut b: SceneBuffer, lists: Vec<Vec<DrawCommand>>) {
+    b.draw_commands = lists[0].clone()
+    b.draw_commands_alpha = lists[1].clone()
+    b.draw_commands_lod = lists[2].clone()
+    b.draw_commands_lod_alpha = lists[3].clone()
+    b.draw_commands_interact = lists[4].clone()
+    b.draw_commands_interact_alpha = lists[5].clone()
+    b.draw_commands_interact_lod = lists[6].clone()
+    b.draw_commands_interact_lod_alpha = lists[7].clone()
+}
+
+fn clear_all_lists(mut b: SceneBuffer) {
+    b.draw_commands = []
+    b.draw_commands_alpha = []
+    b.draw_commands_lod = []
+    b.draw_commands_lod_alpha = []
+    b.draw_commands_interact = []
+    b.draw_commands_interact_alpha = []
+    b.draw_commands_interact_lod = []
+    b.draw_commands_interact_lod_alpha = []
+}
+
+/// Starts a chunk build: swaps in fresh command lists, texture set and the
+/// reusable per-chunk vertex dedup table (see end_chunk).
+pub fn SceneBuffer.begin_chunk(mut b: SceneBuffer) -> ChunkContext {
+    let ctx = ChunkContext {
+        outer_commands: all_lists(b),
+        outer_textures: b.used_texture_ids.clone(),
+        outer_vertex_indices: b.vertex_buf.vertex_indices.clone(),
+        vertex_offset: b.vertex_count(),
+        index_offset: b.indices.length(),
+    }
+    clear_all_lists(mut b)
+    b.used_texture_ids = []
+    b.chunk_vertex_indices.clear()
+    b.vertex_buf.vertex_indices = b.chunk_vertex_indices.clone()
+    ctx
+}
+
+/// Ends a chunk build started by begin_chunk, returning where the chunk's
+/// geometry lies in this buffer with placement commands relative to it.
+pub fn SceneBuffer.end_chunk(mut b: SceneBuffer, ctx: ChunkContext) -> SceneChunk {
+    let lists = all_lists(b)
+    let textures = b.used_texture_ids.clone()
+    b.chunk_vertex_indices = b.vertex_buf.vertex_indices.clone()
+    set_all_lists(mut b, ctx.outer_commands.clone())
+    b.vertex_buf.vertex_indices = ctx.outer_vertex_indices.clone()
+    b.used_texture_ids = ctx.outer_textures.clone()
+    let li: i32 = 0
+    while li < 8 {
+        let source = lists[li.to_u64()].clone()
+        let ci: u64 = 0
+        while ci < source.len() {
+            push_command(mut b, li, move source[ci].clone())
+            ci += 1
+        }
+        li += 1
+    }
+    let ti: u64 = 0
+    while ti < textures.len() {
+        b.add_used_texture(textures[ti])
+        ti += 1
+    }
+    SceneChunk {
+        vertex_offset: ctx.vertex_offset,
+        vertex_count: b.vertex_count() - ctx.vertex_offset,
+        index_offset: ctx.index_offset,
+        index_count: b.indices.length() - ctx.index_offset,
+        used_texture_ids: textures,
+        commands: b.placement_commands(lists, ctx.index_offset * 4),
+    }
+}
+
+fn push_command(mut b: SceneBuffer, list: i32, move command: DrawCommand) {
+    match list {
+        0 => b.draw_commands.push(move command),
+        1 => b.draw_commands_alpha.push(move command),
+        2 => b.draw_commands_lod.push(move command),
+        3 => b.draw_commands_lod_alpha.push(move command),
+        4 => b.draw_commands_interact.push(move command),
+        5 => b.draw_commands_interact_alpha.push(move command),
+        6 => b.draw_commands_interact_lod.push(move command),
+        _ => b.draw_commands_interact_lod_alpha.push(move command),
+    }
+}
+
+/// Runs `build` (geometry for this buffer) as if into a fresh SceneBuffer,
+/// but writes straight after what this buffer holds: the chunk gets its own
+/// draw command lists, texture set and vertex dedup, so its output is what a
+/// fresh buffer appended with append_fragment would give, without building,
+/// copying and copying again. Its commands then join this buffer's lists.
+pub fn SceneBuffer.build_chunk(mut b: SceneBuffer, build: (mut SceneBuffer) -> ()) -> SceneChunk {
+    let ctx = b.begin_chunk()
+    build(mut b)
+    b.end_chunk(ctx)
+}
+
+/// Copies of draw commands for a stored fragment, offsets made relative to
+/// `byte_base`. They carry their bounds, so a re-used fragment skips the
+/// geometry scan, and placement metadata only.
+pub fn SceneBuffer.placement_commands(b: SceneBuffer, lists: Vec<Vec<DrawCommand>>, byte_base: i32) -> Vec<Vec<DrawCommand>> {
+    let out: Vec<Vec<DrawCommand>> = []
+    let li: i32 = 0
+    while li < lists.len().to_i32() {
+        let copied_list: Vec<DrawCommand> = []
+        let ci: u64 = 0
+        while ci < lists[li.to_u64()].len() {
+            let command = lists[li.to_u64()][ci].clone()
+            let bounds: Option<Vec<f64>> = match command.bounds {
+                .Some(bs) => .Some(bs),
+                .None => if command.elements > 0 { b.geometry_bounds(command.offset, command.elements) } else { .None },
+            }
+            copied_list.push(DrawCommand {
+                offset: command.offset - byte_base,
+                elements: command.elements,
+                instances: command.instances,
+                chunk: command.chunk,
+                roof_tile: command.roof_tile,
+                bounds,
+            })
+            ci += 1
+        }
+        out.push(copied_list)
+        li += 1
+    }
+    out
+}
+
+/// Fragments of consecutive chunks of this buffer, to keep after the buffer
+/// itself is handed off: one compact copy of their geometry, which every
+/// fragment views (indices stay as this buffer numbers them, with indexBase).
+pub fn SceneBuffer.chunk_fragments(b: SceneBuffer, chunks: [SceneChunk]) -> Vec<SceneFragment> {
+    if chunks.is_empty() { return [] }
+    let stride = b.vertex_buf.stride
+    let first = chunks[0].clone()
+    let last = chunks[chunks.len() - 1u64].clone()
+    let v_start = (first.vertex_offset * stride).to_u64()
+    let v_end = ((last.vertex_offset + last.vertex_count) * stride).to_u64()
+    let all_vertices: Vec<u8> = b.vertex_buf.bytes.slice(v_start, v_end)
+    let base = first.index_offset
+    let index_len = last.index_offset + last.index_count - base
+    let all_indices: Vec<i32> = b.indices.slice(base, base + index_len)
+    let fragments: Vec<SceneFragment> = []
+    let ci: u64 = 0
+    while ci < chunks.len() {
+        let chunk = chunks[ci].clone()
+        let vs = ((chunk.vertex_offset - first.vertex_offset) * stride).to_u64()
+        let ve = vs + (chunk.vertex_count * stride).to_u64()
+        let is_ = (chunk.index_offset - base).to_u64()
+        let ie = is_ + chunk.index_count.to_u64()
+        let f_vertices: Vec<u8> = all_vertices.slice(vs, ve)
+        let f_indices: Vec<i32> = all_indices.slice(is_, ie)
+        fragments.push(SceneFragment {
+            byte_length: f_vertices.len().to_i32() + f_indices.len().to_i32() * 4,
+            vertices: f_vertices,
+            vertex_count: chunk.vertex_count,
+            indices: f_indices,
+            index_base: .Some(chunk.vertex_offset),
+            used_texture_ids: chunk.used_texture_ids,
+            commands: chunk.commands,
+        })
+        ci += 1
+    }
+    fragments
+}
+
+/// Adds a fragment after what this buffer holds, rebasing its indices and
+/// draw commands.
+pub fn SceneBuffer.append_fragment(mut b: SceneBuffer, fragment: SceneFragment) -> SceneChunk {
+    let vertex_offset = b.vertex_count()
+    let index_offset = b.index_byte_offset()
+    b.vertex_buf.ensure_size(fragment.vertex_count)
+    let dst = b.vertex_buf.byte_offset().to_u64()
+    let i: u64 = 0
+    while i < fragment.vertices.len() {
+        b.vertex_buf.bytes[dst + i] = fragment.vertices[i]
+        i += 1
+    }
+    b.vertex_buf.offset += fragment.vertex_count
+    let base = match fragment.index_base {
+        .Some(v) => v,
+        .None => 0,
+    }
+    b.indices.append_rebased(fragment.indices.view_of(), vertex_offset - base)
+    let ti: u64 = 0
+    while ti < fragment.used_texture_ids.len() {
+        b.add_used_texture(fragment.used_texture_ids[ti])
+        ti += 1
+    }
+    let li: i32 = 0
+    while li < fragment.commands.len().to_i32() {
+        let ci: u64 = 0
+        while ci < fragment.commands[li.to_u64()].len() {
+            let command = fragment.commands[li.to_u64()][ci].clone()
+            command.offset += index_offset
+            push_command(mut b, li, move command)
+            ci += 1
+        }
+        li += 1
+    }
+    SceneChunk {
+        vertex_offset,
+        vertex_count: fragment.vertex_count,
+        index_offset: index_offset / 4,
+        index_count: fragment.indices.len().to_i32(),
+        used_texture_ids: fragment.used_texture_ids.clone(),
+        commands: fragment.commands.clone(),
+    }
+}
+
+pub fn SceneBuffer.append_far_scenery(mut b: SceneBuffer, move far: SceneBuffer) {
+    let vertex_offset = b.vertex_count()
+    let index_offset = b.index_byte_offset()
+    b.vertex_buf.ensure_size(far.vertex_count())
+    let far_bytes = far.vertex_buf.byte_array()
+    let dst = b.vertex_buf.byte_offset().to_u64()
+    let i: u64 = 0
+    while i < far_bytes.len() {
+        b.vertex_buf.bytes[dst + i] = far_bytes[i]
+        i += 1
+    }
+    b.vertex_buf.offset += far.vertex_count()
+    let far_indices = far.indices.to_array()
+    b.indices.append_rebased(far_indices.view_of(), vertex_offset)
+    let ti: u64 = 0
+    while ti < far.used_texture_ids.len() {
+        b.add_used_texture(far.used_texture_ids[ti])
+        ti += 1
+    }
+    let rebased_lod: Vec<DrawCommand> = []
+    let ci: u64 = 0
+    while ci < far.draw_commands.len() {
+        let command = far.draw_commands[ci].clone()
+        command.offset += index_offset
+        rebased_lod.push(command)
+        ci += 1
+    }
+    b.draw_commands_lod = rebased_lod
+    let rebased_alpha: Vec<DrawCommand> = []
+    let ai: u64 = 0
+    while ai < far.draw_commands_alpha.len() {
+        let command = far.draw_commands_alpha[ai].clone()
+        command.offset += index_offset
+        rebased_alpha.push(command)
+        ai += 1
+    }
+    b.draw_commands_lod_alpha = rebased_alpha
+    SceneBuffer.release(move far)
+}
+
+/// Consumes the buffer: releases its texture loader's gear handle; the
+/// packed arrays drop.
+pub fn SceneBuffer.release(move b: SceneBuffer) {
+    match move b.texture_loader {
+        .Sprite(_) => {}
+        .Gear(g) => {
+            let gt = g.into_inner()
+            custom.items.GearVisualRegistry.release(move gt.gear)
+            release_texture_loader(move gt.base)
+        }
+    }
+}
+
+priv fn release_texture_loader(move t: rs.texture.TextureLoader) {
+    match move t {
+        .Sprite(_) => {}
+        .Gear(g) => {
+            let gt = g.into_inner()
+            custom.items.GearVisualRegistry.release(move gt.gear)
+            release_texture_loader(move gt.base)
+        }
+    }
+}

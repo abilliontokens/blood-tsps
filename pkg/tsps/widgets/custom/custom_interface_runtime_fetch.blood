@@ -1,0 +1,856 @@
+// The fetch half of CustomInterfaceRuntime: resetting, the search input,
+// debounced fetches (HTTP and socket), row rendering and the status line.
+// Split from custom_interface_runtime.blood along the original's method
+// groups; the slot rendering is in custom_interface_runtime_slots.blood.
+namespace widgets.custom
+
+/// What a pending debounced fetch will do when it comes due.
+@derive(Copy, Eq, Show)
+pub enum FetchKind {
+    None,
+    Socket,
+    Http
+}
+
+pub fn CustomInterfaceRuntime.reset_runtime(mut rt: CustomInterfaceRuntime, mut app: game.App) needs { host.Clock } {
+    rt.finish_tab_transition(mut app)
+    rt.fetch_due_ms = -1.0
+    rt.fetch_sequence += 1
+    rt.http_req = .None
+    rt.fetch_state = .Idle
+    rt.declaration = .None
+    rt.focused = false
+    rt.query = ""
+    rt.rows = []
+    rt.source_rows = []
+    rt.total = 0
+    rt.version = 0
+    rt.rendered_version = -1
+    rt.visible_start_row = -1
+    rt.list_size = ""
+    rt.row_offsets = []
+    rt.card_placements = []
+    rt.card_group_backdrops = []
+    rt.card_group_backdrop_pool.reset()
+    rt.expansion = std.Map.new()
+    rt.slot_rows = []
+    rt.selected_row_id = .None
+    rt.catalog = std.Map.new()
+    rt.data_parts = []
+    rt.tab_layouts = []
+    rt.active_tab = 0
+    rt.socket_session = ""
+    rt.socket_sequence = 0
+    rt.socket_result = .None
+    rt.socket_pages_pending.clear()
+    rt.label_actions = std.Map.new()
+    rt.scrollbar_state.clear()
+    rt.tops = [0]
+    rt.tops_version = -1
+}
+
+pub fn CustomInterfaceRuntime.set_focus(mut rt: CustomInterfaceRuntime, mut app: game.App, focused: bool) needs { host.Clock } {
+    rt.focused = focused && is_attached(app, rt)
+    rt.sync_input(mut app)
+}
+
+pub fn CustomInterfaceRuntime.set_text(mut rt: CustomInterfaceRuntime, mut app: game.App, component: Option<i32>, text: str) needs { host.Clock } {
+    let .Some(component) = component else { return }
+    let uid = rt_uid(rt, component)
+    match app.widget_manager.widget_mut(uid) {
+        .Some(w) => {
+            match w.text {
+                .Some(cur) => {
+                    if cur == text {
+                        return
+                    }
+                },
+                .None => {},
+            }
+            w.text = .Some(text.clone())
+            widgets.mark_widget_interaction_dirty(mut w)
+            app.widget_manager.replace_widget(move w)
+            app.widget_manager.invalidate_widget_render(uid, "custom-interface-text")
+        },
+        .None => {},
+    }
+}
+
+pub fn CustomInterfaceRuntime.sync_input(mut rt: CustomInterfaceRuntime, mut app: game.App) needs { host.Clock } {
+    let search: SearchDecl = match rt.declaration {
+        .Some(d) => match d.search {
+            .Some(s) => s.clone(),
+            .None => return,
+        },
+        .None => return,
+    }
+    let caret: str = match search.caret {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let template: str = match search.text_template {
+        .Some(s) => s.clone(),
+        .None => "%s".clone(),
+    }
+    let text: str = if rt.query.is_empty() {
+        if rt.focused {
+            caret.clone()
+        } else {
+            match search.placeholder {
+                .Some(s) => s.clone(),
+                .None => "",
+            }
+        }
+    } else {
+        let body: str = std.text.replace(template, "%s", sanitize(.Some(rt.query.clone())))
+        if rt.focused { "${body}${caret}" } else { body }
+    }
+    rt.set_text(mut app, .Some(search.input_component), text)
+    match search.background_component {
+        .Some(bg) => {
+            let uid = rt_uid(rt, bg)
+            match app.widget_manager.widget_mut(uid) {
+                .Some(w) => {
+                    let color: Option<i32> = match if rt.focused { search.focus_color } else { search.blur_color } {
+                        .Some(c) => .Some(c),
+                        .None => w.color,
+                    }
+                    w.color = color
+                    let hover_base: Option<i32> = if rt.focused { search.focus_color } else { search.blur_hover_color }
+                    w.mouse_over_color = match hover_base {
+                        .Some(c) => .Some(c),
+                        .None => color,
+                    }
+                    widgets.mark_widget_interaction_dirty(mut w)
+                    app.widget_manager.replace_widget(move w)
+                    app.widget_manager.invalidate_widget_render(uid, "custom-interface-search")
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn CustomInterfaceRuntime.apply_hint(mut rt: CustomInterfaceRuntime, mut app: game.App) needs { host.Clock } {
+    match rt.declaration {
+        .Some(d) => match d.hint {
+            .Some(hint) => {
+                rt.set_text(mut app, .Some(hint.component), hint.text)
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+}
+
+pub fn CustomInterfaceRuntime.socket_search_active(rt: CustomInterfaceRuntime) -> bool {
+    match rt.declaration {
+        .Some(d) => match d.search {
+            .Some(s) => match s.socket {
+                .Some(socket) => match socket.tabs {
+                    .Some(tabs) => {
+                        let listed: bool = false
+                        for tab in tabs.view_of() {
+                            if tab.clone() == rt.active_tab {
+                                listed = true
+                            }
+                        }
+                        listed
+                    },
+                    .None => true,
+                },
+                .None => false,
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+fn trimmed_query(rt: CustomInterfaceRuntime) -> str {
+    std.text.trim(rt.query)
+}
+
+fn is_all_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b < 48 || b > 57 {
+            return false
+        }
+        at += 1
+    }
+    true
+}
+
+pub fn CustomInterfaceRuntime.socket_query_ready(rt: CustomInterfaceRuntime) -> bool {
+    let (minimum, allow_numeric): (i32, bool) = match rt.declaration {
+        .Some(d) => match d.search {
+            .Some(s) => match s.socket {
+                .Some(socket) => (socket.minimum_length ?? 1, socket.allow_numeric),
+                .None => (1, false),
+            },
+            .None => (1, false),
+        },
+        .None => (1, false),
+    }
+    let query = trimmed_query(rt)
+    query.len().to_i32() >= minimum || (allow_numeric && is_all_digits(query))
+}
+
+fn wrap_rows(dense: Vec<CustomInterfaceRow>) -> Vec<Option<CustomInterfaceRow>> {
+    let out: Vec<Option<CustomInterfaceRow>> = []
+    for row in dense.view_of() {
+        out.push(.Some(row.clone()))
+    }
+    out
+}
+
+/// Sets the rows from a dense fetch or filter result.
+fn set_dense_rows(mut rt: CustomInterfaceRuntime, dense: Vec<CustomInterfaceRow>) {
+    rt.rows = wrap_rows(dense)
+}
+
+/// The debounced fetch. `reset_scroll` restarts at the top (a new query);
+/// without it (a data refresh) the scroll stays.
+pub fn CustomInterfaceRuntime.schedule_fetch(mut rt: CustomInterfaceRuntime, mut app: game.App, reset_scroll: bool) needs { host.Clock, host.Net, host.Log, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let search: SearchDecl = match rt.declaration {
+        .Some(d) => match d.search {
+            .Some(s) => s.clone(),
+            .None => return,
+        },
+        .None => return,
+    }
+    rt.fetch_due_ms = -1.0
+    rt.fetch_sequence += 1
+    let query: str = rt.query.clone()
+    let clear_now: bool = {
+        let declare_clear: bool = match rt.declaration {
+            .Some(d) => match d.list {
+                .Some(l) => match l.select {
+                    .Some(s) => s.clear_on_query,
+                    .None => false,
+                },
+                .None => false,
+            },
+            .None => false,
+        }
+        reset_scroll && declare_clear && rt.selected_row_id.is_some()
+    }
+    if clear_now {
+        rt.clear_selection(mut app)
+    }
+    match search.socket {
+        .Some(socket) => {
+            let socket = socket.clone()
+            if rt.socket_search_active() {
+                let reuse: bool = !reset_scroll && match rt.socket_result {
+                    .Some(current) => current.query == query,
+                    .None => false,
+                }
+                if reuse {
+                    match rt.socket_result {
+                        .Some(current) => {
+                            rt.rows = current.rows.clone()
+                            rt.total = current.total
+                        },
+                        .None => {},
+                    }
+                    rt.version += 1
+                    rt.render_rows(mut app, false)
+                    return
+                }
+                rt.socket_sequence += 1
+                rt.clear_selection(mut app)
+                rt.socket_result = .None
+                rt.socket_pages_pending.clear()
+                rt.rows = []
+                rt.total = 0
+                rt.fetch_state = if rt.socket_query_ready() { .Loading } else { .Idle }
+                rt.version += 1
+                rt.render_rows(mut app, true)
+                if !rt.socket_session.is_empty() {
+                    rt.fetch_kind = .Socket
+                    rt.fetch_query = query.clone()
+                    let debounce: i32 = search.debounce_ms ?? DEFAULT_DEBOUNCE_MS
+                    rt.fetch_due_ms = host.Clock.now_ms() + debounce.to_f64()
+                    rt.fetch_socket_sequence = rt.socket_sequence
+                    rt.fetch_socket_page = socket.page_size
+                }
+                return
+            }
+            rt.socket_sequence += 1
+        },
+        .None => {},
+    }
+    rt.fetch_state = .Idle
+    if search.data_component.is_some() {
+        let list: Option<ListDecl> = match rt.declaration {
+            .Some(d) => d.list.clone(),
+            .None => .None,
+        }
+        let term: str = std.text.trim(query)
+        let exact_numeric: bool = search.exact_numeric_terms && is_all_digits(term)
+        let dense: Vec<CustomInterfaceRow> = if exact_numeric {
+            let kept: Vec<CustomInterfaceRow> = []
+            for row in rt.source_rows.view_of() {
+                match row.terms {
+                    .Some(t) => {
+                        if t == term {
+                            kept.push(row.clone())
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            kept
+        } else {
+            let collapsible: bool = match list {
+                .Some(l) => l.collapsible,
+                .None => false,
+            }
+            let expand_search: bool = match list {
+                .Some(l) => match l.search_expands_groups {
+                    .Some(v) => v,
+                    .None => true,
+                },
+                .None => true,
+            }
+            // Without collapsible groups the expansion map is not consulted;
+            // an empty map answers the same (every parent at its own default).
+            let expansion_map: std.Map<i32, bool> = if collapsible { rt.expansion.clone() } else { std.Map.new() }
+            filter_rows(rt.source_rows.view_of(), query, expansion_map, FilterOptions {
+                reveal_all: false,
+                expand_search,
+                match_section_and_info: search.match_section_and_info,
+            })
+        }
+        let dense = dense
+        let has_span: bool = match list {
+            .Some(l) => l.header_span.is_some(),
+            .None => false,
+        }
+        if has_span {
+            let columns: i32 = match list {
+                .Some(l) => l.columns,
+                .None => 1,
+            }
+            dense = span_headers(dense, if columns > 1 { columns } else { 1 })
+        }
+        let dense_len: i32 = dense.len().to_i32()
+        set_dense_rows(mut rt, dense)
+        rt.total = if exact_numeric {
+            dense_len
+        } else {
+            let all = filter_rows(rt.source_rows.view_of(), query, std.Map.new(), FilterOptions {
+                reveal_all: true,
+                expand_search: true,
+                match_section_and_info: search.match_section_and_info,
+            })
+            let count: i32 = 0
+            for row in all.view_of() {
+                if !row.header && !row.expandable {
+                    count += 1
+                }
+            }
+            count
+        }
+        rt.version += 1
+        rt.render_rows(mut app, reset_scroll)
+        return
+    }
+    if std.text.trim(query).is_empty() {
+        rt.rows = []
+        rt.total = 0
+        rt.fetch_state = .Idle
+        rt.version += 1
+        rt.render_rows(mut app, true)
+        return
+    }
+    rt.fetch_kind = .Http
+    rt.fetch_query = query.clone()
+    let debounce: i32 = search.debounce_ms ?? DEFAULT_DEBOUNCE_MS
+    rt.fetch_due_ms = host.Clock.now_ms() + debounce.to_f64()
+}
+
+fn url_encode_component(text: str) -> str {
+    // encodeURIComponent: everything but A-Za-z0-9 and -_.!~*'() is escaped.
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let unreserved: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41
+        if unreserved {
+            out = "${out}${text[at..at + 1].clone()}"
+        } else {
+            out = "${out}%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}"
+        }
+        at += 1
+    }
+    out
+}
+
+/// Fires a debounced fetch whose time has come (called from `tick`).
+pub fn CustomInterfaceRuntime.tick_fetch(mut rt: CustomInterfaceRuntime, mut app: game.App) needs { host.Http, host.Net, host.Clock, host.Log } {
+    if rt.fetch_due_ms < 0.0 {
+        return
+    }
+    if host.Clock.now_ms() < rt.fetch_due_ms {
+        return
+    }
+    rt.fetch_due_ms = -1.0
+    let kind: FetchKind = rt.fetch_kind
+    rt.fetch_kind = .None
+    match kind {
+        .Socket => {
+            let search: SearchDecl = match rt.declaration {
+                .Some(d) => match d.search {
+                    .Some(s) => s.clone(),
+                    .None => return,
+                },
+                .None => return,
+            }
+            let socket: SocketDecl = match search.socket {
+                .Some(s) => s.clone(),
+                .None => return,
+            }
+            if !is_attached(app, rt) || !rt.socket_search_active() {
+                return
+            }
+            if rt.fetch_query != rt.query || rt.fetch_socket_sequence != rt.socket_sequence {
+                return
+            }
+            if socket.page_size.is_some() {
+                rt.socket_pages_pending.insert(0)
+            }
+            let decl_group = decl_group_id(rt)
+            let target: str = if socket.page_size.is_some() {
+                "{\"session\":${json_escape(rt.socket_session)},\"sequence\":${rt.socket_sequence},\"query\":${json_escape(rt.query)},\"offset\":0}"
+            } else {
+                "{\"session\":${json_escape(rt.socket_session)},\"sequence\":${rt.socket_sequence},\"query\":${json_escape(rt.query)}}"
+            }
+            network.server_connection.outgoing.widgets.send_widget_action_message(mut app, game.widgets.WidgetActionClientPayload {
+                widget_id: group_uid(decl_group, socket.request_component),
+                group_id: decl_group,
+                child_id: socket.request_component,
+                op_id: .Some(1),
+                target: .Some(target),
+            })
+        },
+        .Http => {
+            rt.fetch_rows_now(mut app)
+        },
+        .None => {},
+    }
+}
+
+fn CustomInterfaceRuntime.fetch_rows_now(mut rt: CustomInterfaceRuntime, mut app: game.App) needs { host.Http, host.Clock } {
+    let search: SearchDecl = match rt.declaration {
+        .Some(d) => match d.search {
+            .Some(s) => s.clone(),
+            .None => return,
+        },
+        .None => return,
+    }
+    let endpoint: str = match search.endpoint {
+        .Some(e) => e.clone(),
+        .None => return,
+    }
+    rt.fetch_sequence += 1
+    let sequence: i32 = rt.fetch_sequence
+    let query: str = rt.fetch_query.clone()
+    let param: str = match search.query_param {
+        .Some(p) => p.clone(),
+        .None => "q".clone(),
+    }
+    let limit: i32 = search.limit ?? DEFAULT_LIMIT
+    let url: str = "${endpoint}?${param}=${url_encode_component(query)}&limit=${limit}"
+    rt.fetch_state = .Loading
+    rt.apply_status(mut app)
+    let req: i32 = rt.next_http_req
+    rt.next_http_req += 1
+    rt.http_req = .Some(req)
+    rt.http_sequence = sequence
+    rt.http_query = query.clone()
+    host.Http.get(req, url, 0)
+}
+
+/// Completion of a content fetch (`tsps_http_done`): a slower earlier
+/// request never overwrites a newer one's results.
+pub fn CustomInterfaceRuntime.runtime_http_done(mut rt: CustomInterfaceRuntime, mut app: game.App, req: i32, status: i32, body: [u8]) -> bool needs { host.Log, host.Clock, host.Net, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    if rt.http_req != .Some(req) {
+        return false
+    }
+    rt.http_req = .None
+    if rt.http_sequence != rt.fetch_sequence || rt.http_query != rt.query {
+        return true
+    }
+    if status < 200 || status >= 300 {
+        host.Log.line("[custom-interface] content fetch failed")
+        rt.fetch_state = .Error
+        rt.rows = []
+        rt.total = 0
+        rt.version += 1
+        rt.render_rows(mut app, true)
+        return true
+    }
+    let payload: std.json.Value = match try std.json.Value.parse_bytes(body) {
+        .Ok(v) => v,
+        .Err(_) => {
+            host.Log.line("[custom-interface] content fetch failed")
+            rt.fetch_state = .Error
+            rt.rows = []
+            rt.total = 0
+            rt.version += 1
+            rt.render_rows(mut app, true)
+            return true
+        },
+    }
+    rt.fetch_state = .Idle
+    let dense: Vec<CustomInterfaceRow> = []
+    match payload.get_view("rows") {
+        .Some(list) => {
+            if list.is_array() {
+                let at: u64 = 0
+                while at < list.len() {
+                    match j_at(list.clone(), at) {
+                        .Some(row) => {
+                            let row_id: i32 = match row.get_view("id") {
+                                .Some(x) => match x.as_f64() {
+                                    .Some(n) => js.to_int32(n),
+                                    .None => 0,
+                                },
+                                .None => 0,
+                            }
+                            if row_id > 0 {
+                                dense.push(CustomInterfaceRow {
+                                    id: row_id,
+                                    name: json_name(row.clone(), "name"),
+                                })
+                            }
+                        },
+                        .None => {},
+                    }
+                    at += 1
+                }
+            }
+        },
+        .None => {},
+    }
+    let declared_total: i32 = match payload.get_view("total") {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => js.to_int32(n.to_f64()),
+            .None => 0,
+        },
+        .None => 0,
+    }
+    rt.total = if declared_total != 0 { declared_total } else { dense.len().to_i32() }
+    set_dense_rows(mut rt, dense)
+    rt.version += 1
+    rt.render_rows(mut app, true)
+    true
+}
+
+pub fn CustomInterfaceRuntime.http_failed(mut rt: CustomInterfaceRuntime, mut app: game.App, req: i32) -> bool needs { host.Log, host.Clock, host.Net, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    rt.runtime_http_done(mut app, req, 0, [])
+}
+
+pub fn CustomInterfaceRuntime.load_socket_window(mut rt: CustomInterfaceRuntime, mut app: game.App, start: i32) needs { host.Net, host.Log } {
+    let socket: SocketDecl = match rt.declaration {
+        .Some(d) => match d.search {
+            .Some(s) => match s.socket {
+                .Some(sock) => {
+                    if sock.page_size.is_none() {
+                        return
+                    }
+                    sock.clone()
+                },
+                .None => return,
+            },
+            .None => return,
+        },
+        .None => return,
+    }
+    let result: SocketSearchResult = match rt.socket_result {
+        .Some(r) => {
+            if r.pages.is_none() {
+                return
+            }
+            r.clone()
+        },
+        .None => return,
+    }
+    if !rt.socket_search_active() {
+        return
+    }
+    let size: i32 = socket.page_size ?? 0
+    if size <= 0 {
+        return
+    }
+    let center: i32 = (start / size) * size
+    let retained: i32 = {
+        let want: i32 = socket.retained_pages ?? 3
+        if want > 3 { want } else { 3 }
+    }
+    let radius: i32 = retained / 2
+    let offsets: Vec<i32> = []
+    let at: i32 = 0
+    while at < retained {
+        let offset: i32 = center + (at - radius) * size
+        if offset >= 0 && offset < result.total {
+            offsets.push(offset)
+        }
+        at += 1
+    }
+    // Only loaded nearby pages own row metadata. The sparse array preserves
+    // absolute scroll positions without retaining offscreen item details.
+    let pages: std.Map<i32, Vec<CustomInterfaceRow>> = match result.pages {
+        .Some(p) => p.clone(),
+        .None => return,
+    }
+    let evicted: bool = false
+    for (offset, page_rows) in pages.entries() {
+        let keep: bool = false
+        for wanted in offsets.view_of() {
+            if wanted.clone() == offset {
+                keep = true
+            }
+        }
+        if !keep {
+            pages.remove(offset)
+            let k: u64 = 0
+            while k < page_rows.len() {
+                let pos: u64 = offset.to_u64() + k
+                if pos < result.rows.len() {
+                    result.rows[pos] = .None
+                }
+                k += 1
+            }
+            evicted = true
+        }
+    }
+    result.pages = .Some(pages.clone())
+    if evicted {
+        rt.rows = result.rows.clone()
+        rt.version += 1
+    }
+    rt.socket_result = .Some(result.clone())
+    let decl_group = decl_group_id(rt)
+    for offset in offsets.view_of() {
+        let offset = offset.clone()
+        if !pages.contains(offset) && !rt.socket_pages_pending.contains(offset) && rt.socket_pages_pending.len().to_i32() < retained {
+            rt.socket_pages_pending.insert(offset)
+            let target: str = "{\"session\":${json_escape(rt.socket_session)},\"sequence\":${rt.socket_sequence},\"query\":${json_escape(rt.query)},\"offset\":${offset}}"
+            network.server_connection.outgoing.widgets.send_widget_action_message(mut app, game.widgets.WidgetActionClientPayload {
+                widget_id: group_uid(decl_group, socket.request_component),
+                group_id: decl_group,
+                child_id: socket.request_component,
+                op_id: .Some(1),
+                target: .Some(target),
+            })
+        }
+    }
+}
+
+fn to_card_rows(rows: [Option<CustomInterfaceRow>]) -> Vec<CardRow> {
+    let out: Vec<CardRow> = []
+    for row in rows {
+        match row {
+            .Some(r) => {
+                out.push(CardRow { id: r.id, parent_id: r.parent_id, header: r.header, expandable: r.expandable })
+            },
+            .None => out.push(CardRow { id: 0 }),
+        }
+    }
+    out
+}
+
+pub fn CustomInterfaceRuntime.render_rows(mut rt: CustomInterfaceRuntime, mut app: game.App, reset_scroll: bool) needs { host.Clock, host.Net, host.Log, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let declaration: CustomInterfaceDeclaration = match rt.declaration {
+        .Some(d) => d.clone(),
+        .None => return,
+    }
+    if !is_attached(app, rt) {
+        return
+    }
+    rt.apply_status(mut app)
+    let list: ListDecl = match declaration.list {
+        .Some(l) => l.clone(),
+        .None => return,
+    }
+    let view_uid = group_uid(declaration.group_id, list.view_component)
+    let view: widgets.WidgetNode = match app.widget_manager.widget_by_uid(view_uid) {
+        .Some(w) => w.to_owned(),
+        .None => return,
+    }
+    let columns: i32 = if list.columns > 1 { list.columns } else { 1 }
+    let total_rows: i64 = (rt.rows.len().to_i64() + columns.to_i64() - 1) / columns.to_i64()
+    let total_rows: i32 = if total_rows > 1 { total_rows.to_i32() } else { 1 }
+    rt.card_placements = []
+    rt.card_group_backdrops = []
+    rt.row_offsets = rt.row_tops()
+    let view_height: i32 = if view.height > 0 { view.height } else { 0 }
+    let content_height: i32 = rt.row_top(total_rows)
+    match list.cards {
+        .Some(cards) => {
+            let style: CardStyle = CardStyle {
+                min_width: cards.min_width,
+                max_columns: cards.max_columns,
+                gap: cards.gap,
+                height: cards.height,
+                groups: cards.groups,
+                group_backdrops: cards.group_backdrops.clone(),
+            }
+            let header_h: i32 = match list.header_style {
+                .Some(s) => s.height,
+                .None => list.row_height,
+            }
+            let group_h: i32 = list.group_height ?? list.row_height
+            let indent_step: i32 = match list.row_chrome {
+                .Some(c) => c.indent,
+                .None => 0,
+            }
+            let max_indent: i32 = match list.row_chrome {
+                .Some(c) => c.max_indent ?? 24,
+                .None => 24,
+            }
+            let layout = layout_cards(to_card_rows(rt.rows.view_of()).view_of(), view.width, style, header_h, group_h, indent_step, max_indent)
+            rt.card_placements = layout.placements
+            rt.card_group_backdrops = layout.backdrops
+            content_height = layout.height
+        },
+        .None => {},
+    }
+    let scroll_height: i32 = if view_height > content_height { view_height } else { content_height }
+    let scroll_width: i32 = if view.width > 0 { view.width } else { 0 }
+    let max_scroll_y: i32 = {
+        let m: i32 = scroll_height - view_height
+        if m > 0 { m } else { 0 }
+    }
+    let new_scroll_y: i32 = if reset_scroll {
+        0
+    } else {
+        let current: i32 = view.scroll_y
+        let clamped: i32 = if current < 0 { 0 } else if current > max_scroll_y { max_scroll_y } else { current }
+        clamped
+    }
+    match app.widget_manager.widget_mut(view_uid) {
+        .Some(w) => {
+            w.scroll_width = scroll_width
+            w.scroll_height = scroll_height
+            w.scroll_y = new_scroll_y
+            app.widget_manager.replace_widget(move w)
+        },
+        .None => return,
+    }
+    app.widget_manager.invalidate_scroll(view_uid)
+    rt.visible_start_row = -1
+    rt.rendered_version = -1
+    rt.refresh_visible_slots(mut app, true)
+    rt.refresh_scrollbar(mut app, .None, .None)
+    app.widget_manager.invalidate_widget(view_uid, "custom-interface-results")
+}
+
+pub fn CustomInterfaceRuntime.apply_status(mut rt: CustomInterfaceRuntime, mut app: game.App) needs { host.Clock } {
+    let status: StatusDecl = match rt.declaration {
+        .Some(d) => match d.status {
+            .Some(s) => s.clone(),
+            .None => return,
+        },
+        .None => return,
+    }
+    if rt.socket_search_active() && !rt.socket_query_ready() {
+        let idle: str = {
+            let socket_idle: Option<str> = match rt.declaration {
+                .Some(d) => match d.search {
+                    .Some(s) => match s.socket {
+                        .Some(sock) => sock.idle.clone(),
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            match socket_idle {
+                .Some(t) => t.clone(),
+                .None => match status.idle {
+                    .Some(t) => t.clone(),
+                    .None => "",
+                },
+            }
+        }
+        rt.set_text(mut app, .Some(status.component), idle)
+        return
+    }
+    if rt.fetch_state == .Error {
+        match status.error {
+            .Some(t) => {
+                rt.set_text(mut app, .Some(status.component), t)
+                return
+            },
+            .None => {},
+        }
+    }
+    if rt.fetch_state == .Loading {
+        match status.loading {
+            .Some(t) => {
+                rt.set_text(mut app, .Some(status.component), t)
+                return
+            },
+            .None => {},
+        }
+    }
+    let has_data_component: bool = match rt.declaration {
+        .Some(d) => match d.search {
+            .Some(s) => s.data_component.is_some(),
+            .None => false,
+        },
+        .None => false,
+    }
+    if std.text.trim_view(rt.query).is_empty() && !has_data_component {
+        let idle: str = match status.idle {
+            .Some(t) => t.clone(),
+            .None => "",
+        }
+        rt.set_text(mut app, .Some(status.component), idle)
+        return
+    }
+    let collapsible: bool = match rt.declaration {
+        .Some(d) => match d.list {
+            .Some(l) => l.collapsible,
+            .None => false,
+        },
+        .None => false,
+    }
+    let shown: i32 = if collapsible { rt.total } else { rt.rows.len().to_i32() }
+    if shown == 0 {
+        let empty_text: str = match status.empty {
+            .Some(t) => t.clone(),
+            .None => "",
+        }
+        rt.set_text(mut app, .Some(status.component), empty_text)
+        return
+    }
+    let template: str = if rt.total > shown {
+        match status.truncated {
+            .Some(t) => t.clone(),
+            .None => match status.matches {
+                .Some(t) => t.clone(),
+                .None => "",
+            },
+        }
+    } else {
+        match status.matches {
+            .Some(t) => t.clone(),
+            .None => "",
+        }
+    }
+    let rendered: str = std.text.replace(template, "%shown", "${shown}")
+    rendered = std.text.replace(rendered, "%total", "${rt.total}")
+    rt.set_text(mut app, .Some(status.component), rendered)
+}

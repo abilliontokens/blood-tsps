@@ -1,0 +1,559 @@
+// Port of game/preferences/ClientPreferences.ts. The original's module
+// cache is ClientPreferencesStore: load_client_preferences re-reads the
+// stored text and reparses only when it changed (other tabs on this origin
+// write the same key). Field accessors replace the TS generic
+// get/setClientPreference(key) — one typed pair per field. The storage
+// event subscription becomes client_preferences_changed_elsewhere, polled
+// by the game.App tick (load already refreshes on change).
+//
+// Encoding is spelled out field by field (the original's JSON.stringify
+// order); iceServers elements pass through as their encoded JSON text.
+namespace game.preferences
+
+pub const PREFS_KEY: str = "osrs:clientPreferences"
+pub const PREFS_VERSION: i32 = 1
+
+const LEGACY_TITLE_MUSIC_DISABLED: str = "osrs:titleMusicDisabled"
+const LEGACY_LAST_SERVER: str = "osrs:lastServer"
+
+/// Last selected login server. `transport` is "websocket" or "webrtc";
+/// anything else normalizes to "websocket".
+pub struct LastServerPreference {
+    pub name: str,
+    pub address: str,
+    pub secure: bool,
+    pub transport: str = "websocket",
+    pub signal_url: Option<str> = .None,
+    pub world_id: Option<str> = .None,
+    /// RTCIceServer entries, kept as encoded JSON texts (the original
+    /// passes them through untouched).
+    pub ice_servers: Vec<str> = [],
+}
+
+/// An account kept signed in on one server ("Stay logged in"): a token,
+/// never the password.
+pub struct RememberedLoginPreference {
+    pub username: str,
+    pub token: str,
+}
+
+pub struct ClientPreferences {
+    pub version: i32 = PREFS_VERSION,
+    /// Login / title-screen music muted.
+    pub title_music_disabled: bool = false,
+    /// User dismissed the iOS "Add to Home Screen" hint.
+    pub ios_install_hint_dismissed: bool = false,
+    /// User dismissed the Chrome/Android install prompt.
+    pub install_prompt_dismissed: bool = false,
+    /// Last selected login server.
+    pub last_server: Option<LastServerPreference> = .None,
+    /// The account kept signed in on each server, keyed by server address.
+    pub remembered_logins: std.OrderedMap<str, RememberedLoginPreference> = std.OrderedMap.new(),
+    /// Settings > Controls: W/A/S/D turn the camera, Enter to chat.
+    pub wasd_camera: bool = false,
+}
+
+pub fn ClientPreferences.new() -> ClientPreferences {
+    ClientPreferences {}
+}
+
+/// A partial update: a field replaces the stored value when set. For
+/// last_server the outer Option is "patch carries the field", the inner
+/// Option is the value (.Some(None) clears it).
+pub struct ClientPreferencesPatch {
+    pub title_music_disabled: Option<bool> = .None,
+    pub ios_install_hint_dismissed: Option<bool> = .None,
+    pub install_prompt_dismissed: Option<bool> = .None,
+    pub last_server: Option<Option<LastServerPreference>> = .None,
+    pub remembered_logins: Option<std.OrderedMap<str, RememberedLoginPreference>> = .None,
+    pub wasd_camera: Option<bool> = .None,
+}
+
+/// The in-memory cache plus the stored text it was read from/written as.
+pub struct ClientPreferencesStore {
+    priv prefs: ClientPreferences = ClientPreferences {},
+    priv cache_source: Option<str> = .None,
+    priv loaded: bool = false,
+}
+
+pub fn ClientPreferencesStore.new() -> ClientPreferencesStore {
+    ClientPreferencesStore {}
+}
+
+// --- JSON encode (field order as the original's object literal) ---
+
+fn hex_digit(i: u64) -> u8 {
+    "0123456789abcdef".byte(i)
+}
+
+fn append_lit(mut out: Vec<u8>, text: str) {
+    let bytes: [u8] = text
+    out.push_bytes(bytes)
+}
+
+fn append_escaped(mut out: Vec<u8>, text: str) {
+    out.push(34)
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 34 {
+            out.push(92)
+            out.push(34)
+        } else if b == 92 {
+            out.push(92)
+            out.push(92)
+        } else if b == 10 {
+            out.push(92)
+            out.push(110)
+        } else if b == 13 {
+            out.push(92)
+            out.push(114)
+        } else if b == 9 {
+            out.push(92)
+            out.push(116)
+        } else if b < 32 {
+            out.push(92)
+            out.push(117)
+            out.push(48)
+            out.push(48)
+            out.push(hex_digit((b >> 4).to_u64()))
+            out.push(hex_digit((b & 15).to_u64()))
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push(34)
+}
+
+fn append_bool(mut out: Vec<u8>, value: bool) {
+    if value {
+        append_lit(mut out, "true")
+    } else {
+        append_lit(mut out, "false")
+    }
+}
+
+fn encode_last_server(server: LastServerPreference) -> Vec<u8> {
+    let out: Vec<u8> = []
+    append_lit(mut out, "{\"name\":")
+    append_escaped(mut out, server.name.clone())
+    append_lit(mut out, ",\"address\":")
+    append_escaped(mut out, server.address.clone())
+    append_lit(mut out, ",\"secure\":")
+    append_bool(mut out, server.secure)
+    append_lit(mut out, ",\"transport\":")
+    append_escaped(mut out, server.transport.clone())
+    match server.signal_url {
+        .Some(url) => {
+            append_lit(mut out, ",\"signalUrl\":")
+            append_escaped(mut out, url)
+        }
+        .None => {}
+    }
+    match server.world_id {
+        .Some(world_id) => {
+            append_lit(mut out, ",\"worldId\":")
+            append_escaped(mut out, world_id)
+        }
+        .None => {}
+    }
+    append_lit(mut out, ",\"iceServers\":[")
+    let i: u64 = 0
+    while i < server.ice_servers.len() {
+        if i > 0 {
+            append_lit(mut out, ",")
+        }
+        append_lit(mut out, server.ice_servers[i].clone())
+        i += 1
+    }
+    append_lit(mut out, "]}")
+    out
+}
+
+/// The exact stored text for a preferences value.
+pub fn encode_client_preferences(prefs: ClientPreferences) -> str {
+    let out: Vec<u8> = []
+    append_lit(mut out, "{\"version\":${prefs.version}")
+    append_lit(mut out, ",\"titleMusicDisabled\":")
+    append_bool(mut out, prefs.title_music_disabled)
+    append_lit(mut out, ",\"iosInstallHintDismissed\":")
+    append_bool(mut out, prefs.ios_install_hint_dismissed)
+    append_lit(mut out, ",\"installPromptDismissed\":")
+    append_bool(mut out, prefs.install_prompt_dismissed)
+    append_lit(mut out, ",\"lastServer\":")
+    match prefs.last_server {
+        .Some(server) => out.push_bytes(encode_last_server(server).view_of()),
+        .None => append_lit(mut out, "null"),
+    }
+    append_lit(mut out, ",\"rememberedLogins\":{")
+    let login_entries: Vec<(str, RememberedLoginPreference)> = prefs.remembered_logins.entries()
+    let i: u64 = 0
+    while i < login_entries.len() {
+        if i > 0 {
+            append_lit(mut out, ",")
+        }
+        append_escaped(mut out, login_entries[i].0.clone())
+        append_lit(mut out, ":{\"username\":")
+        append_escaped(mut out, login_entries[i].1.username.clone())
+        append_lit(mut out, ",\"token\":")
+        append_escaped(mut out, login_entries[i].1.token.clone())
+        append_lit(mut out, "}")
+        i += 1
+    }
+    append_lit(mut out, "},\"wasdCamera\":")
+    append_bool(mut out, prefs.wasd_camera)
+    append_lit(mut out, "}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// --- normalization from parsed JSON ---
+
+fn field_view(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+/// JS truthiness of a stored value (Boolean(x ?? default) in the original).
+fn js_truthy(v: std.json.Value) -> bool {
+    match v.kind() {
+        .Bool => v.as_bool() ?? false,
+        .Number => {
+            let n: f64 = v.as_f64() ?? 0.0
+            n != 0.0 && !n.is_nan()
+        }
+        .Str => {
+            match v.as_str() {
+                .Some(s) => !s.is_empty(),
+                .None => false,
+            }
+        }
+        .Null => false,
+        .Array => true,
+        .Object => true,
+    }
+}
+
+fn bool_field(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match field_view(v.clone(), key) {
+        .Some(x) => js_truthy(x),
+        .None => fallback,
+    }
+}
+
+fn normalize_last_server(value: Option<std.json.Value>) -> Option<LastServerPreference> {
+    let v: std.json.Value = match value {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let name: str = match field_view(v.clone(), "name") {
+        .Some(x) => {
+            match x.as_str() {
+                .Some(s) => s,
+                .None => return .None,
+            }
+        }
+        .None => return .None,
+    }
+    let address: str = match field_view(v.clone(), "address") {
+        .Some(x) => {
+            match x.as_str() {
+                .Some(s) => s,
+                .None => return .None,
+            }
+        }
+        .None => return .None,
+    }
+    let secure: bool = match field_view(v.clone(), "secure") {
+        .Some(x) => {
+            match x.as_bool() {
+                .Some(b) => b,
+                .None => return .None,
+            }
+        }
+        .None => return .None,
+    }
+    let transport: str = match field_view(v.clone(), "transport") {
+        .Some(x) => {
+            match x.as_str() {
+                .Some(s) => {
+                    if s == "webrtc" { "webrtc".clone() } else { "websocket".clone() }
+                }
+                .None => "websocket".clone(),
+            }
+        }
+        .None => "websocket".clone(),
+    }
+    let signal_url: Option<str> = match field_view(v.clone(), "signalUrl") {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+    let world_id: Option<str> = match field_view(v.clone(), "worldId") {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+    let ice_servers: Vec<str> = match field_view(v.clone(), "iceServers") {
+        .Some(x) => {
+            let items: Vec<str> = []
+            if x.is_array() {
+                let count: u64 = x.len()
+                let i: u64 = 0
+                while i < count {
+                    match x.at_view(i) {
+                        .Some(el) => items.push(std.json.Value.encode(el.clone())),
+                        .None => {}
+                    }
+                    i += 1
+                }
+            }
+            items
+        }
+        .None => [],
+    }
+    .Some(LastServerPreference {
+        name,
+        address,
+        secure,
+        transport,
+        signal_url,
+        world_id,
+        ice_servers,
+    })
+}
+
+fn normalize_remembered_logins(value: Option<std.json.Value>) -> std.OrderedMap<str, RememberedLoginPreference> {
+    let logins: std.OrderedMap<str, RememberedLoginPreference> = std.OrderedMap.new()
+    let v: std.json.Value = match value {
+        .Some(x) => x,
+        .None => return logins,
+    }
+    match v {
+        .Object { keys, values } => {
+            let count: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let i: u64 = 0
+            while i < count {
+                let entry: std.json.Value = values[i].clone()
+                let username: Option<str> = field_view(entry.clone(), "username").and_then_str()
+                let token: Option<str> = field_view(entry, "token").and_then_str()
+                match username {
+                    .Some(user) => {
+                        match token {
+                            .Some(tok) => {
+                                if !user.is_empty() && !tok.is_empty() {
+                                    logins.insert(keys[i].clone(), RememberedLoginPreference { username: user, token: tok })
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    logins
+}
+
+trait OptStrValue {
+    fn and_then_str(value: Self) -> Option<str>
+}
+
+impl OptStrValue for Option<std.json.Value> {
+    fn and_then_str(value: Option<std.json.Value>) -> Option<str> {
+        match value {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        }
+    }
+}
+
+/// Coerces a parsed stored value to a valid preferences object (the
+/// original's normalize): booleans by JS truthiness, wasdCamera strictly
+/// `=== true`, version always current.
+fn normalize_client_preferences(raw: Option<std.json.Value>) -> ClientPreferences {
+    let defaults: ClientPreferences = ClientPreferences {}
+    match raw {
+        .Some(v) => ClientPreferences {
+            version: PREFS_VERSION,
+            title_music_disabled: bool_field(v.clone(), "titleMusicDisabled", defaults.title_music_disabled),
+            ios_install_hint_dismissed: bool_field(v.clone(), "iosInstallHintDismissed", defaults.ios_install_hint_dismissed),
+            install_prompt_dismissed: bool_field(v.clone(), "installPromptDismissed", defaults.install_prompt_dismissed),
+            last_server: normalize_last_server(field_view(v.clone(), "lastServer")),
+            remembered_logins: normalize_remembered_logins(field_view(v, "rememberedLogins")),
+            wasd_camera: match field_view(v.clone(), "wasdCamera") {
+                .Some(x) => x.as_bool() ?? false,
+                .None => false,
+            },
+        },
+        .None => defaults,
+    }
+}
+
+fn migrate_legacy_keys(move prefs: ClientPreferences) -> ClientPreferences needs { host.Storage } {
+    let changed: bool = false
+    match common.utils.read_local_storage_item(LEGACY_TITLE_MUSIC_DISABLED) {
+        .Some(legacy_music) => {
+            prefs.title_music_disabled = legacy_music == "true"
+            common.utils.remove_local_storage_item(LEGACY_TITLE_MUSIC_DISABLED)
+            changed = true
+        }
+        .None => {}
+    }
+    if prefs.last_server.is_none() {
+        match normalize_last_server(common.utils.read_local_storage_json(LEGACY_LAST_SERVER)) {
+            .Some(parsed) => {
+                prefs.last_server = .Some(parsed)
+                common.utils.remove_local_storage_item(LEGACY_LAST_SERVER)
+                changed = true
+            }
+            .None => {}
+        }
+    }
+    if changed {
+        common.utils.write_local_storage_item(PREFS_KEY, encode_client_preferences(prefs.clone()))
+    }
+    prefs
+}
+
+fn persist(mut store: ClientPreferencesStore, prefs: ClientPreferences) {
+    store.prefs = prefs.clone()
+    store.loaded = true
+}
+
+// --- public API ---
+
+/// Load preferences, parsed again only when the stored text changed: other
+/// tabs on this origin write the same key, and an update saves the whole
+/// object back.
+pub fn load_client_preferences(mut store: ClientPreferencesStore) -> ClientPreferences needs { host.Storage } {
+    if store.loaded && common.utils.read_local_storage_item(PREFS_KEY) == store.cache_source.clone() {
+        return store.prefs.clone()
+    }
+    let normalized: ClientPreferences = normalize_client_preferences(common.utils.read_local_storage_json(PREFS_KEY))
+    let stored: ClientPreferences = migrate_legacy_keys(move normalized)
+    store.cache_source = common.utils.read_local_storage_item(PREFS_KEY)
+    store.loaded = true
+    store.prefs = stored.clone()
+    stored
+}
+
+/// Persist a partial update and refresh the in-memory cache.
+pub fn update_client_preferences(
+    mut store: ClientPreferencesStore,
+    patch: ClientPreferencesPatch,
+) -> ClientPreferences needs { host.Storage } {
+    let next: ClientPreferences = load_client_preferences(mut store)
+    match patch.title_music_disabled {
+        .Some(v) => next.title_music_disabled = v,
+        .None => {}
+    }
+    match patch.ios_install_hint_dismissed {
+        .Some(v) => next.ios_install_hint_dismissed = v,
+        .None => {}
+    }
+    match patch.install_prompt_dismissed {
+        .Some(v) => next.install_prompt_dismissed = v,
+        .None => {}
+    }
+    match patch.last_server {
+        .Some(v) => next.last_server = v.clone(),
+        .None => {}
+    }
+    match patch.remembered_logins {
+        .Some(v) => next.remembered_logins = v.clone(),
+        .None => {}
+    }
+    match patch.wasd_camera {
+        .Some(v) => next.wasd_camera = v,
+        .None => {}
+    }
+    next.version = PREFS_VERSION
+    common.utils.write_local_storage_item(PREFS_KEY, encode_client_preferences(next.clone()))
+    persist(mut store, next.clone())
+    store.cache_source = common.utils.read_local_storage_item(PREFS_KEY)
+    store.loaded = true
+    next
+}
+
+/// Whether another tab on this origin changed the preferences since the
+/// cache was loaded (the original's storage event, polled). A null stored
+/// text is localStorage.clear(). Call load_client_preferences to refresh.
+pub fn client_preferences_changed_elsewhere(mut store: ClientPreferencesStore) -> bool needs { host.Storage } {
+    if !store.loaded { return false }
+    common.utils.read_local_storage_item(PREFS_KEY) != store.cache_source.clone()
+}
+
+/// Test/HMR helper — clears the in-memory cache.
+pub fn reset_client_preferences_cache(mut store: ClientPreferencesStore) {
+    store.loaded = false
+    store.cache_source = .None
+    store.prefs = ClientPreferences {}
+}
+
+// --- typed field accessors (the original's get/setClientPreference) ---
+
+pub fn get_title_music_disabled(mut store: ClientPreferencesStore) -> bool needs { host.Storage } {
+    load_client_preferences(mut store).title_music_disabled
+}
+
+pub fn set_title_music_disabled(mut store: ClientPreferencesStore, value: bool) needs { host.Storage } {
+    let _ = update_client_preferences(mut store, ClientPreferencesPatch { title_music_disabled: .Some(value) })
+}
+
+pub fn get_ios_install_hint_dismissed(mut store: ClientPreferencesStore) -> bool needs { host.Storage } {
+    load_client_preferences(mut store).ios_install_hint_dismissed
+}
+
+pub fn set_ios_install_hint_dismissed(mut store: ClientPreferencesStore, value: bool) needs { host.Storage } {
+    let _ = update_client_preferences(mut store, ClientPreferencesPatch { ios_install_hint_dismissed: .Some(value) })
+}
+
+pub fn get_install_prompt_dismissed(mut store: ClientPreferencesStore) -> bool needs { host.Storage } {
+    load_client_preferences(mut store).install_prompt_dismissed
+}
+
+pub fn set_install_prompt_dismissed(mut store: ClientPreferencesStore, value: bool) needs { host.Storage } {
+    let _ = update_client_preferences(mut store, ClientPreferencesPatch { install_prompt_dismissed: .Some(value) })
+}
+
+pub fn get_wasd_camera(mut store: ClientPreferencesStore) -> bool needs { host.Storage } {
+    load_client_preferences(mut store).wasd_camera
+}
+
+pub fn set_wasd_camera(mut store: ClientPreferencesStore, value: bool) needs { host.Storage } {
+    let _ = update_client_preferences(mut store, ClientPreferencesPatch { wasd_camera: .Some(value) })
+}
+
+pub fn get_last_server(mut store: ClientPreferencesStore) -> Option<LastServerPreference> needs { host.Storage } {
+    load_client_preferences(mut store).last_server
+}
+
+pub fn set_last_server(mut store: ClientPreferencesStore, value: Option<LastServerPreference>) needs { host.Storage } {
+    let _ = update_client_preferences(mut store, ClientPreferencesPatch { last_server: .Some(value.clone()) })
+}
+
+/// The remembered login kept on one server key, if any.
+pub fn get_remembered_login(mut store: ClientPreferencesStore, key: str) -> Option<RememberedLoginPreference> needs { host.Storage } {
+    load_client_preferences(mut store).remembered_logins.get_cloned(key.clone())
+}
+
+/// Keeps an account signed in on one server key (token, never the password).
+pub fn set_remembered_login(mut store: ClientPreferencesStore, key: str, username: str, token: str) needs { host.Storage } {
+    let prefs: ClientPreferences = load_client_preferences(mut store)
+    prefs.remembered_logins.insert(key.clone(), RememberedLoginPreference { username: username.clone(), token: token.clone() })
+    let _ = update_client_preferences(mut store, ClientPreferencesPatch { remembered_logins: .Some(prefs.remembered_logins) })
+}
+
+/// Forgets the remembered login on one server key.
+pub fn remove_remembered_login(mut store: ClientPreferencesStore, key: str) needs { host.Storage } {
+    let prefs: ClientPreferences = load_client_preferences(mut store)
+    if prefs.remembered_logins.get_cloned(key.clone()).is_none() {
+        return
+    }
+    prefs.remembered_logins.remove(key.clone())
+    let _ = update_client_preferences(mut store, ClientPreferencesPatch { remembered_logins: .Some(prefs.remembered_logins) })
+}

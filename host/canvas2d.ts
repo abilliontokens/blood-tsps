@@ -6,9 +6,11 @@
 import { bytes, copyBytes, text, type WasmEnv } from "./bridge";
 
 export interface CanvasEnv {
-    uploadTexture?: (canvas: HTMLCanvasElement, textureId: number) => void;
+    uploadTexture?: (canvasId: number, canvas: HTMLCanvasElement, textureId: number) => void;
     /** Notified with each created canvas, by service id (for `dom_canvas_css_size`). */
     onCreate?: (id: number, canvas: HTMLCanvasElement) => void;
+    /** The scene canvas: attached canvases join its parent, above it. */
+    hostCanvas?: HTMLCanvasElement;
 }
 
 const TEXT_ALIGNS = ["left", "center", "right", "start", "end"];
@@ -69,11 +71,49 @@ export function canvasImports(env: WasmEnv & CanvasEnv) {
         canvas_set_global_alpha: (id: number, alpha: number) => {
             ctx(id).globalAlpha = alpha;
         },
+        canvas_global_alpha: (id: number) => ctx(id).globalAlpha,
         canvas_set_global_composite_operation: (id: number, ptr: number, len: number) => {
-            ctx(id).globalCompositeOperation = text(env, ptr, len);
+            // An unknown operation name is valid input here: the assignment is ignored.
+            ctx(id).globalCompositeOperation = text(env, ptr, len) as GlobalCompositeOperation;
         },
         canvas_set_image_smoothing: (id: number, on: number) => {
             ctx(id).imageSmoothingEnabled = on !== 0;
+        },
+        canvas_image_smoothing: (id: number) => (ctx(id).imageSmoothingEnabled ? 1 : 0),
+        canvas_set_image_smoothing_quality: (id: number, ptr: number, len: number) => {
+            const quality = text(env, ptr, len);
+            if (quality === "low" || quality === "medium" || quality === "high") {
+                ctx(id).imageSmoothingQuality = quality;
+            }
+        },
+        canvas_fill_gradient_rect: (id: number, x: number, y: number, w: number, h: number, startColor: number, endColor: number) => {
+            // Mirrors the login renderer's drawGradientRect: a vertical
+            // gradient from (x, y) to (x, y + h), left as the fill style.
+            const context = ctx(id);
+            const gradient = context.createLinearGradient(x, y, x, y + h);
+            const hex = (color: number): string => `#${(color & 0xffffff).toString(16).padStart(6, "0")}`;
+            gradient.addColorStop(0, hex(startColor));
+            gradient.addColorStop(1, hex(endColor));
+            context.fillStyle = gradient;
+            context.fillRect(x, y, w, h);
+        },
+        canvas_attach: (id: number) => {
+            const canvas = entry(id).canvas;
+            canvas.style.position = "absolute";
+            canvas.style.inset = "0";
+            canvas.style.width = "100%";
+            canvas.style.height = "100%";
+            canvas.style.pointerEvents = "none";
+            canvas.style.background = "transparent";
+            canvas.style.display = "";
+            const parent = env.hostCanvas?.parentElement ?? document.body;
+            if (parent && canvas.parentElement !== parent) parent.appendChild(canvas);
+        },
+        canvas_detach: (id: number) => {
+            entry(id).canvas.remove();
+        },
+        canvas_set_visible: (id: number, on: number) => {
+            entry(id).canvas.style.display = on !== 0 ? "" : "none";
         },
         canvas_set_line_dash: (id: number, ptr: number, len: number) => {
             const dash = new Float64Array(env.memory(), ptr >>> 0, len >>> 0);
@@ -138,7 +178,7 @@ export function canvasImports(env: WasmEnv & CanvasEnv) {
         },
         canvas_upload_texture: (canvasId: number, textureId: number) => {
             if (env.uploadTexture) {
-                env.uploadTexture(entry(canvasId).canvas, textureId);
+                env.uploadTexture(canvasId, entry(canvasId).canvas, textureId);
             } else if (!warnedUpload) {
                 warnedUpload = true;
                 console.warn("[tsps] canvas_upload_texture: no GL texture hook wired");

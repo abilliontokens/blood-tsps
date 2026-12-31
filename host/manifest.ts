@@ -89,7 +89,7 @@ async function computeComplete(entry: ManifestEntry): Promise<boolean> {
         const cacheStorage = (globalThis as { caches?: CacheStorage }).caches;
         if (!cacheStorage) return true;
         const cache = await cacheStorage.open(resolveCacheKey(entry.cacheName));
-        const requests: Request[] = await cache.keys();
+        const requests = await cache.keys();
         const existing = new Set<string>();
         for (const req of requests) {
             existing.add(extractCacheFileName(req.url));

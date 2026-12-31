@@ -1,0 +1,227 @@
+// Port of the keyboard handlers of game/InputManager.ts. The page's
+// key reports arrive through game.App.key (game.app) and are converted by
+// raw_key_event; the RuneLite Key Remapping plugin that filled the
+// second remapper slot is dropped with the plugins, so hotkeys are
+// never deferred (remaps_before_hotkeys is always false) and the
+// game.App-level hotkey handler runs for every key the remapper lets
+// through, as handleHotkeys does in OsrsClient.
+namespace game
+
+/// What on_key_down did with a key.
+@derive(Copy, Eq, Show)
+pub enum KeyDownOutcome {
+    /// Queued for the widget key pass.
+    Queued,
+    /// Went no further (dropped by the remapper, or a modifier repeat).
+    Dropped,
+}
+
+/// This key's hotkeys wait until it is remapped: Key Remapping is on
+/// and the game has the key. The plugin is dropped, so never.
+pub fn InputManager.remaps_before_hotkeys(m: InputManager, event: RawKeyEvent) -> bool {
+    false
+}
+
+fn scalar_count(s: str) -> i32 {
+    std.text.char_count(s.clone()).to_i32()
+}
+
+fn first_scalar(s: str) -> i32 {
+    for ch: u32 in s.clone().chars() {
+        return ch.to_i32()
+    }
+    0
+}
+
+/// The key to process in place of `event`, or None when the remapper
+/// dropped it.
+pub fn InputManager.remap_key(mut m: InputManager, down: bool, event: RawKeyEvent) -> Option<RawKeyEvent> {
+    if down {
+        m.key_remapper.remap_key_down(event.clone())
+    } else {
+        m.key_remapper.remap_key_up(event.clone())
+    }
+}
+
+/// OSRS GameApplet.keyPressed. `prioritize_chat` is the construction
+/// build menu's path: nothing is remapped and handlers are skipped
+/// there (the original owns every key in that mode).
+pub fn InputManager.on_key_down(mut m: InputManager, event_in: RawKeyEvent, prioritize_chat: bool) -> KeyDownOutcome needs { host.Clock } {
+    m.set_shift_held(event_in.shift || event_in.key_code == 16)
+    // Read before remapping, so the Enter that ends typing still
+    // reaches the chat it sends.
+    let chat_blocked0: bool = !prioritize_chat && m.key_remapper.is_chat_input_blocked()
+    let remapped: Option<RawKeyEvent> = if prioritize_chat {
+        .Some(event_in.clone())
+    } else {
+        m.remap_key(true, event_in.clone())
+    }
+    let event: RawKeyEvent = match remapped {
+        .Some(e) => e.clone(),
+        .None => return .Dropped,
+    }
+    // A character that opened the chat line ("/" with Key Remapping)
+    // is typed into it.
+    let chat_blocked: bool = if chat_blocked0 && scalar_count(event.key.clone()) == 1 {
+        m.key_remapper.is_chat_input_blocked()
+    } else {
+        chat_blocked0
+    }
+    m.idle_time = 0
+    let now: f64 = host.Clock.now_ms()
+    m.last_input_time_ms = now
+    m.last_key_time_ms = now
+    // A held Shift/Ctrl/Alt auto-repeats keydown. It is already held;
+    // queueing each repeat as a key press re-ran every onKey script.
+    if event.repeat && (event.key_code == 16 || event.key_code == 17 || event.key_code == 18) {
+        return .Dropped
+    }
+    let key_code: i32 = event.key_code
+    let char_code: i32 = if !event.ctrl && !event.alt && !event.meta && scalar_count(event.key.clone()) == 1 {
+        first_scalar(event.key.clone())
+    } else {
+        0
+    }
+    let osrs_key_code: i32 = to_osrs_key_code(key_code)
+    // Track OSRS internal key state for KEYHELD/KEYPRESSED opcodes.
+    if osrs_key_code != -1 {
+        if osrs_key_code > 0 && osrs_key_code < 128 {
+            m.key_array[osrs_key_code.to_u64()] = 1
+        }
+        if osrs_key_code >= 0 && osrs_key_code < m.osrs_key_state.len().to_i32() {
+            m.osrs_key_state[osrs_key_code.to_u64()] = 1
+        }
+        m.osrs_key_pressed_this_frame.insert(osrs_key_code)
+        // A held key's auto-repeat doesn't run key-down listeners
+        // again, so holding Ctrl+M opens the World Map once.
+        if !event.repeat {
+            m.key_down_codes.push(osrs_key_code)
+        }
+        if osrs_key_code == 82 {
+            m.keybind_sync_pending = true
+        }
+    }
+    // Widget onKey receives either an internal key code OR a typed
+    // character. Space is both: emit the key-press event first so
+    // onKey handlers see keyTyped=83, then the typed character.
+    if char_code >= 32 {
+        if osrs_key_code == 83 {
+            m.key_events.push(KeyEvent { key_typed: osrs_key_code, key_pressed: 0, code: event.code.clone(), chat_blocked: chat_blocked })
+        }
+        m.key_events.push(KeyEvent { key_typed: -1, key_pressed: char_code, code: event.code.clone(), chat_blocked: chat_blocked })
+        m.char_queue[m.write_index.to_u64()] = char_code
+        m.write_index = (m.write_index + 1) & 0x7f
+    } else if osrs_key_code != -1 {
+        m.key_events.push(KeyEvent { key_typed: osrs_key_code, key_pressed: 0, code: event.code.clone(), chat_blocked: chat_blocked })
+    }
+    // Track by code for camera controls.
+    m.keys.insert(event.code.clone(), true)
+    .Queued
+}
+
+/// OSRS GameApplet.keyReleased. Returns false when the remapper
+/// dropped the release.
+pub fn InputManager.on_key_up(mut m: InputManager, event_in: RawKeyEvent) -> bool needs { host.Clock } {
+    // Shift is read from the raw key, as on press.
+    if event_in.key_code == 16 {
+        m.set_shift_held(false)
+    }
+    // A remapped key is released as the key it was pressed as.
+    let remapped: Option<RawKeyEvent> = m.remap_key(false, event_in.clone())
+    let event: RawKeyEvent = match remapped {
+        .Some(e) => e.clone(),
+        .None => return false,
+    }
+    // Consuming a release must not leave native camera, modifier or
+    // CS2 keys held.
+    m.release_key(event.key_code, event.code.clone())
+    m.idle_time = 0
+    m.last_input_time_ms = host.Clock.now_ms()
+    true
+}
+
+/// Stops holding a key, for the camera, Ctrl and the cache's key-up
+/// listeners.
+pub fn InputManager.release_key(mut m: InputManager, key_code: i32, code: str) {
+    let osrs_key_code: i32 = to_osrs_key_code(key_code)
+    if osrs_key_code != -1 {
+        if osrs_key_code > 0 && osrs_key_code < 128 {
+            m.key_array[osrs_key_code.to_u64()] = 0
+        }
+        if osrs_key_code >= 0 && osrs_key_code < m.osrs_key_state.len().to_i32() {
+            m.osrs_key_state[osrs_key_code.to_u64()] = 0
+        }
+        if osrs_key_code == 82 {
+            m.keybind_sync_pending = true
+        }
+        m.key_up_codes.push(osrs_key_code)
+    }
+    let _ = m.keys.remove(code.clone())
+}
+
+/// Focus lost (OSRS: focusLost): every held key releases.
+pub fn InputManager.on_focus_out(mut m: InputManager) {
+    let i: u64 = 0
+    while i < m.key_array.len() {
+        m.key_array[i] = 0
+        i += 1
+    }
+    // Clear OSRS internal key states; key-up listeners see every held
+    // key released.
+    let j: u64 = 0
+    while j < m.osrs_key_state.len() {
+        if m.osrs_key_state[j] == 1 {
+            m.key_up_codes.push(j.to_i32())
+        }
+        m.osrs_key_state[j] = 0
+        j += 1
+    }
+    m.osrs_key_pressed_this_frame.clear()
+    m.set_shift_held(false)
+    m.keys.clear()
+    m.keybind_sync_pending = true
+    m.reset_mouse()
+}
+
+/// Window focus report (game.App.focus): losing it releases everything.
+pub fn InputManager.on_focus(mut m: InputManager, on: bool) {
+    if !on {
+        m.on_focus_out()
+    }
+}
+
+/// Committed text that did not arrive as key presses (IME commits,
+/// pastes): typed like keydown characters.
+pub fn InputManager.on_text_input(mut m: InputManager, text: str) needs { host.Clock } {
+    let chars: Vec<str> = []
+    for ch: u32 in text.clone().chars() {
+        chars.push(std.text.from_scalar(ch))
+    }
+    let i: u64 = 0
+    while i < chars.len() {
+        let code: i32 = first_scalar(chars[i].clone())
+        if code >= 32 {
+            m.key_events.push(KeyEvent { key_typed: -1, key_pressed: code, code: "Unidentified".clone() })
+            m.char_queue[m.write_index.to_u64()] = code
+            m.write_index = (m.write_index + 1) & 0x7f
+        }
+        i += 1
+    }
+    if !chars.is_empty() {
+        m.note_activity()
+        m.last_key_time_ms = m.last_input_time_ms
+    }
+}
+
+/// One page key report (game.App.key): kind down 0 / up 1.
+pub fn InputManager.on_key_event(mut m: InputManager, kind: i32, code: str, text: str, mods: i32, repeat: bool) -> KeyDownOutcome needs { host.Clock } {
+    let event: RawKeyEvent = raw_key_event(code.clone(), text.clone(), mods, repeat)
+    match kind {
+        KEY_DOWN => m.on_key_down(event.clone(), false),
+        KEY_UP => {
+            m.on_key_up(event.clone())
+            .Queued
+        }
+        _ => .Dropped,
+    }
+}

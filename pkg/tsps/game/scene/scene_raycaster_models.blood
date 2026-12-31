@@ -1,0 +1,1357 @@
+// game/scene/SceneRaycaster.ts (part 2) — NPC/player/deck picking and the
+// model-intersection tests (loc meshes, posed NPC triangles, attached
+// graphics) in the ray-aligned mouse frame. See scene_raycaster.blood for
+// the tile walk.
+namespace game.scene
+
+fn nearest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (.None, other) => other,
+        (mine, .None) => mine,
+        (.Some(x), .Some(y)) => if y < x { .Some(y) } else { .Some(x) },
+    }
+}
+
+/// How far the deck an actor stands on is turned, which its graphics turn with.
+fn deck_heading(app: game.App, world_view_id: i32) -> i32 {
+    if world_view_id < 0 { return 0 }
+    match app.world_view_manager.get_world_entity(world_view_id) {
+        .Some(entity) => entity.position.orientation.to_i32(),
+        .None => 0,
+    }
+}
+
+/// The app's factory loc loader as the base loader `transform` expects
+/// (the custom-definition arm contributes its archived base).
+fn base_loc_loader(app: game.App) -> rs.config.loctype.LocTypeLoader {
+    match app.loc_type_loader {
+        .Standard(l) => l.clone(),
+        .Custom(c) => .Archived(c.base.clone()),
+    }
+}
+
+/// The app's custom NPC loader as the base loader `transform` expects.
+fn base_npc_loader(app: game.App) -> custom.npcs.CustomNpcTypeLoader {
+    custom.npcs.CustomNpcTypeLoader.duplicate(app.npc_type_loader)
+}
+/// The app's custom seq loader as the base seq loader.
+fn base_seq_loader(app: game.App) -> rs.config.seqtype.SeqTypeLoader {
+    app.seq_type_loader.base.base.clone()
+}
+
+/// The app's seq loader as the archive loader `LocModelLoader.new` expects.
+fn base_seq_archive_loader(app: game.App) -> Option<rs.config.seqtype.ArchiveSeqTypeLoader> {
+    match base_seq_loader(app) {
+        .Archive(a) => .Some(a),
+        .Archived(c) => .Some(c.base.clone()),
+        .Index(_) => .None,
+    }
+}
+
+// --- Providers (renderer calls; see scene_raycaster.blood) ---
+
+fn npc_pick_triangles(mut rc: SceneRaycaster, mut app: game.App, ecs_id: i32, server_id: i32) -> Option<FlatPoints> needs { host.Cache, host.Log, host.Clock } {
+    let pose = pose_npc_model(mut rc, mut app, ecs_id, server_id)?
+    build_npc_pick_triangles(pose.model.clone(), pose.scene_x, pose.scene_z, pose.base_y, pose.cos, pose.sin, pose.flat)
+}
+
+fn npc_model_triangles(mut rc: SceneRaycaster, mut app: game.App, ecs_id: i32, server_id: i32) -> Option<Vec<(f64, f64, f64)>> needs { host.Cache, host.Log, host.Clock } {
+    let pose = pose_npc_model(mut rc, mut app, ecs_id, server_id)?
+    build_npc_model_highlight_triangles(pose.model.clone(), pose.scene_x, pose.scene_z, pose.base_y, pose.cos, pose.sin, pose.flat)
+}
+
+/// An NPC's current model and where the scene places it, for its pick test
+/// and highlight triangles (TS poseNpcModel's result).
+pub struct NpcPose {
+    pub model: rs.model.Model
+    pub scene_x: i32
+    pub scene_z: i32
+    pub base_y: f64
+    pub cos: f64
+    pub sin: f64
+    pub flat: bool
+    pub plane: i32
+}
+
+/// TS poseNpcModel: the posed model, its scene placement and height, as the
+/// NPC shaders draw it (bridge-aware standing height, animation lift, deck
+/// height aboard a world entity).
+fn pose_npc_model(mut rc: SceneRaycaster, mut app: game.App, ecs_id: i32, server_id: i32) -> Option<NpcPose> needs { host.Cache, host.Log, host.Clock } {
+    if !app.npc_ecs.is_active(ecs_id) || !app.npc_ecs.is_linked(ecs_id) { return .None }
+    if app.npc_ecs.get_server_id(ecs_id) != server_id { return .None }
+    let action_seq_id = app.npc_ecs.get_seq_id(ecs_id)
+    let action_delay = app.npc_ecs.get_seq_delay(ecs_id)
+    let on_deck = app.npc_ecs.get_world_view_id(ecs_id) >= 0
+    let movement_seq_id: i32 = -1
+    let idle_seq_id: i32 = -1
+    let overlay_layered: bool = false
+    let deck_height: i32 = 0
+    let extracted_loader: Option<rs.config.npctype.NpcModelLoader> = match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            let found_loader: Option<rs.config.npctype.NpcModelLoader> = match renderer.get_interact_npc_model_loader(mut app) {
+                .Some(l) => {
+                    let seq_ids = renderer.resolve_npc_movement_sequence_ids(mut app, ecs_id)
+                    movement_seq_id = seq_ids.movement_seq_id
+                    idle_seq_id = seq_ids.idle_seq_id
+                    let action_active_pre = action_seq_id >= 0 && action_delay == 0
+                    overlay_layered = action_active_pre && renderer.should_layer_npc_movement_sequence(mut app, action_seq_id, movement_seq_id, idle_seq_id)
+                    if on_deck {
+                        deck_height = renderer.get_world_entity_deck_height(0, 0)
+                    }
+                    .Some(l)
+                }
+                .None => .None,
+            }
+            match move app.renderer {
+                .Some(placeholder) => {
+                    app.renderer = .Some(move placeholder)
+                    render.WebGLOsrsRenderer.release(move renderer)
+                }
+                .None => {
+                    app.renderer = .Some(move renderer)
+                }
+            }
+            found_loader
+        }
+        .None => {
+            app.renderer = .None
+            .None
+        }
+    }
+    let loader = match move extracted_loader {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let npc_type_id = app.npc_ecs.get_npc_type_id(ecs_id)
+    let npc_type = match try app.npc_type_loader.load_cloned(npc_type_id) {
+        .Ok(t) => t,
+        .Err(_) => {
+            rs.config.npctype.NpcModelLoader.release(move loader)
+            return .None
+        }
+    }
+    let action_active = action_seq_id >= 0 && action_delay == 0
+    let seq_id = if action_active { action_seq_id } else { movement_seq_id }
+    let frame = std.num.max(0, if action_active { app.npc_ecs.get_frame_index(ecs_id) } else { app.npc_ecs.get_movement_frame_index(ecs_id) })
+    let movement_frame = std.num.max(0, app.npc_ecs.get_movement_frame_index(ecs_id))
+    let overlay_seq_id = if action_active && overlay_layered { movement_seq_id } else { -1 }
+    let model_opt: Option<rs.model.Model> = .None
+    if seq_id >= 0 {
+        model_opt = loader.get_model(npc_type.clone(), seq_id, frame, overlay_seq_id, if overlay_seq_id >= 0 { movement_frame } else { -1 }, .None, false) catch {
+            _ => .None,
+        }
+    }
+    let model = match model_opt {
+        .Some(m) => m,
+        .None => match loader.get_model(npc_type.clone(), -1, -1, -1, -1, .None, false) catch {
+            _ => .None,
+        } {
+            .Some(m) => m,
+            .None => {
+                rs.config.npctype.NpcModelLoader.release(move loader)
+                return .None
+            }
+        },
+    }
+    if model.vertices_count <= 0 || model.vertices_x.is_empty() || model.vertices_y.is_empty() || model.vertices_z.is_empty() {
+        rs.config.npctype.NpcModelLoader.release(move loader)
+        return .None
+    }
+    let map_id = app.npc_ecs.get_map_id(ecs_id)
+    let map_x = (map_id >> 8) & 255
+    let map_y = map_id & 255
+    let center_scene_x = (map_x << 13) + app.npc_ecs.get_x(ecs_id)
+    let center_scene_z = (map_y << 13) + app.npc_ecs.get_y(ecs_id)
+    let plane = app.npc_ecs.get_level(ecs_id)
+    let npc_types = base_npc_loader(app)
+    let seq_types = game.PreloadedSeqLookup.for_app(mut app, [app.npc_ecs.get_seq_id(ecs_id), movement_seq_id, idle_seq_id])
+    let base_y = sample_actor_standing_height_for_world_tile(rc.map_manager.clone(), center_scene_x.to_f64() / 128.0, center_scene_z.to_f64() / 128.0, plane, npc_footprint(app.npc_ecs.clone(), mut npc_types, ecs_id), BridgePlaneStrategy.Render).height
+    base_y -= npc_height_offset_with_movement(app.npc_ecs.clone(), mut rc.seq_height_cache, mut seq_types, ecs_id, movement_seq_id, idle_seq_id).to_f64() / 128.0
+    if on_deck {
+        base_y += deck_height.to_f64() / 128.0
+    }
+    let angle = app.npc_ecs.get_rotation(ecs_id).to_f64() * rs.RS_TO_RADIANS
+    // Under a boat only its flat shape is there to click and outline.
+    let flat = app.world_view_manager.flattened_npcs.contains(ecs_id)
+    custom.npcs.CustomNpcTypeLoader.release(move npc_types)
+    rs.config.npctype.NpcModelLoader.release(move loader)
+    .Some(NpcPose {
+        model: model,
+        scene_x: center_scene_x,
+        scene_z: center_scene_z,
+        base_y: base_y,
+        cos: angle.cos(),
+        sin: angle.sin(),
+        flat: flat,
+        plane: plane,
+    })
+}
+
+fn npc_model_face_count(model: rs.model.Model) -> i32 {
+    std.num.min(std.num.min(model.face_count, model.indices1.len().to_i32()), std.num.min(model.indices2.len().to_i32(), model.indices3.len().to_i32()))
+}
+
+fn npc_face_hidden(model: rs.model.Model, face_alphas: Vec<i32>, iu: u64) -> bool {
+    (!model.face_colors3.is_empty() && iu < model.face_colors3.len() && model.face_colors3[iu] == -2)
+        || (!face_alphas.is_empty() && iu < face_alphas.len() && (face_alphas[iu] & 255) >= 254)
+}
+
+/// The NPC model's triangles in world space (TS
+/// buildNpcModelHighlightTriangles over buildModelTrianglePoints): hidden
+/// (faceColors3 -2), see-through (alpha >= 254), broken-index, non-finite
+/// and degenerate faces are left out.
+pub fn build_npc_model_highlight_triangles(model: rs.model.Model, scene_x: i32, scene_z: i32, base_y: f64, cos: f64, sin: f64, flat: bool) -> Option<Vec<(f64, f64, f64)>> {
+    let vertex_count = model.vertices_count
+    if vertex_count <= 0 || model.indices1.is_empty() || model.indices2.is_empty() || model.indices3.is_empty() { return .None }
+    let face_count = npc_model_face_count(model.clone())
+    if face_count <= 0 { return .None }
+    let xs = model.vertices_x.clone()
+    let ys = model.vertices_y.clone()
+    let zs = model.vertices_z.clone()
+    let world: Vec<(f64, f64, f64)> = []
+    let valid: Vec<bool> = []
+    let i: i32 = 0
+    while i < vertex_count {
+        let iu = i.to_u64()
+        let vx = if iu < xs.len() { xs[iu].to_f64() } else { 0.0 }
+        let vy = if iu < ys.len() { ys[iu].to_f64() } else { 0.0 }
+        let vz = if iu < zs.len() { zs[iu].to_f64() } else { 0.0 }
+        let vxi = js.to_int32(vx).to_f64()
+        let vzi = js.to_int32(vz).to_f64()
+        let rx = vxi * cos + vzi * sin
+        let rz = -vxi * sin + vzi * cos
+        let wy = base_y + (if flat { flattened_height(vy) } else { vy }) / 128.0
+        let x = (scene_x.to_f64() + rx) / 128.0
+        let z = (scene_z.to_f64() + rz) / 128.0
+        world.push((x, wy, z))
+        valid.push(x.is_finite() && wy.is_finite() && z.is_finite())
+        i += 1
+    }
+    let face_alphas: Vec<i32> = match model.face_alphas.clone() {
+        .Some(alphas) => alphas,
+        .None => [],
+    }
+    let out: Vec<(f64, f64, f64)> = []
+    let f: i32 = 0
+    while f < face_count {
+        let iu = f.to_u64()
+        if !npc_face_hidden(model.clone(), face_alphas.clone(), iu) {
+            let a = model.indices1[iu]
+            let b = model.indices2[iu]
+            let c = model.indices3[iu]
+            if a >= 0 && b >= 0 && c >= 0 && a < vertex_count && b < vertex_count && c < vertex_count
+                && valid[a.to_u64()] && valid[b.to_u64()] && valid[c.to_u64()] {
+                let va = world[a.to_u64()]
+                let vb = world[b.to_u64()]
+                let vc = world[c.to_u64()]
+                let abx = vb.0 - va.0
+                let aby = vb.1 - va.1
+                let abz = vb.2 - va.2
+                let acx = vc.0 - va.0
+                let acy = vc.1 - va.1
+                let acz = vc.2 - va.2
+                let nx = aby * acz - abz * acy
+                let ny = abz * acx - abx * acz
+                let nz = abx * acy - aby * acx
+                if nx * nx + ny * ny + nz * nz > 0.0000000001 {
+                    out.push(va)
+                    out.push(vb)
+                    out.push(vc)
+                }
+            }
+        }
+        f += 1
+    }
+    .Some(out)
+}
+
+/// build_npc_model_highlight_triangles as flat f32 values for the pick test
+/// (TS buildNpcPickTriangles): `points` holds `count` triangles of three
+/// x/y/z points, valid until the next call in TS; here it is owned.
+pub fn build_npc_pick_triangles(model: rs.model.Model, scene_x: i32, scene_z: i32, base_y: f64, cos: f64, sin: f64, flat: bool) -> Option<FlatPoints> {
+    let vertex_count = model.vertices_count
+    if vertex_count <= 0 || model.indices1.is_empty() || model.indices2.is_empty() || model.indices3.is_empty() { return .None }
+    let face_count = npc_model_face_count(model.clone())
+    if face_count <= 0 { return .None }
+    let xs = model.vertices_x.clone()
+    let ys = model.vertices_y.clone()
+    let zs = model.vertices_z.clone()
+    let vertices: Vec<f32> = []
+    let i: i32 = 0
+    while i < vertex_count {
+        let iu = i.to_u64()
+        let vx = js.to_int32(if iu < xs.len() { xs[iu].to_f64() } else { 0.0 }).to_f64()
+        let vz = js.to_int32(if iu < zs.len() { zs[iu].to_f64() } else { 0.0 }).to_f64()
+        let vy = if iu < ys.len() { ys[iu].to_f64() } else { 0.0 }
+        let wy = base_y + (if flat { flattened_height(vy) } else { vy }) / 128.0
+        vertices.push(((scene_x.to_f64() + vx * cos + vz * sin) / 128.0).to_f32())
+        vertices.push(wy.to_f32())
+        vertices.push(((scene_z.to_f64() - vx * sin + vz * cos) / 128.0).to_f32())
+        i += 1
+    }
+    let face_alphas: Vec<i32> = match model.face_alphas.clone() {
+        .Some(alphas) => alphas,
+        .None => [],
+    }
+    let points: Vec<f32> = []
+    let f: i32 = 0
+    while f < face_count {
+        let iu = f.to_u64()
+        if !npc_face_hidden(model.clone(), face_alphas.clone(), iu) {
+            let a = model.indices1[iu]
+            let b = model.indices2[iu]
+            let c = model.indices3[iu]
+            if a >= 0 && b >= 0 && c >= 0 && a < vertex_count && b < vertex_count && c < vertex_count {
+                let ab = a.to_u64() * 3
+                let bb = b.to_u64() * 3
+                let cb = c.to_u64() * 3
+                let ax = vertices[ab].to_f64()
+                let ay = vertices[ab + 1].to_f64()
+                let az = vertices[ab + 2].to_f64()
+                let bx = vertices[bb].to_f64()
+                let by = vertices[bb + 1].to_f64()
+                let bz = vertices[bb + 2].to_f64()
+                let cx = vertices[cb].to_f64()
+                let cy = vertices[cb + 1].to_f64()
+                let cz = vertices[cb + 2].to_f64()
+                let nx = (by - ay) * (cz - az) - (bz - az) * (cy - ay)
+                let ny = (bz - az) * (cx - ax) - (bx - ax) * (cz - az)
+                let nz = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+                // Also drops a face with a vertex that is not a number.
+                if nx * nx + ny * ny + nz * nz > 0.0000000001 {
+                    points.push(vertices[ab])
+                    points.push(vertices[ab + 1])
+                    points.push(vertices[ab + 2])
+                    points.push(vertices[bb])
+                    points.push(vertices[bb + 1])
+                    points.push(vertices[bb + 2])
+                    points.push(vertices[cb])
+                    points.push(vertices[cb + 1])
+                    points.push(vertices[cb + 2])
+                }
+            }
+        }
+        f += 1
+    }
+    if points.is_empty() { return .None }
+    .Some(FlatPoints {
+        points: points,
+        count: (points.len() / 3).to_i32(),
+        origin_x: .Some(scene_x.to_f64() / 128.0),
+        origin_y: .Some(base_y),
+        origin_z: .Some(scene_z.to_f64() / 128.0),
+    })
+}
+
+/// kind: 0 = player, 1 = npc (the TS "player" | "npc" union).
+fn attached_gfx_meshes(mut app: game.App, kind: i32, server_id: i32) -> Option<Vec<AttachedGfxMesh>> needs { host.Cache, host.Log, host.Clock } {
+    match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            let meshes: Option<Vec<AttachedGfxMesh>> = renderer.attached_gfx_meshes(mut app, kind, server_id)
+            match move app.renderer {
+                .Some(placeholder) => {
+                    app.renderer = .Some(move placeholder)
+                    render.WebGLOsrsRenderer.release(move renderer)
+                }
+                .None => {
+                    app.renderer = .Some(move renderer)
+                }
+            }
+            meshes
+        },
+        .None => { app.renderer = .None; .None },
+    }
+}
+
+fn gfx_kind_player() -> i32 { 0 }
+fn gfx_kind_npc() -> i32 { 1 }
+
+// --- Resolved definition types ---
+
+fn load_resolved_loc_type(mut app: game.App, id: i32) -> Option<rs.config.loctype.LocType> needs { host.Cache, host.Log, host.Clock } {
+    let loc = match try app.loc_type_loader.load_cloned(id) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    if loc.transforms.is_some() {
+        match loc.transform_id(app.var_manager) {
+            .Some(variant_id) => {
+                match try app.loc_type_loader.load_cloned(variant_id) {
+                    .Ok(t) => return .Some(t),
+                    .Err(_) => return .None,
+                }
+            }
+            .None => return .Some(loc),
+        }
+    }
+    .Some(loc)
+}
+
+pub fn SceneRaycaster.get_resolved_loc_type(mut rc: SceneRaycaster, mut app: game.App, loc_id: i32, use_scratch: bool) -> Option<rs.config.loctype.LocType> needs { host.Cache, host.Log, host.Clock } {
+    let id = loc_id
+    let cached = if use_scratch {
+        rc.resolved_loc_types.get_cloned(id)
+    } else {
+        rc.resolved_loc_type_cache.get_cloned(id)
+    }
+    match cached {
+        .Some(t) => return .Some(t),
+        .None => {}
+    }
+    let resolved = load_resolved_loc_type(mut app, id)
+    match resolved.clone() {
+        .Some(t) => {
+            if use_scratch {
+                rc.resolved_loc_types.insert(id, t)
+            } else {
+                rc.resolved_loc_type_cache.insert(id, t)
+            }
+        }
+        .None => {}
+    }
+    resolved
+}
+
+pub fn is_loc_type_interactive(loc_type: rs.config.loctype.LocType) -> bool {
+    for action in loc_type.actions.view_of() {
+        match action {
+            .Some(a) => {
+                if !a.is_empty() { return true }
+            }
+            .None => {}
+        }
+    }
+    loc_type.is_interactive == 1
+}
+
+/// Load an NPC type and follow its var transforms; None mirrors the TS
+/// try/catch (definitions still streaming) and model-less missing types.
+fn load_resolved_npc_type(mut app: game.App, interact_id: i32) -> Option<rs.config.npctype.NpcType> needs { host.Cache, host.Log, host.Clock } {
+    let current = match try app.npc_type_loader.load_cloned(interact_id) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let guard: i32 = 0
+    while current.transforms.is_some() && guard < 100 {
+        guard += 1
+        match current.transform_id(app.var_manager) {
+            .Some(variant_id) => {
+                match try app.npc_type_loader.load_cloned(variant_id) {
+                    .Ok(t) => { current = t }
+                    .Err(_) => return .None,
+                }
+            }
+            .None => break,
+        }
+    }
+    .Some(current)
+}
+
+// --- NPC hits ---
+
+pub fn SceneRaycaster.collect_npc_hits_for_map(mut rc: SceneRaycaster, mut app: game.App, map: render.WebGLMapSquare, ray: game.math.Ray, max_distance: f64, mut hits: Vec<SceneRaycastHit>, base_plane: Option<i32>) needs { host.Cache, host.Log, host.Clock } {
+    let ids = app.npc_ecs.query_by_map(map.map_x, map.map_y)
+    if ids.is_empty() { return }
+    let map_id = map.id
+    for ecs_raw in ids.view_of() {
+        let ecs_id = ecs_raw
+        if ecs_id <= 0 { continue }
+        // Ignore NPCs no longer linked to a server entity; these can linger
+        // in the ECS when their map is unstreamed.
+        if !app.npc_ecs.is_active(ecs_id) || !app.npc_ecs.is_linked(ecs_id) { continue }
+        if app.npc_ecs.get_map_id(ecs_id) != map_id { continue }
+        if app.npc_ecs.get_world_view_id(ecs_id) >= 0 { continue }
+
+        let world_x = app.npc_ecs.get_world_x(ecs_id).to_f64() / 128.0
+        let world_z = app.npc_ecs.get_world_y(ecs_id).to_f64() / 128.0
+        let size = std.num.max(1, app.npc_ecs.get_size(ecs_id))
+        // Interaction speaks the cache's type id, not a customised render id.
+        let interact_id = app.npc_type_loader.overrides.base_npc_type_id(app.npc_ecs.get_npc_type_id(ecs_id))
+        if interact_id < 0 { continue }
+        let npc_plane = app.npc_ecs.get_level(ecs_id)
+        let npc_type = match load_resolved_npc_type(mut app, interact_id) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        // Model-less NPC spawns must not intercept objects behind their box.
+        if !rs.config.npctype.npc_type_has_model(.Some(npc_type.clone())) { continue }
+        let height_tiles = npc_default_height(mut app, npc_type.id).to_f64() / 128.0
+
+        // Coarse cull before posing the model.
+        let reach = size.to_f64() * 0.5 + height_tiles
+        let server_id = app.npc_ecs.get_server_id(ecs_id)
+        let graphics = attached_gfx_meshes(mut app, gfx_kind_npc(), server_id)
+        if graphics.is_none() && !game.math.ray_crosses_footprint(ray, world_x - reach, world_z - reach, world_x + reach, world_z + reach) { continue }
+        let ground_y = sample_standing_height_at(rc, app, world_x, world_z, npc_plane, npc_footprint(app.npc_ecs.clone(), mut app.npc_type_loader, ecs_id))
+        let coarse = game.math.ray_box_entry(ray, world_x - reach, ground_y - height_tiles * 1.5 - 0.5, world_z - reach, world_x + reach, ground_y + 0.5, world_z + reach)
+        let reached = !coarse.is_nan() && coarse <= max_distance
+        if graphics.is_none() && !reached { continue }
+
+        let is_fishing_spot = std.text.contains(std.text.lower(npc_type.name.clone()), "fishing spot")
+        let t_hit: Option<f64> = .None
+        if reached {
+            if is_fishing_spot {
+                t_hit = intersect_fishing_spot(ray, max_distance, world_x, world_z, ground_y, height_tiles, size)
+            } else {
+                let triangles: Option<FlatPoints> = match npc_pick_triangles(mut rc, mut app, ecs_id, server_id) {
+                    .Some(fp) => .Some(fp),
+                    .None => {
+                        let tris = npc_model_triangles(mut rc, mut app, ecs_id, server_id)
+                        rc.flatten_points(tris)
+                    }
+                }
+                t_hit = match triangles {
+                    .Some(tri) => {
+                        if tri.count >= 3 {
+                            rc.intersect_npc_model(mut app, ray, max_distance, tri, size == 1, world_x, ground_y, world_z)
+                        } else {
+                            npc_fallback_box(ray, max_distance, world_x, ground_y, world_z, size, height_tiles)
+                        }
+                    }
+                    .None => npc_fallback_box(ray, max_distance, world_x, ground_y, world_z, size, height_tiles),
+                }
+            }
+        }
+        match graphics {
+            .Some(meshes) => {
+        let seq_types = game.PreloadedSeqLookup.for_app(mut app, [app.npc_ecs.get_seq_id(ecs_id), npc_type.idle_seq_id])
+        let offset = npc_height_offset_values(app.npc_ecs.clone(), mut rc.seq_height_cache, mut seq_types, ecs_id, npc_type.clone())
+                let flat = app.world_view_manager.flattened_npcs.contains(ecs_id)
+                t_hit = nearest(t_hit, rc.intersect_attached_gfx(mut app, ray, max_distance, meshes, size == 1, world_x, ground_y - offset.to_f64() / 128.0, world_z, app.npc_ecs.get_rotation(ecs_id), flat))
+            }
+            .None => {}
+        }
+        match t_hit {
+            .Some(t) => {
+                hits.push(SceneRaycastHit {
+                    t: t,
+                    interact_type: render.InteractType.Npc,
+                    interact_id: interact_id,
+                    map_id: map_id,
+                    tile_x: .Some(world_x.floor().to_i32()),
+                    tile_y: .Some(world_z.floor().to_i32()),
+                    npc_server_id: if server_id > 0 { .Some(server_id) } else { .None },
+                    npc_ecs_id: .Some(ecs_id),
+                })
+            }
+            .None => {}
+        }
+    }
+}
+
+fn npc_fallback_box(ray: game.math.Ray, max_distance: f64, world_x: f64, ground_y: f64, world_z: f64, size: i32, height_tiles: f64) -> Option<f64> {
+    // Model still streaming: its footprint up to its height.
+    let half = std.f64.max(0.32, size.to_f64() * 0.42)
+    let height = std.f64.max(0.5, height_tiles)
+    match game.math.ray_intersects_box(ray, [world_x - half, ground_y - height, world_z - half], [world_x + half, ground_y - 0.05, world_z + half]) {
+        .Some(h) => {
+            if h.t_min <= max_distance { .Some(std.f64.max(h.t_min, 0.0)) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// npc_height_offset with the TS idle-movement resolver inlined.
+/// npc_height_offset with explicit movement/idle seq ids (the TS
+/// resolveNpcMovementSequenceIds result poseNpcModel passes).
+fn npc_height_offset_with_movement<L: game.SeqTypeLookup>(npcs: game.ecs.NpcEcs, mut cache: game.scene.SeqHeightCache, mut seq_types: L, ecs_id: i32, movement_seq_id: i32, idle_seq_id: i32) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    npc_height_offset(npcs, mut cache, mut seq_types, ecs_id, { => (movement_seq_id, idle_seq_id) })
+}
+
+fn npc_height_offset_values<L: game.SeqTypeLookup>(npcs: game.ecs.NpcEcs, mut cache: game.scene.SeqHeightCache, mut seq_types: L, ecs_id: i32, npc_type: rs.config.npctype.NpcType) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    // TS idleMovement: both the movement and idle seq are the type's idleSeqId.
+    let idle = npc_type.idle_seq_id
+    npc_height_offset_with_movement(npcs, mut cache, mut seq_types, ecs_id, idle, idle)
+}
+
+/// Fishing spot models animate within their spawn footprint, so picking uses
+/// a size-based area centred on the NPC for the whole animation.
+fn intersect_fishing_spot(ray: game.math.Ray, max_distance: f64, world_x: f64, world_z: f64, ground_y: f64, height_tiles: f64, size: i32) -> Option<f64> {
+    let half_size = std.f64.max(0.5, size.to_f64() * 0.5)
+    let height = std.f64.max(0.5, height_tiles)
+    match game.math.ray_intersects_box(ray, [world_x - half_size, ground_y - height, world_z - half_size], [world_x + half_size, ground_y + 0.05, world_z + half_size]) {
+        .Some(hit) => {
+            let t_hit = std.f64.max(hit.t_min, 0.0)
+            if t_hit <= max_distance { .Some(t_hit) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// NPCs aboard a boat: their pick box goes where the deck is drawn, with the
+/// deck scene's height; their tile stays the deck tile.
+pub fn SceneRaycaster.collect_deck_npc_hits(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, max_distance: f64, mut hits: Vec<SceneRaycastHit>, base_plane: Option<i32>) needs { host.Cache, host.Log, host.Clock } {
+    let active_ids: Vec<i32> = []
+    app.npc_ecs.for_each_active({ id => active_ids.push(id) })
+    let ecs_index: u64 = 0
+    while ecs_index < active_ids.len() {
+        let ecs_id = active_ids[ecs_index]
+        ecs_index += 1
+        let world_view_id = app.npc_ecs.get_world_view_id(ecs_id)
+        if world_view_id < 0 || !app.npc_ecs.is_linked(ecs_id) || app.world_view_manager.is_flattened(world_view_id) { continue }
+        let view = match app.world_view_manager.get_world_view(world_view_id) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let npc_plane = app.npc_ecs.get_level(ecs_id)
+        let interact_id = app.npc_type_loader.overrides.base_npc_type_id(app.npc_ecs.get_npc_type_id(ecs_id))
+        if interact_id < 0 { continue }
+        let npc_type = match load_resolved_npc_type(mut app, interact_id) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        if !rs.config.npctype.npc_type_has_model(.Some(npc_type.clone())) { continue }
+        let height_tiles = npc_default_height(mut app, npc_type.id).to_f64() / 128.0
+        let deck_x = app.npc_ecs.get_world_x(ecs_id)
+        let deck_y = app.npc_ecs.get_world_y(ecs_id)
+        let projected = match deck_to_world(app, world_view_id, deck_x, deck_y) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let ground_y = sample_standing_height_at(rc, app, deck_x.to_f64() / 128.0, deck_y.to_f64() / 128.0, npc_plane, npc_footprint(app.npc_ecs.clone(), mut app.npc_type_loader, ecs_id))
+        let world_x = projected.x.to_f64() / 128.0
+        let world_z = projected.y.to_f64() / 128.0
+        let size = std.num.max(1, app.npc_ecs.get_size(ecs_id))
+        let t_hit = npc_fallback_box(ray, max_distance, world_x, ground_y, world_z, size, height_tiles)
+        let server_id = app.npc_ecs.get_server_id(ecs_id)
+        match attached_gfx_meshes(mut app, gfx_kind_npc(), server_id) {
+            .Some(meshes) => {
+                let seq_types = game.PreloadedSeqLookup.for_app(mut app, [app.npc_ecs.get_seq_id(ecs_id), npc_type.idle_seq_id])
+                let offset = npc_height_offset_values(app.npc_ecs.clone(), mut rc.seq_height_cache, mut seq_types, ecs_id, npc_type.clone())
+                t_hit = nearest(t_hit, rc.intersect_attached_gfx(mut app, ray, max_distance, meshes, size == 1, world_x, ground_y - offset.to_f64() / 128.0, world_z, app.npc_ecs.get_rotation(ecs_id) + deck_heading(app, world_view_id), false))
+            }
+            .None => {}
+        }
+        match t_hit {
+            .Some(t) => {
+                hits.push(SceneRaycastHit {
+                    t: t,
+                    interact_type: render.InteractType.Npc,
+                    interact_id: interact_id,
+                    map_id: view.overlay_map_id,
+                    tile_x: .Some(js.sar(deck_x, 7)),
+                    tile_y: .Some(js.sar(deck_y, 7)),
+                    npc_server_id: if server_id > 0 { .Some(server_id) } else { .None },
+                    npc_ecs_id: .Some(ecs_id),
+                })
+            }
+            .None => {}
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn SceneRaycaster.collect_player_hits(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, max_distance: f64, mut hits: Vec<SceneRaycastHit>, base_plane: Option<i32>) needs { host.Cache, host.Log, host.Clock } {
+    let n = app.player_ecs.size()
+    if n <= 0 { return }
+    let by_map: std.Map<i32, Vec<i32>> = std.Map.new()
+    let i: i32 = 0
+    while i < n {
+        if !app.player_ecs.get_is_hidden(i) {
+            let world_view_id = app.player_ecs.get_world_view_id(i)
+            let flattened_skip = world_view_id >= 0 && app.world_view_manager.is_flattened(world_view_id)
+            if !flattened_skip {
+                let map_id_opt: Option<i32> = if world_view_id >= 0 {
+                    match app.world_view_manager.get_world_view(world_view_id) {
+                        .Some(view) => std.Option.Some(view.overlay_map_id),
+                        .None => .None,
+                    }
+                } else {
+                    match rc.map_manager.get_map_for_world_tile(js.sar(app.player_ecs.get_x(i), 7), js.sar(app.player_ecs.get_y(i), 7)) {
+                        .Some(m) => .Some(m.id),
+                        .None => .None,
+                    }
+                }
+                match map_id_opt {
+                    .Some(map_id) => {
+                        let list = by_map.get_cloned(map_id) ?? []
+                        let list = list
+                        list.push(i)
+                        by_map.insert(map_id, list)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i += 1
+    }
+    rc.players_by_map = by_map
+
+    let visible_ids = rc.map_manager.visible_map_ids.clone()
+    let map_index: u64 = 0
+    while map_index < visible_ids.len() {
+        let map = match rc.map_manager.map_squares.get_cloned(visible_ids[map_index]) {
+            .Some(m) => m,
+            .None => {
+                map_index += 1
+                continue
+            }
+        }
+        map_index += 1
+        let player_indices = match rc.players_by_map.get_cloned(map.id) {
+            .Some(list) => list,
+            .None => continue,
+        }
+        if player_indices.is_empty() { continue }
+        let index_in_map: u64 = 0
+        while index_in_map < player_indices.len() {
+            let pid = player_indices[index_in_map]
+            let interact_id = PLAYER_INTERACT_BASE + (index_in_map.to_i32() & 32767)
+            index_in_map += 1
+            let px = app.player_ecs.get_x(pid)
+            let py = app.player_ecs.get_y(pid)
+            let player_plane = app.player_ecs.get_level(pid)
+            let world_x = px.to_f64() / 128.0
+            let world_z = py.to_f64() / 128.0
+            let world_view_id = app.player_ecs.get_world_view_id(pid)
+            if world_view_id >= 0 {
+                match deck_to_world(app, world_view_id, px, py) {
+                    .Some(p) => {
+                        world_x = p.x.to_f64() / 128.0
+                        world_z = p.y.to_f64() / 128.0
+                    }
+                    .None => continue,
+                }
+            }
+            let min_x = world_x - PLAYER_PICK_HALF_SIZE
+            let max_x = world_x + PLAYER_PICK_HALF_SIZE
+            let min_z = world_z - PLAYER_PICK_HALF_SIZE
+            let max_z = world_z + PLAYER_PICK_HALF_SIZE
+            let graphics = attached_gfx_meshes(mut app, gfx_kind_player(), app.player_ecs.get_server_id_for_index(pid) ?? -1)
+            if graphics.is_none() && !game.math.ray_crosses_footprint(ray, min_x, min_z, max_x, max_z) { continue }
+
+            // The deck scene gives the height; the box goes where drawn.
+            let seq_types = game.PreloadedSeqLookup.for_app(mut app, [app.player_ecs.get_anim_seq_id(pid), app.player_ecs.get_anim_movement_seq_id(pid), app.player_ecs.get_anim_seq(pid, game.ecs.PlayerAnimKey.Idle)])
+            let height_offset = player_height_offset(app.player_ecs.clone(), mut rc.seq_height_cache, mut seq_types, pid)
+            let ground_y = sample_standing_height_at(rc, app, px.to_f64() / 128.0, py.to_f64() / 128.0, player_plane, player_footprint(app.player_ecs.clone(), pid)) - height_offset.to_f64() / 128.0
+            let top_y = ground_y - std.f64.max(0.5, app.player_ecs.get_default_height_tiles(app.gear_visuals, pid) ?? 1.8)
+            let min_y = std.f64.min(ground_y, top_y)
+            let max_y = std.f64.max(ground_y, top_y)
+            let entry = game.math.ray_box_entry(ray, min_x, min_y, min_z, max_x, max_y, max_z)
+            let t_hit: Option<f64> = if entry.is_nan() { .None } else { .Some(std.f64.max(entry, 0.0)) }
+            match graphics {
+                .Some(meshes) => {
+                    t_hit = nearest(t_hit, rc.intersect_attached_gfx(mut app, ray, max_distance, meshes, true, world_x, ground_y, world_z, app.player_ecs.get_rotation(pid) + deck_heading(app, world_view_id), false))
+                }
+                .None => {}
+            }
+            match t_hit {
+                .Some(t) => {
+                    if t <= max_distance {
+                        hits.push(SceneRaycastHit {
+                            t: t,
+                            interact_type: render.InteractType.Npc,
+                            interact_id: interact_id,
+                            map_id: map.id,
+                            tile_x: .Some(world_x.floor().to_i32()),
+                            tile_y: .Some(world_z.floor().to_i32()),
+                            player_ecs_index: .Some(pid),
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+// --- Loc model meshes ---
+
+/// (modelType, rawRotation, modelRotation) from a packed type/rotation.
+fn decode_loc_model_type_rotation(packed_type_rot: i32) -> (rs.config.loctype.LocModelType, i32, i32) {
+    let raw_type = packed_type_rot & 63
+    let raw_rotation = js.sar(packed_type_rot, 6) & 3
+    let model_type = rs.config.loctype.LocModelType.from_value(raw_type) ?? rs.config.loctype.LocModelType.Normal
+    let model_rotation = raw_rotation
+    if model_type == rs.config.loctype.LocModelType.NormalDiagional {
+        model_type = rs.config.loctype.LocModelType.Normal
+        model_rotation = (raw_rotation + 4) & 7
+    }
+    if raw_type >= rs.config.loctype.LocModelType.WallDecorationOutside.value()
+        && raw_type <= rs.config.loctype.LocModelType.WallDecorationDiagonalDouble.value() {
+        model_type = rs.config.loctype.LocModelType.WallDecorationInside
+        if raw_type == rs.config.loctype.LocModelType.WallDecorationDiagonalInside.value() {
+            model_rotation = ((raw_rotation + 2) & 3) + 4
+        } else if raw_type != rs.config.loctype.LocModelType.WallDecorationOutside.value() {
+            model_rotation = raw_rotation + 4
+        }
+    }
+    (model_type, raw_rotation, model_rotation)
+}
+
+pub fn SceneRaycaster.get_interact_loc_model_loader(mut rc: SceneRaycaster, app: game.App) -> Option<rs.config.loctype.LocModelLoader> needs { host.Cache } {
+    match move rc.interact_loc_model_loader {
+        .Some(loader) => {
+            let copy: rs.config.loctype.LocModelLoader = loader.duplicate()
+            rc.interact_loc_model_loader = .Some(move loader)
+            return .Some(copy)
+        }
+        .None => {}
+    }
+    let seq_frame_loader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
+        .Some(l) => l,
+        .None => {
+            rc.interact_loc_model_loader = .None
+            return .None
+        },
+    }
+    let seq_archive_loader = match base_seq_archive_loader(app) {
+        .Some(a) => a,
+        .None => {
+            rc.interact_loc_model_loader = .None
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            return .None
+        },
+    }
+    let skeletal_seq_loader = rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(app.skeletal_seq_loader)
+    let loader = rs.config.loctype.LocModelLoader.new(
+        base_loc_loader(app),
+        app.model_loader,
+        app.texture_loader,
+        seq_archive_loader,
+        move seq_frame_loader,
+        skeletal_seq_loader,
+        rs.MathTables.new(),
+    )
+    match skeletal_seq_loader {
+        .Some(l) => rs.model.skeletal.SkeletalSeqLoader.release(move l),
+        .None => {}
+    }
+    rc.interact_loc_model_loader = .Some(loader.duplicate())
+    .Some(loader)
+}
+
+/// The square's animation of the loc at this fine position (relative to its
+/// render base).
+pub fn SceneRaycaster.animated_loc_at(mut rc: SceneRaycaster, map: render.WebGLMapSquare, loc_id: i32, level: i32, scene_x: i32, scene_z: i32, drawn_id: i32) -> Option<render.loc.LocAnimated> {
+    if map.locs_animated.is_empty() { return .None }
+    if rc.animated_index_map_id != map.id || rc.animated_index_stamp != map.locs_stamp {
+        rc.animated_loc_index = std.Map.new()
+        for loc in map.locs_animated.view_of() {
+            let key = animated_loc_key(loc.id, loc.x, loc.y)
+            let list = rc.animated_loc_index.get_cloned(key) ?? []
+            list.push(loc.clone())
+            rc.animated_loc_index.insert(key, list)
+        }
+        rc.animated_index_map_id = map.id
+        rc.animated_index_stamp = map.locs_stamp
+    }
+    let matches: Option<Vec<render.loc.LocAnimated>> = match rc.animated_loc_index.get_cloned(animated_loc_key(loc_id, scene_x, scene_z)) {
+        .Some(m) => .Some(m),
+        .None => rc.animated_loc_index.get_cloned(animated_loc_key(drawn_id, scene_x, scene_z)),
+    }
+    match matches {
+        .Some(list) => {
+            for entry in list.view_of() {
+                if entry.level == level { return .Some(entry.clone()) }
+            }
+            if list.is_empty() { .None } else { .Some(list[0].clone()) }
+        }
+        .None => .None,
+    }
+}
+
+fn animated_loc_key(id: i32, scene_x: i32, scene_z: i32) -> i64 {
+    ((id.to_i64() * 32768i64) + (scene_x.to_i64() + 1024i64)) * 32768i64 + (scene_z.to_i64() + 1024i64)
+}
+
+/// OSRS click-tests a loc's model as drawn: an animated loc uses its current
+/// frame (the first, for skeletal ones); one not animated yet its first frame.
+pub fn SceneRaycaster.get_loc_model_mesh(mut rc: SceneRaycaster, mut app: game.App, loc_type: rs.config.loctype.LocType, model_type: rs.config.loctype.LocModelType, model_rotation: i32, animated: Option<render.loc.LocAnimated>) -> Option<LocModelMesh> needs { host.Cache, host.Log, host.Clock } {
+    let seq_id = match animated.clone() {
+        .Some(a) => match a.seq_type.clone() {
+            .Some(s) => s.id,
+            .None => -1,
+        },
+        .None => loc_type.seq_id,
+    }
+    let seq_frame = if seq_id == -1 {
+        -1
+    } else {
+        match animated.clone() {
+            .Some(a) => {
+                let skeletal = match a.seq_type.clone() {
+                    .Some(s) => s.is_skeletal_seq(),
+                    .None => false,
+                }
+                if skeletal { 0 } else { a.frame }
+            }
+            .None => 0,
+        }
+    }
+    // Model types take 5 bits, rotations 3, frames 16.
+    let model_key = loc_type.id * 256 + model_type.value() * 8 + model_rotation
+    let frame_key = (seq_id + 1) * 65536 + seq_frame + 1
+    match rc.loc_model_mesh_cache.get_cloned(model_key) {
+        .Some(frames) => {
+            match frames.get_cloned(frame_key) {
+                .Some(mesh) => return .Some(mesh),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let loader = match rc.get_interact_loc_model_loader(app) {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    // Animated locs can park parts of their base model far from where they
+    // draw, so test a posed frame. Frame-cycle/interpolation default as TS.
+    let model = match loader.get_model_animated(loc_type.clone(), model_type, model_rotation, seq_id, seq_frame, 0, false) catch {
+        _ => .None,
+    } {
+        .Some(m) => m,
+        .None => {
+            rs.config.loctype.LocModelLoader.release(move loader)
+            return .None
+        }
+    }
+    if model.vertices_count <= 0 || model.vertices_x.is_empty() || model.vertices_y.is_empty() || model.vertices_z.is_empty() || model.indices1.is_empty() || model.indices2.is_empty() || model.indices3.is_empty() {
+        rs.config.loctype.LocModelLoader.release(move loader)
+        return .None
+    }
+    let mesh = match build_loc_model_mesh(model) {
+        .Some(m) => m,
+        .None => {
+            rs.config.loctype.LocModelLoader.release(move loader)
+            return .None
+        }
+    }
+    let frames = rc.loc_model_mesh_cache.get_cloned(model_key) ?? std.Map.new()
+    frames.insert(frame_key, mesh.clone())
+    rc.loc_model_mesh_cache.insert(model_key, frames)
+    rs.config.loctype.LocModelLoader.release(move loader)
+    .Some(mesh)
+}
+
+fn model_vertex(v: f32) -> i32 { js.to_int32(v.to_f64()) }
+
+fn build_loc_model_mesh(model: rs.model.Model) -> Option<LocModelMesh> {
+    let vertex_count = model.vertices_count
+    if vertex_count <= 0 { return .None }
+    let face_count = std.num.min(
+        std.num.min(model.face_count, model.indices1.len().to_i32()),
+        std.num.min(model.indices2.len().to_i32(), model.indices3.len().to_i32()),
+    )
+    if face_count <= 0 { return .None }
+    let vertices_x: Vec<i32> = []
+    for v in model.vertices_x.view_of() { vertices_x.push(model_vertex(v)) }
+    let vertices_y: Vec<i32> = []
+    for v in model.vertices_y.view_of() { vertices_y.push(model_vertex(v)) }
+    let vertices_z: Vec<i32> = []
+    for v in model.vertices_z.view_of() { vertices_z.push(model_vertex(v)) }
+    let min_x = if vertices_x.is_empty() { 0 } else { vertices_x[0] }
+    let max_x = min_x
+    let min_y = if vertices_y.is_empty() { 0 } else { vertices_y[0] }
+    let max_y = min_y
+    let min_z = if vertices_z.is_empty() { 0 } else { vertices_z[0] }
+    let max_z = min_z
+    let i: u64 = 1
+    while i < vertex_count.to_u64() {
+        let x = if i < vertices_x.len() { vertices_x[i] } else { 0 }
+        let y = if i < vertices_y.len() { vertices_y[i] } else { 0 }
+        let z = if i < vertices_z.len() { vertices_z[i] } else { 0 }
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+        if z < min_z { min_z = z }
+        if z > max_z { max_z = z }
+        i += 1
+    }
+    let face_colors3: Option<Vec<i32>> = if model.face_colors3.is_empty() {
+        .None
+    } else if model.face_colors3.len().to_i32() >= face_count {
+        .Some(model.face_colors3.clone())
+    } else {
+        .None
+    }
+    .Some(LocModelMesh {
+        vertices_x: vertices_x,
+        vertices_y: vertices_y,
+        vertices_z: vertices_z,
+        indices1: model.indices1.clone(),
+        indices2: model.indices2.clone(),
+        indices3: model.indices3.clone(),
+        face_colors3: face_colors3,
+        face_count: face_count,
+        min_x: min_x,
+        max_x: max_x,
+        min_y: min_y,
+        max_y: max_y,
+        min_z: min_z,
+        max_z: max_z,
+    })
+}
+
+/// Whether the ray passes beside the loc's model at every height. False
+/// while it streams.
+pub fn SceneRaycaster.ray_misses_loc_footprint(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, loc_type: rs.config.loctype.LocType, model_type: rs.config.loctype.LocModelType, model_rotation: i32, entity_x: i32, entity_z: i32, animated: Option<render.loc.LocAnimated>) -> bool needs { host.Cache, host.Log, host.Clock } {
+    match rc.get_loc_model_mesh(mut app, loc_type, model_type, model_rotation, animated) {
+        .Some(mesh) => !game.math.ray_crosses_footprint(
+            ray,
+            entity_x.to_f64() * MODEL_WORLD_SCALE + mesh.min_x.to_f64() * MODEL_WORLD_SCALE,
+            entity_z.to_f64() * MODEL_WORLD_SCALE + mesh.min_z.to_f64() * MODEL_WORLD_SCALE,
+            entity_x.to_f64() * MODEL_WORLD_SCALE + mesh.max_x.to_f64() * MODEL_WORLD_SCALE,
+            entity_z.to_f64() * MODEL_WORLD_SCALE + mesh.max_z.to_f64() * MODEL_WORLD_SCALE,
+        ),
+        .None => false,
+    }
+}
+
+fn model_vertex_f(v: i32) -> f64 { v.to_f64() }
+
+pub fn SceneRaycaster.intersect_loc_model(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, max_distance: f64, loc_type: rs.config.loctype.LocType, model_type: rs.config.loctype.LocModelType, model_rotation: i32, entity_x: i32, entity_z: i32, ground_y: f64, animated: Option<render.loc.LocAnimated>) -> Option<f64> needs { host.Cache, host.Log, host.Clock } {
+    let mesh = match rc.get_loc_model_mesh(mut app, loc_type, model_type, model_rotation, animated) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let base_x = entity_x.to_f64() * MODEL_WORLD_SCALE
+    let base_z = entity_z.to_f64() * MODEL_WORLD_SCALE
+    let min_x = base_x + mesh.min_x.to_f64() * MODEL_WORLD_SCALE
+    let max_x = base_x + mesh.max_x.to_f64() * MODEL_WORLD_SCALE
+    let min_y = ground_y + mesh.min_y.to_f64() * MODEL_WORLD_SCALE
+    let max_y = ground_y + mesh.max_y.to_f64() * MODEL_WORLD_SCALE
+    let min_z = base_z + mesh.min_z.to_f64() * MODEL_WORLD_SCALE
+    let max_z = base_z + mesh.max_z.to_f64() * MODEL_WORLD_SCALE
+
+    let entry = game.math.ray_box_entry(ray, min_x, min_y, min_z, max_x, max_y, max_z)
+    if entry.is_nan() { return .None }
+    let t_box_min = std.f64.max(entry, 0.0)
+    if t_box_min > max_distance { return .None }
+
+    let frame = rc.mouse_frame(app, ray)
+    let vertex_count = mesh.vertices_x.len().to_i32()
+    rc.ensure_projection(vertex_count)
+    let v: u64 = 0
+    while v < vertex_count.to_u64() {
+        project_to_mouse_frame(frame, base_x + model_vertex_f(mesh.vertices_x[v]) * MODEL_WORLD_SCALE, ground_y + model_vertex_f(mesh.vertices_y[v]) * MODEL_WORLD_SCALE, base_z + model_vertex_f(mesh.vertices_z[v]) * MODEL_WORLD_SCALE, mut rc.projected, v)
+        v += 1
+    }
+
+    let best_t = f64.INFINITY
+    let has_visible_face = false
+    let i: u64 = 0
+    while i < mesh.face_count.to_u64() {
+        // Fully transparent faces still click in OSRS: a fairy ring's centre is one.
+        let transparent = match mesh.face_colors3.clone() {
+            .Some(colors) => colors[i] == -2,
+            .None => false,
+        }
+        if !transparent {
+            has_visible_face = true
+            let a = mesh.indices1[i]
+            let b = mesh.indices2[i]
+            let c = mesh.indices3[i]
+            if a >= 0 && b >= 0 && c >= 0 && a < vertex_count && b < vertex_count && c < vertex_count {
+                match padded_face_depth(rc.projected.clone(), frame.pad, a, b, c) {
+                    .Some(t) => {
+                        if t <= max_distance && t < best_t { best_t = t }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Models whose faces are all hidden use the AABB hit distance.
+    if !has_visible_face && t_box_min.is_finite() {
+        return .Some(t_box_min)
+    }
+    if best_t.is_finite() { .Some(best_t) } else { .None }
+}
+
+// --- NPC model intersection ---
+
+@overflow(wrap)
+pub fn SceneRaycaster.intersect_npc_model(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, max_distance: f64, flat: FlatPoints, box_only: bool, world_x: f64, ground_y: f64, world_z: f64) -> Option<f64> {
+    let points = flat.points.clone()
+    let count = flat.count
+    if count <= 0 { return .None }
+    let min_x = f64.INFINITY
+    let min_y = f64.INFINITY
+    let min_z = f64.INFINITY
+    let max_x = -f64.INFINITY
+    let max_y = -f64.INFINITY
+    let max_z = -f64.INFINITY
+    let i: u64 = 0
+    while i < count.to_u64() {
+        let x = points[i * 3].to_f64()
+        let y = points[i * 3 + 1].to_f64()
+        let z = points[i * 3 + 2].to_f64()
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+        if z < min_z { min_z = z }
+        if z > max_z { max_z = z }
+        i += 1
+    }
+    // The pick box always holds the model's origin.
+    let ox = flat.origin_x ?? world_x
+    let oy = flat.origin_y ?? ground_y
+    let oz = flat.origin_z ?? world_z
+    if ox < min_x { min_x = ox }
+    if ox > max_x { max_x = ox }
+    if oy < min_y { min_y = oy }
+    if oy > max_y { max_y = oy }
+    if oz < min_z { min_z = oz }
+    if oz > max_z { max_z = oz }
+    let pad = if box_only { 8.0 * MODEL_WORLD_SCALE } else { 0.0 }
+    let half_x = std.f64.max((max_x - min_x) / 2.0, 32.0 * MODEL_WORLD_SCALE) + pad
+    let half_z = std.f64.max((max_z - min_z) / 2.0, 32.0 * MODEL_WORLD_SCALE) + pad
+    let mid_x = (min_x + max_x) / 2.0
+    let mid_z = (min_z + max_z) / 2.0
+    let box_hit = match game.math.ray_intersects_box(ray, [mid_x - half_x, min_y, mid_z - half_z], [mid_x + half_x, max_y, mid_z + half_z]) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let t_box = std.f64.max(box_hit.t_min, 0.0)
+    if t_box > max_distance { return .None }
+    if box_only { return .Some(t_box) }
+
+    let frame = rc.mouse_frame(app, ray)
+    rc.ensure_projection(count)
+    let j: u64 = 0
+    while j < count.to_u64() {
+        project_to_mouse_frame(frame, points[j * 3].to_f64(), points[j * 3 + 1].to_f64(), points[j * 3 + 2].to_f64(), mut rc.projected, j)
+        j += 1
+    }
+    let best_t = f64.INFINITY
+    let k: i32 = 0
+    while k + 2 < count {
+        match padded_face_depth(rc.projected.clone(), frame.pad, k, k + 1, k + 2) {
+            .Some(t) => {
+                if t <= max_distance && t < best_t { best_t = t }
+            }
+            .None => {}
+        }
+        k += 3
+    }
+    if best_t.is_finite() { .Some(best_t) } else { .None }
+}
+
+/// The nearest of an actor's graphics, turned with it and placed where it stands.
+pub fn SceneRaycaster.intersect_attached_gfx(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, max_distance: f64, meshes: Vec<AttachedGfxMesh>, box_only: bool, world_x: f64, ground_y: f64, world_z: f64, rotation: i32, flat: bool) -> Option<f64> {
+    let _frame = rc.mouse_frame(app, ray)
+    let angle = (rotation & 2047).to_f64() * rs.RS_TO_RADIANS
+    let cos = angle.cos()
+    let sin = angle.sin()
+    let hit: Option<f64> = .None
+    for mesh in meshes.view_of() {
+        if mesh.points.is_empty() { continue }
+        while rc.gfx_points.len() < mesh.points.len() {
+            rc.gfx_points.push(0f32)
+        }
+        let origin_y = ground_y - (if flat { flattened_graphic_height(mesh.height) } else { mesh.height })
+        let i: u64 = 0
+        while i < mesh.points.len() {
+            let px = mesh.points[i].to_f64()
+            let py = mesh.points[i + 1].to_f64()
+            let pz = mesh.points[i + 2].to_f64()
+            rc.gfx_points[i] = (world_x + (px * cos + pz * sin) * MODEL_WORLD_SCALE).to_f32()
+            rc.gfx_points[i + 1] = (origin_y + (if flat { flattened_height(py) } else { py }) * MODEL_WORLD_SCALE).to_f32()
+            rc.gfx_points[i + 2] = (world_z + (pz * cos - px * sin) * MODEL_WORLD_SCALE).to_f32()
+            i += 3
+        }
+        let flat_points = FlatPoints {
+            points: rc.gfx_points.clone(),
+            count: (mesh.points.len() / 3).to_i32(),
+            origin_y: .Some(origin_y),
+        }
+        hit = nearest(hit, rc.intersect_npc_model_no_app(ray, max_distance, flat_points, box_only, world_x, origin_y, world_z))
+    }
+    hit
+}
+
+/// intersect_npc_model without the game.App (the mouse frame needs the camera;
+/// attached-gfx tests reuse the frame built for this raycast).
+pub fn SceneRaycaster.intersect_npc_model_no_app(mut rc: SceneRaycaster, ray: game.math.Ray, max_distance: f64, flat: FlatPoints, box_only: bool, world_x: f64, ground_y: f64, world_z: f64) -> Option<f64> {
+    let points = flat.points.clone()
+    let count = flat.count
+    if count <= 0 { return .None }
+    let min_x = f64.INFINITY
+    let min_y = f64.INFINITY
+    let min_z = f64.INFINITY
+    let max_x = -f64.INFINITY
+    let max_y = -f64.INFINITY
+    let max_z = -f64.INFINITY
+    let i: u64 = 0
+    while i < count.to_u64() {
+        let x = points[i * 3].to_f64()
+        let y = points[i * 3 + 1].to_f64()
+        let z = points[i * 3 + 2].to_f64()
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+        if z < min_z { min_z = z }
+        if z > max_z { max_z = z }
+        i += 1
+    }
+    let ox = flat.origin_x ?? world_x
+    let oy = flat.origin_y ?? ground_y
+    let oz = flat.origin_z ?? world_z
+    if ox < min_x { min_x = ox }
+    if ox > max_x { max_x = ox }
+    if oy < min_y { min_y = oy }
+    if oy > max_y { max_y = oy }
+    if oz < min_z { min_z = oz }
+    if oz > max_z { max_z = oz }
+    let pad = if box_only { 8.0 * MODEL_WORLD_SCALE } else { 0.0 }
+    let half_x = std.f64.max((max_x - min_x) / 2.0, 32.0 * MODEL_WORLD_SCALE) + pad
+    let half_z = std.f64.max((max_z - min_z) / 2.0, 32.0 * MODEL_WORLD_SCALE) + pad
+    let mid_x = (min_x + max_x) / 2.0
+    let mid_z = (min_z + max_z) / 2.0
+    let box_hit = match game.math.ray_intersects_box(ray, [mid_x - half_x, min_y, mid_z - half_z], [mid_x + half_x, max_y, mid_z + half_z]) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let t_box = std.f64.max(box_hit.t_min, 0.0)
+    if t_box > max_distance { return .None }
+    if box_only { return .Some(t_box) }
+    let frame = match rc.cached_mouse_frame.clone() {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    rc.ensure_projection(count)
+    let j: u64 = 0
+    while j < count.to_u64() {
+        project_to_mouse_frame(frame, points[j * 3].to_f64(), points[j * 3 + 1].to_f64(), points[j * 3 + 2].to_f64(), mut rc.projected, j)
+        j += 1
+    }
+    let best_t = f64.INFINITY
+    let k: i32 = 0
+    while k + 2 < count {
+        match padded_face_depth(rc.projected.clone(), frame.pad, k, k + 1, k + 2) {
+            .Some(t) => {
+                if t <= max_distance && t < best_t { best_t = t }
+            }
+            .None => {}
+        }
+        k += 3
+    }
+    if best_t.is_finite() { .Some(best_t) } else { .None }
+}
+
+pub fn SceneRaycaster.flatten_points(mut rc: SceneRaycaster, points: Option<Vec<(f64, f64, f64)>>) -> Option<FlatPoints> {
+    let pts = match points {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    while rc.npc_points.len() < pts.len() * 3 {
+        rc.npc_points.push(0f32)
+    }
+    let i: u64 = 0
+    while i < pts.len() {
+        rc.npc_points[i * 3] = pts[i].0.to_f32()
+        rc.npc_points[i * 3 + 1] = pts[i].1.to_f32()
+        rc.npc_points[i * 3 + 2] = pts[i].2.to_f32()
+        i += 1
+    }
+    .Some(FlatPoints { points: rc.npc_points.clone(), count: pts.len().to_i32() })
+}
+
+pub fn SceneRaycaster.ensure_projection(mut rc: SceneRaycaster, vertex_count: i32) {
+    while rc.projected.len() < (vertex_count * 3).to_u64() {
+        rc.projected.push(0f32)
+    }
+}
+
+// --- Mouse frame ---
+
+fn ray_equal(a: game.math.Ray, b: game.math.Ray) -> bool {
+    a.origin.v[0] == b.origin.v[0] && a.origin.v[1] == b.origin.v[1] && a.origin.v[2] == b.origin.v[2]
+        && a.direction.v[0] == b.direction.v[0] && a.direction.v[1] == b.direction.v[1] && a.direction.v[2] == b.direction.v[2]
+}
+
+/// OSRS tests the mouse against each face's projected 2D bounding box padded
+/// by 5px, not the triangle itself, in a ray-aligned frame where the mouse
+/// ray sits at (0, 0). One frame per raycast.
+pub fn SceneRaycaster.mouse_frame(mut rc: SceneRaycaster, app: game.App, ray: game.math.Ray) -> MouseFrame {
+    match (rc.cached_mouse_frame.clone(), rc.mouse_frame_ray.clone()) {
+        (.Some(frame), .Some(cached_ray)) => {
+            if ray_equal(cached_ray, ray) { return frame }
+        }
+        _ => {}
+    }
+    let frame = build_mouse_frame(app, ray)
+    rc.mouse_frame_ray = .Some(ray.clone())
+    rc.cached_mouse_frame = .Some(frame.clone())
+    frame
+}
+
+fn build_mouse_frame(app: game.App, ray: game.math.Ray) -> MouseFrame {
+    let dx = ray.direction.v[0].to_f64()
+    let dy = ray.direction.v[1].to_f64()
+    let dz = ray.direction.v[2].to_f64()
+    // right = normalize(cross(dir, worldUp)) stays horizontal like screen x.
+    let rx = -dz
+    let rz = dx
+    let r_len = std.f64.hypot(rx, rz)
+    if r_len < 0.000001 {
+        rx = 1.0
+        rz = 0.0
+    } else {
+        rx /= r_len
+        rz /= r_len
+    }
+    let proj5 = app.camera.projection_matrix.m[5].to_f64()
+    let focal_px = if proj5 > 0.0 && app.camera.screen_height > 0 {
+        (proj5 * app.camera.screen_height.to_f64()) / 2.0
+    } else {
+        512.0
+    }
+    MouseFrame {
+        ox: ray.origin.v[0].to_f64(),
+        oy: ray.origin.v[1].to_f64(),
+        oz: ray.origin.v[2].to_f64(),
+        dx: dx,
+        dy: dy,
+        dz: dz,
+        rx: rx,
+        rz: rz,
+        // up = cross(right, dir)
+        ux: -rz * dy,
+        uy: rz * dx - rx * dz,
+        uz: rx * dy,
+        pad: 5.0 / focal_px,
+    }
+}
+
+/// Writes [x, y, depth] of a world point in the mouse frame to out[i * 3].
+fn project_to_mouse_frame(f: MouseFrame, x: f64, y: f64, z: f64, mut out: Vec<f32>, i: u64) {
+    let px = x - f.ox
+    let py = y - f.oy
+    let pz = z - f.oz
+    let depth = px * f.dx + py * f.dy + pz * f.dz
+    out[i * 3] = ((px * f.rx + pz * f.rz) / depth).to_f32()
+    out[i * 3 + 1] = ((px * f.ux + py * f.uy + pz * f.uz) / depth).to_f32()
+    out[i * 3 + 2] = depth.to_f32()
+}
+
+/// Mean depth of face a-b-c if its padded projected bounds contain the mouse.
+fn padded_face_depth(proj: [f32], pad: f64, a: i32, b: i32, c: i32) -> Option<f64> {
+    let ax = proj[(a * 3).to_u64()].to_f64()
+    let ay = proj[(a * 3 + 1).to_u64()].to_f64()
+    let az = proj[(a * 3 + 2).to_u64()].to_f64()
+    let bx = proj[(b * 3).to_u64()].to_f64()
+    let by = proj[(b * 3 + 1).to_u64()].to_f64()
+    let bz = proj[(b * 3 + 2).to_u64()].to_f64()
+    let cx = proj[(c * 3).to_u64()].to_f64()
+    let cy = proj[(c * 3 + 1).to_u64()].to_f64()
+    let cz = proj[(c * 3 + 2).to_u64()].to_f64()
+    // Faces crossing the near plane are clipped in OSRS; skip them.
+    if az <= 0.0 || bz <= 0.0 || cz <= 0.0 { return .None }
+    if std.f64.min(ax, std.f64.min(bx, cx)) > pad
+        || std.f64.max(ax, std.f64.max(bx, cx)) < -pad
+        || std.f64.min(ay, std.f64.min(by, cy)) > pad
+        || std.f64.max(ay, std.f64.max(by, cy)) < -pad {
+        return .None
+    }
+    .Some((az + bz + cz) / 3.0)
+}

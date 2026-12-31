@@ -1,0 +1,1200 @@
+namespace ui.devoverlay
+
+/// Cache access for the hitsplat overlay (the original's context object, as plain fields).
+/// The multihitsplat var index is read from the game app at resolve time.
+pub struct HitsplatContext {
+    pub cache_system: Option<rs.cache.CacheSystem> = .None
+    pub cache_info: Option<rs.cache.CacheInfo> = .None
+}
+
+priv struct HitsplatSpriteTexture {
+    tex: picogl.Texture
+    w: i32
+    h: i32
+}
+
+priv struct HitsplatBgParts {
+    left: HitsplatSpriteTexture
+    mid: HitsplatSpriteTexture
+    right: HitsplatSpriteTexture
+}
+
+priv struct DigitGlyph {
+    u0: f64
+    v0: f64
+    u1: f64
+    v1: f64
+    w: i32
+    h: i32
+    lb: i32
+    tb: i32
+    adv: i32
+}
+
+priv struct DigitsAtlas {
+    tex: picogl.Texture
+    w: i32
+    h: i32
+    ascent: i32
+    glyphs: Vec<DigitGlyph>
+}
+
+priv struct TextTexture {
+    tex: picogl.Texture
+    w: i32
+    h: i32
+    ascent: i32
+}
+
+/// JS `String.trim().toLowerCase()` for the ASCII tokens sprite names use.
+priv fn trim_lower_ascii(s: str) -> str {
+    let trimmed = std.text.trim(s)
+    let bytes: [u8] = trimmed
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The definition's text pattern with `%1` substituted (every occurrence), or the plain value.
+priv fn apply_text_pattern(pattern: str, value: i32) -> str {
+    if pattern.len() > 0 && std.text.contains(pattern, "%1") {
+        std.text.replace(pattern, "%1", "${value}")
+    } else {
+        "${value}"
+    }
+}
+
+priv fn bmp_metric(values: Vec<i32>, index: i32) -> i32 {
+    if index < 0 || index.to_u64() >= values.len() { 0 } else { values[index.to_u64()] }
+}
+
+/// Damage numbers and blocks above actors, with stacked multi-hitsplats and secondary
+/// (poison-style) splats.
+pub struct HitsplatOverlay {
+    priv program: picogl.Program
+    priv ctx: HitsplatContext
+    priv positions: Option<picogl.VertexBuffer> = .None
+    priv uvs: Option<picogl.VertexBuffer> = .None
+    priv array: Option<picogl.VertexArray> = .None
+    priv draw_call: Option<picogl.DrawCall> = .None
+    priv bg_parts: Option<HitsplatBgParts> = .None
+    priv sprite_textures: std.Map<str, HitsplatSpriteTexture> = std.Map.new()
+    priv sprite_index: Option<rs.cache.CacheIndex> = .None
+    priv digits: Option<DigitsAtlas> = .None
+    priv font_bmp: Option<rs.font.BitmapFont> = .None
+    // Hitsplat numbers, by font/colour/text, oldest first for the 256-entry eviction.
+    priv text_textures: std.OrderedMap<str, TextTexture> = std.OrderedMap.new()
+    priv templates: rs.font.TextTemplateState = rs.font.TextTemplateState.new()
+    priv tint: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    priv screen_size: Vec<f32> = [0.0, 0.0]
+    priv center_world: Vec<f32> = [0.0, 0.0, 0.0]
+    priv quad_verts: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    priv quad_uvs: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]
+    priv stack_dx_base: Vec<i32> = [0, 0, -15, 15]
+    priv stack_dy_base: Vec<i32> = [0, -20, -10, -10]
+    priv draw_order: Vec<i32> = [0, 1, 2, 3]
+    pub scale: f64 = 1.0
+    pub damage_sprite_name: str = "hitmark,1"
+    pub block_sprite_name: str = "hitmark,0"
+    pub font_id: i32 = 494
+    pub count: i32 = 1
+    pub def_id: i32 = -1
+    pub damage: i32 = 99
+    /// The default definition (`type` in the original), most recently resolved at init.
+    pub def_type: Option<rs.config.hitsplat.HitSplatType> = .None
+    priv width: i32 = 96
+    priv height: i32 = 40
+    priv defs: Option<std.Map<i32, rs.config.hitsplat.HitSplatType>> = .None
+
+    priv entries: Vec<HitsplatEntry> = []
+}
+
+pub fn HitsplatOverlay.new(program: picogl.Program, ctx: HitsplatContext) -> HitsplatOverlay {
+    HitsplatOverlay { program: program.clone(), ctx: ctx.clone() }
+}
+
+/// The multihitsplats successor of `t` for var index `idx` (itself when no successor applies).
+priv fn hitsplat_next_multihit(t: rs.config.hitsplat.HitSplatType, idx: i32) -> i32 {
+    let arr: Vec<i32> = match t.multihitsplats {
+        .Some(values) => values.clone(),
+        .None => [],
+    }
+    if arr.len() < 2 { return t.id }
+    if idx >= 0 && idx.to_u64() < arr.len() - 1 {
+        arr[idx.to_u64()]
+    } else {
+        arr[arr.len() - 1]
+    }
+}
+
+priv fn hitsplat_resolve_definition(o: HitsplatOverlay, id: Option<i32>, mut game_app: game.App) -> Option<rs.config.hitsplat.HitSplatType> {
+    let .Some(defs) = o.defs else { return .None }
+    if defs.len() == 0 { return .None }
+    let .Some(want) = id else { return .None }
+    if want < 0 { return .None }
+    let t = match defs.get_cloned(want) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let multi_len: u64 = match t.multihitsplats {
+        .Some(values) => values.len(),
+        .None => 0,
+    }
+    if multi_len >= 2 {
+        let var_idx: i32 = if t.varbit_id != -1 {
+            game_app.var_manager.get_varbit(t.varbit_id)
+        } else if t.varp_id != -1 {
+            game_app.var_manager.get_varp(t.varp_id)
+        } else {
+            -1
+        }
+        let next_id = hitsplat_next_multihit(t.clone(), var_idx)
+        if next_id >= 0 {
+            match defs.get_cloned(next_id) {
+                .Some(next) => t = next,
+                .None => {},
+            }
+        }
+    }
+    .Some(t)
+}
+
+pub fn HitsplatOverlay.get_definition(o: HitsplatOverlay, id: Option<i32>, mut game_app: game.App) -> Option<rs.config.hitsplat.HitSplatType> {
+    hitsplat_resolve_definition(o, id, mut game_app)
+}
+
+priv fn hitsplat_destroy_gpu_assets(mut o: HitsplatOverlay, mut app: picogl.App) needs { gl.Gl } {
+    let keys: Vec<str> = []
+    for (k, _v) in o.sprite_textures.entries() { keys.push(k.clone()) }
+    for k in keys.view_of() {
+        match o.sprite_textures.get_cloned(k.clone()) {
+            .Some(spr) => {
+                let tex = spr.tex
+                tex.delete(mut app.state)
+            }
+            .None => {},
+        }
+    }
+    o.sprite_textures.clear()
+    match o.bg_parts {
+        .Some(parts) => {
+            let left = parts.left.tex.clone()
+            left.delete(mut app.state)
+            let mid = parts.mid.tex.clone()
+            mid.delete(mut app.state)
+            let right = parts.right.tex.clone()
+            right.delete(mut app.state)
+        }
+        .None => {},
+    }
+    match o.digits {
+        .Some(digits) => {
+            let tex = digits.tex.clone()
+            tex.delete(mut app.state)
+        }
+        .None => {},
+    }
+    o.bg_parts = .None
+    o.digits = .None
+    let tkeys: Vec<str> = []
+    for (k, _v) in o.text_textures.entries() { tkeys.push(k.clone()) }
+    for k in tkeys.view_of() {
+        match o.text_textures.get_cloned(k.clone()) {
+            .Some(entry) => {
+                let tex = entry.tex
+                tex.delete(mut app.state)
+            }
+            .None => {},
+        }
+    }
+    o.text_textures.clear()
+    o.sprite_index = .None
+    // Clear cached state so init_assets_from_cache reloads everything.
+    o.defs = .None
+    o.def_type = .None
+    o.font_bmp = .None
+}
+
+priv fn hitsplat_init(mut o: HitsplatOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d, host.Log, host.Clock } {
+    let zeros: Vec<f32> = []
+    while zeros.len() < 12 { zeros.push(0.0) }
+    let positions = app.create_vertex_buffer(gl.FLOAT, 2, .F32(move zeros), gl.DYNAMIC_DRAW)
+    let uvs = app.create_vertex_buffer(gl.FLOAT, 2, .F32(o.quad_uvs.clone()), gl.DYNAMIC_DRAW)
+    let array = app.create_vertex_array()
+    array.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+    array.vertex_attribute_buffer(mut app.state, 1, uvs, picogl.AttribOptions {})
+    let dc = app.create_draw_call(o.program, array, true)
+    dc.uniform_block(o.program, "SceneUniforms", scene_uniforms)
+    dc.uniform_f32s("u_screenSize", o.screen_size.clone())
+    dc.uniform_f32s("u_tint", o.tint.clone())
+    dc.set_primitive(gl.TRIANGLES)
+    o.positions = .Some(positions)
+    o.uvs = .Some(uvs)
+    o.array = .Some(array)
+    o.draw_call = .Some(dc)
+
+    hitsplat_destroy_gpu_assets(mut o, mut app)
+    hitsplat_init_assets_from_cache(mut o, mut app)
+}
+
+pub fn HitsplatOverlay.init(mut o: HitsplatOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d, host.Log, host.Clock } {
+    hitsplat_init(mut o, mut app, scene_uniforms)
+}
+
+priv fn hitsplat_update(mut o: HitsplatOverlay, args: OverlayUpdateArgs) {
+    // OverlayManager updates overlays twice per frame. Preserve the scene-pass hitsplat payload
+    // when the later post-present update omits it.
+    match args.state.hitsplats {
+        .Some(entries) => o.entries = entries.clone(),
+        .None => {},
+    }
+}
+
+pub fn HitsplatOverlay.update(mut o: HitsplatOverlay, args: OverlayUpdateArgs) {
+    hitsplat_update(mut o, args)
+}
+
+priv fn hitsplat_get_sprite_index(mut o: HitsplatOverlay) -> bool {
+    if o.sprite_index.is_some() { return true }
+    let .Some(cs) = o.ctx.cache_system else { return false }
+    match cs.get_index(rs.cache.IDX_DAT2_SPRITES) {
+        .Some(index) => {
+            let owned = index.to_owned()
+            o.sprite_index = .Some(owned)
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn hitsplat_create_texture_from_indexed_sprite(mut app: picogl.App, spr: rs.sprite.IndexedSprite) -> picogl.Texture needs { gl.Gl } {
+    let w = if spr.sub_width != 0 { spr.sub_width } else { 1 }
+    let h = if spr.sub_height != 0 { spr.sub_height } else { 1 }
+    let out: Vec<u8> = []
+    let y: i32 = 0
+    while y < h {
+        let x: i32 = 0
+        while x < w {
+            let si = (x + y * w).to_u64()
+            let idx: u8 = if si < spr.pixels.len() { spr.pixels[si] } else { 0 }
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            if idx != 0 {
+                let rgb: i32 = if idx.to_u64() < spr.palette.len() { spr.palette[idx.to_u64()] } else { 0 }
+                let di = si * 4
+                out[di] = ((rgb >> 16) & 0xff).to_u8()
+                out[di + 1] = ((rgb >> 8) & 0xff).to_u8()
+                out[di + 2] = (rgb & 0xff).to_u8()
+                out[di + 3] = 255
+            }
+            x += 1
+        }
+        y += 1
+    }
+    app.create_texture_2d(.U8(move out), w, h, picogl.TextureOptions {
+        internal_format: .Some(gl.RGBA8),
+        type_: .Some(gl.UNSIGNED_BYTE),
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST),
+        wrap_s: .Some(gl.CLAMP_TO_EDGE),
+        wrap_t: .Some(gl.CLAMP_TO_EDGE),
+    })
+}
+
+priv fn hitsplat_load_single_sprite(index: rs.cache.CacheIndex, archive_id: i32) -> Option<rs.sprite.IndexedSprite> needs { host.Cache } {
+    match try rs.sprite.SpriteLoader.load_into_indexed_sprite(index, archive_id) {
+        .Ok(sprite) => sprite,
+        .Err(_) => .None,
+    }
+}
+
+priv fn hitsplat_ensure_sprite_texture(mut o: HitsplatOverlay, mut app: picogl.App, token: str) -> Option<HitsplatSpriteTexture> needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let key = trim_lower_ascii(token)
+    if key.len() == 0 { return .None }
+    match o.sprite_textures.get_cloned(key.clone()) {
+        .Some(cached) => return .Some(cached),
+        .None => {},
+    }
+    if !hitsplat_get_sprite_index(mut o) { return .None }
+    let sprite: Option<rs.sprite.IndexedSprite> = match o.sprite_index {
+        .Some(index) => {
+            let archive_id = index.get_archive_id(token)
+            if archive_id < 0 {
+                .None
+            } else {
+                hitsplat_load_single_sprite(index, archive_id)
+            }
+        }
+        .None => .None,
+    }
+    let .Some(sprite) = sprite else { return .None }
+    let tex = hitsplat_create_texture_from_indexed_sprite(mut app, sprite.clone())
+    let resource = HitsplatSpriteTexture { tex, w: sprite.sub_width, h: sprite.sub_height }
+    o.sprite_textures.insert(key, resource.clone())
+    .Some(resource)
+}
+
+priv fn hitsplat_texture_from_sprite_id(mut o: HitsplatOverlay, mut app: picogl.App, sprite_id: i32) -> Option<HitsplatSpriteTexture> needs { gl.Gl, host.Cache, host.Canvas2d } {
+    if sprite_id < 0 { return .None }
+    let key = "id:$sprite_id"
+    match o.sprite_textures.get_cloned(key.clone()) {
+        .Some(cached) => return .Some(cached),
+        .None => {},
+    }
+    if !hitsplat_get_sprite_index(mut o) { return .None }
+    let sprite: Option<rs.sprite.IndexedSprite> = match o.sprite_index {
+        .Some(index) => hitsplat_load_single_sprite(index, sprite_id),
+        .None => .None,
+    }
+    let .Some(sprite) = sprite else { return .None }
+    let tex = hitsplat_create_texture_from_indexed_sprite(mut app, sprite.clone())
+    let resource = HitsplatSpriteTexture { tex, w: sprite.sub_width, h: sprite.sub_height }
+    o.sprite_textures.insert(key, resource.clone())
+    .Some(resource)
+}
+
+priv fn hitsplat_get_definition_background_parts(mut o: HitsplatOverlay, mut app: picogl.App, def: rs.config.hitsplat.HitSplatType) -> Option<HitsplatBgParts> needs { gl.Gl, host.Cache, host.Canvas2d } {
+    if def.left_sprite_id < 0 || def.middle_sprite_id < 0 || def.right_sprite_id < 0 {
+        return .None
+    }
+    let .Some(left) = hitsplat_texture_from_sprite_id(mut o, mut app, def.left_sprite_id) else { return .None }
+    let .Some(mid) = hitsplat_texture_from_sprite_id(mut o, mut app, def.middle_sprite_id) else { return .None }
+    let .Some(right) = hitsplat_texture_from_sprite_id(mut o, mut app, def.right_sprite_id) else { return .None }
+    .Some(HitsplatBgParts { left, mid, right })
+}
+
+priv fn hitsplat_get_definition_single_sprite(mut o: HitsplatOverlay, mut app: picogl.App, def: rs.config.hitsplat.HitSplatType) -> Option<HitsplatSpriteTexture> needs { gl.Gl, host.Cache, host.Canvas2d } {
+    if def.middle_sprite_id >= 0 {
+        match hitsplat_texture_from_sprite_id(mut o, mut app, def.middle_sprite_id) {
+            .Some(mid) => return .Some(mid),
+            .None => {},
+        }
+    }
+    if def.left_sprite_id >= 0 {
+        match hitsplat_texture_from_sprite_id(mut o, mut app, def.left_sprite_id) {
+            .Some(left) => return .Some(left),
+            .None => {},
+        }
+    }
+    if def.right_sprite_id >= 0 {
+        match hitsplat_texture_from_sprite_id(mut o, mut app, def.right_sprite_id) {
+            .Some(right) => return .Some(right),
+            .None => {},
+        }
+    }
+    .None
+}
+
+priv fn hitsplat_get_sprite_key_for_entry(o: HitsplatOverlay, entry: HitsplatEntry) -> Option<str> {
+    let damage_val = match entry.damage {
+        .Some(v) => v,
+        .None => o.damage,
+    }
+    if damage_val > 0 {
+        .Some(o.damage_sprite_name.clone())
+    } else {
+        .Some(o.block_sprite_name.clone())
+    }
+}
+
+priv fn hitsplat_get_sprite_texture_for_entry(mut o: HitsplatOverlay, mut app: picogl.App, entry: HitsplatEntry) -> Option<HitsplatSpriteTexture> needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let .Some(key) = hitsplat_get_sprite_key_for_entry(o, entry) else { return .None }
+    hitsplat_ensure_sprite_texture(mut o, mut app, key)
+}
+
+priv fn hitsplat_sorted_file_ids(archive: rs.cache.Archive) -> Vec<i32> {
+    let ids: Vec<i32> = archive.file_ids.clone()
+    let i: u64 = 1
+    while i < ids.len() {
+        let v = ids[i]
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && ids[j.to_u64()] > v {
+            ids[j.to_u64() + 1] = ids[j.to_u64()]
+            j -= 1
+        }
+        ids[(j + 1).to_u64()] = v
+        i += 1
+    }
+    ids
+}
+
+priv fn hitsplat_init_assets_from_cache(mut o: HitsplatOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d, host.Log, host.Clock } {
+    let .Some(cs) = o.ctx.cache_system else { return }
+    match cs.get_index(rs.cache.IDX_DAT2_SPRITES) {
+        .Some(index) => {
+            let owned = index.to_owned()
+            o.sprite_index = .Some(owned)
+        }
+        .None => {},
+    }
+    let sprite_index = match o.sprite_index {
+        .Some(index) => index.clone(),
+        .None => return,
+    }
+
+    // Try definition-based background first.
+    let used_def: Option<rs.config.hitsplat.HitSplatType> = .None
+    match cs.get_index(rs.cache.IDX_DAT2_CONFIGS) {
+        .Some(config_index) => {
+            if config_index.archive_exists(rs.cache.CFG_OSRS_HIT_SPLAT) {
+                match try config_index.get_archive(rs.cache.CFG_OSRS_HIT_SPLAT, []) {
+                    .Ok(hitsplat_archive) => {
+                        match o.ctx.cache_info.clone() {
+                            .Some(cache_info) => {
+                                let loader = rs.config.hitsplat.ArchiveHitSplatTypeLoader.new(cache_info, hitsplat_archive.clone())
+                                if o.defs.is_none() {
+                                    let ids = hitsplat_sorted_file_ids(hitsplat_archive)
+                                    let map: std.Map<i32, rs.config.hitsplat.HitSplatType> = std.Map.new()
+                                    let ii: u64 = 0
+                                    while ii < ids.len() {
+                                        match try loader.load(ids[ii]) {
+                                            .Ok(loaded) => {
+                                                map.insert(loaded.id, loaded.to_owned())
+                                            }
+                                            .Err(_) => {},
+                                        }
+                                        ii += 1
+                                    }
+                                    o.defs = .Some(map)
+                                    match o.ctx.cache_info {
+                                        .Some(info) => {
+                                            if o.def_id < 0 && info.game == .Oldschool {
+                                                match o.defs {
+                                                    .Some(defs) => {
+                                                        if defs.contains(26) { o.def_id = 26 }
+                                                    }
+                                                    .None => {},
+                                                }
+                                            }
+                                        }
+                                        .None => {},
+                                    }
+                                }
+                                if o.def_id >= 0 {
+                                    let want = o.def_id
+                                    let t: Option<rs.config.hitsplat.HitSplatType> = match o.defs {
+                                        .Some(defs) => defs.get_cloned(want),
+                                        .None => .None,
+                                    }
+                                    match t {
+                                        .Some(current) => {
+                                            let multi_len: u64 = match current.multihitsplats {
+                                                .Some(values) => values.len(),
+                                                .None => 0,
+                                            }
+                                            if multi_len >= 2 {
+                                                let next_id = hitsplat_next_multihit(current.clone(), 0)
+                                                if next_id >= 0 {
+                                                    let next_t: Option<rs.config.hitsplat.HitSplatType> = match o.defs {
+                                                        .Some(defs) => defs.get_cloned(next_id),
+                                                        .None => .None,
+                                                    }
+                                                    match next_t {
+                                                        .Some(next) => t = .Some(next),
+                                                        .None => {
+                                                            match try loader.load(next_id) {
+                                                                .Ok(loaded) => {
+                                                                    t = .Some(loaded.to_owned())
+                                                                }
+                                                                .Err(_) => {},
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .None => {},
+                                    }
+                                    used_def = t
+                                }
+                            }
+                            .None => {},
+                        }
+                    }
+                    .Err(_) => {},
+                }
+            }
+        }
+        .None => {},
+    }
+
+    match used_def {
+        .Some(used) => {
+            o.def_type = .Some(used.clone())
+            if used.left_sprite_id >= 0 && used.middle_sprite_id >= 0 && used.right_sprite_id >= 0 {
+                let left_sprite = hitsplat_load_single_sprite(sprite_index, used.left_sprite_id)
+                let mid_sprite = hitsplat_load_single_sprite(sprite_index, used.middle_sprite_id)
+                let right_sprite = hitsplat_load_single_sprite(sprite_index, used.right_sprite_id)
+                match left_sprite {
+                    .Some(left) => {
+                        match mid_sprite {
+                            .Some(mid) => {
+                                match right_sprite {
+                                    .Some(right) => {
+                                        o.bg_parts = .Some(HitsplatBgParts {
+                                            left: HitsplatSpriteTexture { tex: hitsplat_create_texture_from_indexed_sprite(mut app, left.clone()), w: left.sub_width, h: left.sub_height },
+                                            mid: HitsplatSpriteTexture { tex: hitsplat_create_texture_from_indexed_sprite(mut app, mid.clone()), w: mid.sub_width, h: mid.sub_height },
+                                            right: HitsplatSpriteTexture { tex: hitsplat_create_texture_from_indexed_sprite(mut app, right.clone()), w: right.sub_width, h: right.sub_height },
+                                        })
+                                        o.width = left.sub_width + mid.sub_width + right.sub_width
+                                        o.height = std.num.max(std.num.max(left.sub_height, mid.sub_height), right.sub_height)
+                                    }
+                                    .None => {},
+                                }
+                            }
+                            .None => {},
+                        }
+                    }
+                    .None => {},
+                }
+            }
+        }
+        .None => {},
+    }
+
+    if o.bg_parts.is_none() {
+        let fallback = hitsplat_ensure_sprite_texture(mut o, mut app, o.damage_sprite_name.clone())
+        match fallback {
+            .Some(sprite) => {
+                o.width = sprite.w
+                o.height = sprite.h
+            }
+            .None => {
+                match hitsplat_ensure_sprite_texture(mut o, mut app, o.block_sprite_name.clone()) {
+                    .Some(sprite) => {
+                        o.width = sprite.w
+                        o.height = sprite.h
+                    }
+                    .None => {},
+                }
+            }
+        }
+        o.def_type = used_def
+    }
+
+    // Digits atlas.
+    let fid = match o.def_type {
+        .Some(t) => if t.font_id >= 0 { t.font_id } else { o.font_id },
+        .None => o.font_id,
+    }
+    let bmp = rs.font.BitmapFont.try_load(cs, fid)
+    match bmp {
+        .Some(font) => {
+            o.digits = hitsplat_create_digits_atlas(mut app, font.clone())
+            o.font_bmp = .Some(font)
+        }
+        .None => {
+            o.font_bmp = .None
+            o.digits = .None
+        }
+    }
+}
+
+priv fn hitsplat_create_digits_atlas(mut app: picogl.App, bmp: rs.font.BitmapFont) -> Option<DigitsAtlas> needs { gl.Gl } {
+    let digits = "0123456789"
+    let digit_bytes: [u8] = digits
+    let total_w: i32 = 2
+    let max_h: i32 = 1
+    let meta: Vec<(i32, i32, i32, i32, i32)> = []
+    let i: u64 = 0
+    while i < digit_bytes.len() {
+        let ch = (digit_bytes[i] & 0xff).to_i32()
+        let w = bmp_metric(bmp.widths.clone(), ch)
+        if w == 0 { w = 1 }
+        let h = bmp_metric(bmp.heights.clone(), ch)
+        if h == 0 { h = 1 }
+        let lb = bmp_metric(bmp.left_bearings.clone(), ch)
+        let tb = bmp_metric(bmp.top_bearings.clone(), ch)
+        let adv = bmp_metric(bmp.advances.clone(), ch)
+        if adv == 0 { adv = w }
+        meta.push((w, h, lb, tb, adv))
+        total_w += w + 1
+        if h > max_h { max_h = h }
+        i += 1
+    }
+    let width = total_w
+    let height = if max_h < 1 { 1 } else { max_h }
+    let out: Vec<u8> = []
+    while out.len() < (width * height * 4).to_u64() { out.push(0) }
+    let glyphs: Vec<DigitGlyph> = []
+    let pen_x: i32 = 1
+    let di: u64 = 0
+    while di < digit_bytes.len() {
+        let ch = (digit_bytes[di] & 0xff).to_i32()
+        let (w, h, lb, tb, adv) = meta[di]
+        let img: Option<Vec<u8>> = if ch.to_u64() < bmp.glyph_pixels.len() { bmp.glyph_pixels[ch.to_u64()].clone() } else { .None }
+        let gy: i32 = 0
+        while gy < h {
+            let gx: i32 = 0
+            while gx < w {
+                let si = (gx + gy * w).to_u64()
+                let idx: u8 = match img {
+                    .Some(pixels) => if si < pixels.len() { pixels[si] } else { 0 },
+                    .None => 0,
+                }
+                if idx != 0 {
+                    let p = (pen_x + gx + gy * width).to_u64() * 4
+                    if p + 3 < out.len() {
+                        out[p] = 255
+                        out[p + 1] = 255
+                        out[p + 2] = 255
+                        out[p + 3] = 255
+                    }
+                }
+                gx += 1
+            }
+            gy += 1
+        }
+        glyphs.push(DigitGlyph {
+            u0: pen_x.to_f64() / width.to_f64(),
+            v0: 0.0,
+            u1: (pen_x + w).to_f64() / width.to_f64(),
+            v1: h.to_f64() / height.to_f64(),
+            w,
+            h,
+            lb,
+            tb,
+            adv,
+        })
+        pen_x += w + 1
+        di += 1
+    }
+    let tex = app.create_texture_2d(.U8(move out), width, height, picogl.TextureOptions {
+        internal_format: .Some(gl.RGBA8),
+        type_: .Some(gl.UNSIGNED_BYTE),
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST),
+        wrap_s: .Some(gl.CLAMP_TO_EDGE),
+        wrap_t: .Some(gl.CLAMP_TO_EDGE),
+    })
+    let ascent = if bmp.ascent != 0 { bmp.ascent } else { height }
+    .Some(DigitsAtlas { tex, w: width, h: height, ascent, glyphs })
+}
+
+/// Renders `text` in the hitsplat font into a fresh texture (glyph pixels tinted `color`),
+/// cached by font/colour/text with oldest-first eviction at 256 entries. This is the original's
+/// canvas draw (BitmapFont.draw) done on raw pixels: glyph masks are solid where non-zero.
+priv fn hitsplat_build_text_texture(mut o: HitsplatOverlay, mut app: picogl.App, text: str, color: i32) -> Option<TextTexture> needs { gl.Gl } {
+    let (font_ascent, font_max_ascent) = match o.font_bmp {
+        .Some(b) => (b.ascent, b.max_ascent),
+        .None => return .None,
+    }
+    let active_font_id = match o.def_type {
+        .Some(t) => if t.font_id >= 0 { t.font_id } else { o.font_id },
+        .None => o.font_id,
+    }
+    let key = "$active_font_id|$font_ascent|${js.to_uint32(color.to_f64())}|$text"
+    match o.text_textures.get_cloned(key.clone()) {
+        .Some(cached) => return .Some(TextTexture { tex: cached.tex, w: cached.w, h: cached.h, ascent: font_max_ascent }),
+        .None => {},
+    }
+    let .Some(bmp) = o.font_bmp.clone() else { return .None }
+    let w = bmp.measure(text, mut o.templates)
+    if w < 1 { w = 1 }
+    let sum_ascent = bmp.max_ascent + bmp.max_descent
+    let h = if sum_ascent != 0 { sum_ascent } else if bmp.ascent != 0 { bmp.ascent } else { 12 }
+    if h < 1 { h = 1 }
+    let baseline = bmp.max_ascent
+    let r = ((color >> 16) & 0xff).to_u8()
+    let g = ((color >> 8) & 0xff).to_u8()
+    let b = (color & 0xff).to_u8()
+    let out: Vec<u8> = []
+    while out.len() < (w * h * 4).to_u64() { out.push(0) }
+
+    let resolved = rs.font.resolve_text_templates(mut o.templates, text)
+    let bytes: [u8] = resolved
+    let base_y = ((baseline - bmp.ascent).to_f64()).round().to_i32()
+    let pen_x: f64 = 0.0
+    let prev: i32 = -1
+    let i: u64 = 0
+    while i < bytes.len() {
+        let ch = (bytes[i] & 0xff).to_i32()
+        if ch == 160 { ch = 32 }
+        match bmp.kerning {
+            .Some(kern) => {
+                if prev != -1 {
+                    let ki = ((prev << 8) + ch).to_u64()
+                    if ki < kern.len() { pen_x += kern[ki].to_f64() }
+                }
+            }
+            .None => {},
+        }
+        let gw = bmp_metric(bmp.widths.clone(), ch)
+        let gh = bmp_metric(bmp.heights.clone(), ch)
+        let lb = bmp_metric(bmp.left_bearings.clone(), ch)
+        let tb = bmp_metric(bmp.top_bearings.clone(), ch)
+        let gp: Option<Vec<u8>> = if ch.to_u64() < bmp.glyph_pixels.len() { bmp.glyph_pixels[ch.to_u64()].clone() } else { .None }
+        let adv = bmp_metric(bmp.advances.clone(), ch)
+        match gp {
+            .Some(pixels) => {
+                if gw != 0 && gh != 0 {
+                    let dst_x = (pen_x + lb.to_f64()).round().to_i32()
+                    let dst_y = base_y + tb
+                    let py: i32 = 0
+                    while py < gh {
+                        let px: i32 = 0
+                        while px < gw {
+                            let si = (px + py * gw).to_u64()
+                            let idx: u8 = if si < pixels.len() { pixels[si] } else { 0 }
+                            if idx != 0 {
+                                let ox = dst_x + px
+                                let oy = dst_y + py
+                                if ox >= 0 && oy >= 0 && ox < w && oy < h {
+                                    let p = ((ox + oy * w) * 4).to_u64()
+                                    out[p] = r
+                                    out[p + 1] = g
+                                    out[p + 2] = b
+                                    out[p + 3] = 255
+                                }
+                            }
+                            px += 1
+                        }
+                        py += 1
+                    }
+                }
+                if adv == 0 { adv = gw }
+            }
+            .None => {
+                if adv == 0 { adv = gw }
+            }
+        }
+        pen_x += adv.to_f64()
+        prev = ch
+        i += 1
+    }
+
+    let tex = app.create_texture_2d(.U8(move out), w, h, picogl.TextureOptions {
+        internal_format: .Some(gl.RGBA8),
+        type_: .Some(gl.UNSIGNED_BYTE),
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST),
+        wrap_s: .Some(gl.CLAMP_TO_EDGE),
+        wrap_t: .Some(gl.CLAMP_TO_EDGE),
+        flip_y: false,
+    })
+    // Oldest-first eviction at 256 entries.
+    if o.text_textures.len() >= 256 {
+        match try o.text_textures.at_index(0) {
+            .Ok((oldest_key, oldest)) => {
+                o.text_textures.remove(oldest_key.clone())
+                let tex = oldest.tex
+                tex.delete(mut app.state)
+            }
+            .Err(_) => {},
+        }
+    }
+    let entry = TextTexture { tex, w, h, ascent: bmp.max_ascent }
+    o.text_textures.insert(key, entry.clone())
+    .Some(entry)
+}
+
+priv fn hitsplat_draw_quad(mut o: HitsplatOverlay, mut app: picogl.App, x: f64, y: f64, w: f64, h: f64, tex: picogl.Texture, alpha: f32) needs { gl.Gl } {
+    o.quad_verts[0] = x.to_f32()
+    o.quad_verts[1] = y.to_f32()
+    o.quad_verts[2] = x.to_f32()
+    o.quad_verts[3] = (y + h).to_f32()
+    o.quad_verts[4] = (x + w).to_f32()
+    o.quad_verts[5] = (y + h).to_f32()
+    o.quad_verts[6] = x.to_f32()
+    o.quad_verts[7] = y.to_f32()
+    o.quad_verts[8] = (x + w).to_f32()
+    o.quad_verts[9] = (y + h).to_f32()
+    o.quad_verts[10] = (x + w).to_f32()
+    o.quad_verts[11] = y.to_f32()
+    o.tint[0] = 1.0
+    o.tint[1] = 1.0
+    o.tint[2] = 1.0
+    o.tint[3] = alpha
+    let verts = o.quad_verts.clone()
+    match o.positions {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.data(mut app.state, 0, .F32(move verts))
+        }
+        .None => {},
+    }
+    match o.draw_call.take() {
+        .Some(dc) => {
+            let dc = dc
+            dc.uniform_f32s("u_screenSize", o.screen_size.clone())
+            dc.uniform_f32s("u_centerWorld", o.center_world.clone())
+            dc.uniform_f32s("u_tint", [1.0, 1.0, 1.0, alpha])
+            dc.texture(o.program, "u_sprite", tex)
+            match o.array {
+                .Some(va) => dc.draw(mut app.state, mut o.program, va, true),
+                .None => {},
+            }
+            o.draw_call = .Some(dc)
+        }
+        .None => {},
+    }
+}
+
+priv fn hitsplat_round(x: f64) -> i32 {
+    js.to_int32(x.round())
+}
+
+priv fn hitsplat_draw(mut o: HitsplatOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    if phase != .PostPresent { return }
+    if o.draw_call.is_none() || o.positions.is_none() { return }
+    let helpers = renderer.get_overlay_helpers(mut game_app)
+    if o.entries.len() == 0 { return }
+
+    o.screen_size[0] = app.width.to_f32()
+    o.screen_size[1] = app.height.to_f32()
+    app.enable(gl.BLEND)
+    app.disable(gl.DEPTH_TEST)
+
+    let get_min_height = helpers.get_min_tile_height_in_radius
+    let ei: u64 = 0
+    while ei < o.entries.len() {
+        let entry = o.entries[ei].clone()
+        let footprint = match entry.footprint_radius {
+            .Some(r) => r,
+            .None => 0.0,
+        }
+        let h = get_min_height(mut game_app, mut renderer, entry.world_x, entry.world_z, entry.plane, footprint)
+        let head_offset = match entry.height_offset_tiles {
+            .Some(v) => v,
+            .None => 0.5,
+        }
+        o.center_world[0] = entry.world_x.to_f32()
+        o.center_world[1] = (h - head_offset).to_f32()
+        o.center_world[2] = entry.world_z.to_f32()
+
+        // Definition for this hitsplat style, to calculate animation.
+        let entry_type: Option<rs.config.hitsplat.HitSplatType> = match entry.style {
+            .Some(style) => hitsplat_resolve_definition(o, .Some(style), mut game_app),
+            .None => .None,
+        }
+        let use_type: Option<rs.config.hitsplat.HitSplatType> = match entry_type {
+            .Some(t) => .Some(t),
+            .None => o.def_type.clone(),
+        }
+
+        // Secondary hitsplat type (e.g. poison icon with damage).
+        let type2 = match entry.type2 {
+            .Some(v) => v,
+            .None => -1,
+        }
+        let damage2 = match entry.damage2 {
+            .Some(v) => v,
+            .None => 0,
+        }
+        let type2_def: Option<rs.config.hitsplat.HitSplatType> = if type2 >= 0 {
+            hitsplat_resolve_definition(o, .Some(type2), mut game_app)
+        } else {
+            .None
+        }
+
+        let damage_val = match entry.damage {
+            .Some(v) => v,
+            .None => o.damage,
+        }
+        let number_text = "${damage_val}"
+        match use_type {
+            .Some(t) => {
+                if t.text_pattern.len() > 0 {
+                    number_text = apply_text_pattern(t.text_pattern.clone(), damage_val)
+                }
+            }
+            .None => {},
+        }
+        let number_text2: Option<str> = .None
+        match type2_def {
+            .Some(t) => {
+                number_text2 = .Some(apply_text_pattern(t.text_pattern.clone(), damage2))
+            }
+            .None => {},
+        }
+
+        // Multiply entry scale by overlay UI/render scale.
+        let entry_scale = match entry.scale {
+            .Some(s) => if s.is_finite() && s > 0.0 { s } else { 1.0 },
+            .None => 1.0,
+        }
+        let overlay_scale = if o.scale.is_finite() && o.scale > 0.0 { o.scale } else { 1.0 }
+        let scale = entry_scale * overlay_scale
+
+        if scale.is_finite() && scale > 0.0 {
+            let count_raw = match entry.count {
+                .Some(c) => c,
+                .None => o.count,
+            }
+            let count = if count_raw < 1 { 1 } else if count_raw > 4 { 4 } else { count_raw }
+            // Base screen Y offset is -12 pixels.
+            let base_top = -12.0 * scale
+            let variant_raw = match entry.variant {
+                .Some(v) => v,
+                .None => 0,
+            }
+            let order_len = o.draw_order.len().to_i32()
+            let variant = ((variant_raw % order_len) + order_len) % order_len
+            let col: i32 = match entry.color {
+                .Some(c) => c,
+                .None => {
+                    match use_type {
+                        .Some(t) => t.text_color,
+                        .None => 0xffffff,
+                    }
+                }
+            }
+            let text_offset_y: i32 = match use_type {
+                .Some(t) => t.text_offset_y,
+                .None => 0,
+            }
+            let anim_progress: f64 = match entry.anim_progress {
+                .Some(v) => v,
+                .None => 0.0,
+            }
+            let def_x_offset: i32 = match use_type {
+                .Some(t) => t.x_offset,
+                .None => 0,
+            }
+            let def_y_offset: i32 = match use_type {
+                .Some(t) => t.y_offset,
+                .None => 0,
+            }
+            let fade_start_cycle: i32 = match use_type {
+                .Some(t) => t.fade_start_cycle,
+                .None => -1,
+            }
+            let display_cycles: i32 = match use_type {
+                .Some(t) => t.display_cycles,
+                .None => 70,
+            }
+            // xOffset lerps from 0 to defXOffset over animation progress.
+            // yOffset starts BELOW center and rises UP to center position.
+            let anim_x_offset = js.to_int32(def_x_offset.to_f64() * anim_progress)
+            let anim_y_offset = js.to_int32(-def_y_offset.to_f64() * (1.0 - anim_progress))
+
+            let anim_alpha: f64 = 1.0
+            if fade_start_cycle >= 0 && display_cycles > fade_start_cycle {
+                let remaining_cycles = display_cycles.to_f64() * (1.0 - anim_progress)
+                let fade_range = (display_cycles - fade_start_cycle).to_f64()
+                let alpha256 = (remaining_cycles * 256.0) / fade_range
+                anim_alpha = (alpha256 / 255.0).max(0.0).min(1.0)
+            }
+            let alpha = anim_alpha.to_f32()
+
+            let text_info: Option<TextTexture> = if o.digits.is_some() {
+                hitsplat_build_text_texture(mut o, mut app, number_text.clone(), col)
+            } else {
+                .None
+            }
+
+            let primary_bg_parts: Option<HitsplatBgParts> = match use_type {
+                .Some(t) => hitsplat_get_definition_background_parts(mut o, mut app, t.clone()),
+                .None => o.bg_parts.clone(),
+            }
+            let primary_sprite: Option<HitsplatSpriteTexture> = match use_type {
+                .Some(t) => {
+                    match hitsplat_get_definition_single_sprite(mut o, mut app, t.clone()) {
+                        .Some(s) => .Some(s),
+                        .None => hitsplat_get_sprite_texture_for_entry(mut o, mut app, entry.clone()),
+                    }
+                }
+                .None => hitsplat_get_sprite_texture_for_entry(mut o, mut app, entry.clone()),
+            }
+            let primary_base_width: i32 = match primary_bg_parts {
+                .Some(parts) => parts.left.w + parts.mid.w + parts.right.w,
+                .None => {
+                    match primary_sprite {
+                        .Some(s) => s.w,
+                        .None => o.width,
+                    }
+                }
+            }
+
+            let i: i32 = 0
+            while i < count {
+                let p_idx = o.draw_order[((variant + i) % order_len).to_u64()]
+                // Slot offsets and animated x/y offsets are applied in screen space before the
+                // hitsplat box is laid out from its top edge.
+                let cx = hitsplat_round(o.stack_dx_base[p_idx.to_u64()].to_f64() * scale) + anim_x_offset
+                let top_y = hitsplat_round(o.stack_dy_base[p_idx.to_u64()].to_f64() * scale + base_top) + anim_y_offset
+
+                match primary_bg_parts {
+                    .Some(parts) => {
+                        let lw = hitsplat_round(parts.left.w.to_f64() * scale)
+                        let lh = hitsplat_round(parts.left.h.to_f64() * scale)
+                        let rw = hitsplat_round(parts.right.w.to_f64() * scale)
+                        let middle_width = hitsplat_round((primary_base_width - parts.left.w - parts.right.w).to_f64() * scale)
+                        let total_width = lw + middle_width + rw
+                        let lx = cx - (total_width >> 1)
+                        let ly = top_y
+
+                        hitsplat_draw_quad(mut o, mut app, lx.to_f64(), ly.to_f64(), lw.to_f64(), lh.to_f64(), parts.left.tex.clone(), alpha)
+
+                        let mw = middle_width
+                        let mh = hitsplat_round(parts.mid.h.to_f64() * scale)
+                        let mx0 = lx + lw
+                        let px: f64 = 0.0
+                        while px < mw.to_f64() {
+                            let x = mx0.to_f64() + px
+                            let w = (parts.mid.w.to_f64() * scale).min(mw.to_f64() - px)
+                            hitsplat_draw_quad(mut o, mut app, x, ly.to_f64(), w, mh.to_f64(), parts.mid.tex.clone(), alpha)
+                            px += parts.mid.w.to_f64() * scale
+                        }
+
+                        let rh = hitsplat_round(parts.right.h.to_f64() * scale)
+                        let rx = lx + lw + mw
+                        hitsplat_draw_quad(mut o, mut app, rx.to_f64(), ly.to_f64(), rw.to_f64(), rh.to_f64(), parts.right.tex.clone(), alpha)
+                    }
+                    .None => {
+                        match primary_sprite {
+                            .Some(sprite) => {
+                                let w = hitsplat_round(sprite.w.to_f64() * scale)
+                                let hq = hitsplat_round(sprite.h.to_f64() * scale)
+                                let x = cx - (w >> 1)
+                                let y = top_y
+                                hitsplat_draw_quad(mut o, mut app, x.to_f64(), y.to_f64(), w.to_f64(), hq.to_f64(), sprite.tex.clone(), alpha)
+                            }
+                            .None => {},
+                        }
+                    }
+                }
+
+                match text_info {
+                    .Some(info) => {
+                        let tw = info.w.to_f64() * scale
+                        let th = info.h.to_f64() * scale
+                        let gx = cx.to_f64() - (js.to_int32(tw) >> 1).to_f64()
+                        let gy = top_y.to_f64() + (15.0 + text_offset_y.to_f64() - info.ascent.to_f64()) * scale
+                        hitsplat_draw_quad(mut o, mut app, gx, gy, tw, th, info.tex.clone(), alpha)
+                    }
+                    .None => {},
+                }
+
+                // Secondary hitsplat rendering (type2), to the right of primary with a 2px gap.
+                match type2_def {
+                    .Some(def2) => {
+                        match number_text2 {
+                            .Some(text2) => {
+                                let primary_width: i32 = match primary_bg_parts {
+                                    .Some(parts) => hitsplat_round((parts.left.w.to_f64() + (primary_base_width - parts.left.w - parts.right.w).to_f64() + parts.right.w.to_f64()) * scale),
+                                    .None => {
+                                        match primary_sprite {
+                                            .Some(s) => hitsplat_round(s.w.to_f64() * scale),
+                                            .None => hitsplat_round(o.width.to_f64() * scale),
+                                        }
+                                    }
+                                }
+                                let scx = cx + ((primary_width >> 1) + 2)
+                                let sec_left: Option<HitsplatSpriteTexture> = if def2.left_sprite_id >= 0 { hitsplat_texture_from_sprite_id(mut o, mut app, def2.left_sprite_id) } else { .None }
+                                let sec_mid: Option<HitsplatSpriteTexture> = if def2.middle_sprite_id >= 0 { hitsplat_texture_from_sprite_id(mut o, mut app, def2.middle_sprite_id) } else { .None }
+                                let sec_right: Option<HitsplatSpriteTexture> = if def2.right_sprite_id >= 0 { hitsplat_texture_from_sprite_id(mut o, mut app, def2.right_sprite_id) } else { .None }
+                                match sec_left {
+                                    .Some(left) => {
+                                        match sec_mid {
+                                            .Some(mid) => {
+                                                match sec_right {
+                                                    .Some(right) => {
+                                                        let slw = hitsplat_round(left.w.to_f64() * scale)
+                                                        let slh = hitsplat_round(left.h.to_f64() * scale)
+                                                        let sec2_text_info: Option<TextTexture> = hitsplat_build_text_texture(mut o, mut app, text2.clone(), def2.text_color)
+                                                        let sec2_text_width: i32 = match sec2_text_info {
+                                                            .Some(info) => hitsplat_round(info.w.to_f64() * scale),
+                                                            .None => 20,
+                                                        }
+                                                        let sec2_middle_width = hitsplat_round((mid.w.to_f64()).max((sec2_text_width - slw - hitsplat_round(right.w.to_f64() * scale) + 8).to_f64()) * scale)
+                                                        let sec2_total_width = slw + sec2_middle_width + hitsplat_round(right.w.to_f64() * scale)
+                                                        let slx = scx
+                                                        let sly = top_y
+
+                                                        hitsplat_draw_quad(mut o, mut app, slx.to_f64(), sly.to_f64(), slw.to_f64(), slh.to_f64(), left.tex.clone(), alpha)
+
+                                                        let smh = hitsplat_round(mid.h.to_f64() * scale)
+                                                        let smx0 = slx + slw
+                                                        let spx: f64 = 0.0
+                                                        while spx < sec2_middle_width.to_f64() {
+                                                            let sx = smx0.to_f64() + spx
+                                                            let sw = (mid.w.to_f64() * scale).min(sec2_middle_width.to_f64() - spx)
+                                                            hitsplat_draw_quad(mut o, mut app, sx, sly.to_f64(), sw, smh.to_f64(), mid.tex.clone(), alpha)
+                                                            spx += mid.w.to_f64() * scale
+                                                        }
+
+                                                        let srh = hitsplat_round(right.h.to_f64() * scale)
+                                                        let srw = hitsplat_round(right.w.to_f64() * scale)
+                                                        let srx = slx + slw + sec2_middle_width
+                                                        hitsplat_draw_quad(mut o, mut app, srx.to_f64(), sly.to_f64(), srw.to_f64(), srh.to_f64(), right.tex.clone(), alpha)
+
+                                                        match sec2_text_info {
+                                                            .Some(info) => {
+                                                                let stw = info.w.to_f64() * scale
+                                                                let sth = info.h.to_f64() * scale
+                                                                let stx = slx.to_f64() + (sec2_total_width >> 1).to_f64() - (js.to_int32(stw) >> 1).to_f64()
+                                                                let sty = top_y.to_f64() + (15.0 + def2.text_offset_y.to_f64() - info.ascent.to_f64()) * scale
+                                                                hitsplat_draw_quad(mut o, mut app, stx, sty, stw, sth, info.tex.clone(), alpha)
+                                                            }
+                                                            .None => {},
+                                                        }
+                                                    }
+                                                    .None => {},
+                                                }
+                                            }
+                                            .None => {},
+                                        }
+                                    }
+                                    .None => {},
+                                }
+                            }
+                            .None => {},
+                        }
+                    }
+                    .None => {},
+                }
+                i += 1
+            }
+        }
+        ei += 1
+    }
+}
+
+pub fn HitsplatOverlay.draw(mut o: HitsplatOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    o.templates = game_app.text_templates.duplicate()
+    hitsplat_draw(mut o, mut app, mut game_app, mut renderer, phase, clip)
+}
+
+priv fn hitsplat_dispose(mut o: HitsplatOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    hitsplat_destroy_gpu_assets(mut o, mut app)
+    match o.positions {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.delete()
+        }
+        .None => {},
+    }
+    match o.uvs {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.delete()
+        }
+        .None => {},
+    }
+    match o.array {
+        .Some(va) => { let arr = va.clone(); arr.delete(mut app.state) }
+        .None => {},
+    }
+    o.positions = .None
+    o.uvs = .None
+    o.array = .None
+    o.draw_call = .None
+}
+
+pub fn HitsplatOverlay.dispose(mut o: HitsplatOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    hitsplat_dispose(mut o, mut app)
+}
+
+impl Overlay for HitsplatOverlay {
+    fn update(mut o: HitsplatOverlay, args: OverlayUpdateArgs) {
+        hitsplat_update(mut o, args)
+    }
+}

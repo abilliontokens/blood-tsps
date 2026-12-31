@@ -1,0 +1,416 @@
+namespace custom.items
+
+@derive(Eq, Show)
+pub enum CustomItemError {
+    Message(str)
+}
+
+priv struct CustomItemState {
+    priv items: std.OrderedMap<i32, RegisteredCustomItem>,
+    priv revision: i32,
+    priv next_custom_id: i32
+}
+
+/// Central registry of server-sent custom items, from
+/// `custom/items/CustomItemRegistry.ts`: a shared-handle registry (see
+/// `NpcModelOverrideRegistry` for the pattern). Custom ids start at 50000,
+/// outside the cache range.
+pub struct CustomItemRegistry {
+    priv inner: Shared<Mutex<CustomItemState>>
+}
+
+pub const CUSTOM_ID_START: i32 = 50000
+
+pub fn CustomItemRegistry.new() -> CustomItemRegistry {
+    CustomItemRegistry {
+        inner: Shared.new_mutex(CustomItemState {
+            items: std.OrderedMap.new(),
+            revision: 0,
+            next_custom_id: CUSTOM_ID_START,
+        }),
+    }
+}
+
+/// Another handle on the same registry state.
+pub fn CustomItemRegistry.share(r: CustomItemRegistry) -> CustomItemRegistry {
+    CustomItemRegistry { inner: r.inner.share() }
+}
+
+/// Gives one handle back. The last one frees the state.
+pub fn CustomItemRegistry.release(move r: CustomItemRegistry) {
+    let CustomItemRegistry { inner } = move r
+    Shared.release_mutex(move inner)
+}
+
+pub fn CustomItemRegistry.revision(r: CustomItemRegistry) -> i32 {
+    r.inner.with_mutex() { mut st => st.revision }
+}
+
+fn item_fail(message: str) -> CustomItemError {
+    .Message(message.clone())
+}
+
+fn validate_definition(definition: CustomItemDefinition) -> () fails { CustomItemError } {
+    if definition.id < 50000 || definition.id > 65022 {
+        fail item_fail("Invalid custom item definition")
+    }
+    match definition.retain_worn_model_for_animations {
+        .Some(retained) => {
+            if retained.len() > 1024u64 {
+                fail item_fail("Invalid custom item animation policy")
+            }
+            for id in retained.view_of() {
+                if id < 0 || id > 65534 {
+                    fail item_fail("Invalid custom item animation policy")
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Registers one custom item definition (its gear visuals go to `gear`).
+pub fn CustomItemRegistry.register(r: CustomItemRegistry, gear: GearVisualRegistry, definition: CustomItemDefinition, module_name: Option<str>) -> () needs { host.Clock, host.Log } fails { CustomItemError } {
+    validate_definition(definition.clone())?
+    match try gear.register(definition.id, definition.visuals.clone()) {
+        .Ok(()) => {},
+        .Err(e) => {
+            let message: str = match e {
+                .Message(message) => message,
+            }
+            fail item_fail(message)
+        },
+    }
+    let existing: bool = r.inner.with_mutex() { mut st => st.items.contains(definition.id) }
+    if existing {
+        host.Log.line("[CustomItemRegistry] Overwriting existing custom item ${definition.id} (${definition.obj_type.name})")
+    }
+    let registered = RegisteredCustomItem {
+        definition: definition.clone(),
+        registered_at: host.Clock.now_ms(),
+        module: module_name.clone(),
+    }
+    r.inner.with_mutex() { mut st => {
+        st.items.insert(definition.id, registered.clone())
+        st.revision += 1
+    } }
+}
+
+/// Allocates the next available custom item id.
+pub fn CustomItemRegistry.allocate_id(r: CustomItemRegistry) -> i32 {
+    r.inner.with_mutex() { mut st => {
+        let id = st.next_custom_id
+        st.next_custom_id += 1
+        id
+    } }
+}
+
+/// A complete dataset installs atomically or leaves the previous world
+/// intact: every row (and the gear visuals) validates before anything is
+/// cleared.
+pub fn CustomItemRegistry.replace_all(r: CustomItemRegistry, gear: GearVisualRegistry, move definitions: Vec<CustomItemDefinition>) -> () needs { host.Clock, host.Log } fails { CustomItemError } {
+    let seen: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+    for definition in definitions.view_of() {
+        if seen.contains(definition.id) {
+            fail item_fail("Invalid custom item dataset")
+        }
+        seen.insert(definition.id, 1)
+        validate_definition(definition.clone())?
+    }
+    match try gear.validate_batch(definitions.clone()) {
+        .Ok(()) => {},
+        .Err(e) => {
+            let message: str = match e {
+                .Message(message) => message,
+            }
+            fail item_fail(message)
+        },
+    }
+    r.clear(gear)
+    for definition in move definitions {
+        let module_name = definition.obj_type.name.clone()
+        r.register(gear, definition, .Some(module_name))?
+    }
+}
+
+pub fn CustomItemRegistry.has(r: CustomItemRegistry, id: i32) -> bool {
+    r.inner.with_mutex() { mut st => st.items.contains(id) }
+}
+
+pub fn CustomItemRegistry.get(r: CustomItemRegistry, id: i32) -> Option<RegisteredCustomItem> {
+    r.inner.with_mutex() { mut st => st.items.get_cloned(id) }
+}
+
+pub fn CustomItemRegistry.get_all(r: CustomItemRegistry) -> Vec<RegisteredCustomItem> {
+    r.inner.with_mutex() { mut st => st.items.values() }
+}
+
+pub fn CustomItemRegistry.get_all_ids(r: CustomItemRegistry) -> Vec<i32> {
+    r.inner.with_mutex() { mut st => st.items.keys() }
+}
+
+pub fn CustomItemRegistry.get_count(r: CustomItemRegistry) -> i32 {
+    r.inner.with_mutex() { mut st => st.items.len().to_i32() }
+}
+
+pub fn CustomItemRegistry.get_max_custom_id(r: CustomItemRegistry) -> i32 {
+    r.inner.with_mutex() { mut st => {
+        let max: i32 = 0
+        for id in st.items.keys() {
+            if id > max {
+                max = id
+            }
+        }
+        max
+    } }
+}
+
+/// Clears all registrations (and the gear visuals) for a new world.
+pub fn CustomItemRegistry.clear(r: CustomItemRegistry, gear: GearVisualRegistry) {
+    gear.clear()
+    r.inner.with_mutex() { mut st => {
+        st.items.clear()
+        st.revision += 1
+        st.next_custom_id = CUSTOM_ID_START
+    } }
+}
+
+fn jo_i32(v: std.json.Value, key: str) -> Option<i32> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => {
+                let value = n.to_i32()
+                if n == value.to_i64() { .Some(value) } else { .None }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn jo_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn jo_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool(),
+        .None => .None,
+    }
+}
+
+fn jo_i32_list(v: std.json.Value, key: str) -> Option<Vec<i32>> {
+    match v.get_view(key) {
+        .Some(arr) => {
+            if !arr.is_array() {
+                return .None
+            }
+            let out: Vec<i32> = []
+            let i: u64 = 0
+            while i < arr.len() {
+                match arr.at_view(i) {
+                    .Some(item) => match item.as_i64() {
+                        .Some(n) => out.push(n.to_i32()),
+                        .None => return .None,
+                    },
+                    .None => return .None,
+                }
+                i += 1
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+}
+
+fn jo_actions(v: std.json.Value, key: str) -> Option<Vec<Option<str>>> {
+    match v.get_view(key) {
+        .Some(arr) => {
+            if !arr.is_array() {
+                return .None
+            }
+            let out: Vec<Option<str>> = []
+            let i: u64 = 0
+            while i < arr.len() {
+                match arr.at_view(i) {
+                    .Some(item) => {
+                        if item.is_null() {
+                            out.push(.None)
+                        } else {
+                            match item.as_str() {
+                                .Some(s) => out.push(.Some(s.clone())),
+                                .None => return .None,
+                            }
+                        }
+                    },
+                    .None => return .None,
+                }
+                i += 1
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+}
+
+fn parse_obj_type_props(v: std.json.Value) -> CustomObjTypeProps fails { CustomItemError } {
+    let name: str = match jo_str(v.clone(), "name") {
+        .Some(name) => name,
+        .None => fail item_fail("Invalid custom item definition"),
+    }
+    let stackability: Option<rs.config.objtype.ObjStackability> = match jo_i32(v.clone(), "stackability") {
+        .Some(n) => match rs.config.objtype.ObjStackability.from_value(n) {
+            .Some(s) => .Some(s),
+            .None => fail item_fail("Invalid custom item definition"),
+        },
+        .None => .None,
+    }
+    CustomObjTypeProps {
+        name,
+        examine: jo_str(v.clone(), "examine"),
+        wear_pos: jo_i32(v.clone(), "wearPos"),
+        wear_pos2: jo_i32(v.clone(), "wearPos2"),
+        wear_pos3: jo_i32(v.clone(), "wearPos3"),
+        note: jo_i32(v.clone(), "note"),
+        note_template: jo_i32(v.clone(), "noteTemplate"),
+        unnoted_id: jo_i32(v.clone(), "unnotedId"),
+        noted_id: jo_i32(v.clone(), "notedId"),
+        placeholder: jo_i32(v.clone(), "placeholder"),
+        placeholder_template: jo_i32(v.clone(), "placeholderTemplate"),
+        model: jo_i32(v.clone(), "model"),
+        zoom2d: jo_i32(v.clone(), "zoom2d"),
+        xan2d: jo_i32(v.clone(), "xan2d"),
+        yan2d: jo_i32(v.clone(), "yan2d"),
+        zan2d: jo_i32(v.clone(), "zan2d"),
+        offset_x2d: jo_i32(v.clone(), "offsetX2d"),
+        offset_y2d: jo_i32(v.clone(), "offsetY2d"),
+        male_model: jo_i32(v.clone(), "maleModel"),
+        male_model1: jo_i32(v.clone(), "maleModel1"),
+        male_model2: jo_i32(v.clone(), "maleModel2"),
+        female_model: jo_i32(v.clone(), "femaleModel"),
+        female_model1: jo_i32(v.clone(), "femaleModel1"),
+        female_model2: jo_i32(v.clone(), "femaleModel2"),
+        male_head_model: jo_i32(v.clone(), "maleHeadModel"),
+        male_head_model2: jo_i32(v.clone(), "maleHeadModel2"),
+        female_head_model: jo_i32(v.clone(), "femaleHeadModel"),
+        female_head_model2: jo_i32(v.clone(), "femaleHeadModel2"),
+        manwear_x_off: jo_i32(v.clone(), "manwearXOff"),
+        manwear_y_off: jo_i32(v.clone(), "manwearYOff"),
+        manwear_z_off: jo_i32(v.clone(), "manwearZOff"),
+        womanwear_x_off: jo_i32(v.clone(), "womanwearXOff"),
+        womanwear_y_off: jo_i32(v.clone(), "womanwearYOff"),
+        womanwear_z_off: jo_i32(v.clone(), "womanwearZOff"),
+        resize_x: jo_i32(v.clone(), "resizeX"),
+        resize_y: jo_i32(v.clone(), "resizeY"),
+        resize_z: jo_i32(v.clone(), "resizeZ"),
+        recolor_from: jo_i32_list(v.clone(), "recolorFrom"),
+        recolor_to: jo_i32_list(v.clone(), "recolorTo"),
+        retexture_from: jo_i32_list(v.clone(), "retextureFrom"),
+        retexture_to: jo_i32_list(v.clone(), "retextureTo"),
+        ambient: jo_i32(v.clone(), "ambient"),
+        contrast: jo_i32(v.clone(), "contrast"),
+        ground_actions: jo_actions(v.clone(), "groundActions"),
+        inventory_actions: jo_actions(v.clone(), "inventoryActions"),
+        shift_click_index: jo_i32(v.clone(), "shiftClickIndex"),
+        stackability,
+        is_tradable: jo_bool(v.clone(), "isTradable"),
+        is_members: jo_bool(v.clone(), "isMembers"),
+        price: jo_i32(v.clone(), "price"),
+        weight: jo_i32(v.clone(), "weight"),
+        team: jo_i32(v.clone(), "team"),
+    }
+}
+
+fn parse_item_def_props(v: std.json.Value) -> CustomItemDefProps {
+    CustomItemDefProps {
+        equipment_type: jo_str(v.clone(), "equipmentType"),
+        weapon_interface: jo_str(v.clone(), "weaponInterface"),
+        double_handed: jo_bool(v.clone(), "doubleHanded"),
+        stackable: jo_bool(v.clone(), "stackable"),
+        tradeable: jo_bool(v.clone(), "tradeable"),
+        dropable: jo_bool(v.clone(), "dropable"),
+        sellable: jo_bool(v.clone(), "sellable"),
+        value: jo_i32(v.clone(), "value"),
+        high_alch: jo_i32(v.clone(), "highAlch"),
+        low_alch: jo_i32(v.clone(), "lowAlch"),
+        drop_value: jo_i32(v.clone(), "dropValue"),
+        blood_money_value: jo_i32(v.clone(), "bloodMoneyValue"),
+        block_anim: jo_i32(v.clone(), "blockAnim"),
+        stand_anim: jo_i32(v.clone(), "standAnim"),
+        walk_anim: jo_i32(v.clone(), "walkAnim"),
+        run_anim: jo_i32(v.clone(), "runAnim"),
+        stand_turn_anim: jo_i32(v.clone(), "standTurnAnim"),
+        turn180_anim: jo_i32(v.clone(), "turn180Anim"),
+        turn90_cw_anim: jo_i32(v.clone(), "turn90CWAnim"),
+        turn90_ccw_anim: jo_i32(v.clone(), "turn90CCWAnim"),
+        bonuses: jo_i32_list(v.clone(), "bonuses"),
+        requirements: jo_i32_list(v.clone(), "requirements"),
+        combat_requirement: jo_i32(v.clone(), "combatRequirement"),
+    }
+}
+
+/// Parses one `customItems` dataset row (JSON object) into a definition.
+pub fn parse_custom_item_definition(v: std.json.Value) -> CustomItemDefinition fails { CustomItemError } {
+    let id: i32 = match jo_i32(v.clone(), "id") {
+        .Some(id) => id,
+        .None => fail item_fail("Invalid custom item definition"),
+    }
+    let obj_type_v: std.json.Value = match v.get_view("objType") {
+        .Some(x) => x.to_owned(),
+        .None => fail item_fail("Invalid custom item definition"),
+    }
+    let obj_type = parse_obj_type_props(obj_type_v)?
+    let item_def: Option<CustomItemDefProps> = match v.get_view("itemDef") {
+        .Some(x) => .Some(parse_item_def_props(x.clone())),
+        .None => .None,
+    }
+    let special_attack: Option<SpecialAttack> = match v.get_view("specialAttack") {
+        .Some(x) => .Some(SpecialAttack {
+            from_id: jo_i32(x.clone(), "from"),
+            energy: jo_i32(x.clone(), "energy"),
+        }),
+        .None => .None,
+    }
+    let visuals: Option<std.json.Value> = match v.get_view("visuals") {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+    CustomItemDefinition {
+        id,
+        base_item_id: jo_i32(v.clone(), "baseItemId"),
+        obj_type,
+        item_def,
+        special_attack,
+        retain_worn_model_for_animations: jo_i32_list(v.clone(), "retainWornModelForAnimations"),
+        visuals,
+    }
+}
+
+/// Parses a whole `customItems` dataset value.
+pub fn parse_custom_item_definitions(v: std.json.Value) -> Vec<CustomItemDefinition> fails { CustomItemError } {
+    if !v.is_array() {
+        fail item_fail("Invalid custom item dataset")
+    }
+    let out: Vec<CustomItemDefinition> = []
+    let i: u64 = 0
+    while i < v.len() {
+        match v.at_view(i) {
+            .Some(item) => out.push(parse_custom_item_definition(item.clone())?),
+            .None => fail item_fail("Invalid custom item dataset"),
+        }
+        i += 1
+    }
+    out
+}
+
+/// `replace_all` from the dataset's JSON value.
+pub fn CustomItemRegistry.replace_all_value(r: CustomItemRegistry, gear: GearVisualRegistry, v: std.json.Value) -> () needs { host.Clock, host.Log } fails { CustomItemError } {
+    let definitions = parse_custom_item_definitions(v)?
+    r.replace_all(gear, move definitions)?
+}

@@ -1,0 +1,787 @@
+namespace game.worker
+
+/// What a posted job is (`RenderDataWorkerPool` pending entries).
+@derive(Eq)
+pub enum PendingKind {
+    Square,
+    Minimap,
+    NpcGeometry,
+    Texture,
+    PreloadTextures,
+    NpcPose,
+    WorldMapTile,
+    InitCache,
+    SetVars,
+    SetNpcInstances,
+    SetCustomContent,
+    SetPalette,
+    CancelWorldMap,
+    CancelLoad,
+    SetPerformance,
+}
+
+priv struct PendingJob {
+    job_id: i32,
+    kind: PendingKind,
+    priority: i32,
+    payload: Vec<u8>,
+    square_id: i32,
+    request_id: i32,
+}
+
+priv struct CompletedJob {
+    kind: PendingKind,
+    ok: bool,
+    blob_id: i32,
+    header: Vec<u8>,
+}
+
+/// Start of an NPC pose attempt (`begin_npc_pose`).
+pub enum NpcPoseBegin {
+    Started(i32),
+    Busy,
+    Absent,
+}
+
+/// Main-thread pool over the page's worker jobs (`RenderDataWorkerPool`).
+/// The host pool owns the workers and their queue; this pool owns job
+/// ids, per-square serialization (a square's builds run in turn, behind
+/// other squares only), NPC-pose reservations (at most
+/// `npc_pose_concurrency` workers busy posing), and completion routing:
+/// `job_done` (called from `game.App.job_done`) stores each completion under
+/// its job id for the `take_*` methods.
+///
+/// Broadcast caveat: init and custom-content updates must reach every
+/// worker. The host `Jobs` service posts to one worker, so this pool
+/// posts them `size` times (idle workers take them round-robin in
+/// practice) — see the report for the host broadcast change that makes
+/// this exact.
+pub struct RenderDataWorkerPool {
+    pub size: i32,
+    pub npc_pose_generation: i32 = 0,
+    priv disposed: bool = false,
+    priv next_job_id: i32 = 100,
+    priv next_build_id: i32 = 0,
+    priv queue: Vec<PendingJob>,
+    priv active: std.Map<i32, PendingJob>,
+    priv square_active: std.Map<i32, i32>,
+    priv completed: std.Map<i32, CompletedJob>,
+    priv pose_reservations: i32 = 0,
+    priv npc_pose_models_revision: str = "-1",
+    priv npc_pose_content_job: i32 = -1,
+    priv sampled_revision: i32 = -1,
+    priv sampled_content_job: i32 = -1,
+    priv init_payload_packed: Vec<u8> = []
+    priv palette_brightness: Option<f64>,
+    priv custom_items: custom.items.CustomItemRegistry,
+    priv custom_models: custom.items.CustomModelRegistry,
+    priv custom_definitions: custom.definitions.CustomDefinitionStore,
+    priv custom_animations: custom.animations.CustomAnimationRegistry,
+    priv sampled_animations: custom.animations.SampledAnimationRegistry,
+    priv definition_archives: custom.archives.ArchivedDefinitionStore,
+}
+
+/// Consumes the pool: releases the custom-content registries it holds;
+/// queued/completed jobs and counters drop.
+pub fn RenderDataWorkerPool.release(move pool: RenderDataWorkerPool) {
+    custom.items.CustomItemRegistry.release(move pool.custom_items)
+    custom.items.CustomModelRegistry.release(move pool.custom_models)
+    custom.definitions.CustomDefinitionStore.release(move pool.custom_definitions)
+    custom.animations.CustomAnimationRegistry.release(move pool.custom_animations)
+    custom.animations.SampledAnimationRegistry.release(move pool.sampled_animations)
+    custom.archives.ArchivedDefinitionStore.release(move pool.definition_archives)
+}
+
+pub fn RenderDataWorkerPool.new(size: i32, move custom_items: custom.items.CustomItemRegistry, move custom_models: custom.items.CustomModelRegistry, move custom_definitions: custom.definitions.CustomDefinitionStore, move custom_animations: custom.animations.CustomAnimationRegistry, move sampled_animations: custom.animations.SampledAnimationRegistry, move definition_archives: custom.archives.ArchivedDefinitionStore) -> RenderDataWorkerPool {
+    RenderDataWorkerPool {
+        size: std.num.max(size, 1),
+        queue: [],
+        active: std.Map.new(),
+        square_active: std.Map.new(),
+        completed: std.Map.new(),
+        palette_brightness: .None,
+        custom_items,
+        custom_models,
+        custom_definitions,
+        custom_animations,
+        sampled_animations,
+        definition_archives,
+    }
+}
+
+pub fn RenderDataWorkerPool.npc_pose_concurrency(pool: RenderDataWorkerPool) -> i32 {
+    std.num.min(std.num.max(pool.size, 1), 2)
+}
+
+priv fn alloc_job_id(mut pool: RenderDataWorkerPool) -> i32 {
+    let id: i32 = pool.next_job_id
+    pool.next_job_id += 1
+    id
+}
+
+priv fn enqueue(mut pool: RenderDataWorkerPool, kind: PendingKind, priority: i32, move payload: Vec<u8>, square_id: i32, request_id: i32) -> i32 needs { host.Jobs } {
+    let job_id: i32 = alloc_job_id(mut pool)
+    let job = PendingJob { job_id, kind: kind.clone(), priority, payload, square_id, request_id }
+    pool.queue.push(job)
+    pump(mut pool)
+    job_id
+}
+
+/// Posts queued jobs while a slot is free: runnable square builds first
+/// (in arrival order, one per square), then everything else FIFO.
+priv fn pump(mut pool: RenderDataWorkerPool) needs { host.Jobs } {
+    while pool.active.len().to_i32() < pool.size && pool.queue.len() > 0u64 {
+        let pick: i64 = -1i64
+        let i: u64 = 0
+        while i < pool.queue.len() && pick < 0i64 {
+            let candidate: PendingJob = pool.queue[i].clone()
+            let is_square: bool = match candidate.kind {
+                .Square => true,
+                _ => candidate.square_id >= 0,
+            }
+            if is_square && !pool.square_active.contains(candidate.square_id) {
+                pick = i.to_i64()
+            }
+            i += 1
+        }
+        if pick < 0i64 {
+            let j: u64 = 0
+            while j < pool.queue.len() {
+                let candidate: PendingJob = pool.queue[j].clone()
+                let is_square: bool = match candidate.kind {
+                    .Square => true,
+                    _ => candidate.square_id >= 0,
+                }
+                if !is_square {
+                    pick = j.to_i64()
+                    j = pool.queue.len()
+                } else {
+                    j += 1
+                }
+            }
+        }
+        if pick < 0i64 { return }
+        let job: PendingJob = pool.queue.remove(pick.to_u64()) catch {
+            std.NotFound { .. } => return,
+        }
+        let kind_value: i32 = pending_kind_value(job.kind.clone())
+        host.Jobs.post(job.job_id, kind_value, job.priority, job.payload.view_of())
+        if job.square_id >= 0 {
+            pool.square_active.insert(job.square_id, job.job_id)
+        }
+        pool.active.insert(job.job_id, job.clone())
+    }
+}
+
+priv fn pending_kind_value(kind: PendingKind) -> i32 {
+    match kind {
+        .Square => JOB_SQUARE,
+        .Minimap => JOB_MINIMAP,
+        .NpcGeometry => JOB_NPC_GEOMETRY,
+        .Texture => JOB_TEXTURE,
+        .PreloadTextures => JOB_PRELOAD_TEXTURES,
+        .NpcPose => JOB_NPC_POSE,
+        .WorldMapTile => JOB_WORLD_MAP_TILE,
+        .InitCache => JOB_INIT_CACHE,
+        .SetVars => JOB_SET_VARS,
+        .SetNpcInstances => JOB_SET_NPC_INSTANCES,
+        .SetCustomContent => JOB_SET_CUSTOM_CONTENT,
+        .SetPalette => JOB_SET_PALETTE,
+        .CancelWorldMap => JOB_CANCEL_WORLD_MAP,
+        .CancelLoad => JOB_CANCEL_LOAD,
+        .SetPerformance => JOB_SET_PERFORMANCE,
+    }
+}
+
+priv fn pack_payload<T: bind.Pack>(payload: T) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bind.Pack.pack(payload, mut out.items)
+    out
+}
+
+/// Starts workers on a cache: posts the init job (and the performance
+/// policy and palette when set) to every slot. Prior pose work is
+/// invalidated by the generation bump.
+pub fn RenderDataWorkerPool.init_cache(mut pool: RenderDataWorkerPool, payload: InitCachePayload, performance: SetPerformancePayload) needs { host.Jobs } {
+    pool.npc_pose_generation += 1
+    pool.npc_pose_models_revision = "-1"
+    pool.npc_pose_content_job = -1
+    pool.sampled_revision = -1
+    pool.sampled_content_job = -1
+    let packed: Vec<u8> = pack_payload(payload.clone())
+    pool.init_payload_packed = packed.clone()
+    let worker_i: i32 = 0
+    while worker_i < pool.size {
+        enqueue(mut pool, .InitCache, JOB_PRIORITY_BACKGROUND, packed.clone(), -1, 0)
+        worker_i += 1
+    }
+    let packed_perf: Vec<u8> = pack_payload(performance.clone())
+    let j: i32 = 0
+    while j < pool.size {
+        enqueue(mut pool, .SetPerformance, JOB_PRIORITY_BACKGROUND, packed_perf.clone(), -1, 0)
+        j += 1
+    }
+    match pool.palette_brightness.clone() {
+        .Some(gamma) => {
+            let packed_palette: Vec<u8> = pack_payload(SetPalettePayload { gamma })
+            let k: i32 = 0
+            while k < pool.size {
+                enqueue(mut pool, .SetPalette, JOB_PRIORITY_BACKGROUND, packed_palette.clone(), -1, 0)
+                k += 1
+            }
+        }
+        .None => {}
+    }
+    let ci = pool.custom_items.share()
+    let cm = pool.custom_models.share()
+    let cd = pool.custom_definitions.share()
+    let ca = pool.custom_animations.share()
+    let content_payload = build_content_payload(ci, cm, cd, ca)
+    custom.items.CustomItemRegistry.release(move ci)
+    custom.items.CustomModelRegistry.release(move cm)
+    custom.definitions.CustomDefinitionStore.release(move cd)
+    custom.animations.CustomAnimationRegistry.release(move ca)
+    enqueue_custom_content(mut pool, content_payload)
+    let _sampled_job: i32 = enqueue_sampled_content(mut pool)
+}
+
+priv fn build_content_payload(custom_items: custom.items.CustomItemRegistry, custom_models: custom.items.CustomModelRegistry, custom_definitions: custom.definitions.CustomDefinitionStore, custom_animations: custom.animations.CustomAnimationRegistry) -> CustomContentPayload {
+    let item_defs: Vec<custom.items.CustomItemDefinition> = []
+    for item in custom_items.get_all().view_of() {
+        item_defs.push(item.definition.clone())
+    }
+    let item_rows: Vec<u8> = []
+    bind.Pack.pack(item_defs, mut item_rows.items)
+    let model_rows: Vec<u8> = []
+    bind.Pack.pack(custom_models.get_all(), mut model_rows.items)
+    // `CustomDefinitionRow` carries a JSON value, so it has no Pack derive:
+    // the rows travel as one packed JSON array text (the same shape
+    // `parse_custom_definitions` accepts on the store side).
+    let definition_rows: Vec<u8> = []
+    let definitions_text: str = "["
+    let definition_list: Vec<custom.definitions.CustomDefinitionRow> = custom_definitions.get_custom_definitions()
+    let def_i: u64 = 0
+    while def_i < definition_list.len() {
+        if def_i > 0u64 {
+            definitions_text = "${definitions_text},"
+        }
+        let row = definition_list[def_i].clone()
+        let base_text: str = match row.base_id {
+            .Some(base) => "$base",
+            .None => "null",
+        }
+        definitions_text = "${definitions_text}{\"kind\":\"${custom.definitions.CustomDefinitionKind.value(row.kind)}\",\"id\":${row.id},\"baseId\":$base_text,\"fields\":${row.fields.encode()}}"
+        def_i += 1
+    }
+    definitions_text = "${definitions_text}]"
+    bind.Pack.pack(definitions_text, mut definition_rows.items)
+    let animation_rows: Vec<u8> = []
+    bind.Pack.pack(custom_animations.rows(), mut animation_rows.items)
+    CustomContentPayload {
+        gamemode_id: "custom-items",
+        datasets: [
+            CustomDatasetEntry { key: "customItems", rows: item_rows },
+            CustomDatasetEntry { key: "customModels", rows: model_rows },
+            CustomDatasetEntry { key: "customDefinitions", rows: definition_rows },
+            CustomDatasetEntry { key: "customAnimations", rows: animation_rows },
+        ],
+    }
+}
+
+priv fn enqueue_custom_content(mut pool: RenderDataWorkerPool, payload: CustomContentPayload) -> i32 needs { host.Jobs } {
+    let packed: Vec<u8> = pack_payload(payload.clone())
+    let job_id: i32 = enqueue(mut pool, .SetCustomContent, JOB_PRIORITY_BACKGROUND, packed, -1, 0)
+    job_id
+}
+
+/// Posts completed sampled-animation clips when the revision moved;
+/// a no-op (returning the in-flight job) while unchanged.
+pub fn RenderDataWorkerPool.set_sampled_content(mut pool: RenderDataWorkerPool) -> i32 needs { host.Jobs } {
+    enqueue_sampled_content(mut pool)
+}
+
+/// Re-posts the full custom-content registry snapshot to every worker
+/// (`workerPool.runAll(w => w.setCustomContent(payload))` in the TS; the
+/// pool registries are the same objects the main thread loaded into, so
+/// the snapshot already carries the new rows). Returns the last job id.
+pub fn RenderDataWorkerPool.set_custom_content(mut pool: RenderDataWorkerPool) -> i32 needs { host.Jobs } {
+    let ci = pool.custom_items.share()
+    let cm = pool.custom_models.share()
+    let cd = pool.custom_definitions.share()
+    let ca = pool.custom_animations.share()
+    let content_payload = build_content_payload(ci, cm, cd, ca)
+    custom.items.CustomItemRegistry.release(move ci)
+    custom.items.CustomModelRegistry.release(move cm)
+    custom.definitions.CustomDefinitionStore.release(move cd)
+    custom.animations.CustomAnimationRegistry.release(move ca)
+    enqueue_custom_content(mut pool, content_payload)
+}
+
+priv fn enqueue_sampled_content(mut pool: RenderDataWorkerPool) -> i32 needs { host.Jobs } {
+    let revision: i32 = pool.sampled_animations.revision()
+    if pool.sampled_revision == revision {
+        return pool.sampled_content_job
+    }
+    let all: Vec<custom.animations.SampledAnimationRow> = pool.sampled_animations.get_all()
+    // `SampledAnimationRow` derives `bind.Pack`, so the Vec packs as
+    // length + each row in declaration order (the same bytes the old
+    // hand-rolled field loop produced).
+    let packed_rows: Vec<u8> = []
+    bind.Pack.pack(all, mut packed_rows.items)
+    let datasets: Vec<CustomDatasetEntry> = [CustomDatasetEntry { key: "customSampledAnimations", rows: packed_rows }]
+    pool.sampled_revision = revision
+    let job_id: i32 = enqueue_custom_content(mut pool, CustomContentPayload {
+        gamemode_id: "custom-items",
+        datasets,
+    })
+    pool.sampled_content_job = job_id
+    job_id
+}
+
+/// Re-posts the performance policy to every worker slot (the main-thread
+/// path for `set_map_square_cache_limit`: the limit lives in each
+/// worker's SquareSaves, reached only via `JOB_SET_PERFORMANCE`).
+pub fn RenderDataWorkerPool.set_performance_policy(mut pool: RenderDataWorkerPool, performance: SetPerformancePayload) -> i32 needs { host.Jobs } {
+    let packed: Vec<u8> = pack_payload(performance.clone())
+    let last: i32 = -1
+    let i: i32 = 0
+    while i < pool.size {
+        last = enqueue(mut pool, .SetPerformance, JOB_PRIORITY_BACKGROUND, packed.clone(), -1, 0)
+        i += 1
+    }
+    last
+}
+
+pub fn RenderDataWorkerPool.set_vars(mut pool: RenderDataWorkerPool, values: Vec<i32>) -> i32 needs { host.Jobs } {
+    enqueue(mut pool, .SetVars, JOB_PRIORITY_BACKGROUND, pack_payload(SetVarsPayload { values: values.clone() }), -1, 0)
+}
+
+pub fn RenderDataWorkerPool.set_npc_instances(mut pool: RenderDataWorkerPool, instances: Vec<render.npc.NpcInstance>) -> i32 needs { host.Jobs } {
+    enqueue(mut pool, .SetNpcInstances, JOB_PRIORITY_BACKGROUND, pack_payload(SetNpcInstancesPayload { instances: instances.clone() }), -1, 0)
+}
+
+pub fn RenderDataWorkerPool.set_palette_brightness(mut pool: RenderDataWorkerPool, gamma: f64) -> i32 needs { host.Jobs } {
+    pool.palette_brightness = .Some(gamma)
+    let packed: Vec<u8> = pack_payload(SetPalettePayload { gamma })
+    let last: i32 = -1
+    let i: i32 = 0
+    while i < pool.size {
+        last = enqueue(mut pool, .SetPalette, JOB_PRIORITY_BACKGROUND, packed.clone(), -1, 0)
+        i += 1
+    }
+    last
+}
+
+pub fn RenderDataWorkerPool.cancel_world_map_tiles(mut pool: RenderDataWorkerPool, epoch: i32, clear_cache: bool) -> i32 needs { host.Jobs } {
+    enqueue(mut pool, .CancelWorldMap, JOB_PRIORITY_BACKGROUND, pack_payload(CancelWorldMapPayload { epoch, clear_cache }), -1, 0)
+}
+
+/// Posts one world-map tile request (the world-map controller owns
+/// epochs; this pool only carries the job). Returns the job id.
+pub fn RenderDataWorkerPool.queue_world_map_tile(mut pool: RenderDataWorkerPool, request: game.world_map.WorldMapTileRequest) -> i32 needs { host.Jobs } {
+    enqueue(mut pool, .WorldMapTile, JOB_PRIORITY_BACKGROUND, request.encode(), -1, 0)
+}
+
+/// Tiles posted but not yet completed (active plus queued).
+pub fn RenderDataWorkerPool.pending_world_map_tiles(pool: RenderDataWorkerPool) -> i32 {
+    let count: i32 = 0
+    for job in pool.queue.view_of() {
+        match job.kind {
+            .WorldMapTile => { count += 1 }
+            _ => {}
+        }
+    }
+    for job in pool.active.values().view_of() {
+        match job.kind {
+            .WorldMapTile => { count += 1 }
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Takes one world-map tile result via the world-map wire's decoder
+/// (which copies the RGBA section out of the blob and releases it).
+/// Unsupported/stale replies come back as Err("unsupported") /
+/// Err("stale"); other failures as Err("unavailable").
+pub fn RenderDataWorkerPool.take_world_map_tile(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<game.world_map.WorldMapDecodedResult, str>> needs { host.Jobs } {
+    match take_completed(mut pool, job_id) {
+        .Some(done) => {
+            match game.world_map.take_world_map_tile_result(done.ok, done.blob_id, done.header.view_of()) {
+                .Tile(result) => .Some(.Ok(result)),
+                .Unsupported => .Some(.Err("unsupported")),
+                .Stale => .Some(.Err("stale")),
+                .Unavailable => .Some(.Err("unavailable")),
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Queues a map-square build. Returns the job id; the result is taken
+/// with `take_square`. Builds of one square run in turn (a loc update
+/// finds the chunks of the build before it).
+pub fn RenderDataWorkerPool.queue_load(mut pool: RenderDataWorkerPool, input: render.loader.SdMapLoaderInput) -> i32 needs { host.Jobs } {
+    pool.next_build_id += 1
+    let request_id: i32 = pool.next_build_id
+    let square_id: i32 = rs.map.get_map_square_id(input.map_x, input.map_y)
+    let payload: Vec<u8> = pack_payload(SquareJobPayload { request_id, input: input.clone() })
+    enqueue(mut pool, .Square, JOB_PRIORITY_SQUARE, payload, square_id, request_id)
+}
+
+pub fn RenderDataWorkerPool.queue_minimap(mut pool: RenderDataWorkerPool, input: render.loader.SdMapLoaderInput, level: i32) -> i32 needs { host.Jobs } {
+    pool.next_build_id += 1
+    let request_id: i32 = pool.next_build_id
+    let payload: Vec<u8> = pack_payload(MinimapJobPayload { request_id, input: input.clone(), level })
+    enqueue(mut pool, .Minimap, JOB_PRIORITY_BACKGROUND, payload, -1, request_id)
+}
+
+pub fn RenderDataWorkerPool.queue_npc_geometry(mut pool: RenderDataWorkerPool, map_x: i32, map_y: i32, max_level: i32, loaded_texture_ids: Vec<i32>, render_base_tile: Option<(i32, i32)>) -> i32 needs { host.Jobs } {
+    let payload: Vec<u8> = pack_payload(NpcGeometryJobPayload {
+        map_x,
+        map_y,
+        max_level,
+        loaded_texture_ids: loaded_texture_ids.clone(),
+        render_base_tile,
+    })
+    enqueue(mut pool, .NpcGeometry, JOB_PRIORITY_BACKGROUND, payload, -1, 0)
+}
+
+pub fn RenderDataWorkerPool.queue_load_texture(mut pool: RenderDataWorkerPool, id: i32, size: i32, flip_h: bool, brightness: f64) -> i32 needs { host.Jobs } {
+    enqueue(mut pool, .Texture, JOB_PRIORITY_BACKGROUND, pack_payload(TextureJobPayload { id, size, flip_h, brightness }), -1, 0)
+}
+
+/// Posts a world-texture preload; results arrive via
+/// `take_preloaded_textures`.
+pub fn RenderDataWorkerPool.preload_world_textures(mut pool: RenderDataWorkerPool, ids: Vec<i32>, size: i32) -> i32 needs { host.Jobs } {
+    enqueue(mut pool, .PreloadTextures, JOB_PRIORITY_BACKGROUND, pack_payload(PreloadTexturesPayload { ids: ids.clone(), size }), -1, 0)
+}
+
+/// Cancels a queued/running build by job id: the host drops its result
+/// and the worker is asked to abandon the build id.
+pub fn RenderDataWorkerPool.cancel_load(mut pool: RenderDataWorkerPool, job_id: i32) needs { host.Jobs } {
+    let request_id: i32 = match pool.active.get_cloned(job_id) {
+        .Some(job) => job.request_id,
+        .None => {
+            let found: i32 = 0
+            for job in pool.queue.view_of() {
+                if job.job_id == job_id { found = job.request_id }
+            }
+            found
+        },
+    }
+    host.Jobs.cancel(job_id)
+    match pool.active.remove(job_id) {
+        .Some(job) => {
+            if job.square_id >= 0 {
+                pool.square_active.remove(job.square_id)
+            }
+        }
+        .None => {}
+    }
+    remove_queued(mut pool, job_id)
+    if request_id != 0 {
+        enqueue(mut pool, .CancelLoad, JOB_PRIORITY_BACKGROUND, pack_payload(CancelLoadPayload { request_id }), -1, 0)
+    }
+    pump(mut pool)
+}
+
+priv fn remove_queued(mut pool: RenderDataWorkerPool, job_id: i32) {
+    let kept: Vec<PendingJob> = []
+    for job in pool.queue.view_of() {
+        if job.job_id != job_id {
+            kept.push(job.clone())
+        }
+    }
+    pool.queue = kept
+}
+
+/// Starts one NPC pose job when a pose slot is free and the custom
+/// content is current on the workers. `Busy` means retry shortly.
+pub fn RenderDataWorkerPool.begin_npc_pose(mut pool: RenderDataWorkerPool, input: NpcPoseInput) -> NpcPoseBegin needs { host.Jobs } {
+    if pool.disposed { return .Absent }
+    if pool.pose_reservations >= pool.npc_pose_concurrency() { return .Busy }
+    let content_revision: str = "${pool.custom_models.revision()}:${pool.custom_animations.revision()}"
+    if pool.npc_pose_models_revision != content_revision {
+        pool.npc_pose_models_revision = content_revision
+        let ci = pool.custom_items.share()
+        let cm = pool.custom_models.share()
+        let cd = pool.custom_definitions.share()
+        let ca = pool.custom_animations.share()
+        let content_payload = build_content_payload(ci, cm, cd, ca)
+        custom.items.CustomItemRegistry.release(move ci)
+        custom.items.CustomModelRegistry.release(move cm)
+        custom.definitions.CustomDefinitionStore.release(move cd)
+        custom.animations.CustomAnimationRegistry.release(move ca)
+        pool.npc_pose_content_job = enqueue_custom_content(mut pool, content_payload)
+        return .Busy
+    }
+    if pool.npc_pose_content_job >= 0 { return .Busy }
+    enqueue_sampled_content(mut pool)
+    if pool.sampled_content_job >= 0 { return .Busy }
+    let job_id: i32 = alloc_job_id(mut pool)
+    pool.pose_reservations += 1
+    let payload: Vec<u8> = pack_payload(input.clone())
+    host.Jobs.post(job_id, JOB_NPC_POSE, JOB_PRIORITY_POSE, payload.view_of())
+    pool.active.insert(job_id, PendingJob {
+        job_id,
+        kind: .NpcPose,
+        priority: JOB_PRIORITY_POSE,
+        payload: [],
+        square_id: -1,
+        request_id: 0,
+    })
+    .Started(job_id)
+}
+
+/// Drops a pose reservation without a completion (timeout/cancel):
+/// the host drops the job's result when it lands.
+pub fn RenderDataWorkerPool.cancel_npc_pose(mut pool: RenderDataWorkerPool, job_id: i32) needs { host.Jobs } {
+    host.Jobs.cancel(job_id)
+    match pool.active.remove(job_id) {
+        .Some(job) => {
+            match job.kind {
+                .NpcPose => {
+                    pool.pose_reservations = std.num.max(pool.pose_reservations - 1, 0)
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    let _cancelled: Option<CompletedJob> = pool.completed.remove(job_id)
+}
+
+/// Routes one `tsps_job_done` into the pool. Returns nothing: results
+/// are taken with the `take_*` methods.
+pub fn RenderDataWorkerPool.job_done(mut pool: RenderDataWorkerPool, job: i32, ok: bool, blob_id: i32, header: [u8]) needs { host.Log, host.Jobs } {
+    let owned_header: Vec<u8> = header.to_vec()
+    let pending: Option<PendingJob> = pool.active.remove(job)
+    match pending {
+        .Some(p) => {
+            match p.kind.clone() {
+                .NpcPose => {
+                    pool.pose_reservations = std.num.max(pool.pose_reservations - 1, 0)
+                }
+                _ => {}
+            }
+            if p.square_id >= 0 {
+                pool.square_active.remove(p.square_id)
+            }
+            if p.job_id == pool.npc_pose_content_job {
+                pool.npc_pose_content_job = -1
+            }
+            if p.job_id == pool.sampled_content_job {
+                pool.sampled_content_job = -1
+                if !ok {
+                    pool.sampled_revision = -1
+                    pool.npc_pose_models_revision = "-1"
+                }
+            }
+            pool.completed.insert(job, CompletedJob {
+                kind: p.kind.clone(),
+                ok,
+                blob_id,
+                header: owned_header,
+            })
+            if p.kind == .InitCache {
+                host.Log.line("[worker-pool] worker init done job=$job ok=$ok")
+            }
+        }
+        .None => {}
+    }
+    pump(mut pool)
+}
+
+priv fn take_completed(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<CompletedJob> {
+    pool.completed.remove(job_id)
+}
+
+priv fn failure_message(header: [u8]) -> str {
+    match try bind.reader(header) {
+        .Ok(reader) => {
+            let reader = reader
+            match try FailureHead.unpack(header, mut reader) {
+                .Ok(head) => head.message.clone(),
+                .Err(_) => "worker job failed",
+            }
+        }
+        .Err(_) => "worker job failed",
+    }
+}
+
+pub fn RenderDataWorkerPool.take_square(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<render.loader.PackedSdMapData, str>> needs { host.Jobs } {
+    match take_completed(mut pool, job_id) {
+        .Some(done) => {
+            if !done.ok { return .Some(.Err(failure_message(done.header.view_of()))) }
+            let sections: Vec<u8> = read_blob_bytes(done.blob_id, 0u64, host.Jobs.blob_size(done.blob_id))
+            match try render.loader.PackedSdMapData.decode(done.header.view_of(), sections) {
+                .Ok(packed) => .Some(.Ok(packed)),
+                .Err(_) => .Some(.Err("square result decode failed")),
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn RenderDataWorkerPool.take_minimap(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<MinimapData, str>> needs { host.Jobs } {
+    match take_completed(mut pool, job_id) {
+        .Some(done) => {
+            if !done.ok { return .Some(.Err(failure_message(done.header.view_of()))) }
+            let sections: Vec<u8> = read_blob_bytes(done.blob_id, 0u64, host.Jobs.blob_size(done.blob_id))
+            match unpack_minimap_data(done.header.view_of(), sections.view_of()) {
+                .Some(data) => .Some(.Ok(data)),
+                .None => .Some(.Err("minimap result decode failed")),
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn RenderDataWorkerPool.take_npc_geometry(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<render.loader.NpcGeometryData, str>> needs { host.Jobs } {
+    match take_completed(mut pool, job_id) {
+        .Some(done) => {
+            if !done.ok { return .Some(.Err(failure_message(done.header.view_of()))) }
+            match try render.loader.NpcGeometryData.decode(done.header.view_of(), done.blob_id) {
+                .Ok(data) => .Some(.Ok(data)),
+                .Err(_) => .Some(.Err("npc geometry result decode failed")),
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn RenderDataWorkerPool.take_texture(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<Vec<i32>, str>> needs { host.Jobs } {
+    match take_completed(mut pool, job_id) {
+        .Some(done) => {
+            if !done.ok { return .Some(.Err(failure_message(done.header.view_of()))) }
+            match unpack_texture_head(done.header.view_of()) {
+                .Some(head) => {
+                    let sections: Vec<u8> = read_blob_bytes(done.blob_id, 0u64, host.Jobs.blob_size(done.blob_id))
+                    .Some(.Ok(section_i32s(sections.view_of(), head.pixels)))
+                }
+                .None => .Some(.Err("texture result decode failed")),
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn RenderDataWorkerPool.take_preloaded_textures(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Vec<(i32, Vec<i32>)>> needs { host.Jobs } {
+    match take_completed(mut pool, job_id) {
+        .Some(done) => {
+            if !done.ok { return .Some([]) }
+            match unpack_preload_head(done.header.view_of()) {
+                .Some(head) => {
+                    let sections: Vec<u8> = read_blob_bytes(done.blob_id, 0u64, host.Jobs.blob_size(done.blob_id))
+                    let out: Vec<(i32, Vec<i32>)> = []
+                    for entry in head.entries.view_of() {
+                        out.push((entry.id, section_i32s(sections.view_of(), entry.pixels.clone())))
+                    }
+                    .Some(out)
+                }
+                .None => .Some([]),
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn read_blob_bytes(blob_id: i32, offset: u64, size: i32) -> Vec<u8> needs { host.Jobs } {
+    if size <= 0 { return [] }
+    let out: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+    host.Jobs.read_blob(blob_id, offset.to_i32(), mut out)
+    out
+}
+
+priv fn unpack_texture_head(header: [u8]) -> Option<TextureHead> {
+    match try bind.reader(header) {
+        .Ok(reader) => {
+            let reader = reader
+            match try TextureHead.unpack(header, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_preload_head(header: [u8]) -> Option<PreloadTexturesHead> {
+    match try bind.reader(header) {
+        .Ok(reader) => {
+            let reader = reader
+            match try PreloadTexturesHead.unpack(header, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Takes a completed NPC pose outcome (parsed from its head + blob).
+/// `None` while the pose job is still running.
+pub fn RenderDataWorkerPool.take_npc_pose_result(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<NpcPoseOutcome> needs { host.Jobs } {
+    match take_completed(mut pool, job_id) {
+        .Some(done) => {
+            if !done.ok { return .Some(.Absent) }
+            match unpack_npc_pose_head(done.header.view_of()) {
+                .Some(head) => {
+                    if head.status == 1 {
+                        .Some(.Busy)
+                    } else if head.status == 2 {
+                        let sections: Vec<u8> = read_blob_bytes(done.blob_id, 0u64, host.Jobs.blob_size(done.blob_id))
+                        .Some(.Geometry(render.npc.DynamicNpcFrameGeometry {
+                            key: head.key.clone(),
+                            npc_type_id: head.npc_type_id,
+                            seq_id: head.seq_id,
+                            frame_id: head.frame_id,
+                            overlay_seq_id: head.overlay_seq_id.clone(),
+                            overlay_frame_id: head.overlay_frame_id.clone(),
+                            opaque_vertices: section_bytes(sections.view_of(), head.opaque_vertices),
+                            opaque_indices: section_i32s(sections.view_of(), head.opaque_indices),
+                            alpha_vertices: section_bytes(sections.view_of(), head.alpha_vertices),
+                            alpha_indices: section_i32s(sections.view_of(), head.alpha_indices),
+                            approx_bytes: head.approx_bytes,
+                            bounds: head.bounds.clone(),
+                            snow_contact: head.snow_contact.clone(),
+                        }))
+                    } else {
+                        .Some(.Absent)
+                    }
+                }
+                .None => .Some(.Absent),
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn unpack_npc_pose_head(header: [u8]) -> Option<NpcPoseHead> {
+    match try bind.reader(header) {
+        .Ok(reader) => {
+            let reader = reader
+            match try NpcPoseHead.unpack(header, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+pub fn RenderDataWorkerPool.terminate(mut pool: RenderDataWorkerPool) needs { host.Jobs } {
+    pool.disposed = true
+    pool.npc_pose_generation += 1
+    for job in pool.active.entries().view_of() {
+        host.Jobs.cancel(job.0)
+    }
+    for job in pool.queue.view_of() {
+        host.Jobs.cancel(job.job_id)
+    }
+    pool.queue.clear()
+    pool.active.clear()
+    pool.square_active.clear()
+    pool.pose_reservations = 0
+}

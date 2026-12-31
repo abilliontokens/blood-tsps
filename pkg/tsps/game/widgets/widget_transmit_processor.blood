@@ -1,0 +1,571 @@
+namespace game.widgets
+
+// Widget timers and transmits from `game/widgets/WidgetTransmitProcessor.ts`:
+// onTimer handlers on the client tick (mouse-following ones also per frame),
+// and the counter-gated transmit handlers queued whenever their change
+// counters advance. The frame recorder hooks are dropped with common/debug.
+
+/// fade_overlay, the screen fade.
+const FADE_OVERLAY_GROUP: i32 = 174
+
+/// Its layer that fades (948 hands it to 7058): the timer takes one step of the fade each time it runs and
+/// is cleared at the end. Component 3's timer is the HUD layout's (4730) and runs for as long as the overlay is open.
+const FADE_LAYER_UID: i32 = (174 << 16) | 2
+
+/// Timer scripts that rebuild a box at the mouse: 4725, the enhanced client's mouseover text
+/// (set by 4726, built by 4728). These also run every frame the mouse moves. Other timers that
+/// read the mouse stay on the client tick, since some of them count cycles.
+const MOUSE_FOLLOWING_TIMER: i32 = 4725
+
+/// The transmit handler kinds, in the order the pass checks them.
+@derive(Copy, Eq, Show)
+pub enum TransmitKind {
+    OnChat,
+    OnStat,
+    OnVar,
+    OnInv,
+    OnMisc,
+    OnStock,
+    OnFriend,
+    OnClan,
+    OnClanSettings,
+    OnClanChannel,
+}
+
+pub fn TransmitKind.event_name(kind: TransmitKind) -> str {
+    match kind {
+        .OnChat => "onChatTransmit",
+        .OnStat => "onStatTransmit",
+        .OnVar => "onVarTransmit",
+        .OnInv => "onInvTransmit",
+        .OnMisc => "onMiscTransmit",
+        .OnStock => "onStockTransmit",
+        .OnFriend => "onFriendTransmit",
+        .OnClan => "onClanTransmit",
+        .OnClanSettings => "onClanSettingsTransmit",
+        .OnClanChannel => "onClanChannelTransmit",
+    }
+}
+
+fn handler_for(w: widgets.WidgetNode, kind: TransmitKind) -> std.Option<widgets.WidgetEventHandler> {
+    w.event_handlers.get_cloned_str(kind.event_name())
+}
+
+fn cache_handler_for(w: widgets.WidgetNode, kind: TransmitKind) -> std.Vec<rs.cs2.Cs2Value> {
+    let listener: std.Option<std.Vec<widgets.ScriptArg>> = match kind {
+        .OnChat => w.on_chat_transmit.clone(),
+        .OnStat => w.on_stat_transmit.clone(),
+        .OnVar => w.on_var_transmit.clone(),
+        .OnInv => w.on_inv_transmit.clone(),
+        .OnMisc => w.on_misc_transmit.clone(),
+        .OnStock => w.on_stock_transmit.clone(),
+        .OnFriend => w.on_friend_transmit.clone(),
+        .OnClan => w.on_clan_transmit.clone(),
+        .OnClanSettings => w.on_clan_settings_transmit.clone(),
+        .OnClanChannel => w.on_clan_channel_transmit.clone(),
+    }
+    match listener {
+        .Some(args) => script_listener_values(args),
+        .None => [],
+    }
+}
+
+fn handler_args(handler: widgets.WidgetEventHandler) -> std.Vec<rs.cs2.Cs2Value> {
+    let args: std.Vec<rs.cs2.Cs2Value> = [.Int(handler.script_id)]
+    for v in handler.int_args.view_of() {
+        args.push(.Int(v))
+    }
+    for v in script_listener_values(handler.object_args.clone()).view_of() {
+        args.push(v.clone())
+    }
+    args
+}
+
+/// A server close of the fade overlay waiting for the new scene.
+pub struct HeldFadeClose {
+    pub target_uid: i32
+}
+
+/// Timer/transmit pass state, held on `game.App`.
+pub struct WidgetTransmitProcessor {
+    /// Widgets whose timer is the mouse-following script, as of the last timer pass.
+    pub mouse_following_timers: std.Vec<i32>
+    pub mouse_following_x: f64
+    pub mouse_following_y: f64
+    pub mouse_following_entry: std.Option<str>
+    /// Whether the fade now mounted has had its timer held, so it ends later than the server thinks.
+    pub fade_delayed: bool
+    pub held_fade_close: std.Option<HeldFadeClose>
+    // Reused across transmit passes (they run synchronously and queue events, never re-enter).
+    pub visited_nodes: std.Set<i32>
+    pub visible_nodes: std.Vec<i32>
+    pub queued_transmit_keys: std.Set<str>
+    pub inv_refresh_groups: std.Set<i32>
+    pub transmit_stack: std.Vec<widgets.WidgetNode>
+}
+
+pub fn WidgetTransmitProcessor.new() -> WidgetTransmitProcessor {
+    WidgetTransmitProcessor {
+        mouse_following_timers: [],
+        mouse_following_x: -1.0,
+        mouse_following_y: -1.0,
+        mouse_following_entry: .None,
+        fade_delayed: false,
+        held_fade_close: .None,
+        visited_nodes: std.Set.new(),
+        visible_nodes: [],
+        queued_transmit_keys: std.Set.new(),
+        inv_refresh_groups: std.Set.new(),
+        transmit_stack: [],
+    }
+}
+
+/// The script event for a widget's onTimer handler, or none if it has none.
+fn create_timer_event(app: game.App, uid: i32) -> std.Option<rs.cs2.ScriptEvent> {
+    let node = match app.widget_manager.get_widget_by_uid(uid) {
+        .Some(w) => w,
+        .None => return .None,
+    }
+    let from_cache_listener: bool = match node.on_timer.clone() {
+        .Some(timer_args) => !timer_args.is_empty(),
+        .None => false,
+    }
+    let args: std.Vec<rs.cs2.Cs2Value> = if from_cache_listener {
+        match node.on_timer.clone() {
+            .Some(timer_args) => script_listener_values(timer_args),
+            .None => return .None,
+        }
+    } else {
+        match node.get_event_handler(widgets.WidgetEventType.OnTimer) {
+            .Some(handler) => {
+                if handler.script_id <= 0 { return .None }
+                handler_args(handler)
+            }
+            .None => return .None,
+        }
+    }
+    let event = rs.cs2.ScriptEvent.new()
+    event.widget_uid = uid
+    // Only a raw cache onTimer listener snapshots: the drain's identity guard compares
+    // the snapshot against the widget's current listener, which an eventHandlers-built
+    // event must not satisfy.
+    event.timer_args_snapshot = if from_cache_listener { .Some(args.clone()) } else { .None }
+    event.args = args
+    .Some(event)
+}
+
+fn event_script_id(event: rs.cs2.ScriptEvent) -> i32 {
+    if event.args.is_empty() { return -1 }
+    match event.args[0].clone() {
+        .Int(id) => id,
+        _ => -1,
+    }
+}
+
+fn queue_transmit(mut app: game.App, node: widgets.WidgetNode, kind: TransmitKind) {
+    let key = "${node.uid}:${kind.event_name()}"
+    if app.widget_transmit.queued_transmit_keys.contains(key.clone()) { return }
+    app.widget_transmit.queued_transmit_keys.insert(key)
+    let cache_handler = cache_handler_for(node.clone(), kind)
+    if !cache_handler.is_empty() {
+        let event = rs.cs2.ScriptEvent.new()
+        event.widget_uid = node.uid
+        event.args = cache_handler
+        app.queue_script_event(event, 0)
+        return
+    }
+    match handler_for(node, kind) {
+        .Some(handler) => {
+            let event = rs.cs2.ScriptEvent.new()
+            event.widget_uid = node.uid
+            event.args = handler_args(handler)
+            app.queue_script_event(event, 0)
+        }
+        .None => {}
+    }
+}
+
+fn should_fire(event_cycle: i32, last_cycle: i32) -> bool {
+    event_cycle > -1 && (last_cycle == -1 || event_cycle > last_cycle)
+}
+
+fn buffer_contains(buffer: std.Vec<i32>, from: i32, to: i32, triggers: std.Vec<i32>) -> bool {
+    if buffer.is_empty() { return false }
+    let i = from
+    while i < to {
+        let idx = (i & 31).to_u64()
+        if idx >= buffer.len() {
+            i += 1
+            continue
+        }
+        let changed_id = buffer[idx]
+        for trigger_id in triggers.view_of() {
+            if changed_id == trigger_id { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+// Re-runs the mouse-following timers when the mouse has moved since the last frame. Called
+// every frame: on the 20ms client tick alone the cursor box sits still between ticks and
+// trails the pointer on any display faster than 50Hz. With the mouse still, the tick's own
+// run is enough.
+pub fn WidgetTransmitProcessor.run_mouse_following_timers(mut app: game.App, mouse_x: f64, mouse_y: f64) needs { host.Net, host.Storage, host.Log, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    if mouse_x == app.widget_transmit.mouse_following_x && mouse_y == app.widget_transmit.mouse_following_y { return }
+    app.widget_transmit.mouse_following_x = mouse_x
+    app.widget_transmit.mouse_following_y = mouse_y
+    WidgetTransmitProcessor.rerun_mouse_following_timers(mut app)
+}
+
+// Re-runs the mouse-following timers when the hovered entry changed. Called after the frame's
+// world pick, which comes after the run above: that one built the cursor box from the previous
+// frame's entries. None (nothing to follow, e.g. an open menu) only forgets the last entry.
+pub fn WidgetTransmitProcessor.run_mouse_following_timers_for_entry(mut app: game.App, move entry: std.Option<str>) needs { host.Net, host.Storage, host.Log, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Clock, host.Random, gl.Gl, host.Timer } {
+    if entry == app.widget_transmit.mouse_following_entry { return }
+    let should_rerun = entry.is_some()
+    app.widget_transmit.mouse_following_entry = entry
+    if should_rerun {
+        WidgetTransmitProcessor.rerun_mouse_following_timers(mut app)
+    }
+}
+
+fn WidgetTransmitProcessor.rerun_mouse_following_timers(mut app: game.App) needs { host.Net, host.Storage, host.Log, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    let timers = app.widget_transmit.mouse_following_timers.clone()
+    for uid in timers.view_of() {
+        if !app.widget_manager.is_timer_widget_active(uid) { continue }
+        match create_timer_event(app, uid) {
+            .Some(event) => {
+                if event_script_id(event.clone()) == MOUSE_FOLLOWING_TIMER {
+                    app.run_script_event(event)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// A server open at `target_uid` replaces whatever was there, and any close still waiting for it.
+pub fn WidgetTransmitProcessor.on_server_open(mut app: game.App, target_uid: i32, group_id: i32) {
+    if group_id == FADE_OVERLAY_GROUP {
+        app.widget_transmit.fade_delayed = false
+    }
+    match app.widget_transmit.held_fade_close.clone() {
+        .Some(held) => {
+            if held.target_uid == target_uid {
+                app.widget_transmit.held_fade_close = .None
+            }
+        }
+        .None => {}
+    }
+}
+
+// Whether the server's close of `target_uid` waits. The server closes a fade in a few ticks after
+// it starts, not knowing the map is still building; closing it then would show the old place.
+// It waits for the new scene, and for the fade that was held up to finish. The held close then
+// closes the sub-interface at the target.
+pub fn WidgetTransmitProcessor.hold_server_close(mut app: game.App, target_uid: i32) -> bool {
+    match app.widget_manager.get_sub_interface(target_uid) {
+        .Some(parent) => {
+            if parent.group != FADE_OVERLAY_GROUP { return false }
+        }
+        .None => return false,
+    }
+    if !WidgetTransmitProcessor.is_fade_waiting(mut app) { return false }
+    app.widget_transmit.held_fade_close = .Some(HeldFadeClose { target_uid: target_uid })
+    true
+}
+
+fn WidgetTransmitProcessor.is_fade_waiting(mut app: game.App) -> bool {
+    if app.scene_held { return true }
+    if !app.widget_transmit.fade_delayed { return false }
+    for uid in app.widget_manager.get_active_timer_widgets().view_of() {
+        if uid == FADE_LAYER_UID { return true }
+    }
+    false
+}
+
+fn WidgetTransmitProcessor.run_held_fade_close(mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let held = match app.widget_transmit.held_fade_close.clone() {
+        .Some(h) => h,
+        .None => return,
+    }
+    if WidgetTransmitProcessor.is_fade_waiting(mut app) { return }
+    app.widget_transmit.held_fade_close = .None
+    // A logout may have taken the fade away meanwhile; a layout switch may have moved it.
+    if app.widget_manager.get_interface_parent_container_uid(FADE_OVERLAY_GROUP).is_some() {
+        widgets.WidgetManager.close_sub_interface(mut app, held.target_uid, true)
+    }
+}
+
+pub fn WidgetTransmitProcessor.process_widget_timers(mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    app.widget_transmit.mouse_following_timers.clear()
+    WidgetTransmitProcessor.run_held_fade_close(mut app)
+    if app.widget_manager.root_interface == -1 { return }
+    // OSRS runs no interface timers while it loads a map, so a fade in waits for the new place.
+    // Here the map builds while the client runs on, and the fade would lift on the old one.
+    let scene_held = app.scene_held
+    for uid in app.widget_manager.get_active_timer_widgets().view_of() {
+        if scene_held && uid == FADE_LAYER_UID {
+            app.widget_transmit.fade_delayed = true
+            continue
+        }
+        match create_timer_event(app, uid) {
+            .Some(event) => {
+                let is_mouse_following = event_script_id(event.clone()) == MOUSE_FOLLOWING_TIMER
+                app.queue_script_event(event, 1)
+                if is_mouse_following {
+                    let already_listed = false
+                    for listed_uid in app.widget_transmit.mouse_following_timers.view_of() {
+                        if listed_uid == uid { already_listed = true }
+                    }
+                    if !already_listed {
+                        app.widget_transmit.mouse_following_timers.push(uid)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn WidgetTransmitProcessor.process_widget_transmits(mut app: game.App) {
+    if app.widget_manager.root_interface == -1 { return }
+    if !app.transmit_cycles.is_transmit_processing_needed() { return }
+
+    let cycles = app.transmit_cycles.clone()
+    let all_roots = app.widget_manager.get_all_group_roots(app.widget_manager.root_interface)
+    if all_roots.is_empty() {
+        game.TransmitCycles.reset_transmit_dirty_flags(mut app.transmit_cycles)
+        return
+    }
+
+    app.widget_transmit.visited_nodes.clear()
+    app.widget_transmit.visible_nodes.clear()
+    app.widget_transmit.queued_transmit_keys.clear()
+    app.widget_transmit.inv_refresh_groups.clear()
+    app.widget_transmit.transmit_stack.clear()
+    for root_uid in all_roots.view_of() {
+        match app.widget_manager.get_widget_by_uid(root_uid) {
+            .Some(w) => app.widget_transmit.transmit_stack.push(w.to_owned()),
+            .None => {}
+        }
+    }
+    // Entity overlays sit outside the gameframe, but 6695 still hangs 6696 on them.
+    for overlay_uid in app.entity_overlay_widget_uids.clone().view_of() {
+        match app.widget_manager.get_widget_by_uid(overlay_uid) {
+            .Some(w) => app.widget_transmit.transmit_stack.push(w.to_owned()),
+            .None => {}
+        }
+    }
+
+    let mounted: std.Vec<(i32, i32)> = []
+    for (container_uid, parent) in app.widget_manager.interface_parents.entries() {
+        if app.widget_manager.is_effectively_hidden(container_uid) { continue }
+        if parent.group == app.widget_manager.root_interface { continue }
+        mounted.push((container_uid, parent.group))
+    }
+    for (_, group) in mounted.view_of() {
+        for sub_root_uid in app.widget_manager.get_all_group_roots(group).view_of() {
+            match app.widget_manager.get_widget_by_uid(sub_root_uid) {
+                .Some(w) => app.widget_transmit.transmit_stack.push(w.to_owned()),
+                .None => {}
+            }
+        }
+    }
+
+    while !app.widget_transmit.transmit_stack.is_empty() {
+        let node = match try app.widget_transmit.transmit_stack.pop() {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        let uid = node.uid
+        if uid == 0 || app.widget_transmit.visited_nodes.contains(uid) { continue }
+        app.widget_transmit.visited_nodes.insert(uid)
+
+        if node.hidden || node.is_hidden { continue }
+        app.widget_transmit.visible_nodes.push(uid)
+
+            let last_cycle = node.last_transmit_cycle
+        let children = node.children.clone()
+
+        if (node.on_chat_transmit.is_some() || node.has_event_handler(widgets.WidgetEventType.OnChatTransmit)) && should_fire(cycles.chat_cycle, last_cycle) {
+            queue_transmit(mut app, node.clone(), .OnChat)
+        }
+
+        if node.on_stat_transmit.is_some() || node.has_event_handler(widgets.WidgetEventType.OnStatTransmit) {
+            let last_changed_stat_count = node.last_changed_stat_count
+            let current_stat_count = cycles.changed_stat_count
+            if current_stat_count > last_changed_stat_count {
+                let should_fire_stat = false
+                let triggers = node.stat_transmit_triggers.clone()
+                if !triggers.is_empty() && current_stat_count - last_changed_stat_count <= 32 {
+                    should_fire_stat = buffer_contains(cycles.changed_stats_buffer.clone(), last_changed_stat_count, current_stat_count, triggers.clone())
+                } else {
+                    should_fire_stat = true
+                }
+                if should_fire_stat {
+                    queue_transmit(mut app, node.clone(), .OnStat)
+                }
+                node.last_changed_stat_count = current_stat_count
+            }
+        }
+
+        if node.on_var_transmit.is_some() || node.has_event_handler(widgets.WidgetEventType.OnVarTransmit) {
+            let last_changed_varp_count = node.last_changed_varp_count
+            let current_varp_count = cycles.changed_varp_count
+            if current_varp_count > last_changed_varp_count {
+                let should_fire_var = false
+                let triggers = node.var_transmit_triggers.clone()
+                if !triggers.is_empty() && current_varp_count - last_changed_varp_count <= 32 {
+                    should_fire_var = buffer_contains(cycles.changed_varps.clone(), last_changed_varp_count, current_varp_count, triggers.clone())
+                } else {
+                    should_fire_var = true
+                }
+                if should_fire_var {
+                    queue_transmit(mut app, node.clone(), .OnVar)
+                    let group_id = node.group_id
+                    if group_id > 0 {
+                        app.widget_transmit.inv_refresh_groups.insert(group_id)
+                    }
+                }
+                node.last_changed_varp_count = current_varp_count
+            }
+        }
+
+        if node.on_inv_transmit.is_some() || node.has_event_handler(widgets.WidgetEventType.OnInvTransmit) {
+            let last_changed_inv_count = node.last_changed_inv_count
+            let current_inv_count = cycles.changed_inv_count
+            let definition_revision = cycles.item_definition_revision
+            let definitions_changed = definition_revision > node.last_item_definition_revision
+            if definitions_changed || current_inv_count > last_changed_inv_count {
+                let should_fire_inv = definitions_changed
+                let triggers = node.inv_transmit_triggers.clone()
+                if !definitions_changed && !triggers.is_empty() && current_inv_count - last_changed_inv_count <= 32 {
+                    should_fire_inv = buffer_contains(cycles.changed_invs_buffer.clone(), last_changed_inv_count, current_inv_count, triggers.clone())
+                } else {
+                    should_fire_inv = true
+                }
+                if should_fire_inv {
+                    queue_transmit(mut app, node.clone(), .OnInv)
+                }
+                node.last_changed_inv_count = current_inv_count
+                node.last_item_definition_revision = definition_revision
+            }
+        }
+
+        if (node.on_misc_transmit.is_some() || node.has_event_handler(widgets.WidgetEventType.OnMiscTransmit)) && should_fire(cycles.misc_cycle, last_cycle) {
+            queue_transmit(mut app, node.clone(), .OnMisc)
+        }
+        if (node.on_stock_transmit.is_some() || node.has_event_handler(widgets.WidgetEventType.OnStockTransmit)) && should_fire(cycles.stock_cycle, last_cycle) {
+            queue_transmit(mut app, node.clone(), .OnStock)
+        }
+        if (node.on_friend_transmit.is_some() || node.has_event_handler(widgets.WidgetEventType.OnFriendTransmit)) && should_fire(cycles.friend_cycle, last_cycle) {
+            queue_transmit(mut app, node.clone(), .OnFriend)
+        }
+        if (node.on_clan_transmit.is_some() || node.has_event_handler(widgets.WidgetEventType.OnClanTransmit)) && should_fire(cycles.clan_cycle, last_cycle) {
+            queue_transmit(mut app, node.clone(), .OnClan)
+        }
+        if (node.on_clan_settings_transmit.is_some() || node.has_event_handler(widgets.WidgetEventType.OnClanSettingsTransmit)) && should_fire(cycles.clan_settings_cycle, last_cycle) {
+            queue_transmit(mut app, node.clone(), .OnClanSettings)
+        }
+        if (node.on_clan_channel_transmit.is_some() || node.has_event_handler(widgets.WidgetEventType.OnClanChannelTransmit)) && should_fire(cycles.clan_channel_cycle, last_cycle) {
+            queue_transmit(mut app, node.clone(), .OnClanChannel)
+        }
+
+        node.last_transmit_cycle = cycles.cycle_cntr
+        let _ = app.widget_manager.replace_widget(node.clone())
+
+        let static_children = app.widget_manager.get_static_children_by_parent_uid(uid)
+        let ci: i64 = static_children.len().to_i64() - 1
+        while ci >= 0 {
+            match app.widget_manager.get_widget_by_uid(static_children[ci.to_u64()]) {
+                .Some(w) => {
+                    app.widget_transmit.transmit_stack.push(w.to_owned())
+                }
+                .None => {}
+            }
+            ci -= 1
+        }
+        let di: i64 = children.len().to_i64() - 1
+        while di >= 0 {
+            match app.widget_manager.get_widget_by_uid(children[di.to_u64()]) {
+                .Some(w) => app.widget_transmit.transmit_stack.push(w.to_owned()),
+                .None => {}
+            }
+            di -= 1
+        }
+    }
+
+    if !app.widget_transmit.inv_refresh_groups.is_empty() {
+        let visible_nodes = app.widget_transmit.visible_nodes.clone()
+        let refresh_groups = app.widget_transmit.inv_refresh_groups.clone()
+        for uid in visible_nodes.view_of() {
+            let node = match app.widget_manager.get_widget_by_uid(uid) {
+                .Some(w) => w,
+                .None => continue,
+            }
+            if node.on_inv_transmit.is_none() && !node.has_event_handler(widgets.WidgetEventType.OnInvTransmit) { continue }
+            if !refresh_groups.contains(node.group_id) { continue }
+            queue_transmit(mut app, node, .OnInv)
+        }
+    }
+
+    game.TransmitCycles.reset_transmit_dirty_flags(mut app.transmit_cycles)
+}
+
+pub fn WidgetTransmitProcessor.trigger_initial_var_transmit_for_group(mut app: game.App, group_id: i32) needs { host.Log, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    match app.widget_manager.get_group(group_id) {
+        .Some(_) => {}
+        .None => return,
+    }
+    let current_varp_count = app.transmit_cycles.changed_varp_count
+    let all_roots = app.widget_manager.get_all_group_roots(group_id)
+    let stack: std.Vec<widgets.WidgetNode> = []
+    for root_uid in all_roots.view_of() {
+        match app.widget_manager.get_widget_by_uid(root_uid) {
+            .Some(w) => stack.push(w.to_owned()),
+            .None => {}
+        }
+    }
+    while !stack.is_empty() {
+        let node = match try stack.pop() {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        let triggers = node.var_transmit_triggers.clone()
+        if !triggers.is_empty() {
+            if node.has_event_handler(widgets.WidgetEventType.OnVarTransmit) {
+                app.invoke_widget_event_handler(node.uid, "onVarTransmit", rs.cs2.ScriptEvent.new())
+            } else {
+                match node.on_var_transmit.clone() {
+                    .Some(listener) => {
+                        app.execute_script_listener(node.uid, script_listener_values(listener).view_of(), rs.cs2.ScriptEvent.new())
+                    }
+                    .None => {}
+                }
+            }
+            node.last_changed_varp_count = current_varp_count
+            app.widget_manager.replace_widget(node.clone())
+        }
+
+        let static_children = app.widget_manager.get_static_children_by_parent_uid(node.uid)
+        let ci: i64 = static_children.len().to_i64() - 1
+        while ci >= 0 {
+            match app.widget_manager.get_widget_by_uid(static_children[ci.to_u64()]) {
+                .Some(w) => stack.push(w.to_owned()),
+                .None => {}
+            }
+            ci -= 1
+        }
+        let children = node.children.clone()
+        let di: i64 = children.len().to_i64() - 1
+        while di >= 0 {
+            match app.widget_manager.get_widget_by_uid(children[di.to_u64()]) {
+                .Some(w) => stack.push(w.to_owned()),
+                .None => {}
+            }
+            di -= 1
+        }
+    }
+}

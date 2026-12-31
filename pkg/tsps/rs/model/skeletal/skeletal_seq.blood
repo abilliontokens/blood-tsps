@@ -1,0 +1,184 @@
+namespace rs.model.skeletal
+
+/// A skeletal animation (`rs/model/skeletal/SkeletalSeq.ts`): the frame-map
+/// skeleton, the pose it animates, and the curves sampled from the stream —
+/// per-bone curves (rotation/translation/scale slots) and per-group curves
+/// (the alpha channel is slot 0).
+pub struct SkeletalSeq {
+    pub id: i32,
+    pub version: i32,
+    pub base: rs.model.seq.SeqBase,
+    pub skeletal_base: SkeletalBase,
+    pub pose_id: i32 = 0,
+    pub curve_count: i32 = 0,
+    pub bone_curves: Vec<Option<Vec<Option<Curve>>>> = [],
+    pub curves: Vec<Vec<Option<Curve>>> = [],
+    pub has_alpha_transform: bool = false
+}
+
+/// Decodes a skeletal sequence from `b` (the stream sits after the version
+/// and skeleton id the loader read): the pose id, then curves keyed by bone
+/// (or base group) and component. Curves for bones/groups the skeleton does
+/// not have are dropped (the original stores them where nothing reads them).
+pub fn SkeletalSeq.new(id: i32, version: i32, base: rs.model.seq.SeqBase, move skeletal_base: SkeletalBase, mut b: rs.io.ByteBuffer) -> SkeletalSeq fails { rs.io.DataError } {
+    b.read_unsigned_short()?
+    b.read_unsigned_short()?
+    let pose_id = b.read_unsigned_byte()?
+    let curve_count = b.read_unsigned_short()?
+    let bone_curves: Vec<Option<Vec<Option<Curve>>>> = Vec.filled(skeletal_base.bones.len(), .None)
+    let curves: Vec<Vec<Option<Curve>>> = Vec.filled(base.count.to_u64(), [])
+    let has_alpha = false
+    let i: i32 = 0
+    while i < curve_count {
+        let transform_type = get_transform_type_for_id(b.read_unsigned_byte()?)
+        let bone_index = b.read_smart2()?
+        let curve_type = get_curve_type_for_id(b.read_unsigned_byte()?)
+        let curve = Curve.new(i)
+        curve.decode(mut b, version)?
+        curve.load()?
+        let slot = get_curve_index(curve_type)
+        if transform_type == .Bone {
+            if bone_index >= 0 && bone_index.to_u64() < bone_curves.len() && slot >= 0 {
+                let u = bone_index.to_u64()
+                let slots = match bone_curves[u].clone() {
+                    .Some(s) => s,
+                    .None => {
+                        let empty: Vec<Option<Curve>> = Vec.filled(get_curve_count(transform_type).to_u64(), Option.None)
+                        empty
+                    },
+                }
+                while slots.len().to_i64() <= slot.to_i64() {
+                    slots.push(.None)
+                }
+                slots[slot.to_u64()] = .Some(curve)
+                bone_curves[u] = .Some(slots)
+            }
+        } else if bone_index >= 0 && bone_index.to_u64() < curves.len() && slot >= 0 {
+            let u = bone_index.to_u64()
+            let slots = curves[u].clone()
+            while slots.len().to_i64() <= slot.to_i64() {
+                slots.push(.None)
+            }
+            slots[slot.to_u64()] = .Some(curve)
+            curves[u] = slots
+        }
+        if transform_type == .Alpha {
+            has_alpha = true
+        }
+        i += 1
+    }
+    SkeletalSeq {
+        id,
+        version,
+        base: base.clone(),
+        skeletal_base,
+        pose_id,
+        curve_count,
+        bone_curves,
+        curves,
+        has_alpha_transform: has_alpha,
+    }
+}
+
+/// Loads a skeletal sequence packed after its skeleton id (`SkeletalSeq.load`
+/// in the original): the skeleton comes from `base_loader` (a missing group
+/// fails `GroupMissing`, for the caller to retry), and the sequence carries
+/// its own copy of the skeletal base.
+pub fn SkeletalSeq.load(mut base_loader: rs.model.seq.IndexSeqBaseLoader, id: i32, data: [u8]) -> SkeletalSeq needs { host.Cache } fails { rs.cache.CacheError } {
+    let b = rs.io.ByteBuffer.of(data)
+    load_inner(mut b, mut base_loader, id)?
+}
+
+priv fn load_inner(mut b: rs.io.ByteBuffer, mut base_loader: rs.model.seq.IndexSeqBaseLoader, id: i32) -> SkeletalSeq needs { host.Cache } fails { rs.cache.CacheError } {
+    let version = match try b.read_unsigned_byte() {
+        .Ok(v) => v,
+        .Err(e) => fail .Data(e),
+    }
+    let base_id = match try b.read_unsigned_short() {
+        .Ok(v) => v,
+        .Err(e) => fail .Data(e),
+    }
+    let base = match try base_loader.load(base_id) {
+        .Ok(o) => o,
+        .Err(e) => fail e,
+    }
+    let base = match base {
+        .Some(x) => x,
+        .None => fail .Data(.BadFormat),
+    }
+    let skeletal_base = match base.skeletal_base.clone() {
+        .Some(s) => s,
+        .None => fail .Data(.BadFormat),
+    }
+    match try SkeletalSeq.new(id, version, base, move skeletal_base, mut b) {
+        .Ok(s) => s,
+        .Err(e) => fail .Data(e),
+    }
+}
+
+/// The bone-curves slot value for `slot` of `bone_index` at `frame`, or
+/// `fallback` when the bone has no curve there.
+priv fn bone_curve_value(seq: SkeletalSeq, bone_index: i32, slot: i32, fallback: f64, frame: i32) -> f64 {
+    if bone_index < 0 || slot < 0 { return fallback }
+    let u = bone_index.to_u64()
+    if u >= seq.bone_curves.len() { return fallback }
+    if seq.bone_curves[u] is .Some(slots) {
+        if slot.to_u64() < slots.len() {
+            if slots[slot.to_u64()] is .Some(c) {
+                return c.get_value(frame).to_f64()
+            }
+        }
+    }
+    fallback
+}
+
+/// Rebuilds `bone`'s animation matrix for `frame`: rotation (from the pose,
+/// overridden per axis by curves), then scaling, then the translation column
+/// is replaced (the original's order). `pose_id` is the sequence's pose, as
+/// the original passes (and then ignores) it.
+pub fn SkeletalSeq.update_anim_matrix(seq: SkeletalSeq, frame: i32, mut bone: SkeletalBone, bone_index: i32, pose_id: i32) {
+    let m1 = seq.apply_rotation(js.Mat4.identity(), bone_index, bone, frame)
+    let m2 = seq.apply_scaling(m1, bone_index, bone, frame)
+    let m3 = seq.apply_translation(m2, bone_index, bone, frame)
+    bone.set_anim_matrix(m3)
+}
+
+/// `matrix` rotated by the bone's pose/curve rotations: R = Ry * Rx * Rz.
+pub fn SkeletalSeq.apply_rotation(seq: SkeletalSeq, matrix: js.Mat4, bone_index: i32, bone: SkeletalBone, frame: i32) -> js.Mat4 {
+    let rotation = bone.get_rotation(seq.pose_id)
+    let rx = bone_curve_value(seq, bone_index, 0, rotation.v[0].to_f64(), frame)
+    let ry = bone_curve_value(seq, bone_index, 1, rotation.v[1].to_f64(), frame)
+    let rz = bone_curve_value(seq, bone_index, 2, rotation.v[2].to_f64(), frame)
+    let quat_x = js.Quat.set_axis_angle(js.Vec3 { v: [1.0, 0.0, 0.0] }, rx)
+    let quat_y = js.Quat.set_axis_angle(js.Vec3 { v: [0.0, 1.0, 0.0] }, ry)
+    let quat_z = js.Quat.set_axis_angle(js.Vec3 { v: [0.0, 0.0, 1.0] }, rz)
+    let q1 = js.Quat.mul(quat_z, js.Quat.identity())
+    let q2 = js.Quat.mul(quat_x, q1)
+    let q3 = js.Quat.mul(quat_y, q2)
+    let rotate = js.Mat4.from_quat(q3)
+    rotate.mul(matrix)
+}
+
+/// `matrix` scaled by the bone's pose/curve scales: S * matrix.
+pub fn SkeletalSeq.apply_scaling(seq: SkeletalSeq, matrix: js.Mat4, bone_index: i32, bone: SkeletalBone, frame: i32) -> js.Mat4 {
+    let scaling = bone.get_scaling(seq.pose_id)
+    let sx = bone_curve_value(seq, bone_index, 6, scaling.v[0].to_f64(), frame).to_f32()
+    let sy = bone_curve_value(seq, bone_index, 7, scaling.v[1].to_f64(), frame).to_f32()
+    let sz = bone_curve_value(seq, bone_index, 8, scaling.v[2].to_f64(), frame).to_f32()
+    let scale_m = js.Mat4.from_scaling(js.Vec3 { v: [sx, sy, sz] })
+    scale_m.mul(matrix)
+}
+
+/// `matrix` with its translation column replaced by the bone's pose/curve
+/// translation.
+pub fn SkeletalSeq.apply_translation(seq: SkeletalSeq, matrix: js.Mat4, bone_index: i32, bone: SkeletalBone, frame: i32) -> js.Mat4 {
+    let translation = bone.get_translation(seq.pose_id)
+    let tx = bone_curve_value(seq, bone_index, 3, translation.v[0].to_f64(), frame).to_f32()
+    let ty = bone_curve_value(seq, bone_index, 4, translation.v[1].to_f64(), frame).to_f32()
+    let tz = bone_curve_value(seq, bone_index, 5, translation.v[2].to_f64(), frame).to_f32()
+    let m = matrix.m
+    m[12] = tx
+    m[13] = ty
+    m[14] = tz
+    js.Mat4 { m }
+}

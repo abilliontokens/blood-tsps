@@ -1,0 +1,366 @@
+namespace game
+
+// Login-screen input and the logout handshake (game/OsrsClient.ts:
+// 6926-7328): key input, mouse clicks, login actions, URL auto-login and
+// the server-approved logout.
+
+/// What runs after the server approves a logout (the original's
+/// performLogout callback).
+pub enum LogoutContinuation {
+    SelectServer(i32),
+}
+
+/// Handle login screen keyboard input. True when the login screen took it.
+pub fn App.handle_login_key_input(mut app: game.App, key: str, char: str) -> bool needs { host.Storage, host.Dom } {
+    if !app.is_on_login_screen() { return false }
+    let handled: bool = app.login_renderer.handle_key_input(mut app.login_state, key, char)
+    if handled && app.login_state.login_index == game.login.LoginIndex.LoginForm {
+        app.login_state.save_persisted_login_state()
+    }
+    handled
+}
+
+/// Handle login screen mouse click. Returns the action string
+/// ("new_user"/"existing_user"/"login"/"cancel"/"connect") or None.
+pub fn App.handle_login_mouse_click(mut app: game.App, x: f64, y: f64, button: i32) -> Option<str> needs { host.Canvas2d, host.Dom, host.Net, host.Log, host.Clock, host.Cache, host.Audio, host.Storage, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    if !app.is_on_login_screen() { return .None }
+    let action = app.login_renderer.handle_mouse_click(mut app.login_state, x, y, button, app.current_game_state())
+    // The picker consumes its clicks internally and stages a command
+    // (Play/Create/Delete/SignOut) instead of a login action: run it now
+    // (the TS plugin sent these directly from its click handler).
+    match app.login_state.pending_character_command.take() {
+        .Some(cmd) => network.server_connection.execute_character_command(mut app, move cmd),
+        .None => {}
+    }
+    let .Some(action) = action else { return .None }
+    app.process_login_action(action)
+}
+
+/// Process a login action from the renderer.
+/// Handles state changes and returns the action string, when any.
+pub fn App.process_login_action(mut app: game.App, action: game.login.LoginAction) -> Option<str> needs { host.Net, host.Log, host.Clock, host.Cache, host.Audio, host.Storage, host.Dom, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    match action {
+        .NewUser | .ExistingUser => {
+            // There's no sign-up: logging in with a name nobody has yet makes the account.
+            if action == .NewUser {
+                app.login_state.prompt_new_account()
+            } else {
+                app.login_state.prompt_credentials(false)
+            }
+            if app.login_state.device.is_mobile_mode() {
+                app.login_state.on_mobile = true
+                app.login_state.current_login_field = if app.login_state.username.len() > 0u64 { 1 } else { 0 }
+                app.login_state.virtual_keyboard_visible = !app.login_state.can_attempt_login()
+            } else {
+                app.login_state.virtual_keyboard_visible = false
+            }
+            if action == .NewUser { .Some("new_user".clone()) } else { .Some("existing_user".clone()) }
+        },
+        .Login => {
+            // Prevent double-clicking login while already connecting
+            if app.current_game_state() == game.login.GameState.Connecting { return .None }
+            // Validate credentials
+            if !app.login_state.can_attempt_login() {
+                app.login_state.show_credential_validation_error()
+                return .None
+            }
+            // Start connecting
+            app.login_state.login_with_token = false
+            app.login_state.virtual_keyboard_visible = false
+            app.update_game_state(game.login.GameState.Connecting)
+            .Some("connect".clone())
+        },
+        .Play => {
+            if app.current_game_state() == game.login.GameState.Connecting { return .None }
+            let remembered = app.login_state.get_remembered_login()
+            let .Some(remembered) = remembered else {
+                app.login_state.show_remembered_login()
+                return .None
+            }
+            app.login_state.username = remembered.username.clone()
+            app.login_state.password = ""
+            app.login_state.login_with_token = true
+            app.login_state.virtual_keyboard_visible = false
+            app.update_game_state(game.login.GameState.Connecting)
+            .Some("connect".clone())
+        },
+        .ForgetRememberedLogin => {
+            // "Sign out" on the remembered-account screen: the server drops the token too.
+            let remembered = app.login_state.get_remembered_login()
+            if remembered is .Some(remembered_login) {
+                network.server_connection.forget_remembered_login(mut app, remembered_login.username.clone(), remembered_login.token.clone())
+                app.login_state.username = remembered_login.username.clone()
+            }
+            app.login_state.forget_remembered_login()
+            app.login_state.display_name = ""
+            app.login_state.login_index = .Welcome
+            .None
+        },
+        .Cancel => {
+            app.login_state.login_index = .Welcome
+            app.login_state.password = ""
+            app.login_state.virtual_keyboard_visible = false
+            .Some("cancel".clone())
+        },
+        .TryAgain => {
+            if app.login_state.get_remembered_login().is_some() {
+                app.login_state.login_index = .Welcome
+                app.login_state.show_remembered_login()
+            } else {
+                app.login_state.prompt_credentials(true)
+            }
+            app.login_state.virtual_keyboard_visible = false
+            .None
+        },
+        .ForgotPassword => {
+            app.login_state.login_index = .ForgotPassword
+            app.login_state.set_response("", "Enter your email to recover your password.", "", "")
+            app.login_state.virtual_keyboard_visible = false
+            .None
+        },
+        .Back => {
+            app.login_state.login_index = .Welcome
+            app.login_state.virtual_keyboard_visible = false
+            .None
+        },
+        .Continue => {
+            // Prevent double-clicking while already connecting
+            if app.current_game_state() == game.login.GameState.Connecting { return .None }
+            // Context-dependent continue
+            if app.login_state.login_index == game.login.LoginIndex.Authenticator {
+                app.login_state.virtual_keyboard_visible = false
+                app.update_game_state(game.login.GameState.Connecting)
+                .Some("connect".clone())
+            } else {
+                .None
+            }
+        },
+        .ToggleRemember => {
+            app.login_state.remember_username = !app.login_state.remember_username
+            app.login_state.save_persisted_login_state()
+            .None
+        },
+        .ToggleHideUsername => {
+            app.login_state.is_username_hidden = !app.login_state.is_username_hidden
+            app.login_state.save_persisted_login_state()
+            .None
+        },
+        .ToggleTrust => {
+            app.login_state.trust_computer = !app.login_state.trust_computer
+            .None
+        },
+        .ToggleMusic => {
+            app.login_state.title_music_disabled = !app.login_state.title_music_disabled
+            app.login_state.save_title_music_setting()
+            if app.music_system.take() is .Some(music) {
+                if app.login_state.title_music_disabled {
+                    app.cancel_pending_login_music_start()
+                    music.stop_music(0, 0)
+                } else {
+                    music.set_volume(app.music_volume * app.master_volume)
+                    if game.login.is_login_music_state(app.current_game_state()) && !music.playing_jingle() {
+                        app.schedule_login_music_start(0.0)
+                    }
+                }
+                app.music_system = .Some(move music)
+            }
+            .None
+        },
+        .OpenServerList => {
+            if app.login_state.hide_world_list { return .None }
+            app.login_state.server_list_open = true
+            app.login_state.server_list_page = 0
+            app.login_state.server_switch_confirm = .None
+            app.login_state.virtual_keyboard_visible = false
+            app.login_renderer.fetch_server_list()
+            .None
+        },
+        .CloseServerList => {
+            app.login_state.server_list_open = false
+            app.login_state.hovered_server_index = -1
+            app.login_state.server_switch_confirm = .None
+            .None
+        },
+        .RefreshServerList => {
+            app.login_renderer.refresh_server_list()
+            .None
+        },
+        .SelectServer { index } => {
+            if app.login_state.hide_world_list { return .None }
+            if index >= 0 && index.to_u64() < app.login_renderer.server_list.len() {
+                let server = app.login_renderer.server_list[index.to_u64()].clone()
+                app.login_state.server_address = server.address.clone()
+                app.login_state.server_name = server.name.clone()
+                app.login_state.server_secure = server.secure
+                app.login_state.server_transport = server.transport ?? game.login.renderer.ServerTransport.Websocket
+                app.login_state.server_signal_url = server.signal_url.clone()
+                app.login_state.server_world_id = server.world_id.clone()
+                app.login_state.server_ice_servers = server.ice_servers.clone()
+                app.login_state.server_world_flags = 0
+                app.login_state.server_list_open = false
+                app.login_state.hovered_server_index = -1
+                app.prepare_login_screen()
+                app.login_state.save_last_server()
+                app.login_state.show_remembered_login()
+            }
+            .None
+        },
+        .OpenWorldSelect => {
+            if app.login_state.hide_world_list { return .None }
+            app.login_state.world_select_open = true
+            app.login_state.virtual_keyboard_visible = false
+            .None
+        },
+        .CloseWorldSelect => {
+            app.login_state.world_select_open = false
+            app.login_state.virtual_keyboard_visible = false
+            .None
+        },
+        .SelectWorld { world_id } => {
+            if app.login_state.hide_world_list { return .None }
+            app.login_state.world_id = world_id
+            app.login_state.world_select_open = false
+            app.login_state.virtual_keyboard_visible = false
+            .None
+        },
+        .WorldPageLeft => {
+            if app.login_state.world_select_page > 0 {
+                app.login_state.world_select_page -= 1
+            }
+            .None
+        },
+        .WorldPageRight => {
+            if app.login_state.world_select_page < app.login_state.world_select_pages_count - 1 {
+                app.login_state.world_select_page += 1
+            }
+            .None
+        },
+        .WorldSort { column } => {
+            // Toggle sort direction if same column, otherwise switch column
+            if app.login_renderer.world_sort_option == column {
+                app.login_renderer.world_sort_direction = if app.login_renderer.world_sort_direction == 0 { 1 } else { 0 }
+            } else {
+                app.login_renderer.world_sort_option = column
+                app.login_renderer.world_sort_direction = 0
+            }
+            .None
+        },
+        .FieldClick { field } => {
+            app.login_state.current_login_field = field
+            if app.login_state.device.is_mobile_mode() {
+                app.login_state.on_mobile = true
+                app.login_state.virtual_keyboard_visible = true
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Attempt auto-login if a local page was opened with URL params
+/// (?username=X&password=Y). Called after loading completes.
+pub fn App.try_auto_login(mut app: game.App) needs { host.Net, host.Log, host.Clock, host.Cache, host.Audio, host.Storage, host.Dom, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    let .Some(url_login) = app.url_login.take() else { return }
+    let username: str = url_login.username.clone()
+    let password: str = url_login.password.clone()
+
+    // Keep URL-param auto-login on the active environment's default server.
+    let server_address: str = app.config.server_address.clone()
+    let changed: bool = app.login_state.server_address != server_address
+        || app.login_state.server_secure != app.config.server_secure
+        || app.login_state.server_transport == game.login.renderer.ServerTransport.Webrtc
+    app.login_state.server_address = server_address
+    app.login_state.server_name = app.config.server_name.clone()
+    app.login_state.server_secure = app.config.server_secure
+    app.login_state.server_transport = .Websocket
+    app.login_state.server_signal_url = .None
+    app.login_state.server_world_id = .None
+    app.login_state.server_ice_servers = []
+
+    if changed { app.prepare_login_screen() }
+
+    // Set credentials and trigger login
+    app.login_state.username = username
+    app.login_state.password = password
+    app.login_state.login_index = .LoginForm
+    if !app.login_state.can_attempt_login() {
+        app.login_state.show_credential_validation_error()
+        return
+    }
+    app.login_state.login_with_token = false
+    app.update_game_state(game.login.GameState.Connecting)
+    app.send_login_request()
+}
+
+/// Called when login is successful. Transitions through LOADING_GAME
+/// state (shows "Loading - please wait.") before entering LOGGED_IN.
+/// The loading requirements are set up when entering CONNECTING, and the
+/// transition to LOGGED_IN happens when all requirements are met (polled
+/// in the client tick step).
+pub fn App.on_login_success(mut app: game.App) needs { host.Net, host.Log, host.Clock, host.Cache, host.Audio, host.Storage, host.Dom, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    app.login_state.save_persisted_login_state()
+    app.var_manager.set_varc_int(W_VARC_CHATBOX_SELECTED_TAB, 0)
+    // Restore uncapped desktop pacing if CS2 previously applied a mobile FPS cap.
+    app.apply_display_defaults()
+    app.update_game_state(game.login.GameState.LoadingGame)
+}
+
+/// Called when login fails.
+pub fn App.on_login_failed(mut app: game.App, reason: str) needs { host.Net, host.Log, host.Clock, host.Cache, host.Audio, host.Storage, host.Dom, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    app.login_state.login_with_token = false
+    app.login_state.set_response("", reason, "", "")
+    app.login_state.login_index = .InvalidCredentials
+    app.update_game_state(game.login.GameState.LoginScreen)
+}
+
+/// Perform logout - called by CS2 LOGOUT opcode. Sends the logout
+/// request to the server and waits for consent before completing (the
+/// network layer reports it through on_logout_response). A refusal keeps
+/// listening: the server may approve later (a Fight Cave wave ending).
+pub fn App.perform_logout(mut app: game.App, after: Option<LogoutContinuation> = .None) needs { host.Net, host.Log } {
+    host.Log.line("[OsrsClient] Requesting logout from server...")
+    app.client_action_tasks.pending_logout_after = after.clone()
+    network.server_connection.send_logout(mut app)
+}
+
+/// The server's answer to a logout request.
+pub fn App.on_logout_response(mut app: game.App, success: bool, reason: Option<str>) needs { host.Net, host.Log, host.Clock, host.Cache, host.Audio, host.Storage, host.Dom, host.Http, host.Jobs, host.Images, host.Random, host.Timer, gl.Gl } {
+    if !success {
+        // Server denied logout (e.g., in combat)
+        let text: str = reason.clone() ?? "You can't log out right now."
+        host.Log.line("[OsrsClient] Logout denied: ${text}")
+        // Show denial message to player via game message (type 0)
+        app.add_game_message(text.clone())
+        app.input_manager.note_idle_logout_refused()
+        return
+    }
+    host.Log.line("[OsrsClient] Server approved logout, completing...")
+
+    upload_forum_avatar(mut app, "${if app.login_state.server_secure { "wss" } else { "ws" }}://${app.login_state.server_address}")
+    // Suppress reconnection after intentional logout
+    network.server_connection.suppress_reconnection(mut app)
+
+    // Clear widgets
+    widgets.WidgetManager.clear(mut app)
+    app.held_widget_properties.clear()
+    app.forget_chatbox_question()
+
+    // Reset login state
+    app.login_state.reset()
+    app.login_state.login_index = .Welcome
+
+    // Reset login screen animation state for fresh start
+    app.login_renderer.reset_animation_state()
+
+    // Transition to login screen
+    app.update_game_state(game.login.GameState.LoginScreen)
+    let after = app.client_action_tasks.pending_logout_after.take()
+    match after {
+        .Some(.SelectServer(index)) => {
+            app.process_login_action(.SelectServer { index })
+        },
+        _ => {},
+    }
+
+    host.Log.line("[OsrsClient] Logout complete - returned to login screen")
+}

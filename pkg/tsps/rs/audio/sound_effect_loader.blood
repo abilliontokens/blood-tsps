@@ -1,0 +1,176 @@
+namespace rs.audio
+
+/// A sound effect's cache bytes: an older synth, or a sample that carries
+/// its own Vorbis setup (the TS `SoundEffectSource` kind union).
+@derive(Copy, Eq, Show)
+pub enum SoundEffectKind {
+    Synth,
+    Sampled
+}
+
+pub fn SoundEffectKind.value(k: SoundEffectKind) -> str {
+    match k {
+        .Synth => "synth",
+        .Sampled => "sampled",
+    }
+}
+
+/// The bytes identity of one effect (archive `id`, file 0 synth or file 1
+/// sampled) before decoding.
+pub struct SoundEffectSource {
+    pub kind: SoundEffectKind,
+    pub data: Vec<u8>
+}
+
+/// Decodes a sound effect; `samples` is empty when it holds no sound.
+/// Malformed bytes fail `DataError` (the TS throws or produces garbage;
+/// cache bytes are input here).
+pub fn decode_sound_effect(source: SoundEffectSource, trim_onset: bool, tables: rs.audio.legacy.InstrumentTables) -> rs.audio.legacy.RawSoundData fails { rs.io.DataError } {
+    if source.kind == .Sampled {
+        return decode_sampled(source.data.view_of())?
+    }
+    let buffer = rs.io.ByteBuffer.of(source.data.view_of())
+    let effect = rs.audio.legacy.SoundEffect.decode(mut buffer)?
+    let delay_cycles = if trim_onset { effect.calculate_delay() } else { 0.0 }
+    let raw = effect.to_raw_sound(tables)
+    raw.delay_cycles = .Some(delay_cycles)
+    raw
+}
+
+/// A sampled sound effect: [int setup length][Vorbis setup][Vorbis sample].
+priv fn decode_sampled(bytes: [u8]) -> rs.audio.legacy.RawSoundData fails { rs.io.DataError } {
+    if bytes.len() < 4 {
+        return rs.audio.legacy.RawSoundData { sample_rate: 44100, samples: [], start: 0.0, end: 0.0, delay_cycles: .None }
+    }
+    let setup_length = js.shl(bytes[0].to_i32(), 24) | js.shl(bytes[1].to_i32(), 16) | js.shl(bytes[2].to_i32(), 8) | bytes[3].to_i32()
+    let setup_length_u = setup_length.to_u32()
+    if setup_length_u == 0 || 4u64 + setup_length_u.to_u64() >= bytes.len() {
+        return rs.audio.legacy.RawSoundData { sample_rate: 44100, samples: [], start: 0.0, end: 0.0, delay_cycles: .None }
+    }
+    let setup_end = 4u64 + setup_length_u.to_u64()
+    let raw = rs.audio.vorbis.decode_with_own_setup(bytes[4u64..setup_end], bytes[setup_end..bytes.len()])?
+    // Loop points only matter for a looping sample; a one-shot plays whole.
+    rs.audio.legacy.RawSoundData {
+        sample_rate: raw.sample_rate,
+        samples: raw.samples,
+        start: if raw.looped { raw.start.to_f64() } else { 0.0 },
+        end: if raw.looped { raw.end.to_f64() } else { 0.0 },
+        delay_cycles: .Some(0.0),
+    }
+}
+
+priv fn playable(move raw: rs.audio.legacy.RawSoundData) -> Option<rs.audio.legacy.RawSoundData> {
+    if raw.samples.is_empty() { .None } else { .Some(raw) }
+}
+
+/// Loads sound effects from the sound-effects cache index. The TS
+/// constructor's off-thread decoder becomes the `decodes_off_thread` flag:
+/// decoding on a worker goes through `host.Jobs` (the audio decode job),
+/// and callers that must not decode in-frame check the flag (the TS
+/// `decodesOffThread` getter) instead of this loader posting jobs itself.
+/// The synth tables the statics held are owned here.
+pub struct SoundEffectLoader {
+    priv index: Option<rs.cache.CacheIndex>,
+    priv off_thread: bool = false,
+    pub tables: rs.audio.legacy.InstrumentTables
+}
+
+/// The loader for a cache (synth decoding on this thread).
+pub fn SoundEffectLoader.new(info: rs.cache.CacheInfo, system: rs.cache.CacheSystem) -> SoundEffectLoader {
+    SoundEffectLoader.with_off_thread(info, system, false)
+}
+
+/// The loader for a cache, recording whether decode happens off-thread.
+pub fn SoundEffectLoader.with_off_thread(info: rs.cache.CacheInfo, system: rs.cache.CacheSystem, decodes_off_thread: bool) -> SoundEffectLoader {
+    let index_id: Option<i32> = .None
+    let cache_type = rs.cache.detect_cache_type(info)
+    match cache_type {
+        .Dat => {
+            // IndexType.DAT.sounds
+            if system.index_exists(3) {
+                index_id = .Some(3)
+            }
+        },
+        .Dat2 => {
+            if system.index_exists(rs.cache.IDX_DAT2_SOUND_EFFECTS) {
+                index_id = .Some(rs.cache.IDX_DAT2_SOUND_EFFECTS)
+            } else if system.index_exists(4) {
+                index_id = .Some(4)
+            }
+        },
+        _ => {},
+    }
+    let index: Option<rs.cache.CacheIndex> = match index_id {
+        .Some(id) => match system.get_index(id) {
+            .Some(handle) => std.Option.Some(handle.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    SoundEffectLoader { index, off_thread: decodes_off_thread, tables: rs.audio.legacy.InstrumentTables.new() }
+}
+
+/// Whether a sound-effects index is available.
+pub fn SoundEffectLoader.available(loader: SoundEffectLoader) -> bool {
+    loader.index.is_some()
+}
+
+/// Whether decoding happens off this thread, so a frame should not call
+/// `load` (the TS `decodesOffThread` getter).
+pub fn SoundEffectLoader.decodes_off_thread(loader: SoundEffectLoader) -> bool {
+    loader.off_thread
+}
+
+/// The sound's bytes, or `None` when it has none. Fails while its group is
+/// still missing (`GroupMissing`, with the group already requested).
+priv fn SoundEffectLoader.read_source(loader: SoundEffectLoader, id: i32) -> Option<SoundEffectSource> needs { host.Cache } fails { rs.cache.CacheError } {
+    let ci = match loader.index {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+    // Newer sound effects (from 11988 in rev 241) are sampled: file 1 of
+    // their archive holds their own Vorbis setup and a Vorbis sample,
+    // where the older synths are file 0.
+    let sampled = match ci.get_file_ids(id) {
+        .Some(ids) => !ids.is_empty() && ids[0] == 1,
+        .None => false,
+    }
+    let file = if sampled {
+        ci.get_file(id, 1, [])?
+    } else {
+        ci.get_file_smart(id, [])?
+    }
+    match file {
+        .Some(f) => {
+            let kind = if sampled { SoundEffectKind.Sampled } else { SoundEffectKind.Synth }
+            let data = f.data.clone()
+            .Some(SoundEffectSource { kind, data })
+        },
+        .None => .None,
+    }
+}
+
+/// Loads and decodes a sound effect on this thread. `None` when the effect
+/// holds no sound or is absent; `GroupMissing` while its group has not
+/// landed (the caller queues a retry for when the page reports arrival).
+pub fn SoundEffectLoader.load(mut loader: SoundEffectLoader, id: i32, trim_onset: bool) -> Option<rs.audio.legacy.RawSoundData> needs { host.Cache } fails { rs.cache.CacheError } {
+    if loader.index.is_none() { return .None }
+    let source = match loader.read_source(id)? {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let raw = match try decode_sound_effect(source, trim_onset, loader.tables) {
+        .Ok(r) => r,
+        .Err(e) => fail .Data(e),
+    }
+    playable(move raw)
+}
+
+/// Like `load`, but this is the entry point to call again once a missing
+/// group has landed (the TS `loadWithRetry` waits and optionally decodes
+/// off-thread; in Blood the group request is already issued by the cache
+/// read, arrival is reported by the page, and worker decoding is the
+/// caller's job routing, so one attempt is the whole retry step).
+pub fn SoundEffectLoader.load_with_retry(mut loader: SoundEffectLoader, id: i32, trim_onset: bool) -> Option<rs.audio.legacy.RawSoundData> needs { host.Cache } fails { rs.cache.CacheError } {
+    loader.load(id, trim_onset)?
+}

@@ -1,0 +1,172 @@
+// Port of render/render/camera2.ts: the follow camera on the controlled
+// player. Methods on render.WebGLOsrsRenderer (TS `host.`); `host.osrsClient.*`
+// becomes `app.*`. The plugin camera-follow hook (`clientPlugins.
+// handleCameraFollow` / content `follow`) is dropped with plugins: with it
+// off it always declined, so the pass runs directly.
+namespace render
+
+/// TS updateCameraFollow.
+pub fn WebGLOsrsRenderer.update_camera_follow(mut r: render.WebGLOsrsRenderer, mut app: game.App, delta_time: Option<f64>, time_sec: Option<f64>) needs { host.Clock, host.Log, host.Storage, host.Dom, host.Cache } {
+    follow_player(mut r, mut app, delta_time, time_sec)
+}
+
+/// TS followPlayer.
+priv fn follow_player(mut r: render.WebGLOsrsRenderer, mut app: game.App, delta_time: Option<f64>, time_sec: Option<f64>) needs { host.Clock, host.Log, host.Storage, host.Dom, host.Cache } {
+    app.camera.near_clip = game.DEFAULT_NEAR_CLIP
+    let player_ecs_index = match r.get_controlled_player_ecs_index(mut app) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let px: i32 = app.player_ecs.get_x(player_ecs_index)
+    let py: i32 = app.player_ecs.get_y(player_ecs_index)
+    // On a boat the player stands in deck coordinates; follow where the deck is drawn.
+    let world_view_id: i32 = r.get_controlled_player_world_view_id(mut app)
+    if world_view_id >= 0 {
+        match r.project_deck_to_world(world_view_id, px.to_f64(), py.to_f64()) {
+            .Some(projected) => {
+                px = projected.x.to_i32()
+                py = projected.y.to_i32()
+            }
+            .None => return,
+        }
+    }
+    // A camera target (a spectator's) stands in for the player.
+    let camera_target = app.get_camera_target_position()
+    match camera_target.clone() {
+        .Some(target) => {
+            px = target.x
+            py = target.y
+        }
+        .None => {}
+    }
+    let player_x: f64 = px.to_f64() / 128.0
+    let player_z: f64 = py.to_f64() / 128.0
+
+    // Update player position for fog calculation (use actual player pos).
+    r.player_pos_uni.v[0] = player_x.to_f32()
+    r.player_pos_uni.v[1] = player_z.to_f32()
+    let base_plane: i32 = match camera_target.clone() {
+        .Some(target) => target.level,
+        .None => app.player_ecs.get_level(player_ecs_index),
+    }
+    // The height the player is drawn at: the highest ground under its footprint.
+    let footprint: i32 = match camera_target.clone() {
+        .Some(_) => 0,
+        .None => game.scene.player_footprint(app.player_ecs, player_ecs_index),
+    }
+    let player_height_sample = game.scene.sample_actor_standing_height_for_world_tile(r.map_manager, player_x, player_z, base_plane, footprint, game.scene.BridgePlaneStrategy.Render)
+    // Login must finish while a cutscene owns the camera, too.
+    mark_map_data_loaded(mut r, mut app, player_height_sample.valid)
+    if !app.follow_player_camera {
+        return
+    }
+
+    // The focal point eases toward the player every frame, as natively. What still eases
+    // per client cycle (the pitch pressure below) gets the whole cycles that passed.
+    // A boat is drawn by the frame clock, so its camera eases by it too.
+    let follow_clock: f64 = if world_view_id >= 0 { app.get_frame_cycle() } else { network.server_connection.timing.get_client_cycle_float(mut app) }
+    let smoothing_cycles: i32 = render.ease_follow_focal(mut r, px.to_f64(), py.to_f64(), follow_clock)
+
+    let focal_sub_x: i32 = r.follow_cam_focal_x_sub.to_i32()
+    let focal_sub_z: i32 = r.follow_cam_focal_z_sub.to_i32()
+    // Pitch pressure eases on the client-cycle timebase like the focal point;
+    // per-frame easing would converge several times faster than OSRS at high refresh rates.
+    if world_view_id < 0 {
+        r.update_camera_terrain_pitch_pressure(mut app, focal_sub_x, focal_sub_z, base_plane, smoothing_cycles)
+    } else {
+        // On a world entity (ship) the deck is flat; let pressure decay to the minimum
+        // so it doesn't artificially restrict the camera pitch.
+        let i: i32 = 0
+        while i < smoothing_cycles {
+            let current: i32 = r.camera_terrain_pitch_pressure
+            if current <= 32768 {
+                break
+            }
+            r.camera_terrain_pitch_pressure = current + ((32768 - current) / 80)
+            i += 1
+        }
+    }
+
+    let target_x: f64 = focal_sub_x.to_f64() / 128.0
+    let target_z: f64 = focal_sub_z.to_f64() / 128.0
+
+    // OSRS uses the effective viewport height after viewport-shape clamping,
+    // not the raw canvas height, to derive follow-camera distance. (The plugin
+    // camera-follow branch always declined with plugins off.)
+    app.camera.near_clip = game.NATIVE_NEAR_CLIP
+    r.sync_camera_viewport_unit_scale(mut app)
+    let scene_viewport = r.get_scene_viewport_widget_rect(mut app)
+    let viewport_width: i32 = if scene_viewport.width != 0 { scene_viewport.width } else if app.camera.viewport_width != 0 { app.camera.viewport_width } else { r.app.width }
+    let viewport_height: i32 = if scene_viewport.height != 0 { scene_viewport.height } else if app.camera.viewport_height != 0 { app.camera.viewport_height } else { r.app.height }
+    let effective_viewport_height: i32 = app.camera.compute_viewport_metrics_for_size(viewport_width, viewport_height).unit_viewport_height
+
+    // OSRS pitch -> distance mapping, with viewport-dependent zoom scaling
+    // zoom = (max - min) * clamp(viewportHeight - 334, 0..100) / 100 + min, the range being
+    // the one viewport_setzoom sets (256 to 320 unless a script changes it).
+    let v: f64 = common.utils.clamp(effective_viewport_height.to_f64() - 334.0, 0.0, 100.0)
+    let (zoom_min, zoom_max) = app.camera.get_viewport_zoom_range()
+    let zoom: f64 = (zoom_max.to_f64() - zoom_min.to_f64()) * (v / 100.0) + zoom_min.to_f64()
+    // Higher ground nearby and an active pitch shake raise the minimum camera angle.
+    let shake_wave: Option<i32> = if r.camera_shake_enabled[4u64] && !app.camera_shake_disabled { .Some(r.camera_shake_wave_amplitude[4u64]) } else { .None }
+    let cam_angle_x: i32 = render.follow_pitch_floor(app.camera.get_control_pitch_angle().to_i32(), r.camera_terrain_pitch_pressure, shake_wave, app.camera.is_pitch_relaxed())
+    // OSRS keeps the user-controlled pitch separate from cameraFpPitch. Terrain
+    // pressure changes the rendered pitch as well as the orbit calculation so the
+    // focal point remains fixed instead of sliding vertically beside hills.
+    app.camera.set_scene_pitch_override(.Some(cam_angle_x.to_f64()))
+
+    let yaw_rad: f64 = (app.camera.yaw - 1024.0) * rs.RS_TO_RADIANS
+    let pitch_rad: f64 = (0.0 - cam_angle_x.to_f64()) * rs.RS_TO_RADIANS
+
+    // Build rotation matrix identical to the scene camera order (no translation).
+    r.follow_cam_rot = js.Mat4.identity().rotate_y(yaw_rad).rotate_z(3.141592653589793).rotate_x(pitch_rad)
+
+    // Camera forward in world space (camera looks down -Z).
+    r.follow_cam_forward = r.follow_cam_forward_axis.transform_mat4(r.follow_cam_rot).normalize()
+    let forward_x: f64 = r.follow_cam_forward.v[0].to_f64()
+    let forward_y: f64 = r.follow_cam_forward.v[1].to_f64()
+    let forward_z: f64 = r.follow_cam_forward.v[2].to_f64()
+
+    let base_radius: f64 = (600 + 3 * cam_angle_x).to_f64()
+    let radius: f64 = (base_radius * zoom) / 256.0
+    let dist: f64 = radius / 128.0
+    let desired_pos_x: f64 = target_x - forward_x * dist
+    let desired_pos_z: f64 = target_z - forward_z * dist
+    // Keep camera in integer sub-tile units (1/128 tile) to match OSRS camera math and prevent shimmer.
+    // Not at sea, where the rounding shakes the boat on screen by up to a unit every frame.
+    if world_view_id < 0 {
+        desired_pos_x = (desired_pos_x * 128.0).round() / 128.0
+        desired_pos_z = (desired_pos_z * 128.0).round() / 128.0
+    }
+
+    // Always snap X/Z for tight player follow (prevents stutter/drift vs player).
+    app.camera.snap_to_position(.Some(desired_pos_x), .None, .Some(desired_pos_z))
+
+    // If height data isn't valid yet (map not loaded), skip Y updates entirely.
+    // This prevents the camera from snapping to height=0 then jumping when data loads.
+    if !player_height_sample.valid {
+        return
+    }
+
+    let focus_height_tiles: f64 = app.cam_follow_height.to_f64() / 128.0
+    let target_y: f64 = player_height_sample.height - focus_height_tiles
+    app.camera.set_focal_point(target_x, target_y, target_z)
+    // Camera Y is purely the orbit position around the focal point; terrain clipping is
+    // handled by the pitch clamp pressure, never by raising the camera off its orbit.
+    let desired_pos_y: f64 = ((target_y - forward_y * dist) * 128.0).round() / 128.0
+
+    // Tight follow: snap camera height to the computed orbit position to keep the target stable in view.
+    app.camera.snap_to_position(.None, .Some(desired_pos_y), .None)
+}
+
+/// TS markMapDataLoaded: keep the loading overlay until the whole scene and
+/// the player's ground are ready.
+priv fn mark_map_data_loaded(mut r: render.WebGLOsrsRenderer, mut app: game.App, height_valid: bool) needs { host.Log } {
+    if r.map_data_loaded_notified {
+        return
+    }
+    if !height_valid || !r.map_manager.is_scene_ready(r.stats.frame_count, app.client_state.in_instance) {
+        return
+    }
+    r.map_data_loaded_notified = true
+    let _ = app.loading_tracker.mark_complete(game.state.LoadingRequirement.MapDataLoaded)
+}

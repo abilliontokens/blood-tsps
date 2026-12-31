@@ -5,6 +5,22 @@
 // quantum calls `tsps_synth_render` into staging buffers inside wasm memory
 // and copies the result into the output channels.
 
+// The AudioWorklet global scope's own declarations (absent from TS's libs).
+declare abstract class AudioWorkletProcessor {
+    readonly port: MessagePort;
+    abstract process(
+        inputs: Float32Array[][],
+        outputs: Float32Array[][],
+        parameters: Record<string, Float32Array>,
+    ): boolean;
+}
+declare function registerProcessor(
+    name: string,
+    processor: new (...args: never[]) => AudioWorkletProcessor,
+): void;
+declare const sampleRate: number;
+declare const currentTime: number;
+
 interface SynthExports {
     memory: WebAssembly.Memory;
     blood_alloc: (len: number, align: number) => number;
@@ -12,7 +28,7 @@ interface SynthExports {
     __wasm_call_ctors?: () => void;
     tsps_synth_init: (sampleRate: number) => bigint;
     tsps_synth_message: (handle: bigint, ptr: number, len: number) => void;
-    tsps_synth_render: (handle: bigint, leftPtr: number, leftLen: number, rightPtr: number, rightLen: number) => void;
+    tsps_synth_render: (handle: bigint, nowSec: number, leftPtr: number, leftLen: number, rightPtr: number, rightLen: number) => void;
 }
 
 const QUANTUM = 128;
@@ -74,8 +90,8 @@ class SynthProcessor extends AudioWorkletProcessor {
             this.deliver(new Uint8Array(data.data));
         };
         const wasmBytes = options?.processorOptions?.wasmBytes;
-        const sampleRate = options?.processorOptions?.sampleRate ?? sampleRate;
-        if (wasmBytes) this.start(wasmBytes, sampleRate);
+        const rate = options?.processorOptions?.sampleRate ?? sampleRate;
+        if (wasmBytes) this.start(wasmBytes, rate);
         else console.warn("[tsps] synth worklet started without wasm bytes; staying silent");
     }
 
@@ -125,7 +141,7 @@ class SynthProcessor extends AudioWorkletProcessor {
             };
         }
         const { leftPtr, rightPtr } = this.staging;
-        wasm.tsps_synth_render(this.handle, leftPtr, QUANTUM, rightPtr, QUANTUM);
+        wasm.tsps_synth_render(this.handle, currentTime, leftPtr, QUANTUM, rightPtr, QUANTUM);
         const buffer = wasm.memory.buffer;
         const left = new Float32Array(buffer, leftPtr, QUANTUM);
         const right = new Float32Array(buffer, rightPtr, QUANTUM);

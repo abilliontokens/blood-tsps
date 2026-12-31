@@ -1,0 +1,270 @@
+namespace game.ecs
+
+// Base-model building for players (`ensureBaseForAppearance` /
+// `ensureBaseForIndex` in the original): builds (and caches by appearance
+// hash) the static model an appearance renders from, aligns humanoid
+// baselines to the NPC "man" reference, and hooks BAS yaw parameters.
+//
+// The original took a bag of `any` loaders and constructed per-call model
+// loaders from them; here `PlayerBaseDeps` holds the constructed loaders
+// (the game.App builds them per call site, as the original does), borrowed
+// mutably per call.
+
+/// The loaders base-model building needs.
+/// Consumes the deps: releases the player and NPC model loaders; the
+/// type loaders drop.
+pub fn PlayerBaseDeps.release(move d: PlayerBaseDeps) {
+    rs.config.player.PlayerModelLoader.release(move d.player_model_loader)
+    rs.config.npctype.NpcModelLoader.release(move d.npc_model_loader)
+}
+
+pub struct PlayerBaseDeps {
+    pub player_model_loader: rs.config.player.PlayerModelLoader,
+    pub npc_model_loader: rs.config.npctype.NpcModelLoader,
+    /// `None` on the paths the original builds its deps bag with
+    /// `npcTypeLoader: undefined` (the player-update bitstream path): the
+    /// transform path then yields no base and the man alignment is skipped.
+    pub npc_type_loader: Option<rs.config.npctype.NpcTypeLoader>,
+    pub bas_type_loader: Option<rs.config.bastype.BasTypeLoader>
+}
+
+/// One cached base model: geometry, its pivot, and its default height in tiles.
+pub struct PlayerBaseRecord {
+    pub base_model: rs.model.Model,
+    pub base_center_x: i32,
+    pub base_center_z: i32,
+    pub default_height_tiles: f64
+}
+
+/// Behind the first-person camera, the shoulder joints sit this far back.
+const FIRST_PERSON_ARMS_BACK_OFFSET: i32 = 32
+
+fn PlayerEcs.get_appearance_cache_key(e: PlayerEcs, gear: custom.items.GearVisualRegistry, appearance: rs.config.player.PlayerAppearance) -> str {
+    let _ = e
+    let owned: rs.config.player.PlayerAppearance = appearance.clone_appearance()
+    owned.get_cache_key(gear)
+}
+
+pub fn PlayerEcs.cleanup_appearance_cache(mut e: PlayerEcs, cache_key: Option<str>) {
+    match cache_key {
+        .Some(key) => {
+            let _ = e.appearance_base_cache.remove(key)
+        },
+        .None => e.appearance_base_cache.clear(),
+    }
+}
+
+pub fn PlayerEcs.get_default_height_tiles(e: PlayerEcs, gear: custom.items.GearVisualRegistry, i: i32) -> Option<f64> {
+    match e.model_height_overrides.get_cloned(i) {
+        .Some(height) => return .Some(height.to_f64() / 128.0),
+        .None => {},
+    }
+    match e.animated_heights.get_cloned(i) {
+        .Some(animated_height) => return .Some(animated_height.to_f64() / 128.0),
+        .None => {},
+    }
+    let appearance: rs.config.player.PlayerAppearance = match e.get_appearance(i) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let key: str = e.get_appearance_cache_key(gear, appearance)
+    match e.appearance_base_cache.get_cloned(key) {
+        .Some(rec) => .Some(rec.default_height_tiles),
+        .None => .None,
+    }
+}
+
+/// Ensure a base model is available for this exact appearance. Builds and caches it
+/// using the provided loaders, returns geometry and pivot info. The cache key is the
+/// appearance hash so it is independent of player index. Any loader failure
+/// (the original's catch-all) is `None`.
+pub fn PlayerEcs.ensure_base_for_appearance(
+    mut e: PlayerEcs,
+    appearance: rs.config.player.PlayerAppearance,
+    mut deps: PlayerBaseDeps,
+) -> Option<PlayerBaseRecord> needs { host.Cache, host.Log, host.Clock } {
+    let key: str = e.get_appearance_cache_key(deps.player_model_loader.gear_visuals, appearance)
+    match e.appearance_base_cache.get_cloned(key.clone()) {
+        .Some(existing) => return .Some(existing),
+        .None => {},
+    }
+    let npc_transformation_id: i32 = appearance.npc_transformation_id
+    let base_opt: Option<rs.model.Model> = .None
+    if npc_transformation_id >= 0 {
+        let npc_type: Option<rs.config.npctype.NpcType> = match deps.npc_type_loader.clone() {
+            .Some(loader) => match try loader.load_cloned(npc_transformation_id) {
+                .Ok(t) => .Some(t),
+                .Err(_) => .None,
+            },
+            .None => .None,
+        }
+        match npc_type {
+            .Some(npc_type) => {
+                let loaded: Option<Option<rs.model.Model>> = try deps.npc_model_loader.get_model(npc_type, -1, -1, -1, -1, .None, false)
+                match move loaded {
+                    .Some(m) => {
+                        base_opt = m
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    } else {
+        if appearance.first_person_arms_only {
+            base_opt = deps.player_model_loader.build_first_person_model(appearance)
+        } else {
+            let equipped: Vec<Option<i32>> = []
+            for item_id in appearance.equip.view_of() {
+                equipped.push(.Some(item_id))
+            }
+            base_opt = match try deps.player_model_loader.build_static_model_from_equipment(appearance, equipped) {
+                .Ok(m) => m,
+                .Err(_) => .None,
+            }
+        }
+    }
+    let base: rs.model.Model = match base_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    // Align baseline and pivot to humanoid reference (NPC "man") for consistency.
+    // With no NPC type loader the original's load throws inside its own
+    // try, so the alignment is skipped whole.
+    let man_loader: Option<rs.config.npctype.NpcTypeLoader> = deps.npc_type_loader.clone()
+    if npc_transformation_id < 0 && man_loader.is_some() {
+        let man_id: i32 = -1
+        let ncount: i32 = match man_loader.clone() {
+            .Some(loader) => loader.get_count(),
+            .None => 0,
+        }
+        let idc: i32 = 0
+        while idc < ncount && man_id < 0 {
+            let loaded: Option<rs.config.npctype.NpcType> = match man_loader.clone() {
+                .Some(loader) => match try loader.load_cloned(idc) {
+                    .Ok(t) => .Some(t),
+                    .Err(_) => .None,
+                },
+                .None => .None,
+            }
+            match loaded {
+                .Some(t) => {
+                    if std.text.lower(t.name.clone()) == "man" {
+                        man_id = idc
+                    }
+                },
+                .None => {},
+            }
+            idc += 1
+        }
+        if man_id != -1 {
+            let man_type: Option<rs.config.npctype.NpcType> = match man_loader.clone() {
+                .Some(loader) => match try loader.load_cloned(man_id) {
+                    .Ok(t) => .Some(t),
+                    .Err(_) => .None,
+                },
+                .None => .None,
+            }
+            match man_type {
+                .Some(man_type) => {
+                    let loaded: Option<Option<rs.model.Model>> = try deps.npc_model_loader.get_model(man_type, -1, -1, -1, -1, .None, false)
+                    let man_model: Option<rs.model.Model> = match move loaded {
+                        .Some(m) => m,
+                        .None => .None,
+                    }
+                    match man_model {
+                        .Some(man_model) => {
+                            man_model.calculate_bounds_cylinder()
+                            base.calculate_bounds_cylinder()
+                            let dy: i32 = man_model.bottom_y - base.bottom_y
+                            if dy != 0 {
+                                base.translate(0, dy, 0)
+                            }
+                            man_model.calculate_bounds()
+                            base.calculate_bounds()
+                            let dx: i32 = man_model.x_mid - base.x_mid
+                            let dz: i32 = man_model.z_mid - base.z_mid
+                            if dx != 0 || dz != 0 {
+                                base.translate(dx, 0, dz)
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    // Keep the shoulder joints just behind the first-person camera at
+    // wide zoom levels while preserving the normal animated arm pose.
+    if appearance.first_person_arms_only {
+        base.translate(0, 0, FIRST_PERSON_ARMS_BACK_OFFSET)
+    }
+    base.calculate_bounds_cylinder()
+    let height_tiles: f64 = base.height.to_f64() / 128.0
+    let default_height_tiles: f64 = if height_tiles > 0.5 { height_tiles } else { 0.5 }
+    base.calculate_bounds()
+    let rec: PlayerBaseRecord = PlayerBaseRecord {
+        base_model: base.clone(),
+        base_center_x: base.x_mid,
+        base_center_z: base.z_mid,
+        default_height_tiles,
+    }
+    e.appearance_base_cache.insert(key, rec.clone())
+    while e.appearance_base_cache.len() > 256u64 {
+        match try e.appearance_base_cache.key_at(0u64) {
+            .Ok(oldest) => {
+                let _ = e.appearance_base_cache.remove(oldest)
+            },
+            .Err(_) => break,
+        }
+    }
+    .Some(rec)
+}
+
+/// Ensure base model is built for player index i based on its stored appearance.
+/// Also stores the base model and pivot into ECS arrays for fast access.
+pub fn PlayerEcs.ensure_base_for_index(
+    mut e: PlayerEcs,
+    i: i32,
+    mut deps: PlayerBaseDeps,
+) -> Option<PlayerBaseRecord> needs { host.Cache, host.Log, host.Clock } {
+    let appearance: rs.config.player.PlayerAppearance = match e.get_appearance(i) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let rec: PlayerBaseRecord = match e.ensure_base_for_appearance(appearance, mut deps) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    e.set_base_model(i, .Some(rec.base_model.clone()))
+    e.set_anim_base_pivot(i, rec.base_center_x, rec.base_center_z)
+    // Hook player yaw params from BAS when available
+    let apply_bas: bool = true
+    let raw_speed: i32 = 0
+    let raw_accel: i32 = 0
+    match move deps.bas_type_loader {
+        .Some(bas_loader) => {
+            let bas_loader: rs.config.bastype.BasTypeLoader = bas_loader
+            match try bas_loader.load_cloned(0) {
+                .Ok(bas) => {
+                    raw_speed = bas.yaw_max_speed
+                    raw_accel = bas.yaw_acceleration
+                },
+                .Err(_) => {
+                    apply_bas = false
+                },
+            }
+            deps.bas_type_loader = .Some(move bas_loader)
+        },
+        .None => {
+            deps.bas_type_loader = .None
+        },
+    }
+    if apply_bas {
+        let max_speed: i32 = if raw_speed > 32 { raw_speed } else { 32 }
+        let accel: i32 = if raw_accel > 4 { raw_accel } else { 4 }
+        e.set_rotation_params(i, max_speed, accel)
+    }
+    .Some(rec)
+}

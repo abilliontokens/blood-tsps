@@ -1,0 +1,520 @@
+// network/serverConnection/handlers/inboundWorld.ts — player
+// options, interaction modes, ops hiding, region replacement, camera
+// control, loc changes, vars, sounds, client scripts. The TS
+// `window.__osrsClient` reaches become direct game.App calls; the
+// if_settext branch has no decoder variant (it arrives as a widget
+// payload) and drops out.
+
+namespace network.server_connection.handlers.inbound_world
+
+fn tile_coord(t: network.packet.LocTile) -> game.movement.TileCoord {
+    game.movement.TileCoord { x: t.x, y: t.y }
+}
+
+fn controlled_plane(app: game.App) -> i32 {
+    match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(idx) => app.player_ecs.get_level(idx),
+        .None => 0
+    }
+}
+
+/// Handle one decoded message if it is a world message.
+pub fn handle_inbound_world(mut app: game.App, msg: network.packet.DecodedServerMessage) -> bool needs { host.Log, host.Clock, host.Cache, host.Net, host.Audio, host.Jobs, host.Random, host.Storage, host.Http, host.Dom, host.Timer, gl.Gl } {
+    match msg.clone() {
+        .PlayerOption(p) => {
+            if p.slot >= 1 && p.slot <= 8 {
+                if !p.option.is_empty() {
+                    app.client_state.player_options.insert(p.slot, game.PlayerOptionEntry {
+                        option: p.option.clone(),
+                        priority: p.priority,
+                        opcode: .None
+                    })
+                } else {
+                    app.client_state.player_options.remove(p.slot)
+                }
+            }
+            true
+        },
+        .SetInteractionMode(p) => {
+            app.interaction_modes.set(p.world_id, p.tile_mode, p.entity_mode)
+            true
+        },
+        .ResetInteractionMode(p) => {
+            app.interaction_modes.reset(p.world_id)
+            true
+        },
+        .HideNpcOps(p) => {
+            app.npc_ops_visibility.set(p.hidden)
+            true
+        },
+        .HideObjOps(p) => {
+            app.ground_obj_ops_visibility.set(p.hidden)
+            true
+        },
+        .RegionReplacement(p) => {
+            app.on_region_replacement(game.RegionReplacementEvent {
+                region_id: p.region_id,
+                allow_reload: p.allow_reload,
+                terrain_data: p.terrain_data.clone(),
+                object_data: p.object_data.clone()
+            })
+            true
+        },
+        .Camera(p) => {
+            handle_camera(mut app, p)
+            true
+        },
+        .LocChange(p) => {
+            let old_t = tile_coord(p.old_tile.clone())
+            let new_t = tile_coord(match p.new_tile.clone() {
+                .Some(t) => t,
+                .None => p.old_tile.clone()
+            })
+            app.on_loc_change(p.old_id, p.new_id, tile_coord(p.tile.clone()), p.level, .Some(game.LocChangeOptions {
+                old_tile: .Some((old_t.x, old_t.y)),
+                new_tile: .Some((new_t.x, new_t.y)),
+                old_rotation: .Some(p.old_rotation),
+                new_rotation: .Some(p.new_rotation),
+                new_shape: .None
+            }))
+            true
+        },
+        .LocAddChange(p) => {
+            app.on_loc_add_change(
+                p.loc_id, tile_coord(p.tile.clone()), p.level, p.shape, p.rotation,
+                p.op_flags, p.ops.clone()
+            )
+            true
+        },
+        .LocDel(p) => {
+            app.on_loc_del(tile_coord(p.tile.clone()), p.level, p.shape, p.rotation)
+            true
+        },
+        .LocMerge(_) => {
+            // Native revision 241 consumes LOC_MERGE without changing
+            // scene or player models.
+            true
+        },
+        .LocAnim(p) => {
+            app.on_loc_anim(p.loc_id, tile_coord(p.tile.clone()), p.level, p.shape, p.rotation, p.anim_id)
+            true
+        },
+        .Sound(p) => {
+            network.server_connection.subscriptions.emit_sound(mut app, p.clone())
+            true
+        },
+        .PlaySong(p) => {
+            network.server_connection.subscriptions.emit_play_song(mut app, p.clone())
+            true
+        },
+        .PlayJingle(p) => {
+            network.server_connection.subscriptions.emit_play_jingle(mut app, p.clone())
+            true
+        },
+        .VarpLong(p) => {
+            app.server_varp_sync = true
+            app.var_manager.server_sync = true
+            app.var_manager.set_server_varp_long(p.varp_id, p.value)
+            app.drain_loaded_var_changes()
+            app.server_varp_sync = false
+            app.var_manager.server_sync = false
+            true
+        },
+        .Varp(p) => {
+            app.server_varp_sync = true
+            app.var_manager.server_sync = true
+            app.var_manager.set_server_varp(p.varp_id, p.value)
+            app.drain_loaded_var_changes()
+            app.server_varp_sync = false
+            app.var_manager.server_sync = false
+            game.audio.AudioVarpController.apply_audio_varp_change(mut app, p.varp_id, p.value)
+            if p.varp_id == common.VARP_OPTION_ATTACK_PRIORITY_PLAYER {
+                app.client_state.player_attack_option = std.num.clamp(p.value, 0, 4)
+            } else if p.varp_id == common.VARP_OPTION_ATTACK_PRIORITY_NPC {
+                app.client_state.npc_attack_option = std.num.clamp(p.value, 0, 3)
+            } else if p.varp_id == common.VARP_FOLLOWER_INDEX {
+                let follower: i32 = p.value & 65535
+                app.client_state.follower_index = if follower == 65535 { -1 } else { follower }
+            } else if p.varp_id == common.VARP_COMBAT_TARGET_PLAYER_INDEX {
+                app.client_state.combat_target_player_index = if p.value == -1 { -1 } else { p.value & 2047 }
+            }
+            true
+        },
+        .Varbit(p) => {
+            app.server_varp_sync = true
+            app.var_manager.server_sync = true
+            let changed: bool = app.var_manager.set_server_varbit(p.varbit_id, p.value)
+            app.drain_loaded_var_changes()
+            app.server_varp_sync = false
+            app.var_manager.server_sync = false
+            if changed {
+                app.update_vars()
+            }
+            true
+        },
+        .RunClientScript(p) => {
+            handle_run_client_script(mut app, p)
+            true
+        },
+        _ => false
+    }
+}
+
+fn handle_run_client_script(mut app: game.App, p: network.packet.RunClientScriptPayload) needs { host.Cache, host.Log, host.Clock, host.Jobs, host.Net, host.Random, host.Storage, host.Http, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let script: rs.cs2.Script = match app.load_script(p.script_id) {
+        .Some(s) => s,
+        .None => return
+    }
+    let int_args: Vec<i32> = []
+    let obj_args: Vec<rs.cs2.Cs2Value> = []
+    for arg in p.args.clone() {
+        match arg {
+            .Int(v) => {
+                int_args.push(v)
+            },
+            .Str(s) => {
+                obj_args.push(.Str(s.clone()))
+            },
+            .IntArray(values) => {
+                let elems: Vec<rs.cs2.Cs2Value> = []
+                for v in values.clone() {
+                    elems.push(.Int(v))
+                }
+                let count: i32 = values.len().to_i32()
+                match move try rs.cs2.Cs2ArrayObject.new(
+                    rs.cs2.Cs2ArrayValueType.Int, .Int(0), count, count, true
+                ) {
+                    .Ok(array) => {
+                        let array = array
+                        array.values = elems.clone()
+                        obj_args.push(app.cs2_arrays.alloc(move array))
+                    },
+                    .Err(_) => {}
+                }
+            },
+            .StrArray(values) => {
+                let elems: Vec<rs.cs2.Cs2Value> = []
+                for v in values.clone() {
+                    elems.push(.Str(v.clone()))
+                }
+                let count: i32 = values.len().to_i32()
+                match move try rs.cs2.Cs2ArrayObject.new(
+                    rs.cs2.Cs2ArrayValueType.Object, .Null, count, count, true
+                ) {
+                    .Ok(array) => {
+                        let array = array
+                        array.values = elems.clone()
+                        obj_args.push(app.cs2_arrays.alloc(move array))
+                    },
+                    .Err(_) => {}
+                }
+            },
+            .Long(_) => {}
+        }
+    }
+    let no_long_args: Vec<i64> = []
+    let _ = rs.cs2.run_cs2(mut app, move script, int_args.view_of(), obj_args.view_of(), no_long_args.view_of())
+}
+
+fn bridge_height(manager: game.MapManager, x: f64, z: f64, plane: i32, packet_height: i32) -> f64 {
+    let sample: game.scene.BridgeHeightSample = game.scene.sample_bridge_height_for_world_tile(
+        manager, x, z, plane, game.scene.BridgePlaneStrategy.Render
+    )
+    let ground: f64 = if sample.valid { sample.height } else { 0.0 }
+    ground - packet_height.to_f64() / 128.0
+}
+
+fn height_at_for(has_renderer: bool, plane: i32, packet_height: f64) -> game.CameraHeightAt {
+    if has_renderer {
+        .Ground { plane: plane, offset: packet_height / 128.0 }
+    } else {
+        .None
+    }
+}
+
+fn handle_camera(mut app: game.App, payload: network.packet.CameraPayload) needs { host.Log, host.Clock } {
+    let plane: i32 = controlled_plane(app)
+    let empty_manager: game.MapManager = game.MapManager.new()
+    match payload.clone() {
+        .Reset => {
+            app.camera_target = .None
+            app.follow_player_camera = true
+            app.camera.clear_scripted_camera()
+            app.camera.set_scene_pitch_override(.None)
+            app.camera.set_view_pitch_override(.None)
+            match move app.renderer {
+                .Some(r) => {
+                    r.clear_camera_shake()
+                    app.renderer = .Some(move r)
+                },
+                .None => {
+                    app.renderer = .None
+                }
+            }
+        },
+        .TargetTile { x, y, level, cycles } => {
+            let glide: Option<game.CameraGlide> = match cycles.clone() {
+                .Some(c) => {
+                    if c > 0 {
+                        match app.get_camera_target_position() {
+                            .Some(from) => .Some(game.CameraGlide {
+                                from_x: from.x.to_f64(),
+                                from_y: from.y.to_f64(),
+                                start: network.server_connection.timing.get_client_cycle_float(mut app),
+                                cycles: c.to_f64()
+                            }),
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None
+            }
+            app.camera_target = .Some(.Tile { x: x, y: y, level: level, glide: glide })
+            app.follow_player_camera = true
+            app.camera.clear_scripted_camera()
+        },
+        .TargetPlayer { player } => {
+            app.camera_target = .Some(.Player(player))
+            app.follow_player_camera = true
+            app.camera.clear_scripted_camera()
+        },
+        .TargetNpc { npc } => {
+            app.camera_target = .Some(.Npc(npc))
+            app.follow_player_camera = true
+            app.camera.clear_scripted_camera()
+        },
+        .TargetWorldEntity { world_entity } => {
+            app.camera_target = .Some(.WorldEntity(world_entity))
+            app.follow_player_camera = true
+            app.camera.clear_scripted_camera()
+        },
+        .Unlock { unlock } => {
+            app.camera.set_scripted_pitch_unlocked(unlock)
+        },
+        .Skybox { model } => {
+            match move app.renderer {
+                .Some(r) => {
+                    r.set_skybox(model)
+                    app.renderer = .Some(move r)
+                },
+                .None => {
+                    app.renderer = .None
+                }
+            }
+        },
+        .Translate { dx, dy } => {
+            app.camera.translate_scripted_camera(dx.to_f64(), dy.to_f64())
+        },
+        .Shake { slot, random_amplitude, sine_amplitude, sine_frequency } => {
+            match move app.renderer {
+                .Some(r) => {
+                    r.set_camera_shake_slot(slot, random_amplitude, sine_amplitude, sine_frequency, 0)
+                    app.renderer = .Some(move r)
+                },
+                .None => {
+                    app.renderer = .None
+                }
+            }
+        },
+        .Arc { centre_x, centre_y, x, y, height, cycles, easing, ignore_terrain } => {
+            app.follow_player_camera = false
+            let packet_height: f64 = app.camera.resolve_scripted_height(.Move, height.to_f64(), false)
+            let easing: game.CameraEasing = game.CameraEasing.from_name(easing.clone())
+            match app.renderer {
+                .Some(r) => {
+                    let height_at: game.CameraHeightAt = height_at_for(true, plane, packet_height)
+                    app.camera.set_scripted_position_arc(
+                        centre_x.to_f64() + 0.5, centre_y.to_f64() + 0.5,
+                        x.to_f64() + 0.5, y.to_f64() + 0.5,
+                        cycles.to_f64(), easing, height_at, packet_height, ignore_terrain,
+                        r.map_manager
+                    )
+                },
+                .None => {
+                    let height_at: game.CameraHeightAt = height_at_for(false, plane, packet_height)
+                    app.camera.set_scripted_position_arc(
+                        centre_x.to_f64() + 0.5, centre_y.to_f64() + 0.5,
+                        x.to_f64() + 0.5, y.to_f64() + 0.5,
+                        cycles.to_f64(), easing, height_at, packet_height, ignore_terrain,
+                        empty_manager
+                    )
+                }
+            }
+        },
+        .Rotate { pitch, yaw, cycles, easing } => {
+            let easing: game.CameraEasing = game.CameraEasing.from_name(easing.clone())
+            match app.renderer {
+                .Some(r) => {
+                    app.camera.rotate_scripted_by(pitch.to_f64(), yaw.to_f64(), cycles.to_f64(), easing, r.map_manager)
+                },
+                .None => {
+                    app.camera.rotate_scripted_by(pitch.to_f64(), yaw.to_f64(), cycles.to_f64(), easing, empty_manager)
+                }
+            }
+        },
+        .Move { x, y, height, instant } => {
+            app.follow_player_camera = false
+            let fx: f64 = x.to_f64() + 0.5
+            let fz: f64 = y.to_f64() + 0.5
+            app.camera.clear_scripted_camera()
+            app.camera.set_view_pitch_override(.None)
+            match app.renderer {
+                .Some(r) => {
+                    let h: f64 = bridge_height(r.map_manager, fx, fz, plane, height)
+                    if instant {
+                        app.camera.snap_to_position(.Some(fx), .Some(h), .Some(fz))
+                    } else {
+                        app.camera.set_target_position(fx, h, fz)
+                    }
+                },
+                .None => {
+                    let h: f64 = 0.0 - height.to_f64() / 128.0
+                    if instant {
+                        app.camera.snap_to_position(.Some(fx), .Some(h), .Some(fz))
+                    } else {
+                        app.camera.set_target_position(fx, h, fz)
+                    }
+                }
+            }
+        },
+        .Look { x, y, height, instant } => {
+            app.follow_player_camera = false
+            handle_camera_look(mut app, plane, x, y, height, instant)
+        },
+        .RotateCoordinate { x, y, height, cycles, easing } => {
+            app.follow_player_camera = false
+            if cycles > 0 {
+                let packet_height: f64 = app.camera.resolve_scripted_height(.Look, height.to_f64(), false)
+                let easing: game.CameraEasing = game.CameraEasing.from_name(easing.clone())
+                match app.renderer {
+                    .Some(r) => {
+                        let height_at: game.CameraHeightAt = height_at_for(true, plane, packet_height)
+                        app.camera.set_scripted_look_cycles(
+                            x.to_f64() + 0.5, y.to_f64() + 0.5, cycles.to_f64(), easing, false,
+                            height_at, r.map_manager
+                        )
+                    },
+                    .None => {
+                        let height_at: game.CameraHeightAt = height_at_for(false, plane, packet_height)
+                        app.camera.set_scripted_look_cycles(
+                            x.to_f64() + 0.5, y.to_f64() + 0.5, cycles.to_f64(), easing, false,
+                            height_at, empty_manager
+                        )
+                    }
+                }
+            } else {
+                handle_camera_look(mut app, plane, x, y, height, false)
+            }
+        },
+        .MoveRate { x, y, height, rate, rate2, height_relative } => {
+            app.follow_player_camera = false
+            let packet_height: f64 = app.camera.resolve_scripted_height(.Move, height.to_f64(), height_relative)
+            match app.renderer {
+                .Some(r) => {
+                    let height_at: game.CameraHeightAt = height_at_for(true, plane, packet_height)
+                    app.camera.set_scripted_position(
+                        x.to_f64() + 0.5, 0.0, y.to_f64() + 0.5, rate.to_f64(), rate2.to_f64(),
+                        height_at, r.map_manager
+                    )
+                },
+                .None => {
+                    let height_at: game.CameraHeightAt = height_at_for(false, plane, packet_height)
+                    app.camera.set_scripted_position(
+                        x.to_f64() + 0.5, 0.0, y.to_f64() + 0.5, rate.to_f64(), rate2.to_f64(),
+                        height_at, empty_manager
+                    )
+                }
+            }
+        },
+        .LookRate { x, y, height, rate, rate2, height_relative } => {
+            app.follow_player_camera = false
+            let packet_height: f64 = app.camera.resolve_scripted_height(.Look, height.to_f64(), height_relative)
+            match app.renderer {
+                .Some(r) => {
+                    let height_at: game.CameraHeightAt = height_at_for(true, plane, packet_height)
+                    app.camera.set_scripted_look(
+                        x.to_f64() + 0.5, 0.0, y.to_f64() + 0.5, rate.to_f64(), rate2.to_f64(),
+                        height_at, r.map_manager
+                    )
+                },
+                .None => {
+                    let height_at: game.CameraHeightAt = height_at_for(false, plane, packet_height)
+                    app.camera.set_scripted_look(
+                        x.to_f64() + 0.5, 0.0, y.to_f64() + 0.5, rate.to_f64(), rate2.to_f64(),
+                        height_at, empty_manager
+                    )
+                }
+            }
+        },
+        .MoveCycles { x, y, height, cycles, easing, height_relative, ignore_terrain, track_target: _ } => {
+            app.follow_player_camera = false
+            let packet_height: f64 = app.camera.resolve_scripted_height(.Move, height.to_f64(), height_relative)
+            let easing: game.CameraEasing = game.CameraEasing.from_name(easing.clone())
+            match app.renderer {
+                .Some(r) => {
+                    let height_at: game.CameraHeightAt = height_at_for(true, plane, packet_height)
+                    app.camera.set_scripted_position_cycles(
+                        x.to_f64() + 0.5, y.to_f64() + 0.5, cycles.to_f64(), easing, ignore_terrain,
+                        height_at, packet_height, r.map_manager
+                    )
+                },
+                .None => {
+                    let height_at: game.CameraHeightAt = height_at_for(false, plane, packet_height)
+                    app.camera.set_scripted_position_cycles(
+                        x.to_f64() + 0.5, y.to_f64() + 0.5, cycles.to_f64(), easing, ignore_terrain,
+                        height_at, packet_height, empty_manager
+                    )
+                }
+            }
+        },
+        .LookCycles { x, y, height, cycles, easing, height_relative, ignore_terrain: _, track_target } => {
+            app.follow_player_camera = false
+            let packet_height: f64 = app.camera.resolve_scripted_height(.Look, height.to_f64(), height_relative)
+            let easing: game.CameraEasing = game.CameraEasing.from_name(easing.clone())
+            match app.renderer {
+                .Some(r) => {
+                    let height_at: game.CameraHeightAt = height_at_for(true, plane, packet_height)
+                    app.camera.set_scripted_look_cycles(
+                        x.to_f64() + 0.5, y.to_f64() + 0.5, cycles.to_f64(), easing, track_target,
+                        height_at, r.map_manager
+                    )
+                },
+                .None => {
+                    let height_at: game.CameraHeightAt = height_at_for(false, plane, packet_height)
+                    app.camera.set_scripted_look_cycles(
+                        x.to_f64() + 0.5, y.to_f64() + 0.5, cycles.to_f64(), easing, track_target,
+                        height_at, empty_manager
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn handle_camera_look(mut app: game.App, plane: i32, x: i32, y: i32, height: i32, instant: bool) {
+    let fx: f64 = x.to_f64() + 0.5
+    let fz: f64 = y.to_f64() + 0.5
+    app.camera.clear_scripted_camera()
+    app.camera.set_view_pitch_override(.None)
+    let h: f64 = match app.renderer {
+        .Some(r) => bridge_height(r.map_manager, fx, fz, plane, height),
+        .None => 0.0 - height.to_f64() / 128.0
+    }
+    let dx: f64 = fx - app.camera.get_pos_x()
+    let dz: f64 = fz - app.camera.get_pos_z()
+    let dy: f64 = h - app.camera.get_pos_y()
+    let horizontal: f64 = std.num.max(0.0001, (dx * dx + dz * dz).sqrt())
+    let scale: f64 = 2048.0 / (std.f64.PI * 2.0)
+    let yaw: i32 = js.to_int32((std.f64.atan2(dx, dz) * scale).round()) & 2047
+    let pitch: i32 = js.to_int32((std.f64.atan2(dy, horizontal) * scale).round())
+    // Packet angles are scene angles, whereas the pitch override
+    // takes the player's control range (the camera remaps it).
+    app.camera.set_view_pitch_override(.Some(pitch.to_f64()))
+    if instant {
+        app.camera.snap_to_yaw(yaw.to_f64())
+    } else {
+        app.camera.set_target_yaw(yaw.to_f64())
+    }
+}

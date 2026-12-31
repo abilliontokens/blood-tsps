@@ -1,0 +1,876 @@
+namespace custom.items
+
+/// Reserved texture ids for gear visuals: present before login, so a
+/// dataset never reallocates the world's textures or changes layer indices
+/// already baked into map geometry.
+pub const GEAR_TEXTURE_START: i32 = 30000
+pub const GEAR_TEXTURE_COUNT: i32 = 32
+
+pub fn is_gear_texture_id(id: i32) -> bool {
+    id >= GEAR_TEXTURE_START && id < GEAR_TEXTURE_START + GEAR_TEXTURE_COUNT
+}
+
+priv struct TextureCacheEntry {
+    priv row_id: str,
+    priv size: i32,
+    priv frame: i32,
+    priv pixels: Vec<i32>
+}
+
+priv struct GearClockItem {
+    priv epoch: i32,
+    priv start: f64
+}
+
+priv struct GearClockRecord {
+    priv id: i32,
+    priv items: std.OrderedMap<i32, GearClockItem>
+}
+
+priv struct GearVisualState {
+    priv models: std.OrderedMap<i32, CompiledGearModel>,
+    priv textures: std.OrderedMap<i32, GearTextureLayer>,
+    priv owners: std.OrderedMap<i32, Vec<i32>>,
+    priv owner_textures: std.OrderedMap<i32, Vec<i32>>,
+    priv time: f64,
+    priv frame: i32,
+    priv revision: i32,
+    priv texture_cache: std.OrderedMap<i32, TextureCacheEntry>,
+    priv clock_seq: i32,
+    priv clocks: std.OrderedMap<i32, GearClockRecord>,
+    priv object_clocks: std.OrderedMap<i32, i32>,
+    priv sampling_key: Option<i32>,
+    priv next_key_token: i32
+}
+
+/// Compiled per-item visuals (surfaces, particles, motion tracks) with
+/// their reserved texture aliases, from
+/// `custom/items/GearVisualRegistry.ts`: a shared-handle registry (see
+/// `NpcModelOverrideRegistry` for the pattern). Sampling keys are i32
+/// tokens standing in for the original's key objects.
+pub struct GearVisualRegistry {
+    priv inner: Shared<Mutex<GearVisualState>>
+}
+
+pub fn GearVisualRegistry.new() -> GearVisualRegistry {
+    GearVisualRegistry {
+        inner: Shared.new_mutex(GearVisualState {
+            models: std.OrderedMap.new(),
+            textures: std.OrderedMap.new(),
+            owners: std.OrderedMap.new(),
+            owner_textures: std.OrderedMap.new(),
+            time: 0.0,
+            frame: 0,
+            revision: 0,
+            texture_cache: std.OrderedMap.new(),
+            clock_seq: 0,
+            clocks: std.OrderedMap.new(),
+            object_clocks: std.OrderedMap.new(),
+            sampling_key: .None,
+            next_key_token: 1,
+        }),
+    }
+}
+
+/// Another handle on the same registry state.
+pub fn GearVisualRegistry.share(r: GearVisualRegistry) -> GearVisualRegistry {
+    GearVisualRegistry { inner: r.inner.share() }
+}
+
+/// Gives one handle back. The last one frees the state.
+pub fn GearVisualRegistry.release(move r: GearVisualRegistry) {
+    let GearVisualRegistry { inner } = move r
+    Shared.release_mutex(move inner)
+}
+
+pub fn GearVisualRegistry.revision(r: GearVisualRegistry) -> i32 {
+    r.inner.with_mutex() { mut st => st.revision }
+}
+
+/// Sets the visual clock: whole 50 ms frames (`time` in seconds).
+pub fn GearVisualRegistry.set_time(r: GearVisualRegistry, milliseconds: f64) {
+    r.inner.with_mutex() { mut st => {
+        let frame_f = (milliseconds / 50.0).floor()
+        st.frame = if frame_f > 0.0 { frame_f.to_i32() } else { 0 }
+        st.time = st.frame.to_f64() / 20.0
+    } }
+}
+
+pub fn GearVisualRegistry.time(r: GearVisualRegistry) -> f64 {
+    r.inner.with_mutex() { mut st => st.time }
+}
+
+pub fn GearVisualRegistry.frame(r: GearVisualRegistry) -> i32 {
+    r.inner.with_mutex() { mut st => st.frame }
+}
+
+fn gear_fail(message: str) -> GearVisualError {
+    .Message(message.clone())
+}
+
+fn int_field(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_i64(),
+        .None => .None,
+    }
+}
+
+fn selection_indices(row: std.json.Value, key: str, count: i32) -> Option<Vec<i32>> fails { GearVisualError } {
+    match row.get_view(key) {
+        .Some(arr) => {
+            if !arr.is_array() || arr.len() > 40000u64 {
+                fail gear_fail("Invalid visual geometry selection")
+            }
+            let seen: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+            let out: Vec<i32> = []
+            let i: u64 = 0
+            while i < arr.len() {
+                match arr.at_view(i) {
+                    .Some(item) => match item.as_i64() {
+                        .Some(n) => {
+                            let value = n.to_i32()
+                            if n != value.to_i64() || value < 0 || value >= count || seen.contains(value) {
+                                fail gear_fail("Invalid visual geometry selection")
+                            }
+                            seen.insert(value, 1)
+                            out.push(value)
+                        },
+                        .None => fail gear_fail("Invalid visual geometry selection"),
+                    },
+                    .None => fail gear_fail("Invalid visual geometry selection"),
+                }
+                i += 1
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+}
+
+fn finite_within(v: std.json.Value, limit: f64) -> bool {
+    if !v.is_array() || v.len() != 3u64 {
+        return false
+    }
+    let ok: bool = true
+    let i: u64 = 0
+    while i < 3u64 {
+        match v.at_view(i) {
+            .Some(item) => match item.as_f64() {
+                .Some(n) => {
+                    if !n.is_finite() || n.abs() > limit {
+                        ok = false
+                    }
+                },
+                .None => {
+                    ok = false
+                },
+            },
+            .None => {
+                ok = false
+            },
+        }
+        i += 1
+    }
+    ok
+}
+
+fn check_basis(origin: std.json.Value, basis: std.json.Value) -> () fails { GearVisualError } {
+    let b0: std.json.Value = match basis.at_view(0u64) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.from_i64(0),
+    }
+    let b1: std.json.Value = match basis.at_view(1u64) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.from_i64(0),
+    }
+    let b2: std.json.Value = match basis.at_view(2u64) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.from_i64(0),
+    }
+    let basis_ok: bool = basis.is_array() && basis.len() == 3u64 && finite_within(b0, 1000.0) && finite_within(b1, 1000.0) && finite_within(b2, 1000.0)
+    if !finite_within(origin, 32767.0) || !basis_ok {
+        fail gear_fail("Invalid visual coordinate basis")
+    }
+}
+
+fn vec_f64_of(v: std.json.Value) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if v.is_array() {
+        let i: u64 = 0
+        while i < v.len() {
+            match v.at_view(i) {
+                .Some(item) => match item.as_f64() {
+                    .Some(n) => out.push(n),
+                    .None => out.push(0.0),
+                },
+                .None => out.push(0.0),
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+fn basis_of(v: std.json.Value) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    if v.is_array() {
+        let i: u64 = 0
+        while i < v.len() {
+            match v.at_view(i) {
+                .Some(item) => out.push(vec_f64_of(item.clone())),
+                .None => out.push([]),
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+fn field_or_empty(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.from_i64(0),
+    }
+}
+
+fn validate_compiled(input: std.json.Value) -> Vec<CompiledGearModel> fails { GearVisualError } {
+    let version_ok = match input.get_view("version") {
+        .Some(x) => x.as_i64() == .Some(1i64),
+        .None => false,
+    }
+    let models_ok = match input.get_view("models") {
+        .Some(arr) => arr.is_array() && arr.len() <= 5u64,
+        .None => false,
+    }
+    if !input.is_object() || !version_ok || !models_ok {
+        fail gear_fail("Invalid item visuals")
+    }
+    let arr = match input.get_view("models") {
+        .Some(arr) => arr.clone(),
+        .None => fail gear_fail("Invalid item visuals"),
+    }
+    let used: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+    let out: Vec<CompiledGearModel> = []
+    let mi: u64 = 0
+    while mi < arr.len() {
+        let model_v = match arr.at_view(mi) {
+            .Some(m) => m.clone(),
+            .None => fail gear_fail("Invalid item visual geometry"),
+        }
+        let model_id: i32 = match int_field(model_v.clone(), "modelId") {
+            .Some(n) => {
+                let value = n.to_i32()
+                if n != value.to_i64() || n < 1000000 || used.contains(value) {
+                    fail gear_fail("Invalid item visual geometry")
+                }
+                value
+            },
+            .None => fail gear_fail("Invalid item visual geometry"),
+        }
+        used.insert(model_id, 1)
+        let vertex_count: i32 = match int_field(model_v.clone(), "vertexCount") {
+            .Some(n) => {
+                let value = n.to_i32()
+                if n != value.to_i64() || value < 1 || value > 40000 {
+                    fail gear_fail("Invalid item visual geometry")
+                }
+                value
+            },
+            .None => fail gear_fail("Invalid item visual geometry"),
+        }
+        let face_count: i32 = match int_field(model_v.clone(), "faceCount") {
+            .Some(n) => {
+                let value = n.to_i32()
+                if n != value.to_i64() || value < 1 || value > 40000 {
+                    fail gear_fail("Invalid item visual geometry")
+                }
+                value
+            },
+            .None => fail gear_fail("Invalid item visual geometry"),
+        }
+        let model = CompiledGearModel { model_id, vertex_count, face_count }
+        let type_names: Vec<str> = ["textures", "particles", "models"]
+        for type_name in type_names.view_of() {
+            let layers: Vec<std.json.Value> = []
+            match model_v.get_view(type_name) {
+                .Some(layers_v) => {
+                    if !layers_v.is_array() || layers_v.len() > 32u64 {
+                        fail gear_fail("Too many compiled visual layers")
+                    }
+                    let li: u64 = 0
+                    while li < layers_v.len() {
+                        match layers_v.at_view(li) {
+                            .Some(row) => layers.push(row.to_owned()),
+                            .None => fail gear_fail("Too many compiled visual layers"),
+                        }
+                        li += 1
+                    }
+                },
+                .None => fail gear_fail("Too many compiled visual layers"),
+            }
+            for row in layers.view_of() {
+                let vertex_indices = selection_indices(row.clone(), "vertexIndices", vertex_count)?
+                let face_indices = selection_indices(row.clone(), "faceIndices", face_count)?
+                if type_name == "textures" {
+                    let layer = parse_texture_layer(row.clone(), true)?
+                    match face_indices {
+                        .Some(indices) => {
+                            if indices.is_empty() {
+                                fail gear_fail("Empty visual geometry selection")
+                            }
+                            model.textures.push(CompiledTextureLayer { layer, face_indices: indices, texture_id: 0 })
+                        },
+                        .None => fail gear_fail("Empty visual geometry selection"),
+                    }
+                } else if type_name == "particles" {
+                    let layer = parse_particle_layer(row.clone(), true)?
+                    let anchor: i32 = match int_field(row.clone(), "anchorVertex") {
+                        .Some(n) => {
+                            let value = n.to_i32()
+                            if n != value.to_i64() || value < 0 || value >= vertex_count {
+                                fail gear_fail("Invalid particle geometry")
+                            }
+                            value
+                        },
+                        .None => fail gear_fail("Invalid particle geometry"),
+                    }
+                    let v_indices: Vec<i32> = match vertex_indices.clone() {
+                        .Some(v) => v,
+                        .None => [],
+                    }
+                    let f_indices: Vec<i32> = match face_indices.clone() {
+                        .Some(v) => v,
+                        .None => [],
+                    }
+                    if v_indices.len() != (layer.capacity * 6).to_u64() || f_indices.len() != (layer.capacity * 8).to_u64() {
+                        fail gear_fail("Invalid particle geometry")
+                    }
+                    check_basis(field_or_empty(row.clone(), "partOrigin"), field_or_empty(row.clone(), "basis"))?
+                    model.particles.push(CompiledParticleLayer {
+                        layer,
+                        vertex_indices: v_indices,
+                        face_indices: f_indices,
+                        anchor_vertex: anchor,
+                        part_origin: vec_f64_of(field_or_empty(row.clone(), "partOrigin")),
+                        origin: vec_f64_of(field_or_empty(row.clone(), "origin")),
+                        basis: basis_of(field_or_empty(row.clone(), "basis")),
+                    })
+                } else {
+                    let track = parse_model_track_layer(row.clone(), true)?
+                    match vertex_indices.clone() {
+                        .Some(indices) => {
+                            if indices.is_empty() {
+                                fail gear_fail("Empty visual geometry selection")
+                            }
+                            check_basis(field_or_empty(row.clone(), "origin"), field_or_empty(row.clone(), "basis"))?
+                            model.models.push(CompiledModelTrack {
+                                track,
+                                vertex_indices: indices,
+                                origin: vec_f64_of(field_or_empty(row.clone(), "origin")),
+                                basis: basis_of(field_or_empty(row.clone(), "basis")),
+                            })
+                        },
+                        .None => fail gear_fail("Empty visual geometry selection"),
+                    }
+                }
+            }
+        }
+        out.push(model)
+        mi += 1
+    }
+    out
+}
+
+/// Validates a whole custom-items dataset's visuals before install (the
+/// original's `validateBatch`): model ids unique across the batch and the
+/// reserved texture slots enough for every material.
+pub fn GearVisualRegistry.validate_batch(r: GearVisualRegistry, definitions: Vec<CustomItemDefinition>) -> () fails { GearVisualError } {
+    let ids: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+    let slots: i32 = 0
+    for definition in definitions.view_of() {
+        match definition.visuals {
+            .Some(visuals) => {
+                let models = validate_compiled(visuals.clone())?
+                let materials: std.OrderedMap<str, i32> = std.OrderedMap.new()
+                for model in models.view_of() {
+                    if ids.contains(model.model_id) {
+                        fail gear_fail("Visual model ID is already registered")
+                    }
+                    ids.insert(model.model_id, 1)
+                    for layer in model.textures.view_of() {
+                        materials.insert(layer.layer.id.clone(), 1)
+                    }
+                }
+                slots += materials.len().to_i32()
+            },
+            .None => {},
+        }
+    }
+    if slots > GEAR_TEXTURE_COUNT {
+        fail gear_fail("Loaded gear exceeds the $GEAR_TEXTURE_COUNT custom texture atlas slots")
+    }
+}
+
+/// Registers (or with `None`, removes) one owner's compiled visuals.
+pub fn GearVisualRegistry.register(r: GearVisualRegistry, owner: i32, visuals: Option<std.json.Value>) -> () fails { GearVisualError } {
+    let validated: Vec<CompiledGearModel> = match visuals {
+        .Some(v) => validate_compiled(v)?,
+        .None => [],
+    }
+    let result: Result<(), GearVisualError> = r.inner.with_mutex() { mut st => {
+        let previous: Vec<i32> = match st.owners.get_cloned(owner) {
+            .Some(ids) => ids,
+            .None => [],
+        }
+        let old_textures: Vec<i32> = match st.owner_textures.get_cloned(owner) {
+            .Some(ids) => ids,
+            .None => [],
+        }
+        let outcome: Result<(), GearVisualError> = .Ok(())
+        if visuals.is_none() {
+            if !previous.is_empty() {
+                for id in previous.view_of() {
+                    st.models.remove(id)
+                    st.object_clocks.remove(id)
+                }
+                for alias in old_textures.view_of() {
+                    st.textures.remove(alias)
+                    st.texture_cache.remove(alias)
+                }
+                st.owners.remove(owner)
+                st.owner_textures.remove(owner)
+                st.revision += 1
+            }
+        } else {
+            let available = GEAR_TEXTURE_COUNT - st.textures.len().to_i32() + old_textures.len().to_i32()
+            let unique: std.OrderedMap<str, i32> = std.OrderedMap.new()
+            for model in validated.view_of() {
+                for layer in model.textures.view_of() {
+                    unique.insert(layer.layer.id.clone(), 1)
+                }
+            }
+            if unique.len().to_i32() > available {
+                outcome = .Err(gear_fail("Item visuals exceed the $GEAR_TEXTURE_COUNT custom texture atlas slots. Reduce surface layers on loaded gear."))
+            }
+            for model in validated.view_of() {
+                if outcome is .Ok(_) && st.models.contains(model.model_id) && !previous.contains(model.model_id) {
+                    outcome = .Err(gear_fail("Visual model ID is already registered"))
+                }
+            }
+            if outcome is .Ok(_) {
+                for id in previous.view_of() {
+                    st.models.remove(id)
+                    st.object_clocks.remove(id)
+                }
+                for alias in old_textures.view_of() {
+                    st.textures.remove(alias)
+                    st.texture_cache.remove(alias)
+                }
+                st.owners.remove(owner)
+                st.owner_textures.remove(owner)
+                let aliases: std.OrderedMap<str, i32> = std.OrderedMap.new()
+                let model_ids: Vec<i32> = []
+                for entry in validated.view_of() {
+                    let model = entry.clone()
+                    model.owner = owner
+                    model.epoch = st.revision + 1
+                    let one_shot: bool = false
+                    for t in model.models.view_of() {
+                        if t.track.loop_mode == "once" {
+                            one_shot = true
+                        }
+                    }
+                    model.one_shot = one_shot
+                    let ti: u64 = 0
+                    while ti < model.textures.len() {
+                        let layer_id = model.textures[ti].layer.id.clone()
+                        let alias: i32 = match aliases.get_cloned(layer_id.clone()) {
+                            .Some(existing) => existing,
+                            .None => {
+                                let next_alias: i32 = GEAR_TEXTURE_START
+                                while st.textures.contains(next_alias) || aliases.values().contains(next_alias) {
+                                    next_alias += 1
+                                }
+                                aliases.insert(layer_id.clone(), next_alias)
+                                next_alias
+                            },
+                        }
+                        model.textures[ti].texture_id = alias
+                        st.textures.insert(alias, model.textures[ti].layer.clone())
+                        ti += 1
+                    }
+                    st.models.insert(model.model_id, model.clone())
+                    model_ids.push(model.model_id)
+                }
+                st.owners.insert(owner, model_ids)
+                st.revision += 1
+                st.owner_textures.insert(owner, aliases.values())
+            }
+        }
+        outcome
+    } }
+    match result {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+}
+
+pub fn GearVisualRegistry.clear(r: GearVisualRegistry) {
+    r.inner.with_mutex() { mut st => {
+        st.models.clear()
+        st.textures.clear()
+        st.owners.clear()
+        st.owner_textures.clear()
+        st.texture_cache.clear()
+        st.object_clocks.clear()
+        st.clocks.clear()
+        st.sampling_key = .None
+        st.revision += 1
+    } }
+}
+
+/// The compiled model behind `id`, if registered.
+pub fn GearVisualRegistry.model(r: GearVisualRegistry, id: i32) -> Option<CompiledGearModel> {
+    r.inner.with_mutex() { mut st => st.models.get_cloned(id) }
+}
+
+/// Whether any of `owner`'s models has live particles or motion tracks.
+pub fn GearVisualRegistry.dynamic(r: GearVisualRegistry, owner: i32) -> bool {
+    r.inner.with_mutex() { mut st => {
+        match st.owners.get_view(owner) {
+            .Some(ids) => {
+                let result: bool = false
+                for id in ids.view_of() {
+                    match st.models.get_view(id) {
+                        .Some(m) => {
+                            if !m.models.is_empty() || !m.particles.is_empty() {
+                                result = true
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                result
+            },
+            .None => false,
+        }
+    } }
+}
+
+fn clock_for(st: GearVisualState, key_token: i32, owner: i32, epoch: i32) -> (i32, f64) {
+    let record: GearClockRecord = match st.clocks.get_cloned(key_token) {
+        .Some(record) => record,
+        .None => GearClockRecord { id: 0, items: std.OrderedMap.new() },
+    }
+    let start: f64 = match record.items.get_view(owner) {
+        .Some(item) => if item.epoch == epoch { item.start } else { st.time },
+        .None => st.time,
+    }
+    (record.id, start)
+}
+
+/// The appearance key for a player's equipment (the original's
+/// `appearanceKey`): empty when no equipment has visuals, with the frame
+/// and any one-shot clock folded in for dynamic models. `key` is the
+/// sampling token (see `with_appearance`); pass `None` for anonymous
+/// sampling (any one-shot counts as dynamic).
+pub fn GearVisualRegistry.appearance_key(r: GearVisualRegistry, equipment: [i32], key: Option<i32>) -> str {
+    r.inner.with_mutex() { mut st => {
+        let active: bool = false
+        let dynamic: bool = false
+        let once: i32 = 0
+        for owner in equipment {
+            match st.owners.get_cloned(owner) {
+                .Some(ids) => {
+                    for id in ids.view_of() {
+                        match st.models.get_cloned(id) {
+                            .Some(model) => {
+                                active = true
+                                if !model.particles.is_empty() {
+                                    dynamic = true
+                                }
+                                for t in model.models.view_of() {
+                                    if t.track.loop_mode != "once" {
+                                        dynamic = true
+                                    }
+                                }
+                                if model.one_shot {
+                                    match key {
+                                        .Some(key_token) => {
+                                            let record = match st.clocks.remove(key_token) {
+                                                .Some(rec) => rec,
+                                                .None => {
+                                                    st.clock_seq += 1
+                                                    GearClockRecord { id: st.clock_seq, items: std.OrderedMap.new() }
+                                                },
+                                            }
+                                            let existing = record.items.remove(owner)
+                                            let start = match existing {
+                                                .Some(item) => if item.epoch == model.epoch { item.start } else { st.time },
+                                                .None => st.time,
+                                            }
+                                            record.items.insert(owner, GearClockItem { epoch: model.epoch, start })
+                                            let record_id = record.id
+                                            st.clocks.insert(key_token, move record)
+                                            for t in model.models.view_of() {
+                                                if t.track.loop_mode == "once" && st.time - start + t.track.phase < t.track.duration {
+                                                    dynamic = true
+                                                    once = record_id
+                                                }
+                                            }
+                                        },
+                                        .None => {
+                                            dynamic = true
+                                        },
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !active {
+            ""
+        } else {
+            let key_str = "~gear${st.revision}"
+            if dynamic {
+                key_str = "$key_str.${st.frame}"
+            }
+            if once != 0 {
+                key_str = "$key_str.clock$once"
+            }
+            key_str
+        }
+    } }
+}
+
+/// Runs `f` with `key` as the sampling key (the original's
+/// `withAppearance`): one-shot tracks phase from this key's clock.
+pub fn GearVisualRegistry.with_appearance<R>(r: GearVisualRegistry, key: i32, f: () -> R) -> R {
+    let previous: Option<i32> = r.inner.with_mutex() { mut st => {
+        let old = st.sampling_key
+        st.sampling_key = .Some(key)
+        old
+    } }
+    let out = f()
+    r.inner.with_mutex() { mut st => {
+        st.sampling_key = previous
+    } }
+    out
+}
+
+/// Applies model `id`'s visuals to `data` (the original's `apply`):
+/// sampled tracks and particles move vertices, texture layers claim face
+/// textures. Returns `data` unchanged when the model has no visuals.
+pub fn GearVisualRegistry.sampled_model(r: GearVisualRegistry, move model: CompiledGearModel, id: i32) -> CompiledGearModel {
+    if !model.one_shot {
+        return model
+    }
+    let start: f64 = r.inner.with_mutex() { mut st => {
+        let key_token: i32 = match st.sampling_key {
+            .Some(token) => token,
+            .None => match st.object_clocks.get_cloned(id) {
+                .Some(token) => token,
+                .None => {
+                    let token: i32 = st.next_key_token
+                    st.next_key_token += 1
+                    st.object_clocks.insert(id, token)
+                    token
+                },
+            },
+        }
+        let record = match st.clocks.remove(key_token) {
+            .Some(rec) => rec,
+            .None => {
+                st.clock_seq += 1
+                GearClockRecord { id: st.clock_seq, items: std.OrderedMap.new() }
+            },
+        }
+        let existing = record.items.remove(model.owner)
+        let start = match existing {
+            .Some(item) => if item.epoch == model.epoch { item.start } else { st.time },
+            .None => st.time,
+        }
+        record.items.insert(model.owner, GearClockItem { epoch: model.epoch, start })
+        st.clocks.insert(key_token, move record)
+        start
+    } }
+    let sampled = model.clone()
+    let ti: u64 = 0
+    while ti < sampled.models.len() {
+        if sampled.models[ti].track.loop_mode == "once" {
+            sampled.models[ti].track.phase = sampled.models[ti].track.phase - start
+        }
+        ti += 1
+    }
+    sampled
+}
+
+pub fn GearVisualRegistry.apply(r: GearVisualRegistry, id: i32, move data: rs.model.ModelData) -> rs.model.ModelData fails { GearVisualError } {
+    let model: Option<CompiledGearModel> = r.model(id)
+    let model = match model {
+        .Some(model) => model,
+        .None => return data,
+    }
+    if data.vertices_count != model.vertex_count || data.face_count != model.face_count {
+        fail gear_fail("Item visual geometry does not match its model")
+    }
+    let data = data
+    if !model.models.is_empty() || !model.particles.is_empty() {
+        let vertices: Vec<Vec<f64>> = []
+        let vi: i32 = 0
+        while vi < data.vertices_count {
+            let u = vi.to_u64()
+            let vx = if u < data.vertices_x.len() { data.vertices_x[u].to_f64() } else { 0.0 }
+            let vy = if u < data.vertices_y.len() { data.vertices_y[u].to_f64() } else { 0.0 }
+            let vz = if u < data.vertices_z.len() { data.vertices_z[u].to_f64() } else { 0.0 }
+            vertices.push([vx, vy, vz])
+            vi += 1
+        }
+        let alpha: Vec<i32> = match data.face_alphas.clone() {
+            .Some(a) => a,
+            .None => Vec.filled(data.face_count.to_u64(), 0),
+        }
+        let colours: Vec<i32> = data.face_colors.clone()
+        let sampled = r.sampled_model(model.clone(), id)
+        let time_now: f64 = r.time()
+        sample_visual_geometry(mut vertices, mut alpha, mut colours, sampled, time_now)
+        let wi: i32 = 0
+        while wi < data.vertices_count {
+            let u = wi.to_u64()
+            if u < vertices.len() && u < data.vertices_x.len() {
+                data.vertices_x[u] = js_round(vertices[u][0u64]).to_i32()
+                data.vertices_y[u] = js_round(vertices[u][1u64]).to_i32()
+                data.vertices_z[u] = js_round(vertices[u][2u64]).to_i32()
+            }
+            wi += 1
+        }
+        data.face_alphas = .Some(alpha)
+        data.face_colors = colours
+    }
+    if !model.textures.is_empty() {
+        let face_textures: Vec<i32> = match data.face_textures.clone() {
+            .Some(v) => v,
+            .None => Vec.filled(data.face_count.to_u64(), -1),
+        }
+        for row in model.textures.view_of() {
+            for index in row.face_indices.view_of() {
+                let u = index.to_u64()
+                if u < face_textures.len() {
+                    face_textures[u] = row.texture_id
+                }
+            }
+        }
+        data.face_textures = .Some(face_textures)
+    }
+    data
+}
+
+/// The pixels of reserved texture `id` rendered from `base` (the
+/// original's `texturePixel`): `None` when the id is not a gear texture or
+/// its source is not available yet (a sparse cache source still streaming
+/// retries when the surface is drawn). Static results cache at size 128.
+pub fn GearVisualRegistry.texture_pixel(r: GearVisualRegistry, id: i32, base: rs.texture.TextureLoader, size: i32) -> Option<Vec<i32>> needs { host.Cache } {
+    let row_opt: Option<GearTextureLayer> = r.inner.with_mutex() { mut st => match st.textures.get_view(id) {
+        .Some(layer) => .Some(layer.to_owned()),
+        .None => .None,
+    } }
+    let row: GearTextureLayer = match row_opt {
+        .Some(layer) => layer,
+        .None => return .None,
+    }
+    let frame_now: i32 = r.frame()
+    let time_now: f64 = r.time()
+    let animated: bool = false
+    for n in row.scroll.view_of() {
+        if n != 0.0 {
+            animated = true
+        }
+    }
+    if row.spin != 0.0 {
+        animated = true
+    }
+    if row.source == "frames" && row.frames.len() > 1u64 {
+        animated = true
+    }
+    if row.source == "cache" {
+        let cache_count: i32 = match try base.get_frame_count(row.source_id) {
+            .Ok(count) => count,
+            .Err(_) => return .None,
+        }
+        if cache_count > 1 {
+            animated = true
+        }
+    }
+    if row.source == "pattern" && (row.pattern == "flame" || row.pattern == "water" || row.pattern == "noise" || row.pattern == "runes" || row.pattern == "stars") {
+        animated = true
+    }
+    let cached_hit: Option<Vec<i32>> = r.inner.with_mutex() { mut st => match st.texture_cache.get_view(id) {
+        .Some(entry) => {
+            if entry.row_id == row.id && entry.size == size && (!animated || entry.frame == frame_now) {
+                .Some(entry.pixels.clone())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    } }
+    match cached_hit {
+        .Some(pixels) => return .Some(pixels),
+        .None => {},
+    }
+    let source: Option<GearTexturePixels> = .None
+    if row.source == "cache" {
+        let count_now: i32 = match try base.get_frame_count(row.source_id) {
+            .Ok(count) => count,
+            .Err(_) => return .None,
+        }
+        let count: i32 = if count_now > 1 { count_now } else { 1 }
+        let frame_index: i32 = ((time_now * row.frame_rate).floor().to_i64() % count.to_i64()).to_i32()
+        let native: Vec<i32> = match try base.get_pixels_argb(row.source_id, size, false, 1.0, frame_index) {
+            .Ok(pixels) => pixels,
+            .Err(_) => return .None,
+        }
+        let rgba: Vec<u8> = Vec.filled((size.to_u64() * size.to_u64() * 4u64), 0u8)
+        let i: u64 = 0
+        while i < native.len() && (i * 4u64 + 3u64) < rgba.len() {
+            let v = native[i]
+            rgba[i * 4u64] = (js.ushr(v, 16) & 255).to_u8()
+            rgba[i * 4u64 + 1u64] = (js.ushr(v, 8) & 255).to_u8()
+            rgba[i * 4u64 + 2u64] = (v & 255).to_u8()
+            rgba[i * 4u64 + 3u64] = (js.ushr(v, 24) & 255).to_u8()
+            i += 1
+        }
+        source = .Some(GearTexturePixels { size, pixels: rgba })
+    } else if row.source == "frames" {
+        if row.frames.is_empty() {
+            return .None
+        }
+        let frame_index: u64 = ((time_now * row.frame_rate).floor().to_i64() % row.frames.len().to_i64()).to_u64()
+        let frame = row.frames[frame_index].clone()
+        let decoded: Vec<u8> = match try std.enc.base64_decode_vec(frame.pixels, std.enc.Base64.Standard) {
+            .Ok(bytes) => bytes,
+            .Err(_) => return .None,
+        }
+        source = .Some(GearTexturePixels { size: frame.size, pixels: decoded })
+    }
+    let rgba = render_texture(row.clone(), size, time_now, source.clone())
+    let pixels: Vec<i32> = Vec.filled(size.to_u64() * size.to_u64(), 0i32)
+    let i: u64 = 0
+    while i < pixels.len() {
+        let j = i * 4u64
+        if j + 3u64 < rgba.len() {
+            pixels[i] = js.shl(rgba[j + 3u64].to_i32(), 24) | js.shl(rgba[j].to_i32(), 16) | js.shl(rgba[j + 1u64].to_i32(), 8) | rgba[j + 2u64].to_i32()
+        }
+        i += 1
+    }
+    if size == 128 {
+        r.inner.with_mutex() { mut st => {
+            st.texture_cache.insert(id, TextureCacheEntry { row_id: row.id.clone(), size, frame: frame_now, pixels: pixels.clone() })
+        } }
+    }
+    .Some(pixels)
+}

@@ -1,0 +1,340 @@
+namespace game.npc
+
+// Server-driven NPC instance map sync and deferred map geometry refresh.
+//
+// The original is async: schedule -> drain -> setNpcInstances (worker)
+// -> per-map queueNpcGeometry -> apply. Here it is completion-driven:
+// `game.App.drive_npc_instance_flush` (called each tick) starts a flush when
+// one is scheduled, `game.App.on_npc_instances_set_done` continues it when
+// the worker acknowledges the instance snapshot, and
+// `game.App.on_npc_flush_geometry_done` resolves each geometry job. The
+// fallback retry timer (50ms doubling, capped at 2s, 8 attempts) is
+// checked against the page clock in the drive step.
+//
+// Renderer/map-manager facts the geometry phase needs arrive through
+// `game.App.npc_flush_map_context` (integration op, see the unit report); all
+// queueing, stale-checking, and retry bookkeeping lives here.
+
+/// One pending map's geometry-refresh facts, as the map manager sees it.
+pub struct NpcFlushMapContext {
+    pub map_x: i32 = 0,
+    pub map_y: i32 = 0,
+    pub is_world_entity_overlay: bool = false,
+    pub is_instance_scene: bool = false,
+    pub in_current_grid: bool = false,
+    /// A map square is resident for (map_x, map_y).
+    pub present: bool = false,
+    /// Identity token of the resident square (changes when replaced).
+    pub map_token: i32 = 0,
+    pub render_base_tile: Option<(i32, i32)> = .None,
+    /// Renderer max plane for the geometry build (the original's ?? 3).
+    pub max_level: i32 = 3,
+    pub loaded_texture_ids: Vec<i32> = []
+}
+
+/// Deferred NPC-instance flush state (an game.App sub-struct).
+pub struct NpcInstanceFlushController {
+    pub instance_map: std.OrderedMap<str, render.npc.NpcInstance> = std.OrderedMap.new(),
+    pub maps_pending_reload: std.Set<i32> = std.Set.new(),
+    pub flush_scheduled: bool = false,
+    pub flush_in_progress: bool = false,
+    pub flush_requested: bool = false,
+    pub lifecycle_generation: i32 = 0,
+    pub flush_fallback_attempt: i32 = 0,
+    /// Page-clock deadline of the fallback retry; 0 = none scheduled.
+    pub flush_fallback_due_ms: f64 = 0.0,
+    /// Generation of the in-flight flush.
+    pub flush_generation: i32 = 0,
+    /// Maps drained for the in-flight flush.
+    pub flush_pending_maps: Vec<i32> = [],
+    /// Set-instances job id in flight; 0 = none.
+    pub set_instances_job: i32 = 0,
+    /// (geometry job id, map id) pairs in flight.
+    pub geometry_jobs: Vec<(i32, i32)> = []
+}
+
+pub fn NpcInstanceFlushController.new() -> NpcInstanceFlushController {
+    NpcInstanceFlushController {}
+}
+
+/// Insert or replace one server NPC instance by key.
+pub fn NpcInstanceFlushController.set_instance(mut c: NpcInstanceFlushController, key: str, instance: render.npc.NpcInstance) {
+    c.instance_map.insert(key.clone(), instance.clone())
+}
+
+/// Remove one instance by key.
+pub fn NpcInstanceFlushController.remove_instance(mut c: NpcInstanceFlushController, key: str) {
+    let _ = c.instance_map.remove(key)
+}
+
+/// Mark a map square for NPC geometry refresh on the next flush.
+pub fn NpcInstanceFlushController.mark_map_pending_reload(mut c: NpcInstanceFlushController, map_id: i32) {
+    let _ = c.maps_pending_reload.insert(map_id)
+}
+
+/// How many maps await a geometry refresh.
+pub fn NpcInstanceFlushController.maps_pending_reload_len(c: NpcInstanceFlushController) -> i32 {
+    c.maps_pending_reload.len().to_i32()
+}
+
+/// Ask for a flush on the next drive step (coalesced while one runs).
+pub fn NpcInstanceFlushController.schedule_flush(mut c: NpcInstanceFlushController) {
+    c.flush_requested = true
+    if c.flush_scheduled || c.flush_in_progress {
+        return
+    }
+    c.flush_scheduled = true
+}
+
+/// The renderer is up: flush if anything is pending.
+pub fn NpcInstanceFlushController.notify_renderer_ready(mut c: NpcInstanceFlushController) {
+    if c.maps_pending_reload.len() > 0u64 {
+        c.schedule_flush()
+    }
+}
+
+/// Forget local instances and pending refreshes (logout/rebuild).
+pub fn NpcInstanceFlushController.clear_local(mut c: NpcInstanceFlushController) {
+    c.lifecycle_generation = c.lifecycle_generation + 1
+    c.instance_map.clear()
+    c.maps_pending_reload.clear()
+    c.flush_scheduled = false
+    c.flush_requested = false
+    c.set_instances_job = 0
+    c.geometry_jobs = []
+    c.flush_pending_maps = []
+    c.reset_flush_fallback()
+}
+
+fn NpcInstanceFlushController.reset_flush_fallback(mut c: NpcInstanceFlushController) {
+    c.flush_fallback_attempt = 0
+    c.flush_fallback_due_ms = 0.0
+}
+
+fn NpcInstanceFlushController.schedule_flush_fallback(mut c: NpcInstanceFlushController) needs { host.Clock } {
+    if c.flush_fallback_due_ms > 0.0 {
+        return
+    }
+    if c.maps_pending_reload.len() == 0u64 {
+        c.flush_fallback_attempt = 0
+        return
+    }
+    let attempt: i32 = c.flush_fallback_attempt
+    if attempt >= 8 {
+        return
+    }
+    let delay_ms: i32 = if (50 << attempt) > 2000 { 2000 } else { 50 << attempt }
+    c.flush_fallback_attempt = attempt + 1
+    c.flush_fallback_due_ms = host.Clock.now_ms() + delay_ms.to_f64()
+}
+
+/// A coherent snapshot of the instance map for one worker update.
+/// (The original's plugin-raised ownerMapId override is dropped with
+/// plugins: instances pass through as-is.)
+pub fn NpcInstanceFlushController.snapshot(c: NpcInstanceFlushController) -> Vec<render.npc.NpcInstance> {
+    c.instance_map.values()
+}
+
+/// Apply server name overrides onto the cached NPC types.
+pub fn game.App.apply_npc_name_overrides(mut app: game.App) needs { host.Cache, host.Log, host.Clock } {
+    let instances: Vec<render.npc.NpcInstance> = app.npc_instances.snapshot()
+    for instance in instances {
+        match instance.name.clone() {
+            .Some(name) => {
+                match try app.npc_type_loader.load_cloned(instance.type_id) {
+                    .Ok(t) => {
+                        let t: rs.config.npctype.NpcType = t
+                        t.name = name.clone()
+                        app.npc_type_loader.replace(instance.type_id, move t)
+                    }
+                    .Err(e) => {
+                        host.Log.line("Failed to apply NPC name override ${instance.type_id}: $e")
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+fn NpcInstanceFlushController.requeue_maps(mut c: NpcInstanceFlushController, maps: Vec<i32>) {
+    for map_id in maps {
+        c.maps_pending_reload.insert(map_id)
+    }
+}
+
+fn game.App.end_npc_instance_flush(mut app: game.App) needs { host.Jobs, host.Log, host.Clock, host.Cache } {
+    app.npc_instances.flush_in_progress = false
+    app.npc_instances.set_instances_job = 0
+    if app.npc_instances.flush_requested {
+        // Serialized: a requested flush starts its drain next drive.
+        app.npc_instances.flush_scheduled = true
+    }
+}
+
+/// Tick drive: fire a due fallback retry, then start a scheduled flush.
+pub fn game.App.drive_npc_instance_flush(mut app: game.App) needs { host.Jobs, host.Log, host.Clock, host.Cache } {
+    let due: f64 = app.npc_instances.flush_fallback_due_ms
+    if due > 0.0 && host.Clock.now_ms() >= due {
+        app.npc_instances.flush_fallback_due_ms = 0.0
+        app.npc_instances.schedule_flush()
+    }
+    if app.npc_instances.flush_in_progress || !app.npc_instances.flush_scheduled {
+        return
+    }
+    app.npc_instances.flush_scheduled = false
+    // Drain loop head: consume the request and begin one flush.
+    if !app.npc_instances.flush_requested {
+        return
+    }
+    app.npc_instances.flush_requested = false
+    app.npc_instances.flush_in_progress = true
+    app.npc_instances.flush_generation = app.npc_instances.lifecycle_generation
+    let generation: i32 = app.npc_instances.flush_generation
+    let instances: Vec<render.npc.NpcInstance> = app.npc_instances.snapshot()
+    let pending: Vec<i32> = []
+    for map_id in app.npc_instances.maps_pending_reload.items_view() {
+        pending.push(map_id)
+    }
+    app.npc_instances.maps_pending_reload.clear()
+    app.npc_instances.flush_pending_maps = pending.clone()
+    app.npc_instances.geometry_jobs = []
+    match move app.worker_pool {
+        .Some(pool) => {
+            let pool: game.worker.RenderDataWorkerPool = pool
+            let job_id: i32 = pool.set_npc_instances(instances)
+            app.worker_pool = .Some(move pool)
+            app.npc_instances.set_instances_job = job_id
+        }
+        .None => {
+            app.worker_pool = .None
+            // No worker pool: the set fails; requeue and back off.
+            host.Log.line("[OsrsClient] failed to flush NPC instances: no worker pool")
+            if generation == app.npc_instances.lifecycle_generation {
+                app.npc_instances.requeue_maps(pending)
+                app.npc_instances.schedule_flush_fallback()
+            }
+            app.end_npc_instance_flush()
+        }
+    }
+}
+
+/// The set-instances worker job finished. `ok` is the job's success.
+pub fn game.App.on_npc_instances_set_done(mut app: game.App, ok: bool) needs { host.Jobs, host.Log, host.Clock, host.Cache } {
+    if app.npc_instances.set_instances_job == 0 {
+        return
+    }
+    app.npc_instances.set_instances_job = 0
+    let generation: i32 = app.npc_instances.flush_generation
+    let pending: Vec<i32> = app.npc_instances.flush_pending_maps.clone()
+    if !ok {
+        host.Log.line("[OsrsClient] failed to flush NPC instances")
+        if generation == app.npc_instances.lifecycle_generation {
+            app.npc_instances.requeue_maps(pending)
+            app.npc_instances.schedule_flush_fallback()
+        }
+        app.end_npc_instance_flush()
+        return
+    }
+    if generation != app.npc_instances.lifecycle_generation {
+        app.end_npc_instance_flush()
+        return
+    }
+    app.apply_npc_name_overrides()
+    if pending.len() == 0u64 {
+        if app.npc_instances.maps_pending_reload.len() == 0u64 {
+            app.npc_instances.reset_flush_fallback()
+        }
+        app.end_npc_instance_flush()
+        return
+    }
+    if !app.npc_flush_ready() {
+        app.npc_instances.requeue_maps(pending)
+        app.npc_instances.schedule_flush_fallback()
+        app.end_npc_instance_flush()
+        return
+    }
+    app.npc_instances.reset_flush_fallback()
+    let remaining: Vec<i32> = []
+    for map_id in pending {
+        let ctx: NpcFlushMapContext = app.npc_flush_map_context(map_id)
+        let is_instance_scene: bool = ctx.is_instance_scene
+        if !ctx.is_world_entity_overlay && !is_instance_scene && !ctx.in_current_grid {
+            remaining.push(map_id)
+            continue
+        }
+        if !ctx.present {
+            app.npc_flush_load_map(ctx.map_x, ctx.map_y)
+            remaining.push(map_id)
+            continue
+        }
+        match move app.worker_pool {
+            .Some(pool) => {
+                let pool: game.worker.RenderDataWorkerPool = pool
+                let job_id: i32 = pool.queue_npc_geometry(ctx.map_x, ctx.map_y, ctx.max_level, ctx.loaded_texture_ids.clone(), ctx.render_base_tile)
+                app.worker_pool = .Some(move pool)
+                app.npc_instances.geometry_jobs.push((job_id, map_id))
+            }
+            .None => {
+                app.worker_pool = .None
+                remaining.push(map_id)
+            }
+        }
+    }
+    // Requeue the non-queued maps now: the original collects them into
+    // `remaining` and re-adds them after the geometry promises settle,
+    // which is equivalent here because nothing else drains the set
+    // while this flush is in progress. (Stale/retry re-adds happen in
+    // the geometry completion.)
+    app.npc_instances.requeue_maps(remaining)
+    if app.npc_instances.geometry_jobs.len() == 0u64 {
+        app.end_npc_instance_flush()
+    }
+}
+
+/// One NPC-geometry job finished. `geometry` is the decoded result
+/// (`None` = the build failed or came back empty: retry).
+pub fn game.App.on_npc_flush_geometry_done(mut app: game.App, job_id: i32, geometry: Option<render.loader.NpcGeometryData>) needs { host.Jobs, host.Log, host.Clock, host.Cache, gl.Gl, host.Random } {
+    let found: i32 = -1
+    let i: i32 = 0
+    while i < app.npc_instances.geometry_jobs.len().to_i32() {
+        if app.npc_instances.geometry_jobs[i.to_u64()].0 == job_id {
+            found = i
+            break
+        }
+        i = i + 1
+    }
+    if found < 0 {
+        return
+    }
+    let entry: (i32, i32) = app.npc_instances.geometry_jobs[found.to_u64()].clone()
+    match try app.npc_instances.geometry_jobs.remove(found.to_u64()) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let map_id: i32 = entry.1
+    let generation: i32 = app.npc_instances.flush_generation
+    let retry: bool = false
+    match geometry {
+        .Some(geo) => {
+            let ctx: NpcFlushMapContext = app.npc_flush_map_context(map_id)
+            let stale: bool = generation != app.npc_instances.lifecycle_generation || app.npc_instances.maps_pending_reload.contains(map_id) || app.npc_flush_map_token(ctx.map_x, ctx.map_y) != ctx.map_token
+            if stale {
+                if generation == app.npc_instances.lifecycle_generation {
+                    app.npc_instances.maps_pending_reload.insert(map_id)
+                }
+            } else if !app.npc_flush_apply_geometry(ctx.map_x, ctx.map_y, geo) {
+                retry = true
+            }
+        }
+        .None => {
+            retry = true
+        }
+    }
+    if retry {
+        app.npc_instances.maps_pending_reload.insert(map_id)
+    }
+    if app.npc_instances.geometry_jobs.len() == 0u64 {
+        app.end_npc_instance_flush()
+    }
+}

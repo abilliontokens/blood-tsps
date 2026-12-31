@@ -1,0 +1,799 @@
+namespace rs.scene
+
+// Terrain decoding, tile-model building and floor holes, from
+// `rs/scene/SceneBuilder.ts`.
+
+priv const FLOOR_HOLE_DEPTH: i32 = 64
+priv const FLOOR_HOLE_WALL_OUTSET: i32 = 2
+priv const FLOOR_HOLE_SHAFT_CLEARANCE: i32 = 16
+
+priv fn floor_hole_hsl() -> i32 { rs.util.pack_hsl(0, 0, 0) }
+priv fn floor_hole_wall_hsl() -> i32 { rs.util.pack_hsl(0, 0, 14) }
+
+priv fn read_terrain_value(mut buffer: rs.io.ByteBuffer, new_format: bool, signed: bool) -> i32 fails { rs.io.DataError } {
+    if new_format {
+        if signed { buffer.read_short()? } else { buffer.read_unsigned_short()? }
+    } else {
+        if signed { buffer.read_byte()? } else { buffer.read_unsigned_byte()? }
+    }
+}
+
+pub fn SceneBuilder.decode_terrain(mut b: SceneBuilder, mut scene: Scene, move data: Vec<u8>, offset_x: i32, offset_y: i32, base_x: i32, base_y: i32, map_x: i32, map_y: i32) -> () fails { rs.io.DataError } {
+    let buffer = rs.io.ByteBuffer { data: move data }
+    // Map squares at the edge of the world have terrain data shorter than the
+    // fixed 4x64x64 tile loop expects: end-of-data keeps the default values
+    // for the remaining tiles instead of failing the build.
+    let level: i32 = 0
+    while level < MAX_LEVELS {
+        let x: i32 = 0
+        while x < MAP_SQUARE_SIZE {
+            let y: i32 = 0
+            while y < MAP_SQUARE_SIZE {
+                let scene_x = x + offset_x
+                let scene_y = y + offset_y
+                match try b.decode_terrain_tile(mut scene, mut buffer, level, scene_x, scene_y, base_x, base_y, 0) {
+                    .Ok(_) => {},
+                    .Err(.Truncated) => return,
+                    .Err(e) => fail e,
+                }
+                y += 1
+            }
+            x += 1
+        }
+        level += 1
+    }
+    let _ = (map_x, map_y)
+}
+
+pub fn SceneBuilder.decode_terrain_tile(mut b: SceneBuilder, mut scene: Scene, mut buffer: rs.io.ByteBuffer, level: i32, x: i32, y: i32, base_x: i32, base_y: i32, rot_offset: i32) -> () fails { rs.io.DataError } {
+    if scene.is_within_bounds(level, x, y) {
+        scene.tile_render_flags[level.to_u64()][x.to_u64()][y.to_u64()] = 0u8
+        loop () {
+            let v = read_terrain_value(mut buffer, b.new_terrain_format, false)?
+            if v == 0 {
+                if level == 0 {
+                    let world_x = base_x + x + 932731
+                    let world_y = base_y + y + 556238
+                    scene.tile_heights[level.to_u64()][x.to_u64()][y.to_u64()] = -rs.util.generate_height(world_x, world_y) * UNITS_TILE_HEIGHT_BASIS
+                } else {
+                    scene.tile_heights[level.to_u64()][x.to_u64()][y.to_u64()] = scene.tile_heights[(level - 1).to_u64()][x.to_u64()][y.to_u64()] - UNITS_LEVEL_HEIGHT
+                }
+                break
+            }
+            if v == 1 {
+                let height_in = buffer.read_unsigned_byte()?
+                let height = if height_in == 1 { 0 } else { height_in }
+                if level == 0 {
+                    scene.tile_heights[0u64][x.to_u64()][y.to_u64()] = -height * UNITS_TILE_HEIGHT_BASIS
+                } else {
+                    scene.tile_heights[level.to_u64()][x.to_u64()][y.to_u64()] = scene.tile_heights[(level - 1).to_u64()][x.to_u64()][y.to_u64()] - height * UNITS_TILE_HEIGHT_BASIS
+                }
+                break
+            }
+            if v <= 49 {
+                let overlay = read_terrain_value(mut buffer, b.new_terrain_format, true)?
+                scene.tile_overlays[level.to_u64()][x.to_u64()][y.to_u64()] = overlay.to_i16()
+                scene.tile_shapes[level.to_u64()][x.to_u64()][y.to_u64()] = ((v - 2) / 4).to_u8()
+                scene.tile_rotations[level.to_u64()][x.to_u64()][y.to_u64()] = ((v - 2 + rot_offset) & 3).to_u8()
+            } else if v <= 81 {
+                scene.tile_render_flags[level.to_u64()][x.to_u64()][y.to_u64()] = (v - 49).to_u8()
+            } else {
+                scene.tile_underlays[level.to_u64()][x.to_u64()][y.to_u64()] = (v - 81).to_u16()
+            }
+        }
+    } else {
+        loop () {
+            let v = read_terrain_value(mut buffer, b.new_terrain_format, false)?
+            if v == 0 {
+                break
+            }
+            if v == 1 {
+                let _ = buffer.read_unsigned_byte()?
+                break
+            }
+            if v <= 49 {
+                let _ = read_terrain_value(mut buffer, b.new_terrain_format, false)?
+            }
+        }
+    }
+}
+
+// OSRS-accurate: Set floor collision based on tileRenderFlags.
+// Must be called BEFORE applyBridgeLinks() to match OSRS client order.
+pub fn SceneBuilder.set_floor_collision(mut b: SceneBuilder, mut scene: Scene) {
+    let level: i32 = 0
+    while level < MAX_LEVELS {
+        if level >= scene.levels { break }
+        let x: i32 = 0
+        while x < scene.size_x {
+            let y: i32 = 0
+            while y < scene.size_y {
+                if scene.tile_render_flags[level.to_u64()][x.to_u64()][y.to_u64()] & 1 == 1 {
+                    let collision_level = level
+                    if scene.levels > 1 && scene.tile_render_flags[1u64][x.to_u64()][y.to_u64()] & 2 == 2 {
+                        collision_level = level - 1
+                    }
+                    if collision_level >= 0 && collision_level < scene.collision_maps.len().to_i32() {
+                        scene.collision_maps[collision_level.to_u64()].set_blocked_by_floor(x, y)
+                    }
+                }
+                y += 1
+            }
+            x += 1
+        }
+        level += 1
+    }
+}
+
+pub fn SceneBuilder.blend_underlays(mut b: SceneBuilder, scene: Scene, level: i32) -> Vec<Vec<i32>> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let colors: Vec<Vec<i32>> = []
+    let i: i32 = 0
+    while i < scene.size_x {
+        colors.push(Vec.filled(scene.size_y.to_u64(), -1))
+        i += 1
+    }
+
+    let max_size = if scene.size_x > scene.size_y { scene.size_x } else { scene.size_y }
+    let hues: Vec<i32> = Vec.filled(max_size.to_u64(), 0)
+    let sats: Vec<i32> = Vec.filled(max_size.to_u64(), 0)
+    let light: Vec<i32> = Vec.filled(max_size.to_u64(), 0)
+    let mul: Vec<i32> = Vec.filled(max_size.to_u64(), 0)
+    let num: Vec<i32> = Vec.filled(max_size.to_u64(), 0)
+
+    let blend_start_x = -BLEND_RADIUS
+    let blend_start_y = -BLEND_RADIUS
+    let blend_end_x = scene.size_x + BLEND_RADIUS
+    let blend_end_y = scene.size_y + BLEND_RADIUS
+
+    let xi: i32 = blend_start_x
+    while xi < blend_end_x {
+        let yi: i32 = 0
+        while yi < scene.size_y {
+            let x_east = xi + BLEND_RADIUS
+            if x_east >= 0 && x_east < scene.size_x {
+                let underlay_id = scene.tile_underlays[level.to_u64()][x_east.to_u64()][yi.to_u64()].to_i32()
+                if underlay_id > 0 {
+                    let underlay = b.underlay_type_loader.load_cloned(underlay_id - 1)?
+                    hues[yi.to_u64()] += underlay.hue
+                    sats[yi.to_u64()] += underlay.saturation
+                    light[yi.to_u64()] += underlay.lightness
+                    mul[yi.to_u64()] += underlay.hue_multiplier
+                    num[yi.to_u64()] += 1
+                }
+            }
+            let x_west = xi - BLEND_RADIUS
+            if x_west >= 0 && x_west < scene.size_x {
+                let underlay_id = scene.tile_underlays[level.to_u64()][x_west.to_u64()][yi.to_u64()].to_i32()
+                if underlay_id > 0 {
+                    let underlay = b.underlay_type_loader.load_cloned(underlay_id - 1)?
+                    hues[yi.to_u64()] -= underlay.hue
+                    sats[yi.to_u64()] -= underlay.saturation
+                    light[yi.to_u64()] -= underlay.lightness
+                    mul[yi.to_u64()] -= underlay.hue_multiplier
+                    num[yi.to_u64()] -= 1
+                }
+            }
+            yi += 1
+        }
+
+        if xi >= 0 && xi < scene.size_x {
+            let running_hues = 0
+            let running_sat = 0
+            let running_light = 0
+            let running_multiplier = 0
+            let running_number = 0
+            let yi2: i32 = blend_start_y
+            while yi2 < blend_end_y {
+                let y_north = yi2 + BLEND_RADIUS
+                if y_north >= 0 && y_north < scene.size_y {
+                    running_hues += hues[y_north.to_u64()]
+                    running_sat += sats[y_north.to_u64()]
+                    running_light += light[y_north.to_u64()]
+                    running_multiplier += mul[y_north.to_u64()]
+                    running_number += num[y_north.to_u64()]
+                }
+                let y_south = yi2 - BLEND_RADIUS
+                if y_south >= 0 && y_south < scene.size_y {
+                    running_hues -= hues[y_south.to_u64()]
+                    running_sat -= sats[y_south.to_u64()]
+                    running_light -= light[y_south.to_u64()]
+                    running_multiplier -= mul[y_south.to_u64()]
+                    running_number -= num[y_south.to_u64()]
+                }
+
+                if yi2 >= 0 && yi2 < scene.size_y {
+                    let underlay_id = scene.tile_underlays[level.to_u64()][xi.to_u64()][yi2.to_u64()].to_i32()
+                    if underlay_id > 0 {
+                        let avg_hue = if running_multiplier != 0 { (running_hues * 256) / running_multiplier } else { 0 }
+                        let avg_sat = if running_number != 0 { running_sat / running_number } else { 0 }
+                        let avg_light = if running_number != 0 { running_light / running_number } else { 0 }
+                        colors[xi.to_u64()][yi2.to_u64()] = rs.util.pack_hsl(avg_hue, avg_sat, avg_light)
+                    }
+                }
+                yi2 += 1
+            }
+        }
+        xi += 1
+    }
+    colors
+}
+
+priv struct OverlayInfo {
+    pub texture_id: i32 = -1,
+    pub primary_rgb: i32 = 0,
+    pub secondary_rgb: i32 = -1,
+    pub hue: i32 = 0,
+    pub saturation: i32 = 0,
+    pub lightness: i32 = 0,
+    pub secondary_hue: i32 = 0,
+    pub secondary_saturation: i32 = 0,
+    pub secondary_lightness: i32 = 0,
+}
+
+priv struct WaterFixture {
+    pub entity_id: u64 = 0,
+    pub tag: i64 = 0,
+    pub flags: i32 = 0,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub height: i32 = 0,
+}
+
+pub fn SceneBuilder.add_tile_models(mut b: SceneBuilder, mut scene: Scene, smooth_underlays: bool, palette: rs.util.Palette) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let basin_faces_by_model: std.Map<u64, std.Set<i32>> = std.Map.new()
+    let level: i32 = 0
+    while level < scene.levels {
+        let blended_colors = b.blend_underlays(scene, level)?
+        let lights = scene.calculate_tile_lights(level, false)
+
+        let x: i32 = 1
+        while x < scene.size_x - 1 {
+            let y: i32 = 1
+            while y < scene.size_y - 1 {
+                let underlay_id = scene.tile_underlays[level.to_u64()][x.to_u64()][y.to_u64()].to_i32() - 1
+
+                // Overlay id can have the high bit set with extra flags; mask to 15 bits like RuneLite.
+                let overlay_id = (scene.tile_overlays[level.to_u64()][x.to_u64()][y.to_u64()].to_i32() & 0x7fff) - 1
+
+                let fixtures: Vec<WaterFixture> = water_fixtures_of(scene, level, x, y)
+                let tile_present = reset_tile_water_flag(mut scene, level, x, y)
+                let overlay: Option<OverlayInfo> = match overlay_id {
+                    -1 => .None,
+                    _ => {
+                        let o = b.overlay_type_loader.load_cloned(overlay_id)?
+                        .Some(OverlayInfo {
+                            texture_id: o.texture_id,
+                            primary_rgb: o.primary_rgb,
+                            secondary_rgb: o.secondary_rgb,
+                            hue: o.hue,
+                            saturation: o.saturation,
+                            lightness: o.lightness,
+                            secondary_hue: o.secondary_hue,
+                            secondary_saturation: o.secondary_saturation,
+                            secondary_lightness: o.secondary_lightness,
+                        })
+                    },
+                }
+                // A full, untextured magenta overlay cuts out the floor even when an underlay exists.
+                let cutout = scene.tile_shapes[level.to_u64()][x.to_u64()][y.to_u64()] == 0 && match overlay.clone() {
+                    .Some(o) => o.texture_id == -1 && o.primary_rgb == 0xff00ff,
+                    .None => false,
+                }
+                let no_floor = underlay_id == -1 && overlay.is_none()
+                let floor_hole = ((no_floor) || cutout)
+                    && b.is_enclosed_floor_hole(scene, level, x, y, cutout)?
+                    && (!cutout || !SceneBuilder.has_below_floor_loc(b, scene, level, x, y))
+                if !no_floor || floor_hole {
+                    add_one_tile_model(mut b, mut scene, mut basin_faces_by_model, level, x, y, underlay_id, overlay_id, overlay.clone(), cutout, floor_hole, fixtures.clone(), tile_present, blended_colors.view_of(), lights.view_of(), smooth_underlays, palette)?
+                }
+                y += 1
+            }
+            x += 1
+        }
+        level += 1
+    }
+}
+
+priv fn water_fixtures_of(scene: Scene, level: i32, x: i32, y: i32) -> Vec<WaterFixture> {
+    let fixtures: Vec<WaterFixture> = []
+    let tile: Option<SceneTile> = scene.tiles[level.to_u64()][x.to_u64()][y.to_u64()].clone()
+    match tile {
+        .Some(t) => {
+            for loc_id in t.locs.view_of() {
+                let loc = scene.locs[loc_id].clone()
+                fixtures.push(WaterFixture { entity_id: loc.entity, tag: loc.tag, flags: loc.flags, x: loc.x, y: loc.y, height: loc.height })
+            }
+            match t.floor_decoration {
+                .Some(fd) => fixtures.push(WaterFixture { entity_id: fd.entity, tag: fd.tag, flags: fd.flags, x: fd.x, y: fd.y, height: fd.height }),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    fixtures
+}
+
+priv fn reset_tile_water_flag(mut scene: Scene, level: i32, x: i32, y: i32) -> bool {
+    let tile_opt = Scene.take_tile(mut scene, level, x, y)
+    match tile_opt {
+        .Some(tile) => {
+            let present = true
+            if tile.water_fills_floor_hole {
+                let tile = SceneTile { water_fills_floor_hole: false, ..tile }
+                scene.put_tile(level, x, y, .Some(tile))
+                present
+            } else {
+                scene.put_tile(level, x, y, .Some(tile))
+                present
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn add_one_tile_model(mut b: SceneBuilder, mut scene: Scene, mut basin_faces_by_model: std.Map<u64, std.Set<i32>>, level: i32, x: i32, y: i32, underlay_id: i32, overlay_id: i32, overlay: Option<OverlayInfo>, cutout: bool, floor_hole: bool, fixtures: Vec<WaterFixture>, tile_present: bool, blended_colors: [Vec<i32>], lights: [Vec<i32>], smooth_underlays: bool, palette: rs.util.Palette) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let _ = cutout
+    let heights_level = scene.tile_heights[level.to_u64()].clone()
+    let height_sw = heights_level[x.to_u64()][y.to_u64()]
+    let height_se = heights_level[(x + 1).to_u64()][y.to_u64()]
+    let height_ne = heights_level[(x + 1).to_u64()][(y + 1).to_u64()]
+    let height_nw = heights_level[x.to_u64()][(y + 1).to_u64()]
+    let rim_y = min4(height_sw, height_se, height_ne, height_nw)
+    let bottom_y = max4(height_sw, height_se, height_ne, height_nw) + FLOOR_HOLE_DEPTH
+    if floor_hole {
+        if tile_present && b.has_water_in_floor_hole(mut scene, mut basin_faces_by_model, x, y, fixtures.clone(), rim_y, bottom_y, .None)? {
+            set_tile_water_and_no_model(mut scene, level, x, y)
+            return
+        }
+        if !b.is_enclosed_floor_hole(scene, level, x, y, false)? { return }
+    }
+
+    let light_sw = lights[x.to_u64()][y.to_u64()]
+    let light_se = lights[(x + 1).to_u64()][y.to_u64()]
+    let light_ne = lights[(x + 1).to_u64()][(y + 1).to_u64()]
+    let light_nw = lights[x.to_u64()][(y + 1).to_u64()]
+
+    let underlay_hsl_sw = -1
+    let underlay_hsl_se = -1
+    let underlay_hsl_ne = -1
+    let underlay_hsl_nw = -1
+    if underlay_id != -1 {
+        underlay_hsl_sw = blended_colors[x.to_u64()][y.to_u64()]
+        underlay_hsl_se = blended_colors[(x + 1).to_u64()][y.to_u64()]
+        underlay_hsl_ne = blended_colors[(x + 1).to_u64()][(y + 1).to_u64()]
+        underlay_hsl_nw = blended_colors[x.to_u64()][(y + 1).to_u64()]
+        if underlay_hsl_se == -1 || !smooth_underlays {
+            underlay_hsl_se = underlay_hsl_sw
+        }
+        if underlay_hsl_ne == -1 || !smooth_underlays {
+            underlay_hsl_ne = underlay_hsl_sw
+        }
+        if underlay_hsl_nw == -1 || !smooth_underlays {
+            underlay_hsl_nw = underlay_hsl_sw
+        }
+    } else if overlay_id == -1 {
+        // An enclosed hole (the tile was not skipped above): its pit model is built below.
+        underlay_hsl_sw = floor_hole_hsl()
+        underlay_hsl_se = floor_hole_hsl()
+        underlay_hsl_ne = floor_hole_hsl()
+        underlay_hsl_nw = floor_hole_hsl()
+    }
+
+    let underlay_rgb = if underlay_hsl_sw != -1 {
+        palette.rgb_at(rs.util.adjust_underlay_light(underlay_hsl_sw, 96))
+    } else { 0 }
+
+    let tile_model = if floor_hole {
+        let pit = build_floor_hole_model(x, y, height_sw, height_se, height_ne, height_nw)?
+        let shaft_depth = b.opened_shaft_depth(scene, level, x, y)?
+        deepen_floor_hole(move pit, shaft_depth)
+    } else {
+        match overlay.clone() {
+            .None => {
+                SceneTileModel.new(0, 0, -1, x, y, height_sw, height_se, height_ne, height_nw, light_sw, light_se, light_ne, light_nw, underlay_hsl_sw, underlay_hsl_se, underlay_hsl_ne, underlay_hsl_nw, 0, 0, underlay_rgb, 0)?
+            },
+            .Some(o) => {
+                let shape = scene.tile_shapes[level.to_u64()][x.to_u64()][y.to_u64()].to_i32() + 1
+                let rotation = scene.tile_rotations[level.to_u64()][x.to_u64()][y.to_u64()].to_i32()
+
+                let overlay_hsl = if o.texture_id != -1 && b.loc_model_loader.texture_loader.is_sd(o.texture_id) {
+                    -1
+                } else if o.primary_rgb == 0xff00ff {
+                    -2
+                } else {
+                    rs.util.pack_hsl(o.hue, o.saturation, o.lightness)
+                }
+                let overlay_minimap_hsl = if o.texture_id != -1 && b.loc_model_loader.texture_loader.is_sd(o.texture_id) {
+                    b.loc_model_loader.texture_loader.get_average_hsl(o.texture_id)
+                } else if o.primary_rgb == 0xff00ff {
+                    -2
+                } else {
+                    rs.util.pack_hsl(o.hue, o.saturation, o.lightness)
+                }
+
+                let overlay_minimap_hsl = if o.secondary_rgb != -1 {
+                    rs.util.pack_hsl(o.secondary_hue, o.secondary_saturation, o.secondary_lightness)
+                } else { overlay_minimap_hsl }
+
+                let overlay_rgb = if overlay_minimap_hsl != -2 {
+                    palette.rgb_at(rs.util.adjust_overlay_light(overlay_minimap_hsl, 96))
+                } else { 0 }
+
+                SceneTileModel.new(shape, rotation, o.texture_id, x, y, height_sw, height_se, height_ne, height_nw, light_sw, light_se, light_ne, light_nw, underlay_hsl_sw, underlay_hsl_se, underlay_hsl_ne, underlay_hsl_nw, overlay_hsl, overlay_minimap_hsl, underlay_rgb, overlay_rgb)?
+            },
+        }
+    }
+
+    let tile_model = tile_model
+    handle_hidden_faces(mut b, mut scene, mut basin_faces_by_model, mut tile_model, level, x, y, fixtures, tile_present)?
+
+    // Pit faces stay untextured in HD too, independent of the cutout's ground materials.
+    let tile_model = if floor_hole {
+        tile_model
+    } else {
+        SceneTileModel {
+            underlay_id: scene.tile_underlays[level.to_u64()][x.to_u64()][y.to_u64()].to_i32(),
+            overlay_id: scene.tile_overlays[level.to_u64()][x.to_u64()][y.to_u64()].to_i32() & 0x7fff,
+            ..tile_model
+        }
+    }
+
+    scene.new_tile_model(level, x, y, move_tile_model_out(tile_model))
+}
+
+priv fn min4(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let m = if a < b { a } else { b }
+    let m = if m < c { m } else { c }
+    if m < d { m } else { d }
+}
+
+priv fn max4(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let m = if a > b { a } else { b }
+    let m = if m > c { m } else { c }
+    if m > d { m } else { d }
+}
+
+priv fn set_tile_water_and_no_model(mut scene: Scene, level: i32, x: i32, y: i32) {
+    let tile_opt = Scene.take_tile(mut scene, level, x, y)
+    let .Some(tile) = tile_opt else { return }
+    let tile = SceneTile { water_fills_floor_hole: true, tile_model: .None, ..tile }
+    scene.put_tile(level, x, y, .Some(tile))
+}
+
+priv fn set_tile_water_flag(mut scene: Scene, level: i32, x: i32, y: i32) {
+    let tile_opt = Scene.take_tile(mut scene, level, x, y)
+    let .Some(tile) = tile_opt else { return }
+    let tile = SceneTile { water_fills_floor_hole: true, ..tile }
+    scene.put_tile(level, x, y, .Some(tile))
+}
+
+priv fn move_tile_model_out(move tile_model: SceneTileModel) -> SceneTileModel { tile_model }
+
+priv fn handle_hidden_faces(mut b: SceneBuilder, mut scene: Scene, mut basin_faces_by_model: std.Map<u64, std.Set<i32>>, mut tile_model: SceneTileModel, level: i32, x: i32, y: i32, fixtures: Vec<WaterFixture>, tile_present: bool) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    if !tile_present || tile_model.hidden_faces.len() == 0 { return }
+    let faces_empty = tile_model.faces.len() == 0
+    let shape_le_1 = tile_model.shape <= 1
+    let face_count = tile_model.hidden_faces.len()
+    let fi: u64 = 0
+    while fi < face_count {
+        let min_y = hidden_face_min_y(tile_model.hidden_faces[fi].clone())
+        let max_y = hidden_face_max_y(tile_model.hidden_faces[fi].clone())
+        let opening: Vec<rs.model.FootprintPoint> = []
+        for v in tile_model.hidden_faces[fi].vertices.view_of() {
+            opening.push(rs.model.FootprintPoint { x: v.x, z: v.z })
+        }
+        if b.has_water_in_floor_hole(mut scene, mut basin_faces_by_model, x, y, fixtures.clone(), min_y, max_y + FLOOR_HOLE_DEPTH, .Some(opening.view_of()))? {
+            tile_model.hidden_faces[fi].water_fills_gap = true
+            if faces_empty && shape_le_1 {
+                set_tile_water_flag(mut scene, level, x, y)
+            }
+        }
+        fi += 1
+    }
+}
+
+priv fn hidden_face_min_y(face: SceneTileFace) -> i32 {
+    let m: i32 = face.vertices[0u64].y
+    for v in face.vertices.view_of() {
+        if v.y < m { m = v.y }
+    }
+    m
+}
+
+priv fn hidden_face_max_y(face: SceneTileFace) -> i32 {
+    let m: i32 = face.vertices[0u64].y
+    for v in face.vertices.view_of() {
+        if v.y > m { m = v.y }
+    }
+    m
+}
+
+priv fn SceneBuilder.has_water_in_floor_hole(mut b: SceneBuilder, mut scene: Scene, mut basin_faces_by_model: std.Map<u64, std.Set<i32>>, tile_x: i32, tile_y: i32, fixtures: Vec<WaterFixture>, rim_y: i32, bottom_y: i32, opening: Option<[rs.model.FootprintPoint]>) -> bool needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    for fixture in fixtures.view_of() {
+        let model: Option<rs.model.Model> = match scene.entities[fixture.entity_id] {
+            .Model(_) => match take_entity(mut scene.entities, fixture.entity_id) {
+                .Model(m) => {
+                    let model = Box.take(mut m)
+                    put_entity(mut scene.entities, fixture.entity_id, .Model(Box.new(model.clone())))
+                    .Some(model)
+                },
+                other => {
+                    put_entity(mut scene.entities, fixture.entity_id, move other)
+                    .None
+                },
+            },
+            _ => {
+                let loc_type = b.loc_type_loader.load_cloned(rs.scene.entity.get_id_from_tag(fixture.tag))?
+                let model_type = match rs.config.loctype.LocModelType.from_value(fixture.flags & 31) {
+                    .Some(t) => t,
+                    .None => rs.config.loctype.LocModelType.Normal,
+                }
+                b.loc_model_loader.get_model_animated(loc_type, model_type, (fixture.flags >> 6) & 3, -1, -1, 0, false)?
+            },
+        }
+        let .Some(model) = model else { continue }
+        let basin_faces: std.Set<i32> = match basin_faces_by_model.get_cloned(fixture.entity_id) {
+            .Some(s) => s,
+            .None => {
+                let faces = rs.model.find_model_basin_faces(model)
+                basin_faces_by_model.insert(fixture.entity_id, faces.clone())
+                faces
+            },
+        }
+        if rs.model.model_water_overlaps_floor_hole(model, basin_faces, tile_x * 128 + 64 - fixture.x, tile_y * 128 + 64 - fixture.y, rim_y - fixture.height, bottom_y - fixture.height, opening) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a floor-less tile is enclosed by floor on all four sides (a ladder or
+/// trapdoor opening inside a building) rather than an unloaded map edge. Those holes
+/// get a pit model so the sky is not visible through them.
+priv fn SceneBuilder.is_enclosed_floor_hole(mut b: SceneBuilder, scene: Scene, level: i32, x: i32, y: i32, visible_floor_only: bool) -> bool needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    b.floored_tile(scene, level, x - 1, y, visible_floor_only)?
+        && b.floored_tile(scene, level, x + 1, y, visible_floor_only)?
+        && b.floored_tile(scene, level, x, y - 1, visible_floor_only)?
+        && b.floored_tile(scene, level, x, y + 1, visible_floor_only)?
+}
+
+priv fn SceneBuilder.floored_tile(mut b: SceneBuilder, scene: Scene, level: i32, tile_x: i32, tile_y: i32, visible_floor_only: bool) -> bool needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    if tile_x < 0 || tile_y < 0 || tile_x >= scene.size_x || tile_y >= scene.size_y { return false }
+    let underlay = scene.tile_underlays[level.to_u64()][tile_x.to_u64()][tile_y.to_u64()] > 0u16
+    let overlay_id = (scene.tile_overlays[level.to_u64()][tile_x.to_u64()][tile_y.to_u64()].to_i32() & 0x7fff) - 1
+    if !visible_floor_only || overlay_id == -1 {
+        return underlay || overlay_id != -1
+    }
+    let overlay = b.overlay_type_loader.load_cloned(overlay_id)?
+    // Full transparent overlays hide their underlay too: adjacent cutouts cannot enclose a new pit.
+    overlay.texture_id != -1 || overlay.primary_rgb != 0xff00ff
+        || (scene.tile_shapes[level.to_u64()][tile_x.to_u64()][tile_y.to_u64()] != 0u8 && underlay)
+}
+
+/// A new cutout pit must not cover a shaft already supplied by scenery.
+priv fn SceneBuilder.has_below_floor_loc(b: SceneBuilder, scene: Scene, level: i32, x: i32, y: i32) -> bool {
+    let _ = b
+    let ids: Vec<u64> = []
+    let tile: Option<SceneTile> = scene.tiles[level.to_u64()][x.to_u64()][y.to_u64()].clone()
+    match tile {
+        .Some(t) => {
+            match t.floor_decoration {
+                .Some(fd) => ids.push(fd.entity),
+                .None => {},
+            }
+            match t.wall {
+                .Some(w) => {
+                    match w.entity0 {
+                        .Some(id) => ids.push(id),
+                        .None => {},
+                    }
+                    match w.entity1 {
+                        .Some(id) => ids.push(id),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            match t.wall_decoration {
+                .Some(d) => {
+                    ids.push(d.entity0)
+                    match d.entity1 {
+                        .Some(id) => ids.push(id),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            for loc_id in t.locs.view_of() {
+                ids.push(scene.locs[loc_id].entity)
+            }
+        },
+        .None => return false,
+    }
+    for entity_id in ids.view_of() {
+        match scene.entities[entity_id] {
+            .Model(m) => {
+                let model = m.view()
+                match model.contour_vertices_y.clone() {
+                    .Some(ys) => {
+                        for h in ys.view_of() {
+                            if h > 0 { return true }
+                        }
+                    },
+                    .None => {
+                        for h in model.vertices_y.view_of() {
+                            if h > 0.0 { return true }
+                        }
+                    },
+                }
+            },
+            .ModelData(d) => {
+                for h in d.view().vertices_y.view_of() {
+                    if h > 0 { return true }
+                }
+            },
+            // Animated/multiloc geometry is deferred: do not put an opaque floor through an unknown model.
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// How far below the floor the open variant of a closed trapdoor on this tile reaches: the
+/// server swaps it in place (1579 to 1581, 2446 to 2445) and the open variant is a same-named
+/// loc next to it in the cache. 0 when the tile has no such loc.
+priv fn SceneBuilder.opened_shaft_depth(mut b: SceneBuilder, scene: Scene, level: i32, x: i32, y: i32) -> i32 needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let tile: Option<SceneTile> = scene.tiles[level.to_u64()][x.to_u64()][y.to_u64()].clone()
+    let tile = match tile {
+        .Some(t) => t,
+        .None => return 0,
+    }
+    let tags: Vec<(i64, i32)> = []
+    match tile.floor_decoration {
+        .Some(fd) => tags.push((fd.tag, fd.flags)),
+        .None => {},
+    }
+    match tile.wall {
+        .Some(w) => tags.push((w.tag, w.flags)),
+        .None => {},
+    }
+    match tile.wall_decoration {
+        .Some(d) => tags.push((d.tag, d.flags)),
+        .None => {},
+    }
+    for loc_id in tile.locs.view_of() {
+        let loc = scene.locs[loc_id].clone()
+        tags.push((loc.tag, loc.flags))
+    }
+
+    let depth = 0
+    for (tag, flags) in tags.view_of() {
+        let id = rs.scene.entity.get_id_from_tag(tag)
+        let closed = b.loc_type_loader.load_cloned(id)?
+        let has_open = has_open_action(closed.actions.clone())
+        if !has_open { continue }
+        let variant_id: i32 = if id - 2 < 0 { 0 } else { id - 2 }
+        while variant_id <= id + 2 {
+            if variant_id != id {
+                let variant = b.loc_type_loader.load_cloned(variant_id)?
+                if variant.name == closed.name {
+                    let d = SceneBuilder.loc_depth_below_floor(mut b, variant_id, match rs.config.loctype.LocModelType.from_value(flags & 0x3f) { .Some(t) => t, .None => rs.config.loctype.LocModelType.Normal }, (flags >> 6) & 3)?
+                    if d > depth { depth = d }
+                }
+            }
+            variant_id += 1
+        }
+    }
+    depth
+}
+
+priv fn has_open_action(actions: Vec<Option<str>>) -> bool {
+    for action in actions.view_of() {
+        match action.clone() {
+            .Some(a) => {
+                if std.text.ascii_lower_str(a.clone()) == "open" { return true }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+/// The lowest vertex of a loc's model below its floor (terrain y grows downwards), or 0.
+pub fn SceneBuilder.loc_depth_below_floor(mut b: SceneBuilder, id: i32, type_: rs.config.loctype.LocModelType, rotation: i32) -> i32 needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let loc_type = b.loc_type_loader.load_cloned(id)?
+    let depth = 0
+    match b.loc_model_loader.get_loc_model_data(loc_type, type_, rotation)? {
+        .Some(model) => {
+            for h in model.vertices_y.view_of() {
+                if h > depth { depth = h }
+            }
+        },
+        .None => {},
+    }
+    depth
+}
+
+/// Lowers a pit's bottom so a shaft `shaft_depth` deep stays fully in front of it.
+priv fn deepen_floor_hole(move pit: SceneTileModel, shaft_depth: i32) -> SceneTileModel {
+    if shaft_depth <= 0 { return pit }
+    let rim_y = match pit.floor_hole_rim_y {
+        .Some(v) => v,
+        .None => return pit,
+    }
+    let bottom_y_old = match pit.floor_hole_bottom_y {
+        .Some(v) => v,
+        .None => return pit,
+    }
+    let bottom_y = rim_y + shaft_depth + FLOOR_HOLE_SHAFT_CLEARANCE
+    if bottom_y <= bottom_y_old { return pit }
+    let pit = pit
+    let fi: u64 = 0
+    while fi < pit.faces.len() {
+        let ci: u64 = 0
+        while ci < pit.faces[fi].vertices.len() {
+            if pit.faces[fi].vertices[ci].y == bottom_y_old {
+                pit.faces[fi].vertices[ci].y = bottom_y
+            }
+            ci += 1
+        }
+        fi += 1
+    }
+    SceneTileModel { floor_hole_bottom_y: .Some(bottom_y), ..pit }
+}
+
+/// A ladder/trapdoor opening: the tile's top rim sits at the map heights and a black pit
+/// drops FLOOR_HOLE_DEPTH below it, with dark walls linking the two so the opening reads
+/// as a hole instead of a painted square. Terrain y is stored negated (higher ground is
+/// more negative), so below the floor means a larger y. Faces are added in both windings
+/// because terrain back-face culling is a client setting (the constructor's flat quad is
+/// dropped).
+priv fn build_floor_hole_model(x: i32, y: i32, height_sw: i32, height_se: i32, height_ne: i32, height_nw: i32) -> SceneTileModel fails { rs.io.DataError } {
+    let rim_y = max4(height_sw, height_se, height_ne, height_nw)
+    let bottom_y = rim_y + FLOOR_HOLE_DEPTH
+    // The walls stand just outside the tile, beneath the neighbouring floor.
+    let west_x = x * 128 - FLOOR_HOLE_WALL_OUTSET
+    let east_x = x * 128 + 128 + FLOOR_HOLE_WALL_OUTSET
+    let south_z = y * 128 - FLOOR_HOLE_WALL_OUTSET
+    let north_z = y * 128 + 128 + FLOOR_HOLE_WALL_OUTSET
+    let wall_hsl = floor_hole_wall_hsl()
+    let pit_hsl = floor_hole_hsl()
+    let sw = pit_vertex(west_x, height_sw, south_z, wall_hsl)
+    let se = pit_vertex(east_x, height_se, south_z, wall_hsl)
+    let ne = pit_vertex(east_x, height_ne, north_z, wall_hsl)
+    let nw = pit_vertex(west_x, height_nw, north_z, wall_hsl)
+    let bsw = pit_vertex(west_x, bottom_y, south_z, pit_hsl)
+    let bse = pit_vertex(east_x, bottom_y, south_z, pit_hsl)
+    let bne = pit_vertex(east_x, bottom_y, north_z, pit_hsl)
+    let bnw = pit_vertex(west_x, bottom_y, north_z, pit_hsl)
+
+    let faces: Vec<SceneTileFace> = []
+    add_pit_quad(mut faces, bsw.clone(), bse.clone(), bne.clone(), bnw.clone())
+    add_pit_quad(mut faces, sw.clone(), se.clone(), bse.clone(), bsw.clone())
+    add_pit_quad(mut faces, se.clone(), ne.clone(), bne.clone(), bse.clone())
+    add_pit_quad(mut faces, ne.clone(), nw.clone(), bnw.clone(), bne.clone())
+    add_pit_quad(mut faces, nw.clone(), sw.clone(), bsw.clone(), bnw.clone())
+
+    let face_count = faces.len().to_i32()
+    // The constructor's flat quad at floor level would cover the pit: drop it.
+    let model = SceneTileModel.new(0, 0, -1, x, y, height_sw, height_se, height_ne, height_nw, 0, 0, 0, 0, pit_hsl, pit_hsl, pit_hsl, pit_hsl, -1, -1, 0, 0)?
+    SceneTileModel {
+        floor_hole_rim_y: .Some(rim_y),
+        floor_hole_bottom_y: .Some(bottom_y),
+        faces: move faces,
+        is_floor_hole: true,
+        normal_face_count: face_count,
+        ..model
+    }
+}
+
+priv fn pit_vertex(x: i32, y: i32, z: i32, hsl: i32) -> SceneTileVertex {
+    SceneTileVertex { x, y, z, hsl, u: 0.0, v: 0.0, texture_id: -1 }
+}
+
+priv fn add_pit_quad(mut faces: Vec<SceneTileFace>, a: SceneTileVertex, b: SceneTileVertex, c: SceneTileVertex, d: SceneTileVertex) {
+    faces.push(SceneTileFace { is_overlay: false, water_fills_gap: false, vertices: [a.clone(), b.clone(), c.clone()] })
+    faces.push(SceneTileFace { is_overlay: false, water_fills_gap: false, vertices: [a.clone(), c.clone(), d.clone()] })
+    faces.push(SceneTileFace { is_overlay: false, water_fills_gap: false, vertices: [a.clone(), c.clone(), b.clone()] })
+    faces.push(SceneTileFace { is_overlay: false, water_fills_gap: false, vertices: [a.clone(), d.clone(), c.clone()] })
+}

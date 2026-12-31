@@ -1,0 +1,301 @@
+namespace rs.model.seq
+
+/// Animation frame loader (`SeqFrameLoader`/`Dat2SeqFrameLoader` in
+/// `rs/model/seq/SeqFrameLoader.ts`): whole animations archives (frame maps)
+/// decoded on first use from the animations index, or from a custom
+/// animation's frame group. A frame map whose skeletons are still
+/// downloading is not cached — every load re-requests the missing groups in
+/// one pass, as the original does — and loads as `None`. Only the Dat2 form
+/// exists in this port, as a one-variant enum.
+pub enum SeqFrameLoader { Dat2(Dat2SeqFrameLoader) }
+
+pub struct Dat2SeqFrameLoader {
+    pub cache_info: rs.cache.CacheInfo,
+    pub anim_index: rs.cache.CacheIndex,
+    priv base_loader: IndexSeqBaseLoader,
+    priv frame_maps: std.Map<i32, SeqFrameMap>,
+    priv custom: Option<custom.animations.CustomAnimationRegistry> = .None
+}
+
+pub fn Dat2SeqFrameLoader.new(move cache_info: rs.cache.CacheInfo, move anim_index: rs.cache.CacheIndex, move base_loader: IndexSeqBaseLoader) -> Dat2SeqFrameLoader {
+    Dat2SeqFrameLoader { cache_info, anim_index, base_loader, frame_maps: std.Map.new() }
+}
+
+pub fn Dat2SeqFrameLoader.with_custom(move cache_info: rs.cache.CacheInfo, move anim_index: rs.cache.CacheIndex, move base_loader: IndexSeqBaseLoader, move custom: custom.animations.CustomAnimationRegistry) -> Dat2SeqFrameLoader {
+    Dat2SeqFrameLoader { cache_info, anim_index, base_loader, frame_maps: std.Map.new(), custom: .Some(custom) }
+}
+
+/// A copy of this loader for a second owner: the custom registry handle is
+/// shared (its state is behind a mutex), everything else is cloned. The
+/// base loader is not `Clone` either (same shared registry inside), so it
+/// duplicates the same way.
+pub fn Dat2SeqFrameLoader.duplicate(l: Dat2SeqFrameLoader) -> Dat2SeqFrameLoader {
+    let custom_dup: Option<custom.animations.CustomAnimationRegistry> = match l.custom {
+        .Some(reg) => std.Option.Some(custom.animations.CustomAnimationRegistry.share(reg)),
+        .None => .None,
+    }
+    Dat2SeqFrameLoader {
+        cache_info: l.cache_info.clone(),
+        anim_index: l.anim_index.clone(),
+        base_loader: IndexSeqBaseLoader.duplicate(l.base_loader),
+        frame_maps: l.frame_maps.clone(),
+        custom: custom_dup,
+    }
+}
+
+/// A copy of this loader for a second owner (see `Dat2SeqFrameLoader.duplicate`).
+pub fn IndexSeqBaseLoader.duplicate(l: IndexSeqBaseLoader) -> IndexSeqBaseLoader {
+    let custom_dup: Option<custom.animations.CustomAnimationRegistry> = match l.custom {
+        .Some(reg) => std.Option.Some(custom.animations.CustomAnimationRegistry.share(reg)),
+        .None => .None,
+    }
+    IndexSeqBaseLoader { cache_info: l.cache_info.clone(), index: l.index.clone(), bases: l.bases.clone(), custom: custom_dup }
+}
+
+pub fn SeqFrameLoader.duplicate(l: SeqFrameLoader) -> SeqFrameLoader {
+    match l {
+        .Dat2(loader) => .Dat2(loader.duplicate()),
+    }
+}
+
+/// An empty loader for the pre-cache window (the TS passes an unset frame
+/// loader there): every load misses until the real one is installed.
+pub fn SeqFrameLoader.new() -> SeqFrameLoader {
+    let info = rs.cache.CacheInfo { name: "", game: .Oldschool, environment: "", revision: 0, timestamp: "", size: 0 }
+    let index = rs.cache.CacheIndex.with_table(0, rs.cache.ref.ReferenceTable.invalid())
+    .Dat2(Dat2SeqFrameLoader.new(info.clone(), index.clone(), IndexSeqBaseLoader.new(info, index)))
+}
+
+pub fn SeqFrameLoader.duplicate_opt(l: Option<SeqFrameLoader>) -> Option<SeqFrameLoader> {
+    match l {
+        .Some(s) => .Some(s.duplicate()),
+        .None => .None,
+    }
+}
+
+pub fn SeqBaseLoader.duplicate(l: SeqBaseLoader) -> SeqBaseLoader {
+    match l {
+        .Index(loader) => .Index(loader.duplicate()),
+    }
+}
+
+pub fn SeqBaseLoader.duplicate_opt(l: Option<SeqBaseLoader>) -> Option<SeqBaseLoader> {
+    match l {
+        .Some(s) => .Some(s.duplicate()),
+        .None => .None,
+    }
+}
+
+/// Decodes one frame file against its skeleton (loaded through the base
+/// loader, so a missing skeleton group fails `GroupMissing` for the caller
+/// to count; a missing skeleton id is bad input, as the original throws).
+priv fn Dat2SeqFrameLoader.decode_one(mut l: Dat2SeqFrameLoader, move data: Vec<u8>) -> SeqFrame needs { host.Cache } fails { rs.cache.CacheError } {
+    let base_id = match try Dat2SeqFrame.base_id_of(l.cache_info, data.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => fail .Data(e),
+    }
+    let base = match try l.base_loader.load(base_id) {
+        .Ok(o) => o,
+        .Err(e) => fail e,
+    }
+    let base = match base {
+        .Some(b) => b,
+        .None => fail .Data(.BadFormat),
+    }
+    match try decode_dat2_frame_stripped(l.cache_info, base.types.view_of(), data.view_of()) {
+        .Ok(pair) => pair.1,
+        .Err(e) => fail .Data(e),
+    }
+}
+
+/// Builds one frame map: the custom frame group when the registry has it,
+/// else the animations archive. `None` when a group the map needs is still
+/// downloading (nothing is cached then).
+priv fn Dat2SeqFrameLoader.load_frame_map(mut l: Dat2SeqFrameLoader, frame_map_id: i32) -> Option<SeqFrameMap> needs { host.Cache } fails { rs.cache.CacheError } {
+    let custom_group: Option<Vec<(i32, Vec<u8>)>> = match l.custom {
+        .Some(reg) => reg.frame_group(frame_map_id),
+        .None => .None,
+    }
+    match custom_group {
+        .Some(entries) => {
+            let frames: Vec<Option<SeqFrame>> = []
+            let missing = false
+            for (file_id, data) in entries {
+                if file_id < 0 { continue }
+                let owned_data = data.clone()
+                let decoded: Option<SeqFrame> = match try l.decode_one(owned_data) {
+                    .Ok(f) => .Some(f.clone()),
+                    .Err(.GroupMissing { .. }) => {
+                        missing = true
+                        .None
+                    },
+                    .Err(e) => fail e,
+                }
+                match decoded {
+                    .Some(frame) => {
+                        while file_id.to_u64() >= frames.len() {
+                            frames.push(.None)
+                        }
+                        if file_id >= 0 {
+                            frames[file_id.to_u64()] = .Some(frame)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if missing { return .None }
+            return .Some(SeqFrameMap { frames })
+        },
+        .None => {},
+    }
+    if !l.anim_index.archive_exists(frame_map_id) { fail .ArchiveNotFound { index: l.anim_index.id, archive: frame_map_id } }
+    let archive = match try l.anim_index.get_archive(frame_map_id, []) {
+        .Ok(a) => a,
+        .Err(.GroupMissing { .. }) => return .None,
+        .Err(e) => fail e,
+    }
+    let frames: Vec<Option<SeqFrame>> = Vec.filled((archive.last_file_id + 1).to_u64(), .None)
+    let missing = false
+    let file_ids = archive.file_ids.clone()
+    for fid in file_ids {
+        let data = match archive.file_data(fid) {
+            .Some(bytes) => bytes.to_vec(),
+            .None => continue,
+        }
+        let decoded: Option<SeqFrame> = match try l.decode_one(data) {
+            .Ok(f) => .Some(f.clone()),
+            .Err(.GroupMissing { .. }) => {
+                missing = true
+                .None
+            },
+            .Err(e) => fail e,
+        }
+        match decoded {
+            .Some(frame) => {
+                while fid.to_u64() >= frames.len() {
+                    frames.push(.None)
+                }
+                if fid >= 0 {
+                    frames[fid.to_u64()] = .Some(frame)
+                }
+            },
+            .None => {},
+        }
+    }
+    if missing { return .None }
+    .Some(SeqFrameMap { frames })
+}
+
+/// The frame `id` (packed frame-map id << 16 | file id), owned, with its
+/// skeleton attached; `None` while its frame map or a needed skeleton is
+/// still downloading.
+pub fn Dat2SeqFrameLoader.load(mut l: Dat2SeqFrameLoader, id: i32) -> Option<SeqFrame> needs { host.Cache } fails { rs.cache.CacheError } {
+    let frame_map_id = js.sar(id, 16)
+    let frame_id = id & 65535
+    if !l.frame_maps.contains(frame_map_id) {
+        let loaded = l.load_frame_map(frame_map_id)?
+        match loaded {
+            .Some(map) => l.frame_maps.insert(frame_map_id, move map),
+            .None => {},
+        }
+    }
+    let map = match l.frame_maps.get_cloned(frame_map_id) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    if frame_id < 0 || frame_id.to_u64() >= map.frames.len() { return .None }
+    let frame = match map.frames[frame_id.to_u64()].clone() {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let base_id = frame.base.id
+    let base = match try l.base_loader.load(base_id) {
+        .Ok(o) => o,
+        .Err(.GroupMissing { .. }) => return .None,
+        .Err(e) => fail e,
+    }
+    let stripped = match base.clone() {
+        .Some(b0) => {
+            let b = b0
+            b.skeletal_base = .None
+            b
+        }
+        .None => return .None,
+    }
+    let out = frame
+    out.base = stripped
+    .Some(out)
+}
+
+/// Consumes the loader: releases the base loader and the custom registry
+/// handle; the frame maps drop.
+pub fn Dat2SeqFrameLoader.release(move l: Dat2SeqFrameLoader) {
+    IndexSeqBaseLoader.release(move l.base_loader)
+    match move l.custom {
+        .Some(reg) => custom.animations.CustomAnimationRegistry.release(move reg),
+        .None => {}
+    }
+}
+
+pub fn SeqFrameLoader.release(move l: SeqFrameLoader) {
+    match move l {
+        .Dat2(d) => Dat2SeqFrameLoader.release(move d),
+    }
+}
+
+pub fn Dat2SeqFrameLoader.clear_cache(mut l: Dat2SeqFrameLoader) {
+    l.frame_maps.clear()
+    l.base_loader.clear_cache()
+}
+
+pub fn SeqFrameLoader.load(mut l: SeqFrameLoader, id: i32) -> Option<SeqFrame> needs { host.Cache } fails { rs.cache.CacheError } {
+    match move l {
+        .Dat2(loader) => {
+            let loader = loader
+            match try loader.load(id) {
+                .Ok(result) => {
+                    l = .Dat2(loader)
+                    result
+                }
+                .Err(e) => {
+                    l = .Dat2(loader)
+                    fail e
+                }
+            }
+        },
+    }
+}
+
+/// The frame for `id` as an owned value; fails with the frame map's
+/// group when the frame (or its skeleton) is not available.
+pub fn Dat2SeqFrameLoader.load_cloned(mut l: Dat2SeqFrameLoader, id: i32) -> SeqFrame needs { host.Cache } fails { rs.cache.CacheError } {
+    match l.load(id)? {
+        .Some(frame) => frame,
+        .None => fail .GroupMissing { index: l.anim_index.id, archive: js.sar(id, 16) },
+    }
+}
+
+/// The frame for `id` as an owned value (see `Dat2SeqFrameLoader.load_cloned`).
+pub fn SeqFrameLoader.load_cloned(mut l: SeqFrameLoader, id: i32) -> SeqFrame needs { host.Cache } fails { rs.cache.CacheError } {
+    match move l {
+        .Dat2(loader) => {
+            let loader = loader
+            let result = try loader.load_cloned(id)
+            l = .Dat2(loader)
+            match result {
+                .Ok(frame) => frame,
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn SeqFrameLoader.clear_cache(mut l: SeqFrameLoader) {
+    match move l {
+        .Dat2(loader) => {
+            let loader = loader
+            loader.clear_cache()
+            l = .Dat2(loader)
+        },
+    }
+}

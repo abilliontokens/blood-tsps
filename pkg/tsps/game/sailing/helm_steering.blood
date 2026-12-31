@@ -1,0 +1,214 @@
+// game/sailing/HelmSteering.ts — a walk click does what the server's
+// interaction mode for the clicked world says (OSRS set_interaction_mode):
+// walk, nothing, or steer. At a helm live sets heading for every world but
+// the boat's own, so the sea steers and the deck walks.
+//
+// The TS HelmSteeringDeps closure bundle becomes direct game.App calls (the
+// OsrsClient construction wiring in the original). The __helmDebug global
+// logging is dropped with the other DEBUG_* globals.
+namespace game.sailing
+
+/// Fine units per tile, as an i32 for tile arithmetic (game.sailing's
+/// FINE_UNITS_PER_TILE in heading_indicator.blood is the f64 form).
+const HELM_FINE_UNITS_PER_TILE: i32 = 128
+
+/// A deck scene's drawn terrain reaches past its world view's bounds (the map
+/// square's border), so a click there lands on a deck-scene tile the view
+/// doesn't contain. Deck scenes lie far from any real world tile, so
+/// anything this close to one is a click on the boat's scene.
+pub const DECK_SCENE_MARGIN: i32 = 32
+
+/// Tile interaction modes (game/InteractionModes.ts TileInteractionMode).
+const TILE_MODE_WALK: i32 = 1
+const TILE_MODE_HEADING: i32 = 2
+
+/// game/InteractionModes.ts INTERACTION_WORLD_ROOT.
+const INTERACTION_WORLD_ROOT: i32 = -1
+
+/// A world entity view's deck scene (the TS DeckView): templateChunks is
+/// [plane][zoneX][zoneY] packed template chunks, -1 where the scene has none.
+pub struct HelmDeckView {
+    pub base_x: i32
+    pub base_y: i32
+    pub size_x: i32
+    pub size_y: i32
+    pub template_chunks: Vec<Vec<Vec<i32>>>
+}
+
+fn get_clicked_world_id(app: game.App, tile_x: i32, tile_y: i32) -> i32 {
+    match app.world_view_manager.find_world_view_at(tile_x, tile_y) {
+        .None => INTERACTION_WORLD_ROOT,
+        .Some(view) => {
+            if view.id < 0 {
+                return INTERACTION_WORLD_ROOT
+            }
+            let helm_view = HelmDeckView {
+                base_x: view.base_x,
+                base_y: view.base_y,
+                size_x: view.size_x,
+                size_y: view.size_y,
+                template_chunks: view.template_chunks.clone(),
+            }
+            if !is_in_entity_zones(helm_view, tile_x, tile_y) { return INTERACTION_WORLD_ROOT }
+            view.id
+        }
+    }
+}
+
+fn get_tile_mode(app: game.App, world_id: i32) -> i32 {
+    app.interaction_modes.tile_mode(world_id)
+}
+
+fn get_local_world_view_id(app: game.App) -> i32 {
+    match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(index) => app.player_ecs.get_world_view_id(index),
+        .None => -1,
+    }
+}
+
+fn is_deck_tile(app: game.App, entity_index: i32, tile_x: i32, tile_y: i32) -> bool {
+    match app.world_view_manager.get_world_view(entity_index) {
+        .None => false,
+        .Some(view) => {
+            tile_x >= view.base_x - DECK_SCENE_MARGIN
+                && tile_x < view.base_x + view.size_x + DECK_SCENE_MARGIN
+                && tile_y >= view.base_y - DECK_SCENE_MARGIN
+                && tile_y < view.base_y + view.size_y + DECK_SCENE_MARGIN
+        }
+    }
+}
+
+/// Whether a click on this tile steers (heading mode): its menu option is
+/// "Set heading".
+pub fn is_heading_tile(app: game.App, tile_x: i32, tile_y: i32) -> bool {
+    get_tile_mode(app, get_clicked_world_id(app, tile_x, tile_y)) == TILE_MODE_HEADING
+}
+
+/// A walk click at a helm: False when the click should walk.
+pub fn handle_tile_click(mut app: game.App, tile_x: i32, tile_y: i32) -> bool needs { host.Net, host.Log, host.Cache, host.Clock } {
+    let mode = get_tile_mode(app, get_clicked_world_id(app, tile_x, tile_y))
+    if mode == TILE_MODE_WALK { return false }
+    if mode == TILE_MODE_HEADING { steer_from_helm(mut app, tile_x, tile_y) }
+    true
+}
+
+/// Steers the boat the player stands on toward a clicked tile: like the OSRS
+/// client in heading interaction mode, the heading is worked out from the
+/// boat as it is drawn and sent as SET_HEADING. Does nothing off a boat.
+pub fn steer_from_helm(mut app: game.App, tile_x: i32, tile_y: i32) needs { host.Net, host.Log, host.Cache, host.Clock } {
+    let entity_index = get_local_world_view_id(app)
+    if entity_index < 0 { return }
+    let boat_opt = app.world_view_manager.get_world_entity(entity_index)
+    let boat = match boat_opt {
+        .Some(b) => b,
+        .None => return,
+    }
+    if !boat.has_position { return }
+
+    let target_x = tile_x * HELM_FINE_UNITS_PER_TILE + HELM_FINE_UNITS_PER_TILE / 2
+    let target_y = tile_y * HELM_FINE_UNITS_PER_TILE + HELM_FINE_UNITS_PER_TILE / 2
+    // Clicks near the boat resolve to tiles of its deck scene, which aren't
+    // reliable for the sea around it, so aim at where the click meets the
+    // water instead.
+    if is_deck_tile(app, entity_index, tile_x, tile_y) {
+        let world_opt: Option<game.CameraPosition> = match pick_clicked_sea_point(mut app, entity_index) {
+            .Some(w) => .Some(w),
+            .None => project_deck_to_world(app, entity_index, target_x, target_y),
+        }
+        let world = match world_opt {
+            .Some(w) => w,
+            .None => return,
+        }
+        target_x = world.x
+        target_y = world.y
+    }
+
+    match heading_index_toward(boat.position.x.to_i32(), boat.position.z.to_i32(), target_x, target_y) {
+        .Some(heading) => app.send_set_heading(heading),
+        .None => {}
+    }
+}
+
+fn project_deck_to_world(app: game.App, entity_index: i32, fine_x: i32, fine_y: i32) -> Option<game.CameraPosition> {
+    match app.renderer {
+        .Some(renderer) => match renderer.project_deck_to_world(entity_index, fine_x.to_f64(), fine_y.to_f64()) {
+            .Some(p) => .Some(game.CameraPosition { x: p.x.to_i32(), y: p.y.to_i32(), level: 0 }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn pick_clicked_sea_point(mut app: game.App, entity_index: i32) -> Option<game.CameraPosition> needs { host.Cache, host.Log, host.Clock } {
+    let click_x: f64 = app.input_manager.left_click_x
+    let click_y: f64 = app.input_manager.left_click_y
+    let picked: Option<render.SeaWorldPoint> = match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            let value: Option<render.SeaWorldPoint> = renderer.pick_sea_point(mut app, entity_index, click_x, click_y)
+            match move app.renderer {
+                .Some(placeholder) => {
+                    app.renderer = .Some(move placeholder)
+                    render.WebGLOsrsRenderer.release(move renderer)
+                }
+                .None => {
+                    app.renderer = .Some(move renderer)
+                }
+            }
+            value
+        },
+        .None => {
+            app.renderer = .None
+            .None
+        },
+    }
+    match picked {
+        .Some(pt) => .Some(game.CameraPosition { x: pt.x.to_i32(), y: pt.y.to_i32(), level: 0 }),
+        .None => .None,
+    }
+}
+
+/// Steers to a heading (0-15) picked on the minimap. Does nothing off a boat.
+pub fn steer_to_heading(mut app: game.App, heading: i32) needs { host.Net, host.Log } {
+    let entity_index = get_local_world_view_id(app)
+    if entity_index < 0 { return }
+    match app.world_view_manager.get_world_entity(entity_index) {
+        .Some(entity) => {
+            if entity.has_position { app.send_set_heading(heading) }
+        }
+        .None => {}
+    }
+}
+
+/// Packed heading (0-15) from one fine position to another; None when they
+/// coincide within half a tile.
+pub fn heading_index_toward(from_x: i32, from_y: i32, to_x: i32, to_y: i32) -> Option<i32> {
+    let dx = to_x - from_x
+    let dy = to_y - from_y
+    if dx.abs() < HELM_FINE_UNITS_PER_TILE / 2 && dy.abs() < HELM_FINE_UNITS_PER_TILE / 2 {
+        return .None
+    }
+    // Angle 0 faces south and increases clockwise seen from above (512 = west).
+    let angle = (-dx.to_f64()).atan2(-dy.to_f64()) * (1024.0 / (rs.TAU / 2.0))
+    .Some(js.to_int32((angle / HEADING_STEP.to_f64()).round()) & 15)
+}
+
+/// Whether a tile of a world entity's scene is part of the entity: one of
+/// the zones its template fills, as the OSRS world entity covers whole
+/// zones. The rest of the scene is drawn sea.
+pub fn is_in_entity_zones(view: HelmDeckView, tile_x: i32, tile_y: i32) -> bool {
+    if tile_x < view.base_x || tile_y < view.base_y { return false }
+    let zone_x = js.sar(tile_x - view.base_x, 3)
+    let zone_y = js.sar(tile_y - view.base_y, 3)
+    for plane in view.template_chunks.view_of() {
+        if template_at(plane, zone_x, zone_y) != -1 { return true }
+    }
+    false
+}
+
+fn template_at(plane: Vec<Vec<i32>>, zone_x: i32, zone_y: i32) -> i32 {
+    if zone_x < 0 || zone_x.to_u64() >= plane.len() { return -1 }
+    let column = plane[zone_x.to_u64()].clone()
+    if zone_y < 0 || zone_y.to_u64() >= column.len() { return -1 }
+    column[zone_y.to_u64()]
+}

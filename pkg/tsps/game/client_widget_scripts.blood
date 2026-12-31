@@ -1,0 +1,656 @@
+namespace game
+
+// OsrsClient mobile refreshes, hotkeys, tab switching and the widget
+// script-event machinery (game/OsrsClient.ts:4901-5573), plus the
+// cross-cutting task state those need.
+
+const W_POPOUT_ROOT: i32 = 728 << 16
+const W_MOBILE_POPUP_LAYOUT_SCRIPT: i32 = 3938
+const W_TAP_TO_DROP_REFRESH_SCRIPT: i32 = 2359
+const W_SCRIPT_TAB_SWITCH: i32 = 914
+const W_SCRIPT_TAB_OPEN: i32 = 71
+const W_ESC_POPUP_DISMISS_SCRIPT: i32 = 1205
+const W_SCRIPT_AGILITY_HIGHLIGHTS: i32 = 5167
+const W_VARC_ACTIVE_TAB: i32 = 171
+const W_VARC_MESLAYERMODE: i32 = 5
+const W_ESCAPE_TAB_SHORTCUT: i32 = 3
+const W_FLOATER_CHILD: i32 = 18
+const W_AGILITY_HELPER_HIGHLIGHT_ENABLED: i32 = 12380
+const W_HELPER_AGILITY_HIGHLIGHTED_COURSE: i32 = 13140
+const W_KEYBINDING_MOBILE_HOTKEY_VARBIT: i32 = 6352
+const W_SCRIPT_RETRY_LIMIT: i32 = 40
+const W_SCRIPT_RETRY_MS: f64 = 250.0
+
+/// Completion of the deferred-script callers that need work afterwards.
+@derive(Copy)
+pub enum ClientScriptContinuation {
+    None,
+    HotkeyRefresh { mobile: bool, next: u64 },
+    TileMenuOp(i32),
+    NpcMenuOp(i32),
+}
+
+@derive(Copy)
+pub enum ClientScriptGuard {
+    None,
+    MobileRoot,
+}
+
+pub enum PendingClientScript {
+    Ints { args: Vec<i32>, guard: ClientScriptGuard, done: ClientScriptContinuation },
+    OnLoad { widget_uid: i32, generation: i32, listener: Vec<rs.cs2.Cs2Value> },
+}
+
+pub struct ClientScriptRetry {
+    pub script_id: i32,
+    pub attempt: i32,
+    pub next_ms: f64,
+    pub action: PendingClientScript,
+}
+
+/// Cross-cutting client-action state held on the game.App: deferred script
+/// retries, the pending login-after-assets send, the sparse prefetch
+/// poll, the world-switch confirmation hop and the logout continuation.
+pub struct ClientActionTasks {
+    pub script_retries: Vec<ClientScriptRetry> = [],
+    pub fullscreen_gesture_pending: bool = false,
+    pub fullscreen_active: bool = false,
+    pub login_after_assets: bool = false,
+    pub login_assets_failed: bool = false,
+    pub sparse_prefetch_pending: bool = false,
+    pub sparse_prefetch_next_ms: f64 = 0.0,
+    pub confirm_hop_server: Option<game.login.renderer.ServerListEntry> = .None,
+    pub confirm_hop_ticks_left: i32 = -1,
+    pub confirm_hop_deadline_ms: f64 = 0.0,
+    pub pending_logout_after: Option<LogoutContinuation> = .None,
+}
+
+pub fn App.schedule_mobile_popout_layout(mut app: game.App) {
+    if app.mobile_popout_layout_queued { return }
+    app.mobile_popout_layout_queued = true
+}
+
+pub fn App.load_script(mut app: game.App, script_id: i32) -> Option<rs.cs2.Script> needs { host.Cache, host.Log } {
+    let loader = std.mem.replace(mut app.client_scripts, game.cs2.ClientScriptLoader.new())
+    let loaded = game.cs2.ClientScriptLoader.load(mut loader, app.cache_system, mut app, script_id)
+    let shell = std.mem.replace(mut app.client_scripts, move loader)
+    game.cs2.ClientScriptLoader.release(move shell)
+    loaded
+}
+
+pub fn App.run_client_script_with_ints(mut app: game.App, script_id: i32, args: [i32]) -> bool needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let .Some(script) = app.load_script(script_id) else { return false }
+    rs.cs2.run_cs2(mut app, move script, args, [], [])
+    true
+}
+
+/// Runs a cache script once its group has streamed in, then `done`. The
+/// original's timed `loadWithRetry` becomes a retry queued for the page's
+/// group-arrival report (`retry_client_script_group`) and the tick poll,
+/// bounded by the same 40 attempts at 250 ms.
+pub fn App.run_client_script_when_ready(mut app: game.App, script_id: i32, args: [i32], done: ClientScriptContinuation = .None, guard: ClientScriptGuard = .None) needs { host.Cache, host.Clock, host.Log, host.Dom, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, gl.Gl, host.Timer } {
+    if !client_script_guard_valid(app, guard) {
+        finish_client_script_continuation(mut app, done)
+        return
+    }
+    if app.run_client_script_with_ints(script_id, args) {
+        finish_client_script_continuation(mut app, done)
+        return
+    }
+    let action = PendingClientScript.Ints { args: args.to_vec(), guard, done }
+    if request_missing_client_script(mut app, script_id, move action) { return }
+    finish_client_script_continuation(mut app, done)
+}
+
+fn client_script_guard_valid(app: game.App, guard: ClientScriptGuard) -> bool {
+    match guard {
+        .None => true,
+        .MobileRoot => app.widget_manager.root_interface == MOBILE_ROOT_INTERFACE_ID,
+    }
+}
+
+fn request_missing_client_script(mut app: game.App, script_id: i32, move action: PendingClientScript) -> bool needs { host.Cache, host.Clock } {
+    // A missing streamed archive is different from an absent/malformed script.
+    let index = rs.cache.IDX_DAT2_CLIENT_SCRIPT
+    let .Some(script_index) = app.cache_system.get_index(index) else { return false }
+    if !script_index.archive_exists(script_id) || host.Cache.size(index, script_id) >= 0 { return false }
+    host.Cache.request(index, script_id)
+    app.client_action_tasks.script_retries.push(ClientScriptRetry {
+        script_id,
+        attempt: 1,
+        next_ms: host.Clock.now_ms() + W_SCRIPT_RETRY_MS,
+        action: move action,
+    })
+    true
+}
+
+/// The page reports a cache group arrived: retry its pending script now.
+pub fn App.retry_client_script_group(mut app: game.App, index_id: i32, archive_id: i32) needs { host.Cache, host.Clock, host.Log, host.Dom, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, gl.Gl, host.Timer } {
+    if index_id != rs.cache.IDX_DAT2_CLIENT_SCRIPT { return }
+    poll_client_script_retries(mut app, host.Clock.now_ms(), .Some(archive_id))
+}
+
+// Completions can enqueue the next script. Drain the original batch,
+// preserving the order of continuations registered for the same archive.
+fn poll_client_script_retries(mut app: game.App, now: f64, ready_id: Option<i32>) needs { host.Cache, host.Clock, host.Log, host.Dom, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, gl.Gl, host.Timer } {
+    if app.client_action_tasks.script_retries.is_empty() { return }
+    let pending: Vec<ClientScriptRetry> = std.mem.replace(mut app.client_action_tasks.script_retries, [])
+    for retry in move pending {
+        let ClientScriptRetry { script_id, attempt, next_ms, action } = retry
+        let due: bool = ready_id == .Some(script_id) || now >= next_ms
+        if !due {
+            app.client_action_tasks.script_retries.push(ClientScriptRetry { script_id, attempt, next_ms, action })
+            continue
+        }
+        if !pending_client_script_valid(app, action.clone()) {
+            match action.clone() {
+                .OnLoad { widget_uid, generation: _, listener: _ } => {
+                    app.pending_script_retries.remove("${script_id}:${widget_uid}")
+                },
+                _ => {},
+            }
+            continue
+        }
+        let script = app.load_script(script_id)
+        if script.is_none() && attempt < W_SCRIPT_RETRY_LIMIT && host.Cache.size(rs.cache.IDX_DAT2_CLIENT_SCRIPT, script_id) < 0 {
+            app.client_action_tasks.script_retries.push(ClientScriptRetry {
+                script_id,
+                attempt: attempt + 1,
+                next_ms: now + W_SCRIPT_RETRY_MS,
+                action,
+            })
+            continue
+        }
+        match action {
+            .Ints { args, guard: _, done } => {
+                if move script is .Some(s) { rs.cs2.run_cs2(mut app, move s, args.view_of(), [], []) }
+                finish_client_script_continuation(mut app, done)
+            },
+            .OnLoad { widget_uid, generation: _, listener } => {
+                app.pending_script_retries.remove("${script_id}:${widget_uid}")
+                if script.is_some() {
+                    execute_script_listener_type(mut app, widget_uid, listener.view_of(), rs.cs2.ScriptEvent {}, "onLoad")
+                } else {
+                    host.Log.line("[widget:onLoad] Script ${script_id} not found in cache")
+                }
+            },
+        }
+    }
+}
+
+fn pending_client_script_valid(app: game.App, action: PendingClientScript) -> bool {
+    match action {
+        .Ints { args: _, guard, done: _ } => client_script_guard_valid(app, guard),
+        .OnLoad { widget_uid, generation, listener } => {
+            if generation != app.script_retry_generation { return false }
+            let .Some(w) = app.widget_manager.widget_by_uid(widget_uid) else { return false }
+            widget_listener_matches_snapshot(w.on_load.clone(), listener.view_of())
+        },
+    }
+}
+
+fn finish_client_script_continuation(mut app: game.App, done: ClientScriptContinuation) needs { host.Cache, host.Clock, host.Log, host.Dom, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, gl.Gl, host.Timer } {
+    match done {
+        .None => {},
+        .HotkeyRefresh { mobile, next } => run_mobile_hotkey_refresh(mut app, mobile, next),
+        .TileMenuOp(packed) => {
+            let clear: bool = match app.client_owned_ops.tile_target.clone() {
+                .Some(target) => target.packed == packed,
+                .None => false,
+            }
+            if clear { app.client_owned_ops.tile_target = .None }
+            app.close_menu()
+        },
+        .NpcMenuOp(uid) => {
+            let clear: bool = match app.client_owned_ops.npc_target.clone() {
+                .Some(target) => target.uid == uid,
+                .None => false,
+            }
+            if clear { app.client_owned_ops.npc_target = .None }
+            app.close_menu()
+        },
+    }
+}
+
+pub fn App.schedule_mobile_tap_to_drop_refresh(mut app: game.App) {
+    if app.mobile_tap_to_drop_refresh_queued { return }
+    app.mobile_tap_to_drop_refresh_queued = true
+}
+
+pub fn App.schedule_mobile_hotkey_feature_refresh(mut app: game.App) {
+    if app.mobile_hotkey_feature_refresh_queued { return }
+    app.mobile_hotkey_feature_refresh_queued = true
+}
+
+fn hotkey_refresh_script(mobile: bool, index: u64) -> Option<i32> {
+    if mobile {
+        if index == 0 { return .Some(7581) }
+        if index == 1 { return .Some(7587) }
+        if index == 2 { return .Some(6684) }
+        return .None
+    }
+    if index == 0 { return .Some(7581) }
+    if index == 1 { return .Some(7468) }
+    if index == 2 { return .Some(6681) }
+    if index == 3 { return .Some(6684) }
+    .None
+}
+
+fn run_mobile_hotkey_refresh(mut app: game.App, mobile: bool, next: u64) needs { host.Cache, host.Clock, host.Log, host.Dom, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, gl.Gl, host.Timer } {
+    let .Some(script_id) = hotkey_refresh_script(mobile, next) else { return }
+    app.run_client_script_when_ready(script_id, [], .HotkeyRefresh { mobile, next: next + 1 })
+}
+
+/// The setTimeout(0) refreshes of the original, polled between frames:
+/// deferred scripts, then the popout layout, then (only when no script is
+/// running) tap-to-drop and the hotkey feature scripts.
+pub fn App.poll_widget_script_tasks(mut app: game.App, now: f64) needs { host.Cache, host.Clock, host.Log, host.Dom, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, gl.Gl, host.Timer } {
+    poll_client_script_retries(mut app, now, .None)
+    if app.mobile_popout_layout_queued {
+        app.mobile_popout_layout_queued = false
+        if app.widget_manager.root_interface == MOBILE_ROOT_INTERFACE_ID && app.widget_manager.has_widget(W_POPOUT_ROOT) {
+            app.run_client_script_with_ints(W_MOBILE_POPUP_LAYOUT_SCRIPT, [])
+        }
+    }
+    let vm_running: bool = false
+    for vm in app.cs2_vms.view_of() {
+        if vm.is_executing { vm_running = true }
+    }
+    if vm_running { return }
+    if app.mobile_tap_to_drop_refresh_queued {
+        app.mobile_tap_to_drop_refresh_queued = false
+        if app.widget_manager.root_interface == MOBILE_ROOT_INTERFACE_ID {
+            app.run_client_script_when_ready(W_TAP_TO_DROP_REFRESH_SCRIPT, [], .None, .MobileRoot)
+        }
+    }
+    if app.mobile_hotkey_feature_refresh_queued {
+        app.mobile_hotkey_feature_refresh_queued = false
+        let mobile: bool = rs.cs2.is_mobile_client(.Some(app.widget_manager.root_interface), app.login_state.device.is_mobile_mode())
+            || app.var_manager.get_varbit(W_KEYBINDING_MOBILE_HOTKEY_VARBIT) == 1
+        run_mobile_hotkey_refresh(mut app, mobile, 0)
+    }
+}
+
+/// A custom panel's hotkeys run before the side-panel bindings. True when
+/// the key goes no further.
+pub fn App.handle_hotkeys(mut app: game.App, event: RawKeyEvent) -> bool needs { host.Cache, host.Clock, host.Log, host.Net, host.Dom, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, gl.Gl, host.Timer } {
+    if app.is_logged_in() {
+        let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+        let consumed: bool = rt.handle_hotkey(mut app, widgets.custom.HotkeyEvent {
+            key: event.key.clone(),
+            repeat: event.repeat,
+            ctrl: event.ctrl,
+            alt: event.alt,
+            meta: event.meta,
+        })
+        app.custom_interfaces = move rt
+        if consumed { return true }
+    }
+    app.handle_side_panel_hotkey(event)
+}
+
+pub fn App.handle_side_panel_hotkey(mut app: game.App, event: RawKeyEvent) -> bool needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    if !app.is_logged_in() || event.repeat { return false }
+    let .Some(tab) = app.resolve_key_shortcut(event) else { return false }
+    if (event.key == "Escape" || event.code == "Escape") && app.escape_leaves_side_panel() { return false }
+    let keeps_panel_open = app.var_manager.get_varbit(common.VARBIT_HOTKEY_CANNOT_CLOSE_SIDEPANEL) == 1
+    app.switch_to_tab(tab, false, !keeps_panel_open)
+    event.key != "Escape"
+}
+
+pub fn App.escape_leaves_side_panel(mut app: game.App) -> bool needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let mode = app.var_manager.get_varc_int(W_VARC_MESLAYERMODE)
+    if mode == 11 || mode == 14 || mode == 17 || mode == 18 { return true }
+    if app.var_manager.get_varbit(common.VARBIT_KEYBINDING_ESC_TO_CLOSE) == 0 { return false }
+    let dismissed_popup = app.run_escape_popup_dismiss()
+    let floater = app.map_gameframe_target_uid(js.shl(STANDARD_GAMEFRAME_ROOT, 16) | W_FLOATER_CHILD)
+    (floater != -1 && app.widget_manager.get_sub_interface(floater).is_some())
+        || game.widgets.input.has_open_modal(app) || dismissed_popup
+}
+
+pub fn App.run_escape_popup_dismiss(mut app: game.App) -> bool needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    for vm in app.cs2_vms.view_of() {
+        if vm.is_executing { return false }
+    }
+    let .Some(script) = app.load_script(W_ESC_POPUP_DISMISS_SCRIPT) else { return false }
+    let state = rs.cs2.run_cs2(mut app, move script, [], [], [])
+    if state == .Aborted {
+        host.Log.line("[OsrsClient] script 1205 failed")
+        return false
+    }
+    let n = app.cs2_vms.len()
+    if n == 0 || app.cs2_vms[n - 1].int_stack.is_empty() { return false }
+    app.cs2_vms[n - 1].int_stack[0] == 1
+}
+
+pub fn App.resolve_key_shortcut(mut app: game.App, event: RawKeyEvent) -> Option<i32> needs { host.Cache, host.Clock, host.Log } {
+    if event.key == "Escape" || event.code == "Escape" { return .Some(W_ESCAPE_TAB_SHORTCUT) }
+    let pressed_opt = match hotkey_function_key_number(event.key.clone()) {
+        .Some(n) => Option.Some(n),
+        .None => hotkey_function_key_number(event.code.clone()),
+    }
+    let .Some(pressed) = pressed_opt else { return .None }
+    if pressed < 1 || pressed > 12 { return .None }
+    keybinding_tab_for(pressed, { id => app.var_manager.get_varbit(id) })
+}
+
+fn hotkey_function_key_number(key: str) -> Option<i32> {
+    let length = key.len()
+    if (length != 2 && length != 3) || key.byte(0) != 70 { return .None }
+    let first = key.byte(1).to_i32() - 48
+    if first < 0 || first > 9 { return .None }
+    if length == 2 { return .Some(first) }
+    let second = key.byte(2).to_i32() - 48
+    if second < 0 || second > 9 { return .None }
+    .Some(first * 10 + second)
+}
+
+pub fn App.switch_to_tab(mut app: game.App, tab: i32, force_open: bool = false, closes_open_tab: bool = true) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    if force_open && app.var_manager.get_varc_int(W_VARC_ACTIVE_TAB) == tab { return }
+    let display_enum: i32 = match app.widget_manager.root_interface {
+        165 => 1132,
+        548 => 1129,
+        164 => 1131,
+        _ => 1130,
+    }
+    let ran = if closes_open_tab {
+        app.run_client_script_with_ints(W_SCRIPT_TAB_SWITCH, [1, display_enum, tab])
+    } else {
+        app.run_client_script_with_ints(W_SCRIPT_TAB_OPEN, [display_enum, tab, 0, 0])
+    }
+    if !ran { app.var_manager.set_varc_int(W_VARC_ACTIVE_TAB, tab) }
+}
+
+pub fn substitute_widget_script_magic_args(args: [i32], widget_uid: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for value in args {
+        if value == rs.cs2.SCRIPT_ARG_MAGIC_WIDGET_ID {
+            out.push(widget_uid)
+        } else if value == rs.cs2.SCRIPT_ARG_MAGIC_MOUSE_X || value == rs.cs2.SCRIPT_ARG_MAGIC_MOUSE_Y {
+            out.push(0)
+        } else if value == rs.cs2.SCRIPT_ARG_MAGIC_OP_INDEX {
+            out.push(1)
+        } else if value == rs.cs2.SCRIPT_ARG_MAGIC_WIDGET_CHILD_INDEX
+            || value == rs.cs2.SCRIPT_ARG_MAGIC_DRAG_TARGET_ID
+            || value == rs.cs2.SCRIPT_ARG_MAGIC_DRAG_TARGET_CHILD_INDEX {
+            out.push(-1)
+        } else {
+            out.push(value)
+        }
+    }
+    out
+}
+
+pub fn App.run_widget_scoped_client_script(mut app: game.App, widget_uid: i32, script_id: i32, args: [WidgetArg], phase: str) needs { host.Cache, host.Log, host.Net, host.Clock, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let .Some(script) = app.load_script(script_id) else { return }
+    let ints: Vec<i32> = []
+    let objects: Vec<rs.cs2.Cs2Value> = []
+    for arg in args {
+        match arg.clone() {
+            .Int(value) => ints.push(value),
+            .Str(value) => objects.push(.Str(value)),
+            .Long(value) => ints.push(js.to_int32(value.to_f64())),
+            .Null => {},
+        }
+    }
+    let (uid, component, child): (i32, i32, i32) = if app.widget_manager.widget_by_uid(widget_uid) is .Some(w) {
+        (w.uid, if w.file_id == -1 { w.parent_uid } else { w.uid }, w.child_index)
+    } else { (-1, -1, -1) }
+    let ints: Vec<i32> = substitute_widget_script_magic_args(ints.view_of(), uid)
+    let vm = take_client_vm(mut app)
+    let active = vm.active_widget
+    let dot = vm.dot_widget
+    let prev_context = vm.event_context.clone()
+    vm.active_widget = uid
+    vm.dot_widget = uid
+    vm.event_context.component_id = component
+    vm.event_context.component_index = child
+    host.Log.line("[${phase}_script] Running script ${script_id} on widget ${widget_uid}")
+    vm.execute(mut app, move script, ints.view_of(), objects.view_of(), [], rs.cs2.MAX_OPCOUNT)
+    vm.active_widget = active
+    vm.dot_widget = dot
+    vm.event_context = prev_context
+    return_client_vm(mut app, move vm)
+}
+
+pub fn App.update_widgets(mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    widgets.WidgetManager.sync_mobile_chat_toggle(mut app)
+    let root = app.widget_manager.root_interface
+    if root != -1 {
+        let width = app.widget_manager.canvas_width
+        let height = app.widget_manager.canvas_height
+        if width != app.last_layout_width || height != app.last_layout_height || root != app.last_layout_root_interface {
+            app.last_layout_width = width
+            app.last_layout_height = height
+            app.last_layout_root_interface = root
+            let roots: Vec<i32> = app.widget_manager.get_all_group_roots(root)
+            let wm = std.mem.replace(mut app.widget_manager, widgets.WidgetManager.new())
+            for uid in roots.view_of() { widgets.layout.layout_widgets(mut wm, mut app, uid, width, height) }
+            let wm_fresh = std.mem.replace(mut app.widget_manager, wm)
+            let _ = move wm_fresh
+            widgets.WidgetManager.trigger_resize(mut app)
+            let wm = std.mem.replace(mut app.widget_manager, widgets.WidgetManager.new())
+            for uid in roots.view_of() { widgets.layout.layout_widgets(mut wm, mut app, uid, width, height) }
+            let wm_fresh = std.mem.replace(mut app.widget_manager, wm)
+            let _ = move wm_fresh
+        }
+    }
+    game.widgets.fit_all_settings_beside_side_panel(mut app)
+}
+
+pub fn App.process_widget_timers(mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    game.widgets.WidgetTransmitProcessor.process_widget_timers(mut app)
+}
+
+pub fn App.process_widget_transmits(mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    game.widgets.WidgetTransmitProcessor.process_widget_transmits(mut app)
+    if !app.is_logged_in() { return }
+    let course: Option<i32> = if app.var_manager.get_varbit(W_AGILITY_HELPER_HIGHLIGHT_ENABLED) == 1 {
+        .Some(app.var_manager.get_varbit(W_HELPER_AGILITY_HIGHLIGHTED_COURSE))
+    } else { .None }
+    if course == app.highlighted_agility_course { return }
+    app.highlighted_agility_course = course
+    if course is .Some(id) { let _ = app.run_client_script_with_ints(W_SCRIPT_AGILITY_HIGHLIGHTS, [id]) }
+}
+
+pub fn App.run_mouse_following_timers(mut app: game.App) needs { host.Net, host.Storage, host.Log, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    let x = app.input_manager.mouse_x
+    let y = app.input_manager.mouse_y
+    game.widgets.WidgetTransmitProcessor.run_mouse_following_timers(mut app, x, y)
+}
+
+pub fn App.refresh_mouseover_after_pick(mut app: game.App) needs { host.Net, host.Storage, host.Log, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    if !app.is_logged_in() { return }
+    let ui_hidden: bool = match app.renderer {
+        .Some(renderer) => renderer.ui_hidden,
+        .None => false,
+    }
+    if ui_hidden { return }
+    let entry: Option<str> = if app.menu_open {
+        .None
+    } else {
+        let top = rs.cs2.min_menu_snapshot(mut app)
+        .Some("${top.option}|${top.target}|${top.num_ops}")
+    }
+    game.widgets.WidgetTransmitProcessor.run_mouse_following_timers_for_entry(mut app, move entry)
+}
+
+pub fn App.trigger_initial_var_transmit_for_group(mut app: game.App, group_id: i32) needs { host.Log, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    game.widgets.WidgetTransmitProcessor.trigger_initial_var_transmit_for_group(mut app, group_id)
+}
+
+pub fn App.flush_widget_events(mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    app.process_widget_transmits()
+    app.process_widget_timers()
+    app.process_script_events()
+}
+
+pub fn App.trigger_inv_transmit_for_group(mut app: game.App, group_id: i32) needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    if app.widget_manager.get_group(group_id).is_none() { return }
+    let count = app.transmit_cycles.changed_inv_count
+    let stack: Vec<i32> = app.widget_manager.get_all_group_roots(group_id)
+    while !stack.is_empty() {
+        let uid: i32 = match try stack.pop() {
+            .Ok(value) => value,
+            .Err(_) => break,
+        }
+        if app.widget_manager.widget_cloned(uid) is .Some(node) {
+            let children: Vec<i32> = node.children.clone()
+            if !node.inv_transmit_triggers.is_empty() {
+                app.invoke_widget_event_handler(uid, "onInvTransmit", rs.cs2.ScriptEvent {})
+                let updated = node
+                updated.last_changed_inv_count = count
+                app.widget_manager.replace_widget(move updated)
+            }
+            let j = children.len()
+            while j > 0 {
+                j -= 1
+                if children[j] >= 0 { stack.push(children[j]) }
+            }
+        }
+        for child_uid in app.widget_manager.get_static_children_by_parent_uid(uid) {
+            stack.push(child_uid)
+        }
+    }
+}
+
+pub fn App.is_point_over_widget(mut app: game.App, px: f64, py: f64) -> bool {
+    game.widgets.WidgetInteractionController.is_point_over_widget(mut app, px, py)
+}
+
+pub fn App.apply_minimap_wheel_zoom(mut app: game.App, notches: f64) {
+    app.minimap_zoom = std.num.clamp(app.minimap_zoom - notches * 0.25, 2.0, 8.0)
+}
+
+pub fn App.handle_ui_input(mut app: game.App) needs { host.Dom, host.Log, host.Cache, host.Clock, host.Net, host.Http, host.Storage, host.Jobs, host.Audio, host.Random, gl.Gl, host.Timer } {
+    game.widgets.WidgetInputController.handle_ui_input(mut app)
+}
+
+pub fn App.handle_ui_hover(mut app: game.App) needs { host.Log, host.Cache, host.Clock, host.Net, host.Http, host.Storage, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    game.widgets.WidgetInputController.handle_ui_hover(mut app)
+}
+
+pub fn App.close_modal_interface(mut app: game.App) -> bool {
+    game.widgets.input.close_open_modal(mut app)
+}
+
+/// Called on a full game reset: queued onLoad retries lose their
+/// generation and the dedupe set clears (TS resetClientState).
+pub fn App.invalidate_script_retries(mut app: game.App) {
+    app.script_retry_generation += 1
+    app.pending_script_retries.clear()
+}
+
+pub fn App.execute_widget_on_load(mut app: game.App, widget_uid: i32, listener: [rs.cs2.Cs2Value]) needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let .Some(script_id) = widget_listener_script_id(listener) else { return }
+    if app.load_script(script_id).is_some() {
+        execute_script_listener_type(mut app, widget_uid, listener, rs.cs2.ScriptEvent {}, "onLoad")
+        return
+    }
+    let key: str = "${script_id}:${widget_uid}"
+    if app.pending_script_retries.contains(key.clone()) { return }
+    app.pending_script_retries.insert(key.clone())
+    let action = PendingClientScript.OnLoad { widget_uid, generation: app.script_retry_generation, listener: listener.to_vec() }
+    if !request_missing_client_script(mut app, script_id, move action) {
+        app.pending_script_retries.remove(key)
+        host.Log.line("[widget:onLoad] Script ${script_id} not found in cache")
+    }
+}
+
+fn widget_listener_script_id(listener: [rs.cs2.Cs2Value]) -> Option<i32> {
+    if listener.len() > 0 && listener[0] is .Int(id) && id > 0 { return .Some(id) }
+    .None
+}
+
+fn take_client_vm(mut app: game.App) -> rs.cs2.Cs2Vm {
+    match try app.cs2_vms.pop() {
+        .Ok(vm) => vm,
+        .Err(_) => rs.cs2.Cs2Vm.new(),
+    }
+}
+
+fn return_client_vm(mut app: game.App, move vm: rs.cs2.Cs2Vm) {
+    app.cs2_vms.push(move vm)
+}
+
+pub fn App.execute_script_listener(mut app: game.App, widget_uid: i32, listener: [rs.cs2.Cs2Value], context: rs.cs2.ScriptEvent) needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let _ = execute_script_listener_type(mut app, widget_uid, listener, context, "")
+}
+
+fn execute_script_listener_type(mut app: game.App, widget_uid: i32, listener: [rs.cs2.Cs2Value], context: rs.cs2.ScriptEvent, event_type: str) -> bool needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    if listener.is_empty() { return false }
+    let vm = take_client_vm(mut app)
+    let ran = vm.execute_script_listener(mut app, widget_uid, listener, context, event_type)
+    return_client_vm(mut app, move vm)
+    ran
+}
+
+pub fn App.invoke_widget_event_handler(mut app: game.App, widget_uid: i32, event_type: str, event: rs.cs2.ScriptEvent) -> bool needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let vm = take_client_vm(mut app)
+    let ran = vm.invoke_event_handler(mut app, widget_uid, event_type, event)
+    return_client_vm(mut app, move vm)
+    ran
+}
+
+pub fn App.run_script_event(mut app: game.App, event: rs.cs2.ScriptEvent) -> bool needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let vm = take_client_vm(mut app)
+    let ran = vm.run_script_event(mut app, event)
+    return_client_vm(mut app, move vm)
+    ran
+}
+
+pub fn App.queue_script_event(mut app: game.App, move event: rs.cs2.ScriptEvent, priority: i32 = 0) {
+    match priority {
+        1 => app.script_events2.push(move event),
+        2 => app.script_events3.push(move event),
+        _ => app.script_events.push(move event),
+    }
+}
+
+pub fn App.process_script_events(mut app: game.App) needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    // The timer pass (not the normal queue) runs first, then deferred, then normal.
+    // Work queued into a later pass is eligible this tick. As in TS, work appended
+    // into the queue currently being drained is discarded with that batch.
+    for priority in [1i32, 2, 0] {
+        let events: Vec<rs.cs2.ScriptEvent> = match priority {
+            1 => std.mem.replace(mut app.script_events2, []),
+            2 => std.mem.replace(mut app.script_events3, []),
+            _ => std.mem.replace(mut app.script_events, []),
+        }
+        for event in move events {
+            if priority == 1 && event.timer_args_snapshot is .Some(snapshot) {
+                let .Some(w) = app.widget_manager.widget_by_uid(event.widget_uid) else { continue }
+                if !widget_listener_matches_snapshot(w.on_timer.clone(), snapshot.view_of()) { continue }
+            }
+            if !app.is_widget_valid(event.widget_uid) { continue }
+            app.run_script_event(event)
+        }
+        match priority {
+            1 => app.script_events2.clear(),
+            2 => app.script_events3.clear(),
+            _ => app.script_events.clear(),
+        }
+    }
+}
+
+fn widget_listener_matches_snapshot(listener: Option<Vec<widgets.ScriptArg>>, snapshot: [rs.cs2.Cs2Value]) -> bool {
+    let .Some(args) = listener else { return false }
+    if args.len() != snapshot.len() { return false }
+    for i in 0..args.len() {
+        let equal = match (args[i].clone(), snapshot[i].clone()) {
+            (.Int(a), .Int(b)) => a == b,
+            (.Str(a), .Str(b)) => a == b,
+            (.Undefined, .Null) => true,
+            _ => false,
+        }
+        if !equal { return false }
+    }
+    true
+}
+
+pub fn App.is_widget_valid(app: game.App, uid: i32) -> bool {
+    match app.widget_manager.widget_by_uid(uid) {
+        .Some(w) => !w.hidden,
+        .None => false,
+    }
+}

@@ -1,0 +1,491 @@
+// render/PerformanceProfiler.ts: timing for render phases, logged every
+// second. The TS module singleton is the renderer's `profiler` field.
+//
+// Dropped, with common/debug: the FrameRecorder marks in start/end_phase.
+// The Chrome-only performance.memory heap block is skipped (no host op
+// exposes it; snapshot.memory stays .None, as on non-Chrome browsers) —
+// heap tracking fields are therefore omitted. last_log_time starts at 0
+// and is seeded from the clock on the first frame.
+namespace render
+
+pub struct ProfilerPhaseTiming {
+    pub total: f64 = 0.0
+    pub count: i32 = 0
+    pub max: f64 = 0.0
+    pub samples: Vec<f64> = []
+}
+
+pub struct ProfilerGaugeTiming {
+    pub total: f64 = 0.0
+    pub count: i32 = 0
+    pub min: f64 = 0.0
+    pub max: f64 = 0.0
+    pub last: f64 = 0.0
+}
+
+/// PerfPhaseAggregate (common/debug/PerfSnapshot.ts, defined here since
+/// common/debug is dropped).
+pub struct PerfPhaseAggregate {
+    pub avg: f64
+    pub min: f64
+    pub max: f64
+    pub last: f64
+    pub samples: i32
+    pub p95: f64
+    pub pct: f64
+}
+
+/// PerfValueAggregate (common/debug/PerfSnapshot.ts).
+pub struct PerfValueAggregate {
+    pub avg: f64
+    pub min: f64
+    pub max: f64
+    pub last: f64
+    pub samples: i32
+}
+
+/// PerfGpuSnapshot (common/debug/PerfSnapshot.ts).
+pub struct PerfGpuSnapshot {
+    pub avg_ms: f64
+    pub p95_ms: f64
+    pub samples: i32
+}
+
+/// PerfMemorySnapshot (common/debug/PerfSnapshot.ts).
+pub struct PerfMemorySnapshot {
+    pub heap_used_mb: f64
+    pub heap_total_mb: f64
+    pub heap_growth_mb: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProfilerSnapshotSource {
+    Current,
+    Last
+}
+
+pub fn ProfilerSnapshotSource.value_str(s: ProfilerSnapshotSource) -> str {
+    match s {
+        .Current => "current",
+        .Last => "last",
+    }
+}
+
+/// PerformanceProfilerSnapshot (common/debug/PerfSnapshot.ts).
+pub struct PerformanceProfilerSnapshot {
+    pub source: ProfilerSnapshotSource
+    pub enabled: bool
+    pub verbose: bool
+    pub interval_frames: i32
+    pub avg_frame_ms: f64
+    pub p95_frame_ms: f64
+    pub p99_frame_ms: f64
+    pub min_frame_ms: f64
+    pub max_frame_ms: f64
+    pub fps: f64
+    pub fps_trend: f64
+    pub draw_calls: i32
+    pub triangles: i32
+    pub gpu: Option<PerfGpuSnapshot> = .None
+    pub memory: Option<PerfMemorySnapshot> = .None
+    pub phases: std.OrderedMap<str, PerfPhaseAggregate>
+    pub gauges: std.OrderedMap<str, PerfValueAggregate>
+    pub allocations: std.OrderedMap<str, i32>
+}
+
+const PROFILER_MAX_HISTORY: i32 = 60
+
+pub struct PerformanceProfiler {
+    pub enabled: bool = false
+    pub verbose: bool = false
+    priv frame_count: i32 = 0
+    priv total_frame_time: f64 = 0.0
+    priv max_frame_time: f64 = 0.0
+    priv min_frame_time: f64 = 0.0
+    priv frame_samples: Vec<f64> = []
+    priv phases: std.OrderedMap<str, ProfilerPhaseTiming> = std.OrderedMap.new()
+    priv draw_calls: i32 = 0
+    priv triangles: i32 = 0
+    priv gpu_time_ms: f64 = 0.0
+    priv gpu_samples: Vec<f64> = []
+    priv allocations: std.OrderedMap<str, i32> = std.OrderedMap.new()
+    priv gauges: std.OrderedMap<str, ProfilerGaugeTiming> = std.OrderedMap.new()
+    priv last_log_time: f64 = 0.0
+    priv current_phase: Option<str> = .None
+    priv phase_start_time: f64 = 0.0
+    priv fps_history: Vec<f64> = []
+    priv last_snapshot: Option<PerformanceProfilerSnapshot> = .None
+}
+
+pub fn PerformanceProfiler.new() -> PerformanceProfiler {
+    let p = PerformanceProfiler {}
+    p.reset()
+    p
+}
+
+pub fn PerformanceProfiler.reset(mut p: PerformanceProfiler) {
+    p.frame_count = 0
+    p.total_frame_time = 0.0
+    p.max_frame_time = 0.0
+    p.min_frame_time = 0.0
+    p.frame_samples.clear()
+    p.phases.clear()
+    p.draw_calls = 0
+    p.triangles = 0
+    p.gpu_time_ms = 0.0
+    p.gpu_samples.clear()
+    p.allocations.clear()
+    p.gauges.clear()
+}
+
+pub fn PerformanceProfiler.start_frame(mut p: PerformanceProfiler) needs { host.Clock } {
+    if !p.enabled {
+        return
+    }
+    p.phase_start_time = host.Clock.now_ms()
+}
+
+pub fn PerformanceProfiler.end_frame(mut p: PerformanceProfiler, frame_time: f64) needs { host.Log, host.Clock } {
+    if !p.enabled {
+        return
+    }
+    if p.frame_count == 0 {
+        p.min_frame_time = frame_time
+    }
+    p.frame_count += 1
+    p.total_frame_time += frame_time
+    if frame_time > p.max_frame_time {
+        p.max_frame_time = frame_time
+    }
+    if frame_time < p.min_frame_time {
+        p.min_frame_time = frame_time
+    }
+    p.frame_samples.push(frame_time)
+    let now = host.Clock.now_ms()
+    if p.last_log_time == 0.0 {
+        p.last_log_time = now
+    }
+    // Check if 1 second has passed
+    if now - p.last_log_time >= 1000.0 {
+        p.log_stats()
+        p.last_log_time = now
+    }
+}
+
+pub fn PerformanceProfiler.start_phase(mut p: PerformanceProfiler, name: str) needs { host.Clock } {
+    if !p.enabled {
+        return
+    }
+    p.current_phase = .Some(name.clone())
+    p.phase_start_time = host.Clock.now_ms()
+}
+
+pub fn PerformanceProfiler.end_phase(mut p: PerformanceProfiler) needs { host.Clock } {
+    if !p.enabled {
+        return
+    }
+    let .Some(current) = p.current_phase.clone() else { return }
+    let elapsed = host.Clock.now_ms() - p.phase_start_time
+    let phase = match p.phases.remove(current.clone()) {
+        .Some(existing) => existing,
+        .None => ProfilerPhaseTiming {}
+    }
+    phase.total += elapsed
+    phase.count += 1
+    if elapsed > phase.max {
+        phase.max = elapsed
+    }
+    phase.samples.push(elapsed)
+    p.phases.insert(current, move phase)
+    p.current_phase = .None
+}
+
+pub fn PerformanceProfiler.record_draw_call(mut p: PerformanceProfiler, draw_calls: i32, triangle_count: i32) {
+    if !p.enabled {
+        return
+    }
+    p.draw_calls += draw_calls
+    p.triangles += triangle_count
+}
+
+pub fn PerformanceProfiler.record_gpu_time(mut p: PerformanceProfiler, ms: f64) {
+    if !p.enabled || ms.is_nan() || ms.is_infinite() || ms < 0.0 {
+        return
+    }
+    p.gpu_time_ms += ms
+    p.gpu_samples.push(ms)
+}
+
+pub fn PerformanceProfiler.record_allocation(mut p: PerformanceProfiler, type_: str, count: i32) {
+    if !p.enabled {
+        return
+    }
+    let existing = match p.allocations.get_view(type_.clone()) {
+        .Some(v) => v.clone(),
+        .None => 0
+    }
+    p.allocations.insert(type_.clone(), existing + count)
+}
+
+pub fn PerformanceProfiler.record_gauge(mut p: PerformanceProfiler, name: str, value: f64) {
+    if !p.enabled {
+        return
+    }
+    let gauge0 = match p.gauges.remove(name.clone()) {
+        .Some(existing) => existing,
+        .None => ProfilerGaugeTiming {}
+    }
+    let first = gauge0.count == 0
+    gauge0.total += value
+    gauge0.count += 1
+    if first || value < gauge0.min {
+        gauge0.min = value
+    }
+    if first || value > gauge0.max {
+        gauge0.max = value
+    }
+    gauge0.last = value
+    let gauge = gauge0
+    p.gauges.insert(name.clone(), move gauge)
+}
+
+fn profiler_min(samples: [f64]) -> f64 {
+    let m0 = samples[0]
+    let i: u64 = 1
+    while i < samples.len() {
+        if samples[i] < m0 {
+            m0 = samples[i]
+        }
+        i += 1
+    }
+    m0
+}
+
+fn profiler_percentile(samples: [f64], pct: f64) -> f64 {
+    if samples.len() == 0 {
+        return 0.0
+    }
+    if samples.len() == 1 {
+        return samples[0]
+    }
+    let sorted: Vec<f64> = samples.to_vec()
+    // Insertion sort (samples are one second of frames/phases).
+    let i: u64 = 1
+    while i < sorted.len() {
+        let key = sorted[i]
+        let j0: i64 = i.to_i64()
+        let j = j0 - 1
+        while j >= 0 && sorted[j.to_u64()] > key {
+            sorted[(j + 1).to_u64()] = sorted[j.to_u64()]
+            j -= 1
+        }
+        sorted[(j + 1).to_u64()] = key
+        i += 1
+    }
+    let clamped = common.utils.clamp(pct, 0.0, 1.0)
+    let idx = (clamped * (sorted.len() - 1).to_f64()).floor().to_i32()
+    let idx = if idx < 0 { 0 } else if idx > (sorted.len() - 1).to_i32() { (sorted.len() - 1).to_i32() } else { idx }
+    sorted[idx.to_u64()]
+}
+
+fn profiler_build_snapshot(p: PerformanceProfiler, source: ProfilerSnapshotSource) -> Option<PerformanceProfilerSnapshot> {
+    if p.frame_count <= 0 || p.total_frame_time <= 0.0 || p.frame_samples.is_empty() {
+        return .None
+    }
+    let avg_frame_time = p.total_frame_time / p.frame_count.to_f64()
+    let phases: std.OrderedMap<str, PerfPhaseAggregate> = std.OrderedMap.new()
+    for (name, phase) in p.phases.entries() {
+        let avg = if phase.count > 0 { phase.total / phase.count.to_f64() } else { 0.0 }
+        let last = if phase.samples.is_empty() { 0.0 } else { phase.samples[phase.samples.len() - 1] }
+        let min = if phase.samples.is_empty() { 0.0 } else { profiler_min(phase.samples.view_of()) }
+        let pct = if p.total_frame_time > 0.0 { (phase.total / p.total_frame_time) * 100.0 } else { 0.0 }
+        phases.insert(name.clone(), PerfPhaseAggregate {
+            avg,
+            min,
+            max: phase.max,
+            last,
+            samples: phase.samples.len().to_i32(),
+            p95: profiler_percentile(phase.samples.view_of(), 0.95),
+            pct
+        })
+    }
+    let gauges: std.OrderedMap<str, PerfValueAggregate> = std.OrderedMap.new()
+    for (name, gauge) in p.gauges.entries() {
+        gauges.insert(name.clone(), PerfValueAggregate {
+            avg: if gauge.count > 0 { gauge.total / gauge.count.to_f64() } else { 0.0 },
+            min: if gauge.count > 0 { gauge.min } else { 0.0 },
+            max: if gauge.count > 0 { gauge.max } else { 0.0 },
+            last: gauge.last,
+            samples: gauge.count
+        })
+    }
+    let allocations: std.OrderedMap<str, i32> = std.OrderedMap.new()
+    for (name, count) in p.allocations.entries() {
+        allocations.insert(name.clone(), count.clone())
+    }
+    let gpu: Option<PerfGpuSnapshot> = if p.gpu_samples.is_empty() {
+        .None
+    } else {
+        .Some(PerfGpuSnapshot {
+            avg_ms: p.gpu_time_ms / p.gpu_samples.len().to_f64(),
+            p95_ms: profiler_percentile(p.gpu_samples.view_of(), 0.95),
+            samples: p.gpu_samples.len().to_i32()
+        })
+    }
+    .Some(PerformanceProfilerSnapshot {
+        source,
+        enabled: p.enabled,
+        verbose: p.verbose,
+        interval_frames: p.frame_count,
+        avg_frame_ms: avg_frame_time,
+        p95_frame_ms: profiler_percentile(p.frame_samples.view_of(), 0.95),
+        p99_frame_ms: profiler_percentile(p.frame_samples.view_of(), 0.99),
+        min_frame_ms: p.min_frame_time,
+        max_frame_ms: p.max_frame_time,
+        fps: if avg_frame_time > 0.0 { 1000.0 / avg_frame_time } else { 0.0 },
+        fps_trend: p.get_fps_trend(),
+        draw_calls: p.draw_calls,
+        triangles: p.triangles,
+        gpu,
+        memory: .None,
+        phases,
+        gauges,
+        allocations
+    })
+}
+
+pub fn PerformanceProfiler.get_fps_trend(p: PerformanceProfiler) -> f64 {
+    if p.fps_history.len() < 10 {
+        return 0.0
+    }
+    let recent = profiler_window_average(p.fps_history.view_of(), p.fps_history.len() - 5, p.fps_history.len())
+    let older = profiler_window_average(p.fps_history.view_of(), p.fps_history.len() - 10, p.fps_history.len() - 5)
+    recent - older
+}
+
+fn profiler_window_average(samples: [f64], start: u64, end: u64) -> f64 {
+    let sum0: f64 = 0.0
+    let i = start
+    while i < end {
+        sum0 += samples[i]
+        i += 1
+    }
+    sum0 / (end - start).to_f64()
+}
+
+pub fn PerformanceProfiler.get_debug_snapshot(p: PerformanceProfiler) -> Option<PerformanceProfilerSnapshot> {
+    match profiler_build_snapshot(p, .Current) {
+        .Some(current) => .Some(current),
+        .None => match p.last_snapshot.clone() {
+            .Some(last) => {
+                last.source = .Last
+                .Some(last)
+            }
+            .None => .None
+        }
+    }
+}
+
+pub fn PerformanceProfiler.log_stats(mut p: PerformanceProfiler) needs { host.Log } {
+    if p.frame_count == 0 {
+        return
+    }
+    let avg_frame_time = p.total_frame_time / p.frame_count.to_f64()
+    let fps = 1000.0 / avg_frame_time
+    let p95_frame_time = profiler_percentile(p.frame_samples.view_of(), 0.95)
+    let p99_frame_time = profiler_percentile(p.frame_samples.view_of(), 0.99)
+    // Track FPS history for trend detection
+    p.fps_history.push(fps)
+    while p.fps_history.len() > PROFILER_MAX_HISTORY.to_u64() {
+        match try p.fps_history.remove(0) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    // Detect FPS degradation trend
+    let trend = ""
+    if p.fps_history.len() >= 10 {
+        let diff = p.get_fps_trend()
+        if diff < -5.0 {
+            trend = " DEGRADING"
+        } else if diff > 5.0 {
+            trend = " improving"
+        }
+    }
+    // Build phase timing strings, sorted by total descending.
+    let phase_rows: Vec<(str, f64)> = []
+    for (name, phase) in p.phases.entries() {
+        phase_rows.push((name.clone(), phase.total))
+    }
+    let phase_strs = profiler_phase_strings(p.phases, phase_rows.view_of(), p.total_frame_time)
+    let alloc_strs: Vec<str> = []
+    for (type_, count) in p.allocations.entries() {
+        if count.clone() > 0 {
+            alloc_strs.push("${type_}: ${count}")
+        }
+    }
+    host.Log.line("[PERF] FPS: ${js.to_fixed(fps, 1)}${trend} | Frame: ${js.to_fixed(avg_frame_time, 2)}ms (p95 ${js.to_fixed(p95_frame_time, 2)}, p99 ${js.to_fixed(p99_frame_time, 2)}, min ${js.to_fixed(p.min_frame_time, 2)}, max ${js.to_fixed(p.max_frame_time, 2)}) | Frames: ${p.frame_count}")
+    if p.draw_calls > 0 {
+        host.Log.line("[PERF] Draw calls: ${p.draw_calls} | Triangles: ${js.to_fixed(p.triangles.to_f64() / 1000.0, 1)}K")
+    }
+    if !p.gpu_samples.is_empty() {
+        let avg_gpu = p.gpu_time_ms / p.gpu_samples.len().to_f64()
+        let p95_gpu = profiler_percentile(p.gpu_samples.view_of(), 0.95)
+        host.Log.line("[PERF] GPU: avg ${js.to_fixed(avg_gpu, 2)}ms (p95 ${js.to_fixed(p95_gpu, 2)}ms)")
+    }
+    if !phase_strs.is_empty() {
+        host.Log.line("[PERF] Phases: ${std.text.join(phase_strs, " | ")}")
+    }
+    if !alloc_strs.is_empty() {
+        host.Log.line("[PERF] Allocations: ${std.text.join(alloc_strs, ", ")}")
+    }
+    if !p.gauges.is_empty() {
+        let gauge_strs: Vec<str> = []
+        for (name, gauge) in p.gauges.entries() {
+            let avg = if gauge.count > 0 { gauge.total / gauge.count.to_f64() } else { 0.0 }
+            gauge_strs.push("${name}: avg ${js.to_fixed(avg, 1)} (last ${js.to_fixed(gauge.last, 1)}, min ${js.to_fixed(gauge.min, 1)}, max ${js.to_fixed(gauge.max, 1)})")
+        }
+        host.Log.line("[PERF] Gauges: ${std.text.join(gauge_strs, " | ")}")
+    }
+    if p.max_frame_time > 50.0 {
+        host.Log.line("[PERF] Frame spike detected: ${js.to_fixed(p.max_frame_time, 2)}ms")
+    }
+    match profiler_build_snapshot(p, .Current) {
+        .Some(snapshot) => {
+            p.last_snapshot = .Some(snapshot)
+        }
+        .None => {}
+    }
+    // Reset for next second
+    p.reset()
+}
+
+fn profiler_phase_strings(phases: std.OrderedMap<str, ProfilerPhaseTiming>, rows: [(str, f64)], total_frame_time: f64) -> Vec<str> {
+    // Insertion sort by total descending, then format.
+    let sorted: Vec<(str, f64)> = rows.to_vec()
+    let i: u64 = 1
+    while i < sorted.len() {
+        let key = sorted[i].clone()
+        let j0: i64 = i.to_i64()
+        let j = j0 - 1
+        while j >= 0 && sorted[j.to_u64()].1 < key.1 {
+            sorted[(j + 1).to_u64()] = sorted[j.to_u64()].clone()
+            j -= 1
+        }
+        sorted[(j + 1).to_u64()] = key
+        i += 1
+    }
+    let out: Vec<str> = []
+    for (name, _total) in sorted.view_of() {
+        match phases.get_view(name.clone()) {
+            .Some(data) => {
+                let avg = data.total / data.count.to_f64()
+                let pct = js.to_fixed((data.total / total_frame_time) * 100.0, 1)
+                let p95 = profiler_percentile(data.samples.view_of(), 0.95)
+                out.push("${name}: ${js.to_fixed(avg, 2)}ms (${pct}%, p95 ${js.to_fixed(p95, 2)}ms, max ${js.to_fixed(data.max, 2)}ms)")
+            }
+            .None => {}
+        }
+    }
+    out
+}

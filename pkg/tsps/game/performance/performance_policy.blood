@@ -1,0 +1,787 @@
+// Port of game/performance/PerformancePolicy.ts. The saved values live in
+// PerformanceSettings (performance_config.blood) instead of a RuneLite
+// ConfigManager; the current policy, the Auto probe cache and a dirty flag
+// (the original's listener set, polled by the UI) live in
+// PerformancePolicyState. The GPU probe itself is a host op
+// (host.Dom.gpu_probe_ms) — the page runs the same 512x512 workload.
+// webgpu_sample_count is dropped with the WebGPU renderer.
+namespace game.performance
+
+@derive(Copy, Eq, Show)
+pub enum PerformanceTier {
+    Low,
+    Medium,
+    High,
+}
+
+pub fn PerformanceTier.value(tier: PerformanceTier) -> str {
+    match tier {
+        .Low => "low".clone(),
+        .Medium => "medium".clone(),
+        .High => "high".clone(),
+    }
+}
+
+pub fn PerformanceTier.from_value(text: str) -> Option<PerformanceTier> {
+    match text {
+        "low" => .Some(.Low),
+        "medium" => .Some(.Medium),
+        "high" => .Some(.High),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PerformancePreset {
+    AutoMobile,
+    Low,
+    Medium,
+    High,
+}
+
+pub fn PerformancePreset.value(preset: PerformancePreset) -> str {
+    match preset {
+        .AutoMobile => "auto-mobile".clone(),
+        .Low => "low".clone(),
+        .Medium => "medium".clone(),
+        .High => "high".clone(),
+    }
+}
+
+/// Device facts the Auto tier resolves from.
+pub struct PerformanceFacts {
+    /// Phones, tablets and iOS: handheld memory budgets apply.
+    pub handheld: bool = false,
+    pub ios: bool = false,
+    pub phone: bool = false,
+    pub coarse_pointer: bool = false,
+    pub cores: i32 = 4,
+    /// False when the browser hides hardwareConcurrency; then only the
+    /// probe decides.
+    pub cores_known: bool = false,
+    /// navigator.deviceMemory, when the browser exposes it (often rounded
+    /// or absent).
+    pub device_memory_gb: Option<f64> = .None,
+    /// Stable-enough key for caching the Auto probe result.
+    pub signature: str = "",
+}
+
+pub struct PerformancePolicy {
+    pub mode: PerformanceMode = .Auto,
+    pub preset: PerformancePreset = .High,
+    pub tier: PerformanceTier = .High,
+    pub auto: bool = true,
+    pub facts: PerformanceFacts = PerformanceFacts {},
+    /// Effective WebGL scene scale (1 = native); the UI is unaffected.
+    pub scene_resolution: f64 = 1.0,
+    /// Cap applied to the selected/hardware draw distance.
+    pub draw_distance_cap: i32 = 160,
+    /// Cap applied to the full-detail radius.
+    pub lod_threshold_cap: i32 = 160,
+    /// Effective cap; None means leave the GPU plugin/client cap alone,
+    /// 0 means uncapped.
+    pub fps_limit: Option<i32> = .None,
+    /// Default offscreen scene MSAA samples when the GPU plugin has no
+    /// explicit choice.
+    pub scene_msaa_samples: i32 = 4,
+    pub worker_count: i32 = 1,
+    pub map_square_cache_limit: i32 = 0,
+    pub scene_chunk_max_squares: i32 = 0,
+    pub scene_chunk_max_bytes: i32 = 0,
+    pub cache_full_dat2: bool = false,
+    pub cache_restore: bool = false,
+    pub cache_prefetch: bool = false,
+    /// Build only squares within render distance + margin.
+    pub nearby_only_maps: bool = false,
+    /// Apply one map square per frame instead of a 4 ms budget.
+    pub one_map_square_per_frame: bool = false,
+    /// Map geometry a frame may upload while a teleport holds the last
+    /// scene on screen.
+    pub held_map_upload_bytes: i32 = 0,
+    /// Built squares a worker may keep a copy of, to store them once it is
+    /// idle (0 = store before handing over). One is up to 45 MB.
+    pub deferred_save_bytes: i32 = 0,
+    /// Build a teleport's destination while its animation plays; both
+    /// scenes are in memory meanwhile.
+    pub prepare_teleports: bool = false,
+    /// 0 = redraw as often as the frame rate.
+    pub hud_max_hz: i32 = 0,
+    /// 0 = measure the overlay size every frame.
+    pub hud_size_cache_ms: i32 = 0,
+    pub unanimated_player_count: i32 = 0,
+    pub max_players_per_map: f64 = 0.0,
+    pub reduced_overlay_work: bool = false,
+    pub color_banding: i32 = 255,
+    pub auto_fog_depth_factor: f64 = 0.85,
+    /// An explicit user draw-distance choice bypasses the preset/profile cap.
+    pub explicit_draw_distance: Option<i32> = .None,
+    /// An explicit user FPS choice (0 = uncapped), or None when the preset
+    /// supplies it.
+    pub explicit_fps_limit: Option<i32> = .None,
+}
+
+/// The subset a render worker needs; workers cannot read the saved config
+/// themselves.
+pub struct WorkerPerformancePolicy {
+    pub map_square_cache_limit: i32 = 0,
+    pub scene_chunk_max_squares: i32 = 0,
+    pub scene_chunk_max_bytes: i32 = 0,
+    pub deferred_save_bytes: i32 = 0,
+}
+
+/// Current policy plus the Auto probe cache. `dirty` replaces the
+/// original's listener notifications: the UI consumes it and recomputes
+/// get_performance_policy when set.
+pub struct PerformancePolicyState {
+    pub policy: Option<PerformancePolicy> = .None,
+    pub dirty: bool = true,
+}
+
+pub fn PerformancePolicyState.new() -> PerformancePolicyState {
+    PerformancePolicyState {}
+}
+
+const AUTO_KEY: str = "osrs.performance.autoTier"
+const LOW_END_PLUGIN_KEY: str = "rl.config.runelite.lowenddeviceplugin"
+const SAVED_MODE_KEY: str = "rl.config.performance.mode"
+
+/// Handheld caps applied on top of every preset (worker/cache budgets).
+struct HandheldCaps {
+    worker_count: i32,
+    map_square_cache_limit: i32,
+    scene_chunk_max_squares: i32,
+    scene_chunk_max_bytes: i32,
+    /// Interim until the resource ledger can prove 2x fits at the current
+    /// canvas size.
+    scene_msaa_samples: i32,
+    held_map_upload_bytes: i32,
+}
+
+fn handheld_caps() -> HandheldCaps {
+    HandheldCaps {
+        worker_count: 1,
+        map_square_cache_limit: 64,
+        scene_chunk_max_squares: 1,
+        scene_chunk_max_bytes: 24 << 20,
+        scene_msaa_samples: 0,
+        held_map_upload_bytes: 8 << 20,
+    }
+}
+
+fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+/// Device facts from the captured DeviceInfo plus the page's core/memory
+/// ops (host.Dom.hardware_concurrency / device_memory_gb; -1 = unknown).
+pub fn get_performance_facts(info: common.utils.DeviceInfo) -> PerformanceFacts needs { host.Dom } {
+    let raw_cores: i32 = host.Dom.hardware_concurrency()
+    let cores_known: bool = raw_cores > 0
+    let cores: i32 = if cores_known { max_i32(1, raw_cores) } else { 4 }
+    let raw_memory: f64 = host.Dom.device_memory_gb()
+    let memory: Option<f64> = if raw_memory >= 0.0 { .Some(raw_memory) } else { .None }
+    let handheld: bool = info.is_handheld_device()
+    let ios: bool = info.is_ios()
+    let cores_text: str = if cores_known { "${cores}" } else { "?".clone() }
+    let memory_text: str = match memory {
+        .Some(m) => js.number_to_string(m),
+        .None => "?".clone(),
+    }
+    let platform: str = if ios { "ios" } else { "web" }
+    let kind: str = if handheld { "handheld" } else { "desktop" }
+    PerformanceFacts {
+        handheld,
+        ios,
+        phone: common.utils.check_mobile(info.user_agent.clone()),
+        coarse_pointer: info.coarse_pointer,
+        cores,
+        cores_known,
+        device_memory_gb: memory,
+        signature: "v3:${kind}:${platform}:${cores_text}:${memory_text}:${info.user_agent}",
+    }
+}
+
+/// Auto for a handheld is today's mobile preset. On desktop, weak core
+/// counts are capped and the remaining ambiguity is settled by the GPU
+/// probe (probe_ms), never by the GPU name alone.
+pub fn resolve_auto_tier(facts: PerformanceFacts, probe_ms: Option<f64>) -> PerformanceTier {
+    if facts.handheld {
+        return .Low
+    }
+    if facts.cores_known && facts.cores <= 2 {
+        return .Low
+    }
+    let low_memory: bool = match facts.device_memory_gb {
+        .Some(gb) => gb <= 4.0,
+        .None => false,
+    }
+    if facts.cores_known && facts.cores <= 4 && (facts.device_memory_gb.is_none() || low_memory) {
+        match probe_ms {
+            .Some(ms) => {
+                if ms > 8.0 { return .Low }
+                return .Medium
+            }
+            .None => return .Medium,
+        }
+    }
+    match probe_ms {
+        .Some(ms) => {
+            if ms > 8.0 {
+                return .Low
+            }
+            if ms > 3.0 {
+                return .Medium
+            }
+            .High
+        }
+        .None => {
+            if (facts.cores_known && facts.cores <= 4) || low_memory { .Medium } else { .High }
+        }
+    }
+}
+
+/// Default request for the offscreen scene: no GPU choice, debug off/on,
+/// preset samples.
+pub fn requested_msaa_samples(gpu_samples: Option<i32>, msaa_enabled: bool, performance_samples: i32) -> i32 {
+    match gpu_samples {
+        .Some(samples) => samples,
+        .None => {
+            if !msaa_enabled {
+                0
+            } else if performance_samples > 0 {
+                performance_samples
+            } else {
+                4
+            }
+        }
+    }
+}
+
+/// Drops the warm-up/first measured batch and returns the median of the
+/// rest.
+pub fn summarize_probe_samples(samples: [f64]) -> f64 {
+    if samples.is_empty() {
+        return 0.0
+    }
+    let measured: Vec<f64> = if samples.len() > 1 {
+        samples[1..].to_vec()
+    } else {
+        samples.to_vec()
+    }
+    let sorted: Vec<f64> = measured.clone()
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}
+
+/// The Auto GPU probe, run by the page (host.Dom.gpu_probe_ms): a fixed
+/// 512x512 fill/draw workload, milliseconds per batch on the actual GL
+/// stack. None when no WebGL2 context can be created (tests, edit mode, a
+/// blocked context).
+pub fn run_performance_probe() -> Option<f64> needs { host.Dom } {
+    let ms: f64 = host.Dom.gpu_probe_ms()
+    if ms < 0.0 { .None } else { .Some(ms) }
+}
+
+struct AutoProbeCache {
+    signature: str,
+    tier: PerformanceTier,
+    probe_ms: Option<f64>,
+}
+
+fn json_escape_text(text: str) -> str {
+    let out: Vec<u8> = []
+    out.push(34)
+    let digits: str = "0123456789abcdef"
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 34 {
+            out.push(92)
+            out.push(34)
+        } else if b == 92 {
+            out.push(92)
+            out.push(92)
+        } else if b == 10 {
+            out.push(92)
+            out.push(110)
+        } else if b == 13 {
+            out.push(92)
+            out.push(114)
+        } else if b == 9 {
+            out.push(92)
+            out.push(116)
+        } else if b < 32 {
+            out.push(92)
+            out.push(117)
+            out.push(48)
+            out.push(48)
+            out.push(digits.byte((b >> 4).to_u64()))
+            out.push(digits.byte((b & 15).to_u64()))
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push(34)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn read_auto_cache() -> Option<AutoProbeCache> needs { host.Storage } {
+    let v: std.json.Value = match common.utils.read_local_storage_json(AUTO_KEY) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let signature: str = match v.get_view("signature") {
+        .Some(x) => x.as_str() ?? "",
+        .None => return .None,
+    }
+    if signature.is_empty() && v.get_view("signature").is_none() {
+        return .None
+    }
+    let tier_text: str = match v.get_view("tier") {
+        .Some(x) => x.as_str() ?? "",
+        .None => return .None,
+    }
+    let tier: PerformanceTier = match PerformanceTier.from_value(tier_text) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let probe_ms: Option<f64> = match v.get_view("probeMs") {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+    .Some(AutoProbeCache { signature, tier, probe_ms })
+}
+
+fn write_auto_cache(cache: AutoProbeCache) needs { host.Storage } {
+    let text: str = "{\"signature\":"
+    text.push(json_escape_text(cache.signature.clone()))
+    text.push(",\"tier\":")
+    text.push(json_escape_text(cache.tier.value()))
+    match cache.probe_ms {
+        .Some(ms) => {
+            text.push(",\"probeMs\":")
+            text.push(js.number_to_string(ms))
+        }
+        .None => {}
+    }
+    text.push("}")
+    let _ = common.utils.write_local_storage_item(AUTO_KEY, text)
+}
+
+fn clear_auto_cache() needs { host.Storage } {
+    common.utils.remove_local_storage_item(AUTO_KEY)
+}
+
+/// Forgets the cached Auto probe result (the re-detect action).
+pub fn clear_auto_probe_cache() needs { host.Storage } {
+    clear_auto_cache()
+}
+
+fn resolve_auto_tier_cached(facts: PerformanceFacts) -> (PerformanceTier, Option<f64>) needs { host.Dom, host.Storage } {
+    match read_auto_cache() {
+        .Some(cached) => {
+            if cached.signature == facts.signature {
+                return (cached.tier, cached.probe_ms)
+            }
+        }
+        .None => {}
+    }
+    let probe_ms: Option<f64> = run_performance_probe()
+    let tier: PerformanceTier = resolve_auto_tier(facts.clone(), probe_ms)
+    write_auto_cache(AutoProbeCache {
+        signature: facts.signature.clone(),
+        tier,
+        probe_ms,
+    })
+    (tier, probe_ms)
+}
+
+struct PresetValues {
+    scene_resolution: f64,
+    draw_distance_cap: i32,
+    lod_threshold_cap: i32,
+    fps_limit: i32,
+    scene_msaa_samples: i32,
+    worker_count: i32,
+    map_square_cache_limit: i32,
+    scene_chunk_max_squares: i32,
+    scene_chunk_max_bytes: i32,
+    cache_full_dat2: bool,
+    cache_restore: bool,
+    cache_prefetch: bool,
+    nearby_only_maps: bool,
+    one_map_square_per_frame: bool,
+    held_map_upload_bytes: i32,
+    deferred_save_bytes: i32,
+    prepare_teleports: bool,
+    hud_max_hz: i32,
+    hud_size_cache_ms: i32,
+    unanimated_player_count: i32,
+    max_players_per_map: f64,
+    reduced_overlay_work: bool,
+    color_banding: i32,
+    auto_fog_depth_factor: f64,
+}
+
+fn preset_values(preset: PerformancePreset, cores: i32) -> PresetValues {
+    let two_core_safe: i32 = max_i32(1, min_i32(2, cores - 1))
+    let desktop_high_workers: i32 = max_i32(2, min_i32(4, cores - 1))
+    match preset {
+        .AutoMobile => PresetValues {
+            // Main's mobile default: Low-end Device was enabled by default
+            // on phones/tablets and iPhones, so Auto must keep
+            // 0.5 / 12 tiles / LOD 6, not the opt-out profile.
+            scene_resolution: 0.5,
+            draw_distance_cap: 12,
+            lod_threshold_cap: 6,
+            fps_limit: 30,
+            scene_msaa_samples: 0,
+            worker_count: 1,
+            map_square_cache_limit: 64,
+            scene_chunk_max_squares: 1,
+            scene_chunk_max_bytes: 24 << 20,
+            cache_full_dat2: false,
+            cache_restore: false,
+            cache_prefetch: false,
+            nearby_only_maps: true,
+            one_map_square_per_frame: true,
+            held_map_upload_bytes: 8 << 20,
+            deferred_save_bytes: 0,
+            prepare_teleports: false,
+            hud_max_hz: 25,
+            hud_size_cache_ms: 500,
+            unanimated_player_count: 25,
+            max_players_per_map: 32.0,
+            reduced_overlay_work: true,
+            color_banding: 255,
+            auto_fog_depth_factor: 0.7,
+        },
+        .Low => PresetValues {
+            scene_resolution: 0.5,
+            draw_distance_cap: 12,
+            lod_threshold_cap: 6,
+            fps_limit: 30,
+            scene_msaa_samples: 0,
+            worker_count: 1,
+            map_square_cache_limit: 64,
+            scene_chunk_max_squares: 1,
+            scene_chunk_max_bytes: 24 << 20,
+            cache_full_dat2: false,
+            cache_restore: false,
+            cache_prefetch: false,
+            nearby_only_maps: true,
+            one_map_square_per_frame: true,
+            held_map_upload_bytes: 8 << 20,
+            deferred_save_bytes: 0,
+            prepare_teleports: false,
+            hud_max_hz: 25,
+            hud_size_cache_ms: 500,
+            unanimated_player_count: 25,
+            max_players_per_map: 32.0,
+            reduced_overlay_work: true,
+            color_banding: 55,
+            auto_fog_depth_factor: 0.7,
+        },
+        .Medium => PresetValues {
+            scene_resolution: 1.0,
+            draw_distance_cap: 20,
+            lod_threshold_cap: 20,
+            fps_limit: 60,
+            scene_msaa_samples: 0,
+            worker_count: two_core_safe,
+            map_square_cache_limit: 128,
+            scene_chunk_max_squares: 2,
+            scene_chunk_max_bytes: 64 << 20,
+            cache_full_dat2: false,
+            cache_restore: true,
+            cache_prefetch: true,
+            nearby_only_maps: false,
+            one_map_square_per_frame: false,
+            held_map_upload_bytes: 32 << 20,
+            deferred_save_bytes: 48 << 20,
+            prepare_teleports: true,
+            hud_max_hz: 0,
+            hud_size_cache_ms: 0,
+            unanimated_player_count: 100,
+            max_players_per_map: 64.0,
+            reduced_overlay_work: false,
+            color_banding: 255,
+            auto_fog_depth_factor: 0.85,
+        },
+        .High => PresetValues {
+            scene_resolution: 1.0,
+            draw_distance_cap: 160,
+            lod_threshold_cap: 160,
+            fps_limit: 240,
+            scene_msaa_samples: 4,
+            worker_count: desktop_high_workers,
+            map_square_cache_limit: 256,
+            scene_chunk_max_squares: 4,
+            scene_chunk_max_bytes: 128 << 20,
+            cache_full_dat2: true,
+            cache_restore: true,
+            cache_prefetch: true,
+            nearby_only_maps: false,
+            one_map_square_per_frame: false,
+            held_map_upload_bytes: 64 << 20,
+            deferred_save_bytes: 96 << 20,
+            prepare_teleports: true,
+            hud_max_hz: 0,
+            hud_size_cache_ms: 0,
+            unanimated_player_count: 200,
+            max_players_per_map: std.f64.INFINITY,
+            reduced_overlay_work: false,
+            color_banding: 255,
+            auto_fog_depth_factor: 0.85,
+        },
+    }
+}
+
+fn build_policy(
+    mode: PerformanceMode,
+    facts: PerformanceFacts,
+    overrides: PerformanceSettings,
+    resolved_auto_tier: Option<PerformanceTier>,
+) -> PerformancePolicy {
+    let auto: bool = mode == .Auto
+    let tier: PerformanceTier = if auto {
+        if facts.handheld {
+            .Low
+        } else {
+            match resolved_auto_tier {
+                .Some(t) => t,
+                .None => resolve_auto_tier(facts.clone(), .None),
+            }
+        }
+    } else {
+        match mode {
+            .Low => .Low,
+            .Medium => .Medium,
+            .High => .High,
+            .Auto => .High,
+        }
+    }
+    let preset: PerformancePreset = if auto && facts.handheld {
+        .AutoMobile
+    } else {
+        match tier {
+            .Low => .Low,
+            .Medium => .Medium,
+            .High => .High,
+        }
+    }
+    let base: PresetValues = preset_values(preset, facts.cores)
+
+    let explicit_draw_distance: Option<i32> = if overrides.draw_distance > 0 {
+        .Some(overrides.draw_distance)
+    } else {
+        .None
+    }
+    let explicit_scene_resolution: Option<f64> = if overrides.scene_resolution >= 50 && overrides.scene_resolution <= 100 {
+        .Some(overrides.scene_resolution.to_f64() / 100.0)
+    } else {
+        .None
+    }
+    let explicit_fps: Option<i32> = if overrides.fps_limit >= 0 {
+        .Some(overrides.fps_limit)
+    } else {
+        .None
+    }
+
+    let handheld: bool = facts.handheld
+    let caps: HandheldCaps = handheld_caps()
+    let worker_count: i32 = if handheld { min_i32(base.worker_count, caps.worker_count) } else { base.worker_count }
+    let map_square_cache_limit: i32 = if handheld { min_i32(base.map_square_cache_limit, caps.map_square_cache_limit) } else { base.map_square_cache_limit }
+    let scene_chunk_max_squares: i32 = if handheld { min_i32(base.scene_chunk_max_squares, caps.scene_chunk_max_squares) } else { base.scene_chunk_max_squares }
+    let scene_chunk_max_bytes: i32 = if handheld { min_i32(base.scene_chunk_max_bytes, caps.scene_chunk_max_bytes) } else { base.scene_chunk_max_bytes }
+    let scene_msaa_samples: i32 = if handheld { min_i32(base.scene_msaa_samples, caps.scene_msaa_samples) } else { base.scene_msaa_samples }
+
+    PerformancePolicy {
+        mode,
+        preset,
+        tier,
+        auto,
+        facts: facts.clone(),
+        scene_resolution: match explicit_scene_resolution {
+            .Some(v) => v,
+            .None => base.scene_resolution,
+        },
+        draw_distance_cap: match explicit_draw_distance {
+            .Some(v) => v,
+            .None => base.draw_distance_cap,
+        },
+        lod_threshold_cap: base.lod_threshold_cap,
+        fps_limit: match explicit_fps {
+            .Some(v) => .Some(v),
+            .None => .Some(base.fps_limit),
+        },
+        scene_msaa_samples,
+        worker_count,
+        map_square_cache_limit,
+        scene_chunk_max_squares,
+        scene_chunk_max_bytes,
+        cache_full_dat2: if handheld { false } else { base.cache_full_dat2 },
+        cache_restore: if handheld { false } else { base.cache_restore },
+        cache_prefetch: if handheld { false } else { base.cache_prefetch },
+        nearby_only_maps: if handheld { true } else { base.nearby_only_maps },
+        one_map_square_per_frame: base.one_map_square_per_frame,
+        held_map_upload_bytes: if handheld { min_i32(base.held_map_upload_bytes, caps.held_map_upload_bytes) } else { base.held_map_upload_bytes },
+        deferred_save_bytes: if handheld { 0 } else { base.deferred_save_bytes },
+        prepare_teleports: if handheld { false } else { base.prepare_teleports },
+        hud_max_hz: base.hud_max_hz,
+        hud_size_cache_ms: base.hud_size_cache_ms,
+        unanimated_player_count: base.unanimated_player_count,
+        max_players_per_map: base.max_players_per_map,
+        reduced_overlay_work: base.reduced_overlay_work,
+        color_banding: base.color_banding,
+        auto_fog_depth_factor: base.auto_fog_depth_factor,
+        explicit_draw_distance,
+        explicit_fps_limit: explicit_fps,
+    }
+}
+
+/// Migrates the old Low-end Device plugin choice into the mode, once. Only
+/// an explicitly stored plugin choice migrates; a mobile default stays
+/// Auto. A saved mode key wins outright. Updates settings.mode.
+pub fn migrate_low_end_plugin(mut settings: PerformanceSettings, facts: PerformanceFacts) needs { host.Storage } {
+    match common.utils.read_local_storage_item(SAVED_MODE_KEY) {
+        .Some(saved) => {
+            match PerformanceMode.from_value(saved) {
+                .Some(mode) => settings.mode = mode,
+                .None => {}
+            }
+            return
+        }
+        .None => {}
+    }
+    match common.utils.read_local_storage_item(LOW_END_PLUGIN_KEY) {
+        .Some(legacy) => {
+            if legacy == "true" {
+                settings.mode = .Low
+            } else if legacy == "false" && facts.handheld {
+                // A handheld user who explicitly turned the old low-end
+                // preset off keeps that opt-out: the high preset still
+                // enforces every handheld worker/cache cap and the canvas
+                // pixel budget.
+                settings.mode = .High
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Computes the policy for the settings and facts. With probe=true (the
+/// default) an Auto desktop tier consults the cached GPU probe;
+/// probe=false resolves without probing.
+pub fn compute_performance_policy(
+    settings: PerformanceSettings,
+    facts: PerformanceFacts,
+    probe: bool,
+) -> PerformancePolicy needs { host.Dom, host.Storage } {
+    let resolved_auto_tier: Option<PerformanceTier> = .None
+    if settings.mode == .Auto && !facts.handheld {
+        if probe {
+            let cached: (PerformanceTier, Option<f64>) = resolve_auto_tier_cached(facts.clone())
+            resolved_auto_tier = .Some(cached.0)
+        } else {
+            resolved_auto_tier = .Some(resolve_auto_tier(facts.clone(), .None))
+        }
+    }
+    build_policy(settings.mode, facts, settings, resolved_auto_tier)
+}
+
+pub fn PerformancePolicyState.store_policy(mut state: PerformancePolicyState, move policy: PerformancePolicy) -> PerformancePolicy {
+    state.policy = .Some(policy.clone())
+    state.dirty = true
+    policy
+}
+
+/// First read: migrate the legacy plugin choice, compute, and remember.
+pub fn init_performance_policy(
+    mut state: PerformancePolicyState,
+    mut settings: PerformanceSettings,
+    info: common.utils.DeviceInfo,
+) -> PerformancePolicy needs { host.Dom, host.Storage } {
+    match state.policy.clone() {
+        .Some(policy) => return policy,
+        .None => {}
+    }
+    let facts: PerformanceFacts = get_performance_facts(info)
+    migrate_low_end_plugin(mut settings, facts.clone())
+    let policy: PerformancePolicy = compute_performance_policy(settings, facts, true)
+    state.store_policy(move policy)
+}
+
+/// Recomputes from the current settings/facts and marks the state dirty.
+pub fn refresh_performance_policy(
+    mut state: PerformancePolicyState,
+    settings: PerformanceSettings,
+    facts: PerformanceFacts,
+) -> PerformancePolicy needs { host.Dom, host.Storage } {
+    let policy: PerformancePolicy = compute_performance_policy(settings, facts, true)
+    state.store_policy(move policy)
+}
+
+/// The current policy, computing it (with migration and the Auto probe)
+/// on first read.
+pub fn get_performance_policy(
+    mut state: PerformancePolicyState,
+    mut settings: PerformanceSettings,
+    info: common.utils.DeviceInfo,
+) -> PerformancePolicy needs { host.Dom, host.Storage } {
+    init_performance_policy(mut state, mut settings, info)
+}
+
+pub fn get_performance_mode(
+    mut state: PerformancePolicyState,
+    mut settings: PerformanceSettings,
+    info: common.utils.DeviceInfo,
+) -> PerformanceMode needs { host.Dom, host.Storage } {
+    get_performance_policy(mut state, mut settings, info).mode
+}
+
+/// The subset a render worker needs.
+pub fn get_worker_performance_policy(policy: PerformancePolicy) -> WorkerPerformancePolicy {
+    WorkerPerformancePolicy {
+        map_square_cache_limit: policy.map_square_cache_limit,
+        scene_chunk_max_squares: policy.scene_chunk_max_squares,
+        scene_chunk_max_bytes: policy.scene_chunk_max_bytes,
+        deferred_save_bytes: policy.deferred_save_bytes,
+    }
+}
+
+/// Switches the saved preset. Switching back to Auto is the "re-detect"
+/// action: the cached probe result is dropped.
+pub fn set_performance_mode(
+    mut state: PerformancePolicyState,
+    mut settings: PerformanceSettings,
+    mode: PerformanceMode,
+    facts: PerformanceFacts,
+) needs { host.Dom, host.Storage } {
+    if settings.mode == mode {
+        return
+    }
+    if mode == .Auto {
+        clear_auto_cache()
+    }
+    settings.mode = mode
+    let _ = refresh_performance_policy(mut state, settings.clone(), facts)
+}
+
+/// Test seam: drop the current policy and the cached probe result so a
+/// fresh scenario can initialize again.
+pub fn reset_performance_policy_for_tests(mut state: PerformancePolicyState) needs { host.Storage } {
+    state.policy = .None
+    state.dirty = true
+    clear_auto_cache()
+}
+
+/// Test seam: seeds the Auto probe cache as a finished probe would.
+pub fn set_auto_cache_for_tests(move signature: str, tier: PerformanceTier, probe_ms: Option<f64>) needs { host.Storage } {
+    write_auto_cache(AutoProbeCache { signature, tier, probe_ms })
+}

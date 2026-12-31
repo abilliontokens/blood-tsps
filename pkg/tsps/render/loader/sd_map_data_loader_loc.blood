@@ -1,0 +1,296 @@
+namespace render.loader
+
+/// A loc type's own default sequence: its seq, else the first of its random
+/// ones, else -1.
+priv fn default_loc_sequence(loc_type: rs.config.loctype.LocType) -> i32 {
+    if loc_type.seq_id != -1 { return loc_type.seq_id }
+    match loc_type.random_seq_ids.clone() {
+        .Some(ids) => if ids.is_empty() { -1 } else { ids[0] },
+        .None => -1,
+    }
+}
+
+fn add_loc_animation_frames(mut loc_model_loader: rs.config.loctype.LocModelLoader, mut scene_buf: render.buffer.SceneBuffer, entity: rs.scene.entity.LocEntity, loc_type: rs.config.loctype.LocType) -> Option<render.AnimationFrames> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let seq_type = loc_model_loader.seq_type_loader.load_cloned(entity.seq_id)?
+    // [keyframe, cycles into it] per baked frame; skeletal seqs already bake every cycle.
+    let bakes: Vec<i32> = []
+    if seq_type.is_skeletal_seq() {
+        let duration = seq_type.get_skeletal_duration()
+        let frame: i32 = 0
+        while frame < duration {
+            bakes.push(frame)
+            frame += 1
+        }
+    } else {
+        if seq_type.frame_ids.is_empty() { return .None }
+        let frame: i32 = 0
+        while frame < seq_type.frame_ids.len().to_i32() {
+            bakes.push(frame)
+            frame += 1
+        }
+    }
+    let frame_count = bakes.len().to_i32()
+    if frame_count == 0 { return .None }
+    let double_sided = render.loc.is_roof_loc_model_type(entity.type_.value())
+    let frames: Vec<render.DrawRange> = Vec.filled(frame_count.to_u64(), render.NULL_DRAW_RANGE.clone())
+    let frames_alpha: Vec<render.DrawRange> = Vec.filled(frame_count.to_u64(), render.NULL_DRAW_RANGE.clone())
+    let alpha_frame_count: i32 = 0
+    let i: i32 = 0
+    while i < frame_count {
+        let model = loc_model_loader.get_model_animated(loc_type.clone(), entity.type_, entity.rotation, entity.seq_id, bakes[i.to_u64()], 0, false)?
+        match model {
+            .Some(model) => {
+                frames[i.to_u64()] = scene_buf.add_model_anim_frame(model.clone(), false, .None, double_sided, loc_type.id, render.buffer.MODEL_KIND_LOC)
+                frames_alpha[i.to_u64()] = scene_buf.add_model_anim_frame(model, true, .None, double_sided, loc_type.id, render.buffer.MODEL_KIND_LOC)
+                if frames_alpha[i.to_u64()].elements > 0 { alpha_frame_count += 1 }
+            },
+            .None => {},
+        }
+        i += 1
+    }
+
+    let base_frame: Option<i32> = .None
+    if seq_type.frame_step <= 0 {
+        let model = loc_model_loader.get_model_animated(loc_type.clone(), entity.type_, entity.rotation, -1, 0, 0, false)?
+        match model {
+            .Some(model) => {
+                base_frame = .Some(frames.len().to_i32())
+                frames.push(scene_buf.add_model_anim_frame(model.clone(), false, .None, double_sided, loc_type.id, render.buffer.MODEL_KIND_LOC))
+                let alpha = scene_buf.add_model_anim_frame(model, true, .None, double_sided, loc_type.id, render.buffer.MODEL_KIND_LOC)
+                frames_alpha.push(alpha.clone())
+                if alpha.elements > 0 { alpha_frame_count += 1 }
+            },
+            .None => {},
+        }
+    }
+
+    .Some(render.AnimationFrames {
+        frames,
+        frames_alpha: if alpha_frame_count > 0 { .Some(frames_alpha) } else { .None },
+        frame_starts: .None,
+        static_npc_type_id: .None,
+        base_frame,
+    })
+}
+
+/// Create loc animated groups and add transformed locs to the model's lists.
+/// Returns the animated groups (in first-use order).
+pub fn add_loc_entities(
+    center_loc_height_with_size: bool,
+    mut loc_model_loader: rs.config.loctype.LocModelLoader,
+    var_manager: rs.config.vartype.VarManager,
+    scene: rs.scene.Scene,
+    mut scene_models: Vec<render.buffer.SceneModel>,
+    mut door_scene_models: Vec<render.buffer.SceneModel>,
+    mut scene_buf: render.buffer.SceneBuffer,
+    loc_entities: [render.loc.SceneLocEntity],
+    static_only: bool,
+) -> Vec<render.loc.LocAnimatedGroup> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let group_keys: Vec<(i32, i32, i32, i32)> = []
+    let groups: Vec<render.loc.LocAnimatedGroup> = []
+
+    for scene_loc_entity in loc_entities {
+        let entity = scene_loc_entity.entity.clone()
+        let id = entity.id
+        let type_ = entity.type_
+        let rotation = entity.rotation
+        let tile_x = entity.tile_x
+        let tile_y = entity.tile_y
+        // Use the render level carried by SceneLocEntity (already bridge/force-visible aware).
+        let level = scene_loc_entity.info.level
+
+        let loc_type = loc_model_loader.loc_type_loader.load_cloned(id)?
+        let size_x = loc_type.size_x
+        let size_y = loc_type.size_y
+        if rotation == 1 || rotation == 3 {
+            size_x = loc_type.size_y
+            size_y = loc_type.size_x
+        }
+
+        let animated_entity = entity.clone()
+        if loc_type.transforms.is_some() {
+            let parent = loc_type.clone()
+            let transformed: Option<rs.config.loctype.LocType> = match loc_type.transform_id(var_manager) {
+                .Some(variant_id) => std.Option.Some(loc_model_loader.loc_type_loader.load_cloned(variant_id)?),
+                .None => .None,
+            }
+            match transformed {
+                .Some(transformed) => {
+                    // The selected variant's own default animation plays when it has one;
+                    // a variant without one plays the map parent's. A LOC_ANIM override
+                    // (including -1) remains authoritative.
+                    let variant_sequence = default_loc_sequence(transformed.clone())
+                    let own_sequence = variant_sequence != -1
+                    let seq_id = match entity.seq_override.clone() {
+                        .Some(v) => v,
+                        .None => if own_sequence { variant_sequence } else { default_loc_sequence(parent.clone()) },
+                    }
+                    let seq_random_start = match entity.seq_random_start_override.clone() {
+                        .Some(v) => v,
+                        .None => if own_sequence { transformed.seq_random_start } else { parent.seq_random_start },
+                    }
+                    animated_entity = rs.scene.entity.LocEntity.new(
+                        id, type_, rotation, entity.level, tile_x, tile_y,
+                        seq_id, seq_random_start, entity.seq_override, entity.seq_random_start_override)
+                    loc_type = transformed
+                },
+                .None => continue,
+            }
+        }
+
+        let is_door = render.loc.is_door_loc_type(loc_type.clone())
+
+        let start_x = (size_x >> 1) + tile_x
+        let end_x = ((size_x + 1) >> 1) + tile_x
+        let start_y = (size_y >> 1) + tile_y
+        let end_y = ((size_y + 1) >> 1) + tile_y
+
+        if !center_loc_height_with_size {
+            start_x = tile_x
+            end_x = tile_x + 1
+            start_y = tile_y
+            end_y = tile_y + 1
+        }
+
+        // Sample heights on the plane the map stores the loc on, as
+        // SceneBuilder.addLoc does. Bridge demotion moves tiles, not heights,
+        // so a bridge's locs (map plane 1, drawn on 0) sit on the walkway and
+        // the locs under it (map plane 0) stay below.
+        let height_level = entity.level
+        let center_height = (tile_height_i32(scene, height_level, end_x, end_y) +
+            tile_height_i32(scene, height_level, start_x, end_y) +
+            tile_height_i32(scene, height_level, start_x, start_y) +
+            tile_height_i32(scene, height_level, end_x, start_y)) >> 2
+        let entity_x = (tile_x << 7) + (size_x << 6)
+        let entity_z = (tile_y << 7) + (size_y << 6)
+
+        let contour_ground_info = rs.config.loctype.ContourGroundInfo {
+            ground_type: loc_type.contour_ground_type,
+            param: loc_type.contour_ground_param,
+            entity_x,
+            entity_y: center_height,
+            entity_z,
+        }
+        let low_detail = render.loc.is_low_detail(scene, level, tile_x, tile_y, loc_type.clone(), type_.value())
+        // The server starts these short swings in the same tick as player exact
+        // movement. Bake the mesh during the ordinary map load so the packet
+        // can play it immediately.
+        let prepared_sequence: Option<i32> = if animated_entity.seq_id == -1 && entity.seq_override.is_none() {
+            rs.scene.prepared_loc_sequence(id, type_)
+        } else {
+            Option.None
+        }
+        if prepared_sequence is .Some(sequence) {
+            animated_entity = rs.scene.entity.LocEntity.new(id, type_, rotation, entity.level, tile_x, tile_y, sequence, false, .None, .None)
+        }
+
+        let height_map: Vec<Vec<i32>> = height_map_view(scene, height_level)
+        let height_map_above: Option<Vec<Vec<i32>>> = if height_level < scene.levels - 1 { .Some(height_map_view(scene, height_level + 1)) } else { .None }
+        let (height_map_above_owned, has_above): (Vec<Vec<i32>>, bool) = match move height_map_above {
+            .Some(a) => (a, true),
+            .None => ([], false),
+        }
+        let height_map_above_view: Option<[Vec<i32>]> = if has_above { std.Option.Some(height_map_above_owned.view_of()) } else { std.Option.None }
+
+        if animated_entity.seq_id != -1 && !static_only {
+            if is_door {
+                let model = loc_model_loader.get_model_animated_contoured(loc_type.clone(), type_, rotation, -1, -1, contour_ground_info.clone(), height_map.view_of(), height_map_above_view, 0, false)?
+                match model {
+                    .Some(model) => {
+                        let info = scene_loc_entity.info.clone()
+                        info.interact_id = loc_type.id
+                        door_scene_models.push(render.buffer.SceneModel {
+                            model,
+                            info,
+                            scene_height: center_height,
+                            low_detail,
+                            force_merge: loc_type.contour_ground_type > 1,
+                            ground_conforming: loc_type.contour_ground_type > 0,
+                        })
+                    },
+                    .None => {},
+                }
+                continue
+            }
+
+            let loc = scene_loc_entity.clone()
+            loc.entity = animated_entity.clone()
+            loc.low_detail = low_detail
+            loc.info.interact_id = loc_type.id
+            // The drawn variant decides, not the map parent the entity was made
+            // from: the Sophanem pyramid doors' parents follow the ground and
+            // their doors hold the slope already, so they were sloped twice.
+            loc.info.contour_ground = if loc_type.contour_ground_type > 0 { .Vertex } else { .CenterTile }
+            loc.prepared_origin = match prepared_sequence {
+                .Some(_) => .Some(render.loc.PreparedOrigin {
+                    tile_x: (scene_loc_entity.info.scene_x - (size_x << 6)) >> 7,
+                    tile_y: (scene_loc_entity.info.scene_z - (size_y << 6)) >> 7,
+                    shape: type_.value(),
+                }),
+                .None => .None,
+            }
+
+            // A shared model can use a different sequence.
+            let key = (loc_type.id, type_.value(), rotation, animated_entity.seq_id)
+            match group_index(group_keys.view_of(), key) {
+                .Some(at) => groups[at].locs.push(move loc),
+                .None => {
+                    match add_loc_animation_frames(mut loc_model_loader, mut scene_buf, animated_entity.clone(), loc_type.clone())? {
+                        .Some(anim) => {
+                            group_keys.push(key)
+                            groups.push(render.loc.LocAnimatedGroup { anim, locs: [loc] })
+                        },
+                        .None => {},
+                    }
+                },
+            }
+        } else {
+            let model = loc_model_loader.get_model_animated_contoured(loc_type.clone(), type_, rotation, -1, -1, contour_ground_info.clone(), height_map.view_of(), height_map_above_view, 0, false)?
+            match model {
+                .Some(model) => {
+                    let info = scene_loc_entity.info.clone()
+                    info.interact_id = loc_type.id
+                    let fitted = match scene_loc_entity.decorated_floor.clone() {
+                        .Some(floor) => {
+                            if render.loc.can_fit_floor_decoration(.None) {
+                                render.loc.fit_floor_decoration(model, scene_loc_entity.scene_loc.x, scene_loc_entity.scene_loc.y, center_height, .Some(floor))
+                            } else {
+                                model
+                            }
+                        },
+                        .None => model,
+                    }
+                    let scene_model = render.buffer.SceneModel {
+                        model: fitted,
+                        info,
+                        scene_height: center_height,
+                        low_detail,
+                        force_merge: loc_type.contour_ground_type > 1,
+                        ground_conforming: loc_type.contour_ground_type > 0,
+                    }
+                    if is_door {
+                        door_scene_models.push(move scene_model)
+                    } else {
+                        scene_models.push(move scene_model)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    groups
+}
+
+priv fn group_index(keys: [(i32, i32, i32, i32)], key: (i32, i32, i32, i32)) -> Option<u64> {
+    let at: u64 = 0
+    while at < keys.len() {
+        if keys[at] == key { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn height_map_view(scene: rs.scene.Scene, level: i32) -> Vec<Vec<i32>> {
+    if level < 0 || level.to_u64() >= scene.tile_heights.len() { return [] }
+    scene.tile_heights[level.to_u64()].clone()
+}

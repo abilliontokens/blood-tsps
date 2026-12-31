@@ -1,0 +1,410 @@
+// Port of render/render/map.ts: loc-reload batching, map-square loading
+// (full / loc-only / door-only refresh paths), validity and clearing.
+
+namespace render
+
+/// TS resolveLocReloadBatchMap.
+pub fn WebGLOsrsRenderer.resolve_loc_reload_batch_map(mut r: render.WebGLOsrsRenderer, batch_id: i32, map_id: i32, map_data: Option<render.loader.SdMapData>) {
+    let .Some(batch) = r.pending_loc_reload_batches.get_cloned(batch_id) else {
+        match map_data {
+            .Some(data) => r.maps_to_load.push_back(data.clone()),
+            .None => {},
+        }
+        return
+    }
+
+    match map_data.clone() {
+        .Some(data) => {
+            batch.loaded.insert(map_id, data)
+        },
+        .None => {},
+    }
+    batch.pending_map_ids.remove(map_id)
+
+    if !batch.pending_map_ids.is_empty() {
+        r.pending_loc_reload_batches.insert(batch_id, batch)
+        return
+    }
+
+    // Commit the whole loc-reload batch together so multi-square gates don't show half-updates.
+    for expected_map_id in batch.map_ids.view_of() {
+        let ready = batch.loaded.get_cloned(expected_map_id)
+        match ready {
+            .Some(data) => {
+                r.maps_to_load.push_back(data)
+                r.queued_loc_reload_batch_by_map.insert(expected_map_id, batch.id)
+            },
+            .None => {},
+        }
+    }
+    let _ = r.pending_loc_reload_batches.remove(batch_id)
+}
+
+/// TS beginLocReloadBatch.
+pub fn WebGLOsrsRenderer.begin_loc_reload_batch(mut r: render.WebGLOsrsRenderer, mut app: game.App, maps: Vec<render.InstanceSceneMap>) needs { host.Jobs, host.Log, host.Cache, host.Clock, host.Timer, host.Dom, gl.Gl } {
+    if maps.is_empty() {
+        return
+    }
+
+    let ordered: Vec<render.InstanceSceneMap> = []
+    let map_ids: Vec<i32> = []
+    for entry in maps.view_of() {
+        ordered.push(entry.clone())
+        map_ids.push(rs.map.get_map_square_id(entry.map_x, entry.map_y))
+    }
+    // TS sorts by mapId; insertion-sort the (small) list by map id.
+    let i: u64 = 1
+    while i < ordered.len() {
+        let j: u64 = i
+        while j > 0 {
+            let prev_id = rs.map.get_map_square_id(ordered[j - 1].map_x, ordered[j - 1].map_y)
+            let cur_id = rs.map.get_map_square_id(ordered[j].map_x, ordered[j].map_y)
+            if prev_id <= cur_id {
+                break
+            }
+            let tmp = ordered[j - 1].clone()
+            ordered[j - 1] = ordered[j].clone()
+            ordered[j] = tmp
+            let tmp_id = map_ids[j - 1]
+            map_ids[j - 1] = map_ids[j]
+            map_ids[j] = tmp_id
+            j -= 1
+        }
+        i += 1
+    }
+
+    let batch_id = r.next_loc_reload_batch_id
+    r.next_loc_reload_batch_id += 1
+    let pending: std.Set<i32> = std.Set.new()
+    for map_id in map_ids.view_of() {
+        pending.insert(map_id)
+    }
+    r.pending_loc_reload_batches.insert(batch_id, render.LocReloadBatchState {
+        id: batch_id,
+        map_ids,
+        pending_map_ids: pending,
+        loaded: std.Map.new(),
+    })
+
+    for entry in ordered.view_of() {
+        r.queue_load_map(mut app, entry.map_x, entry.map_y, .None, .Some(batch_id))
+    }
+}
+
+/// TS reloadWholeSquare (private in the original).
+fn reload_whole_square(mut r: render.WebGLOsrsRenderer, mut app: game.App, map_x: i32, map_y: i32) needs { host.Timer, host.Jobs, host.Log, host.Cache, host.Clock, host.Dom, gl.Gl } {
+    // Instances rebuild their whole scene; map streaming is off while they are active.
+    if r.instance_active {
+        r.schedule_instance_loc_rebuild()
+        return
+    }
+    r.pending_loc_updates.insert(rs.map.get_map_square_id(map_x, map_y))
+    r.queue_load_map(mut app, map_x, map_y, .None, .None)
+}
+
+/// TS loadMap.
+pub fn WebGLOsrsRenderer.load_map(mut r: render.WebGLOsrsRenderer, mut app: game.App, main_program: picogl.Program, main_alpha_program: picogl.Program, npc_program: picogl.Program, texture_array: picogl.Texture, texture_materials: picogl.Texture, water_textures: picogl.Texture, scene_uniform_buffer: picogl.UniformBuffer, move map_data: render.loader.SdMapData) needs { gl.Gl, host.Log, host.Cache, host.Clock, host.Random, host.Jobs, host.Timer, host.Dom } fails { rs.cache.CacheError, rs.io.DataError, std.Malformed } {
+    let map_x = map_data.map_x
+    let map_y = map_data.map_y
+    let map_id = rs.map.get_map_square_id(map_x, map_y)
+    let existing = r.map_manager.get_map(map_x, map_y)
+    let is_loc_update: bool = r.pending_loc_updates.contains(map_id)
+    let is_loc_geometry_update: bool = !is_loc_update && r.pending_loc_geometry_updates.contains(map_id)
+    let is_door_only_update: bool = !is_loc_update && !is_loc_geometry_update && r.pending_door_loc_updates.contains(map_id)
+
+    let door_only: bool = map_data.door_only
+    let loc_only: bool = map_data.loc_only
+
+    // A door-only payload is valid only while the original map square is
+    // still resident and no broader loc update has superseded it.
+    let has_existing: bool = existing.is_some()
+    if door_only && (!is_door_only_update || !has_existing) {
+        r.pending_door_loc_updates.remove(map_id)
+        reload_whole_square(mut r, mut app, map_x, map_y)
+        return
+    }
+    if loc_only && (!is_loc_geometry_update || !has_existing) {
+        r.pending_loc_geometry_updates.remove(map_id)
+        reload_whole_square(mut r, mut app, map_x, map_y)
+        return
+    }
+
+    if (is_loc_update || is_loc_geometry_update || is_door_only_update) && has_existing {
+        let .Some(square) = existing else { return }
+        let square = square.to_owned()
+        let time_loaded = square.time_loaded
+        render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, map_data.blob_id)
+        if is_door_only_update && door_only {
+            square.refresh_door_geometry(mut r.app, main_program, main_alpha_program, texture_array, texture_materials, water_textures, scene_uniform_buffer, map_data.blob_id, map_data.clone(), .Some(time_loaded))?
+        } else if is_loc_geometry_update && loc_only {
+            let cycle = network.server_connection.timing.get_client_cycle(mut app)
+            let anims_handle = custom.animations.CustomAnimationRegistry.share(app.custom_animations)
+            let sampled_handle = custom.animations.SampledAnimationRegistry.share(app.sampled_animations)
+            square.refresh_loc_geometry(mut app.seq_type_loader, anims_handle, sampled_handle, mut r.app, main_program, main_alpha_program, texture_array, texture_materials, water_textures, scene_uniform_buffer, map_data.blob_id, map_data.clone(), cycle, .Some(time_loaded)) catch {
+                e => {
+                    custom.animations.CustomAnimationRegistry.release(move anims_handle)
+                    custom.animations.SampledAnimationRegistry.release(move sampled_handle)
+                    fail e
+                },
+            }
+            custom.animations.CustomAnimationRegistry.release(move anims_handle)
+            custom.animations.SampledAnimationRegistry.release(move sampled_handle)
+        } else {
+            let seq_frame_loader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
+                .Some(loader) => loader,
+                .None => return,
+            }
+            let cycle = network.server_connection.timing.get_client_cycle(mut app)
+            let anims_handle = custom.animations.CustomAnimationRegistry.share(app.custom_animations)
+            let sampled_handle = custom.animations.SampledAnimationRegistry.share(app.sampled_animations)
+            square.refresh_scene_geometry(mut app.seq_type_loader, anims_handle, sampled_handle, seq_frame_loader, mut r.app, main_program, main_alpha_program, texture_array, texture_materials, water_textures, scene_uniform_buffer, map_data.blob_id, map_data.clone(), cycle, .Some(time_loaded)) catch {
+                e => {
+                    custom.animations.CustomAnimationRegistry.release(move anims_handle)
+                    custom.animations.SampledAnimationRegistry.release(move sampled_handle)
+                    rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+                    fail e
+                },
+            }
+            custom.animations.CustomAnimationRegistry.release(move anims_handle)
+            custom.animations.SampledAnimationRegistry.release(move sampled_handle)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+        }
+
+        // Doors are walls on the minimap. A door build has no map icons and leaves those alone.
+        r.register_minimap_data(mut app, map_data.clone())
+
+        r.map_manager.add_map(map_x, map_y, square.clone())
+        // TS addMap fires onMapAdded here (the square was refreshed in
+        // place, so TS's prev === square check means no prev deletion).
+        r.drain_map_manager_events(mut app)
+        // Ground items stand on the locs just rebuilt; a door-only build changes none of those.
+        if !door_only {
+            let rebuild_pending: bool = r.rebuild_ground_items_for_map(mut app, mut square, r.ground_item_stacks.get_cloned(map_id)) catch {
+                rs.cache.CacheError.GroupMissing { .. } => true,
+                _ => ?,
+            }
+            if rebuild_pending {
+                r.ground_item_stack_hashes.remove(map_id)
+            }
+        }
+        r.pending_loc_updates.remove(map_id)
+        r.pending_loc_geometry_updates.remove(map_id)
+        r.pending_door_loc_updates.remove(map_id)
+        r.update_texture_array(loaded_texture_updates(map_data.clone())?)
+        return
+    }
+
+    r.register_minimap_data(mut app, map_data.clone())
+
+    let frame_count = r.stats.frame_count
+    // The grid appears atomically; individual upload times must not fade its squares separately.
+    let reuse_time: f32 = match existing.clone() {
+        .Some(square) => square.time_loaded,
+        .None => -1.0,
+    }
+    let reuse_frame: i32 = match existing.clone() {
+        .Some(square) => square.frame_loaded,
+        .None => frame_count,
+    }
+
+    let seq_frame_loader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
+        .Some(loader) => loader,
+        .None => return,
+    }
+    let cycle = network.server_connection.timing.get_client_cycle(mut app)
+    let anims_handle = custom.animations.CustomAnimationRegistry.share(app.custom_animations)
+    let sampled_handle = custom.animations.SampledAnimationRegistry.share(app.sampled_animations)
+    let loaded_map = render.WebGLMapSquare.load(
+        mut app.seq_type_loader,
+        anims_handle,
+        sampled_handle,
+        seq_frame_loader,
+        mut app.npc_type_loader,
+        mut app.bas_type_loader,
+        mut r.app,
+        main_program,
+        main_alpha_program,
+        npc_program,
+        texture_array,
+        texture_materials,
+        water_textures,
+        scene_uniform_buffer,
+        map_data.blob_id,
+        map_data.clone(),
+        reuse_time,
+        cycle,
+        reuse_frame,
+        mut app.npc_ecs,
+        mut r.pending_geometry,
+    ) catch {
+        e => {
+            custom.animations.CustomAnimationRegistry.release(move anims_handle)
+            custom.animations.SampledAnimationRegistry.release(move sampled_handle)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            fail e
+        },
+    }
+    custom.animations.CustomAnimationRegistry.release(move anims_handle)
+    custom.animations.SampledAnimationRegistry.release(move sampled_handle)
+    rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+
+    match r.carried_loc_animations.clone() {
+        .Some(carried) => {
+            loaded_map.locs_animated = render.loc.carry_over(carried.view_of(), loaded_map.locs_animated.view_of())
+            r.carried_loc_animations = .None
+        },
+        .None => {},
+    }
+
+    // For instances, set base world position for height sampling.
+    // The height data is at source coordinates, not instance coordinates.
+    match map_data.render_pos_x {
+        .Some(render_pos_x) => {
+            loaded_map.base_world_x = (render_pos_x - map_data.border_size.to_f64() / rs.scene.MAP_SQUARE_SIZE.to_f64()) * rs.scene.MAP_SQUARE_SIZE.to_f64()
+        },
+        .None => {},
+    }
+    match map_data.render_pos_y {
+        .Some(render_pos_y) => {
+            loaded_map.base_world_y = (render_pos_y - map_data.border_size.to_f64() / rs.scene.MAP_SQUARE_SIZE.to_f64()) * rs.scene.MAP_SQUARE_SIZE.to_f64()
+        },
+        .None => {},
+    }
+    let replaced = r.map_manager.add_map(map_x, map_y, loaded_map.clone())
+    // TS addMap deletes the replaced square synchronously (no minimap
+    // purge: the new square's source overwrites it on registration).
+    match replaced {
+        .Some(prev) => prev.delete(mut r.app, mut app.npc_ecs),
+        .None => {}
+    }
+    r.drain_map_manager_events(mut app)
+    let rebuild_pending: bool = r.rebuild_ground_items_for_map(mut app, mut loaded_map, r.ground_item_stacks.get_cloned(map_id)) catch {
+        rs.cache.CacheError.GroupMissing { .. } => true,
+        _ => ?,
+    }
+    if rebuild_pending {
+        r.ground_item_stack_hashes.remove(map_id)
+    }
+
+    r.update_texture_array(loaded_texture_updates(map_data.clone())?)
+
+    r.pending_loc_updates.remove(map_id)
+    r.pending_loc_geometry_updates.remove(map_id)
+    let _ = r.pending_door_loc_updates.remove(map_id)
+}
+
+/// TS isValidMapData.
+pub fn WebGLOsrsRenderer.is_valid_map_data(r: render.WebGLOsrsRenderer, mut app: game.App, map_data: render.loader.SdMapData) -> bool {
+    let cache_name: Option<str> = match app.loaded_cache.clone() {
+        .Some(cache) => .Some(cache.info.name),
+        .None => .None,
+    }
+    let name_matches: bool = match cache_name {
+        .Some(name) => map_data.cache_name == name,
+        .None => false,
+    }
+    if !name_matches {
+        return false
+    }
+    if map_data.load_npcs != r.load_npcs {
+        return false
+    }
+    if map_data.smooth_terrain != r.smooth_terrain {
+        return false
+    }
+    match map_data.loc_reload_version {
+        .Some(version) => {
+            let expected: i32 = r.loc_reload_versions.get_cloned(rs.map.get_map_square_id(map_data.map_x, map_data.map_y)) ?? 0
+            version == expected
+        },
+        .None => true,
+    }
+}
+
+/// Drain the map manager's queues exactly where the TS callbacks fire
+/// synchronously: a current-map change reapplies the mobile map cache
+/// budget (onCurrentMapChanged), queued loads post their worker jobs
+/// (loadMapFunction), pruned squares are deleted with their minimap
+/// sources/requests purged, and added squares mark their NPCs for
+/// reload (onMapAdded). Called right after `map_manager.update` in the
+/// frame render, and after `add_map` installs a square.
+pub fn WebGLOsrsRenderer.drain_map_manager_events(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Clock, host.Log, host.Jobs, host.Dom, gl.Gl } {
+    if r.map_manager.take_current_map_changed() {
+        let radius = r.map_manager.current_map_radius
+        app.on_current_map_changed(radius)
+    }
+    let requests = r.map_manager.take_load_requests()
+    for (map_x, map_y, generation) in requests.view_of() {
+        r.queue_load_map(mut app, map_x, map_y, .Some(generation), .None)
+    }
+    let removed = r.map_manager.take_removed_squares()
+    for square in removed.view_of() {
+        let gone = square.clone()
+        r.purge_minimap_source(gone.map_x, gone.map_y)
+        gone.delete(mut r.app, mut app.npc_ecs)
+    }
+    let added = r.map_manager.take_added_map_ids()
+    for map_id in added.view_of() {
+        app.on_map_added(js.sar(map_id, 8), map_id & 0xff)
+    }
+}
+
+/// TS clearMaps.
+pub fn WebGLOsrsRenderer.clear_maps(mut r: render.WebGLOsrsRenderer) needs { host.Timer, host.Log, gl.Gl } {
+    r.cancel_pending_map_uploads()
+    // Deleting them needs the App's npc ECS, which several clearMaps
+    // callers do not carry; queue them for the next drain (next frame
+    // render), which deletes each and purges its minimap source.
+    let removed = r.map_manager.clean_up()
+    r.map_manager.push_removed_squares(removed)
+    r.maps_to_load.clear()
+    r.pending_stream_maps_by_generation.clear()
+    r.observed_grid_revision = -1
+    r.active_stream_generation = 0
+    r.active_stream_expected_map_ids.clear()
+    r.pending_loc_updates.clear()
+    r.pending_loc_geometry_updates.clear()
+    r.pending_door_loc_updates.clear()
+    r.pending_loc_reload_maps.clear()
+    r.loc_reload_versions.clear()
+    r.pending_loc_reload_batches.clear()
+    r.queued_loc_reload_batch_by_map.clear()
+    r.next_loc_reload_batch_id = 1
+    if r.pending_loc_reload_flush_timer != 0 {
+        host.Timer.clear_timeout(r.pending_loc_reload_flush_timer)
+        r.pending_loc_reload_flush_timer = 0
+    }
+    r.minimap_icons.clear()
+    r.clear_dynamic_npc_anim_runtime_state()
+}
+
+/// TS getMinimapIcons.
+pub fn WebGLOsrsRenderer.get_minimap_icons(r: render.WebGLOsrsRenderer, map_x: i32, map_y: i32, level: i32) -> Option<Vec<render.loader.MinimapIcon>> {
+    r.minimap_icons.get_cloned(rs.map.get_map_plane_id(map_x, map_y, level))
+}
+
+/// TS setMaxLevel.
+pub fn WebGLOsrsRenderer.set_max_level(mut r: render.WebGLOsrsRenderer, max_level: i32) needs { host.Timer, host.Log, gl.Gl } {
+    let updated: bool = r.max_level != max_level
+    r.max_level = max_level
+    if updated {
+        r.clear_maps()
+    }
+}
+
+/// The header's texture sections materialised from the job blob, as
+/// update_texture_array consumes them.
+fn loaded_texture_updates(map_data: render.loader.SdMapData) -> Vec<(i32, Vec<i32>)> needs { host.Jobs } fails { std.Malformed } {
+    let updates: Vec<(i32, Vec<i32>)> = []
+    for tex in map_data.loaded_textures.view_of() {
+        let bytes = render.loader.read_blob_section(map_data.blob_id, tex.pixels)?
+        let pixels: Vec<i32> = []
+        let i: u64 = 0
+        while i + 4 <= bytes.len() {
+            pixels.push(std.bytes.load_u32_le(bytes.view_of(), i).to_i32())
+            i += 4
+        }
+        updates.push((tex.id, pixels))
+    }
+    updates
+}

@@ -1,0 +1,217 @@
+namespace rs.audio.music
+
+/// A legacy music track: up to 10 instruments plus loop points in ms.
+/// The TS static track registry and shared encode buffer are values here:
+/// see `SoundTrackRegistry`, and `mix`/`encode` allocate their output
+/// (the bytes are identical to the shared-buffer original's).
+pub struct SoundTrack {
+    pub instruments: Vec<Option<SoundTrackInstrument>> = [],
+    pub loop_begin: i32 = 0,
+    pub loop_end: i32 = 0
+}
+
+/// A track with ten empty instrument slots.
+pub fn SoundTrack.new() -> SoundTrack {
+    let instruments: Vec<Option<SoundTrackInstrument>> = []
+    let i: i32 = 0
+    while i < 10 {
+        instruments.push(.None)
+        i += 1
+    }
+    SoundTrack { instruments, loop_begin: 0, loop_end: 0 }
+}
+
+/// Decodes a track from the music stream (the TS `decode`).
+pub fn SoundTrack.decode(mut track: SoundTrack, mut buffer: MusicBuffer) -> () fails { rs.io.DataError } {
+    let i: i32 = 0
+    while i < 10 {
+        let active = buffer.get_unsigned_byte()?
+        if active != 0 {
+            buffer.current_position -= 1
+            track.instruments[i.to_u64()] = .Some(SoundTrackInstrument.decode(mut buffer)?)
+        }
+        i += 1
+    }
+    track.loop_begin = buffer.get_unsigned_le_short()?
+    track.loop_end = buffer.get_unsigned_le_short()?
+}
+
+/// Trims the common onset (pause/loop points) like `SoundEffect`'s delay,
+/// returning it in 20 ms cycles (the TS `delay`).
+pub fn SoundTrack.delay(mut track: SoundTrack) -> i32 {
+    let delay: i32 = 9999999
+    for slot in track.instruments.view_of() {
+        if slot is .Some(inst) {
+            let cand = js.to_int32(inst.pause_millis.to_f64() / 20.0)
+            if cand < delay { delay = cand }
+        }
+    }
+    if track.loop_begin < track.loop_end {
+        let cand = js.to_int32(track.loop_begin.to_f64() / 20.0)
+        if cand < delay { delay = cand }
+    }
+    if delay == 9999999 || delay == 0 {
+        return 0
+    }
+    let di: i32 = 0
+    while di < track.instruments.len().to_i32() {
+        let slot = std.mem.replace(mut track.instruments[di.to_u64()], .None)
+        match move slot {
+            .Some(inst) => {
+                inst.pause_millis -= delay * 20
+                track.instruments[di.to_u64()] = .Some(inst)
+            },
+            .None => {
+                track.instruments[di.to_u64()] = .None
+            },
+        }
+        di += 1
+    }
+    if track.loop_begin < track.loop_end {
+        track.loop_begin -= delay * 20
+        track.loop_end -= delay * 20
+    }
+    delay
+}
+
+/// Mixes the track to unsigned 8-bit WAV payload bytes at 22050 Hz (the TS
+/// `mix`, which returns the payload length over its shared buffer; here
+/// the payload itself is returned). `loops` repeats the loop section.
+pub fn SoundTrack.mix(mut track: SoundTrack, loops_in: i32, tables: SoundTrackTables) -> Vec<i8> {
+    let millis: i32 = 0
+    for slot in track.instruments.view_of() {
+        if slot is .Some(inst) {
+            let total = inst.sound_millis + inst.pause_millis
+            if total > millis { millis = total }
+        }
+    }
+    if millis == 0 {
+        return []
+    }
+    let n_s = js.to_int32(22050.0 * millis.to_f64() / 1000.0)
+    let loop_begin = js.to_int32(22050.0 * track.loop_begin.to_f64() / 1000.0)
+    let loop_end = js.to_int32(22050.0 * track.loop_end.to_f64() / 1000.0)
+    let loops = loops_in
+    if loop_begin < 0 || loop_begin > n_s || loop_end < 0 || loop_end > n_s || loop_begin >= loop_end {
+        loops = 0
+    }
+    let length = n_s + (loop_end - loop_begin) * (loops - 1)
+    if length < 0 { length = 0 }
+    // The 44 leading bytes stand in for the WAV header space the original
+    // mixes after; payload indices below include that offset, as there.
+    let buf: Vec<i8> = Vec.filled((length + 44).to_u64(), 0)
+    let mi: i32 = 0
+    while mi < track.instruments.len().to_i32() {
+        let slot = std.mem.replace(mut track.instruments[mi.to_u64()], .None)
+        match move slot {
+            .Some(inst) => {
+                let sound_samples = js.to_int32(inst.sound_millis.to_f64() * 22050.0 / 1000.0)
+                let pause_samples = js.to_int32(inst.pause_millis.to_f64() * 22050.0 / 1000.0)
+                let samples = inst.synthesize(tables, sound_samples, inst.sound_millis)
+                let s: i32 = 0
+                while s < sound_samples {
+                    let idx = s + pause_samples + 44
+                    if idx < 0 || idx.to_u64() >= buf.len() { break }
+                    let s_val = if s.to_u64() < samples.len() { samples[s.to_u64()] } else { 0 }
+                    let sample = js.sar(s_val, 8) + buf[idx.to_u64()].to_i32()
+                    if ((sample + 128) & -256) != 0 {
+                        sample = js.sar(sample, 31) ^ 127
+                    }
+                    buf[idx.to_u64()] = sample.to_i8()
+                    s += 1
+                }
+                track.instruments[mi.to_u64()] = .Some(inst)
+            },
+            .None => {
+                track.instruments[mi.to_u64()] = .None
+            },
+        }
+        mi += 1
+    }
+    // Convert signed [-128, 127] to unsigned [0, 255] for 8-bit WAV format
+    let pos: i32 = 44
+    while pos < length + 44 {
+        buf[pos.to_u64()] = (buf[pos.to_u64()].to_i32() + 128).to_i8()
+        pos += 1
+    }
+    if loops > 1 {
+        loop_begin += 44
+        loop_end += 44
+        n_s += 44
+        let offset = (length + 44) - n_s
+        length += 44
+        let position = n_s - 1
+        while position >= loop_end {
+            buf[(position + offset).to_u64()] = buf[position.to_u64()]
+            position -= 1
+        }
+        let loop_counter: i32 = 1
+        while loop_counter < loops {
+            let off = (loop_end - loop_begin) * loop_counter
+            let p = loop_begin
+            while p < loop_end {
+                buf[(p + off).to_u64()] = buf[p.to_u64()]
+                p += 1
+            }
+            loop_counter += 1
+        }
+        length -= 44
+    }
+    if length < 0 { length = 0 }
+    std.slice.to_vec(buf[44u64..(44 + length).to_u64()])
+}
+
+/// Encodes the mixed track as a WAV file in a `MusicBuffer` (the TS
+/// `encode`): 44-byte header, payload from `mix`, cursor at the end.
+pub fn SoundTrack.encode(mut track: SoundTrack, loops: i32, tables: SoundTrackTables) -> MusicBuffer {
+    let size = track.mix(loops, tables)
+    let wav = MusicBuffer.empty()
+    wav.put_int(1380533830) // RIFF
+    wav.put_le_int(36 + size.len().to_i32())
+    wav.put_int(1463899717) // WAVE
+    wav.put_int(1718449184) // fmt
+    wav.put_le_int(16)
+    wav.put_le_short(1)
+    wav.put_le_short(1)
+    wav.put_le_int(22050)
+    wav.put_le_int(22050)
+    wav.put_le_short(1)
+    wav.put_le_short(8)
+    wav.put_int(1684108385) // data
+    wav.put_le_int(size.len().to_i32())
+    for byte in size.view_of() {
+        wav.put_byte(byte.to_i32())
+    }
+    wav
+}
+
+/// The TS static `SoundTrack.tracks`/`trackDelays` registry (5000 slots)
+/// as a value.
+pub struct SoundTrackRegistry {
+    pub tracks: Vec<Option<SoundTrack>> = [],
+    pub track_delays: Vec<i32> = []
+}
+
+/// An empty registry.
+pub fn SoundTrackRegistry.new() -> SoundTrackRegistry {
+    let tracks: Vec<Option<SoundTrack>> = []
+    let i: i32 = 0
+    while i < 5000 {
+        tracks.push(.None)
+        i += 1
+    }
+    SoundTrackRegistry { tracks, track_delays: Vec.filled(5000, 0) }
+}
+
+/// Loads tracks until the 65535 terminator (the TS static `load`).
+pub fn SoundTrackRegistry.load(mut reg: SoundTrackRegistry, mut buffer: MusicBuffer) -> () fails { rs.io.DataError } {
+    loop () {
+        let track_id = buffer.get_unsigned_le_short()?
+        if track_id == 65535 { return }
+        if track_id < 0 || track_id.to_u64() >= reg.tracks.len() { fail .BadFormat }
+        let track = SoundTrack.new()
+        track.decode(mut buffer)?
+        reg.track_delays[track_id.to_u64()] = track.delay()
+        reg.tracks[track_id.to_u64()] = .Some(track)
+    }
+}

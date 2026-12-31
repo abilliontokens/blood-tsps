@@ -1,0 +1,346 @@
+namespace game.plugins.characters
+
+// Port of game/plugins/characters/CharactersPlugin.ts. The TS plugin is a
+// registered singleton that the login screens call through the
+// LoginScreenExtension interface and the connection calls through the login
+// protocol extension. Extensions are dropped in this port: the picker is
+// core login state (`LoginState.picker`/`picker_open`, session fields on
+// LoginState), the renderer routes picker input when `picker_open`, and the
+// connection glue calls these functions. Sends become `CharacterCommand`
+// values the glue executes (the TS plugin sent them directly); a refused
+// reconnect comes back as `.RefusedReconnect` for
+// `character_flow.leave_refused_reconnect`.
+
+/// What the character-select flow asks the connection layer to do.
+pub enum CharacterCommand {
+    Select { name: str },
+    Create { name: str },
+    Delete { name: str, confirm_name: str },
+    Handshake { name: str },
+    SignOut,
+    RefusedReconnect { message: str },
+    /// The picker reopened on a reconnect: the caller moves to Connecting
+    /// (the TS `updateGameState(GameState.CONNECTING)` in onCharacterList).
+    ReopenPicker
+}
+
+/// The character-selection flow (stateless facade; session state lives on
+/// `game.login.LoginState`).
+pub struct CharactersPlugin {}
+
+fn clear_pending(mut state: game.login.LoginState) {
+    state.pending_character_kind = .None
+    state.pending_character_name = "".clone()
+}
+
+fn set_pending(mut state: game.login.LoginState, kind: CharacterRequestKind, name: str) {
+    state.pending_character_kind = .Some(kind)
+    state.pending_character_name = name.clone()
+}
+
+/// New connection: character select is off until the server offers it.
+pub fn CharactersPlugin.reset_connection(mut state: game.login.LoginState) {
+    state.character_select_enabled = false
+    let _ = state.character_list_wait.cancel()
+}
+
+/// A login attempt starts: no character chosen yet.
+pub fn CharactersPlugin.login_attempt(mut state: game.login.LoginState) {
+    state.session_character = .None
+}
+
+/// The login flags with the character-select bit set iff this connection
+/// enabled it.
+pub fn CharactersPlugin.login_flags(state: view game.login.LoginState, flags: i32) -> i32 {
+    let bit = network.server_connection.constants.LOGIN_FLAG_CHARACTER_SELECT
+    (flags & -1 - bit) | if state.character_select_enabled { bit } else { 0 }
+}
+
+/// The `characters:slots` plugin message: a server offering 2-6 characters
+/// per account (before any welcome) enables character select.
+pub fn CharactersPlugin.handle_slots_message(mut state: game.login.LoginState, has_last_welcome: bool, max_per_account: Option<i32>) -> bool {
+    match max_per_account {
+        .Some(max) => {
+            if !has_last_welcome && max >= 2 && max <= 6 {
+                state.character_select_enabled = true
+            }
+        }
+        .None => {}
+    }
+    true
+}
+
+fn show_picker(mut state: game.login.LoginState, payload: network.packet.CharacterListPayload) {
+    state.picker.show_character_select(payload)
+    state.virtual_keyboard_visible = false
+    state.picker_open = true
+}
+
+/// A CHARACTER_LIST answer. Returns a command when the flow re-selects a
+/// character by itself; otherwise the picker is shown (and the caller moves
+/// to the Connecting state on `.ReopenPicker`, as the TS does).
+pub fn CharactersPlugin.on_character_list(mut state: game.login.LoginState, game_state: game.login.GameState, payload: network.packet.CharacterListPayload) -> Option<CharacterCommand> {
+    let expected = state.character_list_wait.on_character_list()
+    let entries: Vec<CharacterFlowEntry> = []
+    for c in payload.characters.view_of() {
+        entries.push(CharacterFlowEntry { primary: c.primary, has_save: c.has_save })
+    }
+    let decision = decide_character_list(game_state, state.picker_open, expected, state.session_character.clone(), payload.max_characters, entries.view_of())
+    match decision {
+        .Ignore => { return .None }
+        .Reselect | .SelectDefault => {
+            let default_name: Option<str> = if payload.default_index >= 0 && payload.default_index.to_u64() < payload.characters.len() {
+                .Some(payload.characters[payload.default_index.to_u64()].name.clone())
+            } else {
+                .None
+            }
+            let name: Option<str> = if decision == .SelectDefault {
+                default_name
+            } else {
+                match state.session_character.clone() {
+                    .Some(n) => .Some(n),
+                    .None => default_name,
+                }
+            }
+            match name {
+                .Some(n) => {
+                    set_pending(mut state, .Select, n.clone())
+                    state.session_character = .Some(n.clone())
+                    return .Some(.Select { name: n })
+                }
+                .None => { return .None }
+            }
+        }
+        .ReopenPicker => {
+            clear_pending(mut state)
+            show_picker(mut state, payload)
+            return .Some(.ReopenPicker)
+        }
+        .ShowPicker => {}
+    }
+    // A refreshed list keeps the row the player was on, or moves to the one
+    // just made.
+    let refresh = state.picker_open
+    let previous: str = if refresh && state.picker.selected_character >= 0 && state.picker.selected_character.to_u64() < state.picker.characters.len() {
+        state.picker.characters[state.picker.selected_character.to_u64()].name.clone()
+    } else {
+        "".clone()
+    }
+    let created: str = match state.pending_character_kind {
+        .Some(.Create) => state.pending_character_name.clone(),
+        _ => "".clone(),
+    }
+    let keep_name = if !created.is_empty() { created } else { previous }
+    show_picker(mut state, payload)
+    if refresh && !keep_name.is_empty() {
+        let wanted = std.text.lower(keep_name)
+        let keep: i32 = -1
+        let i: u64 = 0
+        while i < state.picker.characters.len() {
+            if std.text.lower(state.picker.characters[i].name.clone()) == wanted {
+                keep = i.to_i32()
+            }
+            i += 1
+        }
+        if keep >= 0 {
+            state.picker.selected_character = keep
+        }
+    }
+    clear_pending(mut state)
+    .None
+}
+
+/// A CHARACTER_RESULT for the last select, create or delete.
+pub fn CharactersPlugin.on_character_result(mut state: game.login.LoginState, game_state: game.login.GameState, ok: bool, result_message: str) -> Option<CharacterCommand> {
+    let request_kind = state.pending_character_kind
+    let request_name = state.pending_character_name.clone()
+    let decision = decide_character_result(request_kind, ok, game_state)
+    match decision {
+        .Ignore => { return .None }
+        .Handshake | .BackToList | .ShowMessage | .AbandonReconnect => {}
+    }
+    if request_kind.is_none() {
+        return .None
+    }
+    state.picker.picker_busy = false
+    match decision {
+        .AbandonReconnect => {
+            clear_pending(mut state)
+            state.picker_open = false
+            return .Some(.RefusedReconnect { message: result_message.clone() })
+        }
+        .ShowMessage => {
+            if !state.picker_open {
+                clear_pending(mut state)
+                return .Some(.RefusedReconnect { message: result_message.clone() })
+            }
+            clear_pending(mut state)
+            state.picker.picker_message = if result_message.is_empty() { "That isn't possible right now.".clone() } else { result_message.clone() }
+            return .None
+        }
+        .Handshake => {
+            clear_pending(mut state)
+            state.picker.picker_message = "".clone()
+            // Stays busy until the handshake puts the player in the world.
+            state.picker.picker_busy = true
+            return .Some(.Handshake { name: request_name })
+        }
+        .BackToList => {
+            clear_pending(mut state)
+            state.picker.picker_message = "".clone()
+            state.picker.picker_mode = .List
+            state.picker.picker_input = "".clone()
+            state.virtual_keyboard_visible = false
+            return .None
+        }
+        .Ignore => { return .None }
+    }
+}
+
+/// Picker actions from clicks/keys (the extension's internal `processAction`).
+pub fn CharactersPlugin.process_action(mut state: game.login.LoginState, action: PickerAction, game_state: game.login.GameState) -> Option<CharacterCommand> {
+    match action {
+        .SelectCharacter { index } => {
+            if index >= 0 && index.to_u64() < state.picker.characters.len() {
+                state.picker.selected_character = index
+                state.picker.picker_message = "".clone()
+            }
+            .None
+        }
+        .PlayCharacter => {
+            let selected = state.picker.selected_character
+            if state.picker.picker_busy || selected < 0 || selected.to_u64() >= state.picker.characters.len() || game_state != .Connecting {
+                return .None
+            }
+            let name = state.picker.characters[selected.to_u64()].name.clone()
+            state.picker.picker_busy = true
+            state.picker.picker_message = "".clone()
+            set_pending(mut state, .Select, name.clone())
+            state.session_character = .Some(name.clone())
+            .Some(.Select { name: name })
+        }
+        .NewCharacter => {
+            if state.picker.picker_busy || !state.picker.can_create_character() {
+                return .None
+            }
+            state.picker.picker_mode = .Create
+            state.picker.picker_input = "".clone()
+            state.picker.picker_message = "".clone()
+            .None
+        }
+        .DeleteCharacter => {
+            let selected = state.picker.selected_character
+            if state.picker.picker_busy || selected < 0 || selected.to_u64() >= state.picker.characters.len() {
+                return .None
+            }
+            if state.picker.characters[selected.to_u64()].primary {
+                return .None
+            }
+            state.picker.picker_mode = .Delete
+            state.picker.picker_input = "".clone()
+            state.picker.picker_message = "".clone()
+            .None
+        }
+        .SubmitPickerInput => {
+            let input = std.text.trim(state.picker.picker_input.clone())
+            if state.picker.picker_busy || state.picker.picker_mode == .List || game_state != .Connecting {
+                return .None
+            }
+            if input.is_empty() {
+                state.picker.picker_message = "Please enter a name.".clone()
+                return .None
+            }
+            let command = if state.picker.picker_mode == .Create {
+                set_pending(mut state, .Create, input.clone())
+                CharacterCommand.Create { name: input }
+            } else {
+                let selected = state.picker.selected_character
+                if selected < 0 || selected.to_u64() >= state.picker.characters.len() {
+                    return .None
+                }
+                let name = state.picker.characters[selected.to_u64()].name.clone()
+                set_pending(mut state, .Delete, name.clone())
+                CharacterCommand.Delete { name: name, confirm_name: input }
+            }
+            state.picker.picker_busy = true
+            state.picker.picker_message = "".clone()
+            .Some(command)
+        }
+        .CancelPickerInput => {
+            state.picker.picker_mode = .List
+            state.picker.picker_input = "".clone()
+            state.picker.picker_message = "".clone()
+            state.virtual_keyboard_visible = false
+            .None
+        }
+        .SignOutPicker => {
+            // Drops the connection the picker holds open; the remembered
+            // login stays. The glue suppresses reconnect and closes on
+            // `.SignOut`.
+            state.character_list_wait.cancel()
+            clear_pending(mut state)
+            .Some(.SignOut)
+        }
+    }
+}
+
+/// Enter on the picker: Play in the list, else submit the name field.
+pub fn CharactersPlugin.submit(mut state: game.login.LoginState, game_state: game.login.GameState) -> Option<CharacterCommand> {
+    if game_state == .Connecting {
+        let action = get_character_select_enter_action(state.picker)
+        return CharactersPlugin.process_action(mut state, action, game_state)
+    }
+    .None
+}
+
+/// The name field's text for the host keyboard, or `None` in list mode.
+pub fn CharactersPlugin.text_input(state: view game.login.LoginState) -> Option<(str, i32)> {
+    if state.picker.picker_mode == .List {
+        return .None
+    }
+    .Some((state.picker.picker_input.clone(), PICKER_FIELD_Y))
+}
+
+/// Set the name field text (sanitized, capped).
+pub fn CharactersPlugin.set_text_input(mut state: game.login.LoginState, value: str) {
+    state.picker.picker_input = sanitize_picker_input(value)
+}
+
+/// Everything the picker draws, for the title's redraw hash ("" closed).
+pub fn CharactersPlugin.hash(state: view game.login.LoginState) -> str {
+    if state.picker_open {
+        state.picker.picker_hash()
+    } else {
+        "".clone()
+    }
+}
+
+/// Draw the picker (the extension's `draw`).
+pub fn CharactersPlugin.draw(mut renderer: game.login.LoginRenderer, canvas_id: u32, state: view game.login.LoginState, now_ms: i64) needs { host.Canvas2d } {
+    draw_character_select(mut renderer, canvas_id, state.picker, now_ms)
+}
+
+/// Before the login handshake: arm the wait for the character list. Returns
+/// whether the login accepted (the caller then waits in Connecting).
+pub fn CharactersPlugin.before_login_handshake(mut state: game.login.LoginState, login_flags: i32, now_ms: f64) -> bool {
+    clear_pending(mut state)
+    state.character_list_wait.on_login_accepted(login_flags, now_ms)
+}
+
+/// Game-state changes affecting the picker (the extension's
+/// `onGameStateChanged`): back at the login screen the picker gives way to
+/// the credential prompt; in game it closes.
+pub fn CharactersPlugin.on_game_state_changed(mut state: game.login.LoginState, game_state: game.login.GameState) needs { host.Storage } {
+    if game_state != .Connecting {
+        state.character_list_wait.cancel()
+    }
+    if game_state == .LoginScreen && state.picker_open {
+        state.picker_open = false
+        state.login_with_token = false
+        state.prompt_credentials(true)
+        state.password = "".clone()
+        state.show_remembered_login()
+    } else if (game_state == .LoggedIn || game_state == .LoadingGame) && state.picker_open {
+        state.picker_open = false
+    }
+}

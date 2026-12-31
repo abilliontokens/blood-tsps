@@ -1,0 +1,169 @@
+namespace rs.model.seq
+
+/// How a sequence loops/breaks at its last frame (`SequencePlayback` in
+/// `rs/model/seq/FrameInterpolation.ts`).
+@derive(Copy, Eq, Show)
+pub enum SequencePlayback { Movement, Action, Object }
+
+/// One frame's blend state: the next frame index (none at the end) and the
+/// blend factor toward it.
+@derive(Copy, bind.Pack)
+pub struct FrameInterpolation {
+    pub next: Option<i32> = .None,
+    pub alpha: f64
+}
+
+/// Base and overlay blend states for an actor (either may be off).
+@derive(Copy, bind.Pack)
+pub struct ActorInterpolation {
+    pub base: Option<FrameInterpolation> = .None,
+    pub overlay: Option<FrameInterpolation> = .None
+}
+
+/// The controller's next frame, including its loop limit (actions must not
+/// invent a loop).
+pub fn next_sequence_frame(seq: rs.config.seqtype.SeqType, frame: i32, playback: SequencePlayback, loop_counter: i32 = 0) -> Option<i32> {
+    let count = seq.frame_ids.len().to_i32()
+    if frame < 0 || frame >= count { return .None }
+    if frame + 1 < count { return .Some(frame + 1) }
+    let next = count - seq.frame_step
+    let valid = seq.frame_step > 0 && next >= 0 && next < count
+    match playback {
+        .Movement => {
+            if valid && !(seq.looping && loop_counter + 1 >= seq.max_loops) {
+                .Some(next)
+            } else {
+                .Some(0)
+            }
+        },
+        .Action => {
+            if !valid || loop_counter + 1 >= seq.max_loops { .None } else { .Some(next) }
+        },
+        .Object => {
+            if !valid { .None } else { .Some(next) }
+        },
+    }
+}
+
+/// The blend state for `frame` at `cycle` (skeleton sequences and frameless
+/// sequences never blend). The original also takes the frame loader, which
+/// `get_frame_length` no longer needs.
+pub fn sequence_interpolation(seq: rs.config.seqtype.SeqType, frame: i32, cycle: i32, playback: SequencePlayback, loop_counter: i32 = 0) -> Option<FrameInterpolation> {
+    if seq.is_skeletal_seq() || seq.frame_ids.is_empty() { return .None }
+    let next = next_sequence_frame(seq, frame, playback, loop_counter)
+    let length = seq.get_frame_length(frame)
+    let denom = if length > 1 { length } else { 1 }
+    let alpha = cycle.to_f64() / denom.to_f64()
+    if alpha < 0.0 { alpha = 0.0 }
+    if alpha > 1.0 { alpha = 1.0 }
+    match next {
+        .Some(_) => .Some(FrameInterpolation { next, alpha }),
+        .None => .Some(FrameInterpolation { next, alpha: 0.0 }),
+    }
+}
+
+/// A cache key for an actor's blend state (empty when off).
+pub fn interpolation_key(interpolation: Option<ActorInterpolation>) -> str {
+    match interpolation {
+        .Some(actor) => {
+            let base = match actor.base {
+                .Some(b) => {
+                    let next_text = match b.next {
+                        .Some(n) => js.number_to_string(n.to_f64()),
+                        .None => "end",
+                    }
+                    "${next_text}:${js.number_to_string(b.alpha)}"
+                },
+                .None => "off",
+            }
+            let overlay = match actor.overlay {
+                .Some(b) => {
+                    let next_text = match b.next {
+                        .Some(n) => js.number_to_string(n.to_f64()),
+                        .None => "end",
+                    }
+                    "${next_text}:${js.number_to_string(b.alpha)}"
+                },
+                .None => "off",
+            }
+            "~${base}~${overlay}"
+        },
+        .None => "",
+    }
+}
+
+/// The frame `blend` points at, loaded through `loader`.
+pub fn interpolation_frame(seq: rs.config.seqtype.SeqType, blend: Option<FrameInterpolation>, mut loader: SeqFrameLoader) -> Option<SeqFrame> needs { host.Cache } fails { rs.cache.CacheError } {
+    match blend {
+        .Some(b) => {
+            match b.next {
+                .Some(next) => {
+                    if next < 0 || next.to_u64() >= seq.frame_ids.len() { return .None }
+                    loader.load(seq.frame_ids[next.to_u64()])?
+                },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Applies the current frame (blended per `interpolation`, with the overlay
+/// frame under the sequence's masks when present) to `model`; false when the
+/// current frame is unavailable. Generic over the pose target.
+pub fn apply_interpolated_frames<T: rs.model.PoseTarget>(mut model: T, mut loader: SeqFrameLoader, seq: rs.config.seqtype.SeqType, frame: i32, interpolation: ActorInterpolation, overlay: Option<rs.config.seqtype.SeqType> = .None, overlay_frame: i32 = 0) -> bool needs { host.Cache } fails { rs.cache.CacheError } {
+    if frame < 0 || frame.to_u64() >= seq.frame_ids.len() { return false }
+    let current = match loader.load(seq.frame_ids[frame.to_u64()])? {
+        .Some(f) => f,
+        .None => return false,
+    }
+    let next = interpolation_frame(seq, interpolation.base, mut loader)?
+    let other = match overlay {
+        .Some(o) => {
+            if o.frame_ids.is_empty() || overlay_frame < 0 || overlay_frame.to_u64() >= o.frame_ids.len() { return apply_plain(mut model, current, next, interpolation, seq) }
+            match loader.load(o.frame_ids[overlay_frame.to_u64()])? {
+                .Some(f) => Option.Some(f),
+                .None => return apply_plain(mut model, current, next, interpolation, seq),
+            }
+        },
+        .None => return apply_plain(mut model, current, next, interpolation, seq),
+    }
+    let masked = match seq.masks.clone() {
+        .Some(list) => !list.is_empty(),
+        .None => false,
+    }
+    let other_frame = match other {
+        .Some(f) => f,
+        .None => return apply_plain(mut model, current, next, interpolation, seq),
+    }
+    if masked {
+        let overlay_seq = match overlay {
+            .Some(o) => o,
+            .None => return apply_plain(mut model, current, next, interpolation, seq),
+        }
+        let masks = match seq.masks.clone() {
+            .Some(list) => list,
+            .None => return apply_plain(mut model, current, next, interpolation, seq),
+        }
+        let next_overlay = interpolation_frame(overlay_seq, interpolation.overlay, mut loader)?
+        let base_alpha = match interpolation.base {
+            .Some(b) => b.alpha,
+            .None => 0.0,
+        }
+        let overlay_alpha = match interpolation.overlay {
+            .Some(b) => b.alpha,
+            .None => 0.0,
+        }
+        rs.model.pose_animate_interleaved_frames_interpolated(mut model, current, next, base_alpha, seq.op14, other_frame, next_overlay, overlay_alpha, overlay_seq.op14, masks.view_of())
+        return true
+    }
+    apply_plain(mut model, current, next, interpolation, seq)
+}
+
+priv fn apply_plain<T: rs.model.PoseTarget>(mut model: T, current: SeqFrame, next: Option<SeqFrame>, interpolation: ActorInterpolation, seq: rs.config.seqtype.SeqType) -> bool {
+    match interpolation.base {
+        .Some(blend) => rs.model.pose_animate_interpolated(mut model, current, next, blend.alpha, seq.op14),
+        .None => rs.model.pose_animate(mut model, current, next, seq.op14),
+    }
+    true
+}

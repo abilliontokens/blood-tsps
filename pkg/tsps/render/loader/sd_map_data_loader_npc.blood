@@ -1,0 +1,121 @@
+namespace render.loader
+
+/// The NPCs a map square draws: its own (or its world view's overlay
+/// square), up to max_level.
+pub fn square_npc_instances(all: [render.npc.NpcInstance], map_x: i32, map_y: i32, max_level: i32) -> Vec<render.npc.NpcInstance> {
+    let max_plane = if max_level > 0 { max_level } else { 0 }
+    let current_map_id = rs.map.get_map_square_id(map_x, map_y)
+    let out: Vec<render.npc.NpcInstance> = []
+    for instance in all {
+        if instance.level > max_plane { continue }
+        let keep = match instance.world_view_id.clone() {
+            .Some(world_view_id) => {
+                if world_view_id >= 0 {
+                    rs.map.get_map_square_id(200 + world_view_id, 200 + world_view_id) == current_map_id
+                } else {
+                    render.npc.npc_owner_map_id(instance.clone()) == current_map_id
+                }
+            },
+            .None => render.npc.npc_owner_map_id(instance.clone()) == current_map_id,
+        }
+        if keep { out.push(instance.clone()) }
+    }
+    out
+}
+
+priv fn add_npc_static_frame(mut npc_model_loader: rs.config.npctype.NpcModelLoader, mut scene_buf: render.buffer.SceneBuffer, npc_type: rs.config.npctype.NpcType) -> Option<render.AnimationFrames> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let static_type = npc_type.clone()
+    let depth: i32 = 0
+    while static_type.transforms.is_some() && depth < 32 {
+        match static_type.transform_id(npc_model_loader.var_manager) {
+            .Some(variant_id) => {
+                match try npc_model_loader.npc_type_loader.load_cloned(variant_id) {
+                    .Ok(t) => static_type = t,
+                    .Err(e) => fail e,
+                }
+            }
+            .None => return .None,
+        }
+        depth += 1
+    }
+    if static_type.transforms.is_some() { return .None }
+    let model = npc_model_loader.get_model(static_type.clone(), -1, -1, -1, -1, .None, false) catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+        _ => return .None,
+    }
+    let model = match model {
+        .Some(model) => model,
+        .None => return .None,
+    }
+    let base_model = match npc_model_loader.cached_model(npc_type.id) {
+        .Some(cached) => cached.to_owned(),
+        .None => model.clone(),
+    }
+    let normals = render.buffer.ActorNormalData {
+        smooth: render.buffer.build_actor_normals(model.clone(), base_model),
+        vanilla_flat: .None,
+        baked_model: .None,
+    }
+    let frame = scene_buf.add_model_anim_frame(model.clone(), false, .Some(normals.clone()), false, npc_type.id, render.buffer.MODEL_KIND_NPC)
+    let alpha_frame = scene_buf.add_model_anim_frame(model, true, .Some(normals), false, npc_type.id, render.buffer.MODEL_KIND_NPC)
+    .Some(render.AnimationFrames {
+        frames: [frame],
+        frames_alpha: if alpha_frame.elements > 0 { .Some([alpha_frame]) } else { .None },
+        frame_starts: .None,
+        static_npc_type_id: .Some(static_type.id),
+        base_frame: .None,
+    })
+}
+
+priv fn create_npc_render_bundles(mut npc_model_loader: rs.config.npctype.NpcModelLoader, mut scene_buf: render.buffer.SceneBuffer, npc_instances: [render.npc.NpcInstance]) -> Vec<render.npc.NpcRenderBundle> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let grouped_instances: std.OrderedMap<i32, Vec<render.npc.NpcInstance>> = std.OrderedMap.new()
+    for instance in npc_instances {
+        match grouped_instances.get_cloned(instance.type_id) {
+            .Some(group0) => {
+                let group = group0
+                group.push(instance.clone())
+                grouped_instances.insert(instance.type_id, move group)
+            },
+            .None => grouped_instances.insert(instance.type_id, [instance.clone()]),
+        }
+    }
+
+    let bundles: Vec<render.npc.NpcRenderBundle> = []
+    for instances in grouped_instances.values() {
+        let npc_type = npc_model_loader.npc_type_loader.load_cloned(instances[0].type_id)?
+
+        // Region geometry only needs one always-valid graphical state.
+        // Sequence frames are produced and cached by the dynamic animation
+        // loader at render time.
+        match add_npc_static_frame(mut npc_model_loader, mut scene_buf, npc_type.clone())? {
+            .Some(base_anim) => {
+                let template = render.npc.NpcRenderTemplate {
+                    type_id: npc_type.id,
+                    idle_anim: base_anim.clone(),
+                    walk_anim: .Some(base_anim),
+                    extra_anims: .None,
+                }
+                bundles.push(render.npc.NpcRenderBundle { template, instances: instances.clone() })
+            },
+            .None => {},
+        }
+    }
+    bundles
+}
+
+priv fn build_npc_geometry(mut npc_model_loader: rs.config.npctype.NpcModelLoader, texture_loader: rs.texture.TextureLoader, texture_id_index_map: std.Map<i32, i32>, npc_instances: [render.npc.NpcInstance], base_tile_x: i32, base_tile_y: i32) -> (render.buffer.SceneBuffer, Vec<render.npc.NpcData>) needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let npc_scene_buf = render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(texture_loader), texture_id_index_map.clone(), 20000, true, false)
+    let npc_render_bundles = create_npc_render_bundles(mut npc_model_loader, mut npc_scene_buf, npc_instances) catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .GroupMissing { index, archive } },
+        rs.cache.CacheError.ArchiveNotFound { index, archive } => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .ArchiveNotFound { index, archive } },
+        rs.cache.CacheError.IndexNotFound { index } => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .IndexNotFound { index } },
+        rs.cache.CacheError.Data(e) => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .Data(e) },
+        rs.io.DataError.Truncated => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .Truncated },
+        rs.io.DataError.BadOpcode { opcode } => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .BadOpcode { opcode } },
+        rs.io.DataError.BadFormat => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .BadFormat },
+        rs.io.DataError.SizeMismatch => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .SizeMismatch },
+        rs.io.DataError.UnsupportedCompression { value } => { render.buffer.SceneBuffer.release(move npc_scene_buf); fail .UnsupportedCompression { value } },
+    }
+    let npcs = render.npc.create_npc_datas(npc_render_bundles.view_of(), base_tile_x, base_tile_y)
+    (npc_scene_buf, npcs)
+}

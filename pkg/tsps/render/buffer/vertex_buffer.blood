@@ -1,0 +1,242 @@
+namespace render.buffer
+
+/// The stock packed vertex stride, in bytes (three i32 words per vertex).
+pub const STRIDE: i32 = 12
+
+/// The HD packed vertex stride. Kept for callers that name it; no buffer the
+/// client builds any more uses it (HD materials are dropped).
+pub const HD_STRIDE: i32 = 16
+
+/// The fractional part of v in 1/1024ths (a module function: a closure per vertex is garbage).
+fn fraction(v: f64) -> i32 {
+    js.to_int32(((v - v.floor()) * 1024.0).floor())
+}
+
+/// A growable packed-vertex store (the DataBuffer surface VertexBuffer
+/// needs: stride/bytes/offset, doubling growth, little-endian word access).
+/// Vertex dedup is by exact packed-word match behind an Int32IndexMap hash.
+pub struct VertexBuffer {
+    pub stride: i32,
+    pub bytes: Vec<u8>,
+    pub offset: i32,
+    pub vertex_indices: common.utils.Int32IndexMap,
+}
+
+pub fn VertexBuffer.new(count: i32, stride: i32) -> VertexBuffer {
+    let n = if count < 0 { 0 } else { count }
+    VertexBuffer {
+        stride,
+        bytes: Vec.filled((n * stride).to_u64(), 0u8),
+        offset: 0,
+        vertex_indices: common.utils.Int32IndexMap.new(),
+    }
+}
+
+/// A buffer with the stock 12-byte stride.
+pub fn VertexBuffer.with_default_stride(count: i32) -> VertexBuffer {
+    VertexBuffer.new(count, STRIDE)
+}
+
+/// Grows the backing store when `count` more vertices at the cursor would
+/// not fit, exactly as DataBuffer.ensureSize: to twice the current size, at
+/// least stride*128 bytes, at least the requested end. Returns whether it grew.
+pub fn VertexBuffer.ensure_size(mut b: VertexBuffer, count: i32) -> bool {
+    let byte_offset = b.offset * b.stride
+    let wanted = byte_offset + count * b.stride
+    if wanted > b.bytes.len().to_i32() {
+        let doubled = b.bytes.len().to_i32() * 2
+        let min_block = b.stride * 128
+        let new_len = doubled
+        if min_block > new_len { new_len = min_block }
+        if wanted > new_len { new_len = wanted }
+        let old_len = b.bytes.len()
+        let i: u64 = old_len
+        while i < new_len.to_u64() {
+            b.bytes.push(0u8)
+            i += 1
+        }
+        return true
+    }
+    false
+}
+
+/// Byte offset of the next vertex to write.
+pub fn VertexBuffer.byte_offset(b: VertexBuffer) -> i32 {
+    b.offset * b.stride
+}
+
+/// The packed bytes of the vertices written so far, in a fresh copy.
+pub fn VertexBuffer.byte_array(b: VertexBuffer) -> Vec<u8> {
+    let end = b.byte_offset()
+    if end <= 0 { return [] }
+    b.bytes.slice(0u64, end.to_u64())
+}
+
+/// Little-endian i32 at byte offset `at` (traps out of range).
+pub fn VertexBuffer.get_int32_le(b: VertexBuffer, at: u64) -> i32 {
+    std.bytes.load_u32_le(b.bytes, at).to_i32()
+}
+
+/// Little-endian u32 at byte offset `at`, as the original's DataView reads it.
+pub fn VertexBuffer.get_uint32_le(b: VertexBuffer, at: u64) -> u32 {
+    std.bytes.load_u32_le(b.bytes, at)
+}
+
+/// Writes a little-endian u32 at byte offset `at` (traps out of range).
+pub fn VertexBuffer.set_uint32_le(mut b: VertexBuffer, at: u64, v: u32) {
+    b.bytes.put_u32_le(at, v)
+}
+
+/// Compress OSRS face priorities (typically 0..11) into 3 bits (0..7)
+/// while preserving useful ordering bands. Collapses 4..7 into two bands
+/// and 8..11 into the top two bands so overlays remain clearly above base.
+pub fn compress_priority(p: i32) -> i32 {
+    if p < 0 { return 0 }
+    if p <= 3 { return p }
+    if p <= 7 { return 4 + js.sar(p - 4, 1) }
+    6 + js.sar(p - 8, 1)
+}
+
+/// The 3-bit band of each face priority one model uses, indexed by priority (0..255). The OSRS
+/// client paints a model's higher priorities over its lower ones, so two priorities the model
+/// uses must not share a band: compressPriority alone puts 4 and 5 together, and the Alchemical
+/// Hydra lair's floor tiles (star at 5 over the tile at 4, both flat at the same height)
+/// z-fought (#8881). Each priority keeps its compressPriority band where it can, moves up past
+/// the one below it, and leaves room for the ones above; with more than 8 distinct priorities
+/// the bands stay compressPriority's. Computed fresh per call: the original caches the table
+/// per priorities array in a WeakMap, which has no Blood counterpart.
+pub fn packed_priorities(priorities: [i32]) -> Vec<i32> {
+    let used: Vec<i32> = Vec.filled(256u64, 0)
+    let i: i32 = 0
+    while i < priorities.len().to_i32() {
+        used[(priorities[i.to_u64()] & 255).to_u64()] = 1
+        i += 1
+    }
+    let distinct: i32 = {
+        let d: i32 = 0
+        let p: i32 = 0
+        while p < 256 {
+            d += used[p.to_u64()]
+            p += 1
+        }
+        d
+    }
+    let table: Vec<i32> = Vec.filled(256u64, 0)
+    let previous: i32 = -1
+    let rank: i32 = 0
+    let p: i32 = 0
+    while p < 256 {
+        let band = compress_priority(p)
+        if used[p.to_u64()] == 0 || distinct > 8 {
+            table[p.to_u64()] = band
+        } else {
+            let room = 7 - (distinct - 1 - rank)
+            let v = band
+            if v < previous + 1 { v = previous + 1 }
+            if v > room { v = room }
+            previous = v
+            table[p.to_u64()] = v
+            rank += 1
+        }
+        p += 1
+    }
+    table
+}
+
+@overflow(wrap)
+pub fn VertexBuffer.add_vertex(
+    mut b: VertexBuffer,
+    x: f64, y: f64, z: f64,
+    hsl: i32, alpha: i32, u: f64, v: f64, texture_id_in: i32,
+    reuse_vertex: bool, priority: i32, priority_is_packed: bool,
+    actor_data: i32, actor_flags: i32, authored_material: i32,
+) -> i32 {
+    let texture_id = if texture_id_in >= 1024 { -1 } else { texture_id_in }
+    let is_textured = texture_id != -1
+    let hsl_packed: i32 = if is_textured {
+        (hsl & 127) | js.shl(texture_id & 511, 7)
+    } else {
+        hsl
+    }
+
+    let x_pos = common.utils.clamp(x + 16384.0, 0.0, 32768.0)
+    let y_pos = common.utils.clamp(-y + 16384.0, 0.0, 32768.0)
+    let z_pos = common.utils.clamp(z + 16384.0, 0.0, 32768.0)
+
+    let has_extra = b.stride >= HD_STRIDE
+    let extra: i32 = actor_data
+    let fractions: i32 = if b.stride >= 20 {
+        fraction(x_pos) | js.shl(fraction(y_pos), 10) | js.shl(fraction(z_pos), 20) | actor_flags
+    } else { 0 }
+    let has_actor_material = b.stride >= ACTOR_VERTEX_STRIDE
+
+    let u_unclamped = common.utils.FloatUtil.pack_float11(u)
+    let v_unclamped = common.utils.FloatUtil.pack_float11(v)
+    let u_packed = js.to_int32(common.utils.clamp(u_unclamped.to_f64(), 0.0, 2047.0))
+    let v_packed = js.to_int32(common.utils.clamp(v_unclamped.to_f64(), 0.0, 2047.0))
+
+    let v0: u32 = (js.to_int32(x_pos).to_u32() << 17u32) | (((u_packed & 63) << 11) ).to_u32() | v_packed.to_u32()
+    let v1: u32 = js.to_int32(y_pos).to_u32() | (hsl_packed.to_u32() << 15u32) | (if is_textured { 1u32 << 31u32 } else { 0u32 })
+
+    // Pack per-face priority (0-7, 3 bits) into bits [8:6] (previously unused)
+    // Keep uPacked high bits at [4:0] and textureId bit at [5]
+    let packed_priority: i32 = if priority_is_packed {
+        js.to_int32(common.utils.clamp(priority.to_f64(), 0.0, 7.0))
+    } else {
+        compress_priority(priority)
+    }
+    let tex_bit: u32 = ((js.sar(texture_id, 9)) & 1).to_u32()
+    let v2: u32 = (js.to_int32(z_pos).to_u32() << 17u32)
+        | ((alpha & 255).to_u32() << 9u32)
+        | ((packed_priority & 7).to_u32() << 6u32)
+        | (tex_bit << 5u32)
+        | (u_packed >> 6).to_u32()
+
+    if reuse_vertex {
+        let key = js.imul(v0.to_i32(), -2048144789) ^ js.imul(v1.to_i32(), -1028477387)
+        key = js.imul(key ^ js.ushr(key, 16) ^ v2.to_i32(), -2048144789)
+        if has_extra && (extra != 0 || fractions != 0) {
+            key = js.imul(key ^ extra, -1028477387) ^ fractions
+        }
+        if has_actor_material && authored_material != 0 {
+            key = js.imul(key ^ authored_material, -2048144789)
+        }
+        key ^= js.ushr(key, 16)
+        let searching = true
+        while searching {
+            match b.vertex_indices.get(key) {
+                .None => {
+                    b.vertex_indices.set(key, b.offset)
+                    searching = false
+                },
+                .Some(cached_index) => {
+                    let at = (cached_index * b.stride).to_u64()
+                    let matches = b.get_int32_le(at) == v0.to_i32()
+                        && b.get_int32_le(at + 4u64) == v1.to_i32()
+                        && b.get_int32_le(at + 8u64) == v2.to_i32()
+                        && (!has_extra || b.get_int32_le(at + 12u64) == extra)
+                        && (b.stride < 20 || b.get_int32_le(at + 16u64) == fractions)
+                        && (!has_actor_material || b.get_int32_le(at + ACTOR_AUTHORED_MATERIAL_OFFSET.to_u64()) == authored_material)
+                    if matches {
+                        return cached_index
+                    }
+                    // Probe past hash collisions instead of merging different packed vertices.
+                    key = key + 1
+                },
+            }
+        }
+    }
+    b.ensure_size(1)
+    let byte_offset = b.byte_offset().to_u64()
+
+    b.set_uint32_le(byte_offset, v0)
+    b.set_uint32_le(byte_offset + 4u64, v1)
+    b.set_uint32_le(byte_offset + 8u64, v2)
+    if has_extra { b.set_uint32_le(byte_offset + 12u64, extra.to_u32()) }
+    if b.stride >= 20 { b.set_uint32_le(byte_offset + 16u64, fractions.to_u32()) }
+    if has_actor_material { b.set_uint32_le(byte_offset + ACTOR_AUTHORED_MATERIAL_OFFSET.to_u64(), authored_material.to_u32()) }
+
+    let index = b.offset
+    b.offset += 1
+    index
+}

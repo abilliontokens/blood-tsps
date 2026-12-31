@@ -1,0 +1,2618 @@
+// Server-declared behaviour for a custom widget group: a search box, a
+// virtual list of results, and the status text around them. The client
+// knows how to type, scroll and render; it never knows what is being
+// searched. Port of widgets/custom/CustomInterfaceRuntime.ts; the
+// declaration types are in custom_interface_runtime_declaration.blood,
+// the fetch half in custom_interface_runtime_fetch.blood and the slot
+// rendering in custom_interface_runtime_slots.blood.
+//
+// Blood adaptations: timers become due times checked in `tick`; the HTTP
+// fetch is a request id completed through `runtime_http_done`. Widget
+// objects are cloned out of the manager, changed, and put back, as
+// everywhere in the widget ports.
+namespace widgets.custom
+
+// ---------- rows ----------
+
+/// One row of a custom interface's list (the original's `CustomInterfaceRow`).
+@derive(Eq, Show)
+pub struct CustomInterfaceRow {
+    pub id: i32 = 0,
+    pub name: str = "",
+    /// Item shown in the row's icon slot, for lists with separate labels.
+    pub icon: Option<i32> = .None,
+    /// Optional cache NPC body preview in the list's icon and selection preview.
+    pub npc: Option<i32> = .None,
+    pub animation: Option<i32> = .None,
+    /// Override the examine target; -1 means a representative thumbnail.
+    pub examine_id: Option<i32> = .None,
+    /// Plain text for the label's "%detail".
+    pub detail: Option<str> = .None,
+    /// Extra words the search matches, never shown.
+    pub terms: Option<str> = .None,
+    /// A section title: not clickable, kept only while a row under it matches.
+    pub header: bool = false,
+    /// Shown only while a query is typed: a search reaches it, browsing does not.
+    pub search_only: Option<bool> = .None,
+    pub parent_id: Option<i32> = .None,
+    pub expandable: bool = false,
+    pub collapsed: bool = false,
+    /// Text for the declared select panel, by name; server markup is kept.
+    pub panel: Option<std.OrderedMap<str, str>> = .None
+}
+
+pub fn panel_get(row: CustomInterfaceRow, field: str) -> Option<str> {
+    match row.panel {
+        .Some(panel) => panel.get_cloned(field),
+        .None => .None,
+    }
+}
+
+fn json_name(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(x) => {
+            match x.as_str() {
+                .Some(s) => s,
+                .None => match x.as_i64() {
+                    .Some(n) => "${n}",
+                    .None => "",
+                },
+            }
+        },
+        .None => "",
+    }
+}
+
+fn json_is_int(value: std.json.Value, key: str) -> Option<i32> {
+    match value.get_view(key) {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => .Some(n.to_i32()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// One server row as the runtime keeps it (the original's `toRow`).
+pub fn CustomInterfaceRow.from_json(row: std.json.Value) -> CustomInterfaceRow {
+    let id: i32 = match row.get_view("id") {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => js.to_int32(n),
+            .None => 0,
+        },
+        .None => 0,
+    }
+    let panel: Option<std.OrderedMap<str, str>> = match row.get_view("panel") {
+        .Some(p) => {
+            match p.clone() {
+                .Object { keys, values } => {
+                    let map: std.OrderedMap<str, str> = std.OrderedMap.new()
+                    let at: u64 = 0
+                    while at < keys.len() && at < values.len() {
+                        match values[at].as_str() {
+                            .Some(s) => map.insert(keys[at].clone(), s),
+                            .None => {},
+                        }
+                        at += 1
+                    }
+                    .Some(map)
+                },
+                _ => .None,
+            }
+        },
+        .None => .None,
+    }
+    let parent = json_is_int(row.clone(), "parentId")
+    CustomInterfaceRow {
+        id,
+        name: json_name(row.clone(), "name"),
+        icon: json_is_int(row.clone(), "icon"),
+        npc: match json_is_int(row.clone(), "npc") {
+            .Some(n) => {
+                if n >= 0 { .Some(n) } else { .None }
+            },
+            .None => .None,
+        },
+        animation: json_is_int(row.clone(), "animation"),
+        examine_id: json_is_int(row.clone(), "examineId"),
+        detail: match row.get_view("detail") {
+            .Some(x) => x.as_str(),
+            .None => .None,
+        },
+        terms: match row.get_view("terms") {
+            .Some(x) => x.as_str(),
+            .None => .None,
+        },
+        header: j_bool(row.clone(), "header"),
+        search_only: if j_bool(row.clone(), "searchOnly") { .Some(true) } else { .None },
+        parent_id: match parent {
+            .Some(n) => {
+                if n > 0 { .Some(n) } else { .None }
+            },
+            .None => .None,
+        },
+        expandable: j_bool(row.clone(), "expandable"),
+        collapsed: j_bool(row.clone(), "collapsed"),
+        panel,
+    }
+}
+
+/// The options `filter_rows` runs with.
+pub struct FilterOptions {
+    pub reveal_all: bool = false,
+    pub expand_search: bool = true,
+    pub match_section_and_info: bool = false
+}
+
+fn find_row(rows: [CustomInterfaceRow], id: i32) -> Option<CustomInterfaceRow> {
+    for row in rows {
+        if row.id == id {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+/// Rows matching the query, with each header kept only while a row under
+/// it matches.
+pub fn filter_rows(rows: [CustomInterfaceRow], query: str, expansion: view std.Map<i32, bool>, opts: FilterOptions) -> Vec<CustomInterfaceRow> {
+    let term: str = std.text.lower(std.text.trim_view(query))
+    // Ancestor chains, only for rows whose ancestry is complete, acyclic
+    // and expandable all the way to a root.
+    let parents: std.Map<i32, Vec<CustomInterfaceRow>> = std.Map.new()
+    for row in rows {
+        let chain: Vec<CustomInterfaceRow> = []
+        let seen: std.Set<i32> = std.Set.new()
+        seen.insert(row.id)
+        let id: Option<i32> = row.parent_id
+        let complete: bool = false
+        while chain.len() < 12 {
+            match id {
+                .Some(want) => {
+                    if seen.contains(want) {
+                        break
+                    }
+                    seen.insert(want)
+                    match find_row(rows, want) {
+                        .Some(parent) => {
+                            if !parent.expandable {
+                                break
+                            }
+                            chain.push(parent.clone())
+                            id = parent.parent_id
+                        },
+                        .None => break,
+                    }
+                },
+                .None => {
+                    complete = true
+                    break
+                },
+            }
+        }
+        if complete {
+            parents.insert(row.id, move chain)
+        }
+    }
+    let matching: std.Set<i32> = std.Set.new()
+    let section: str = ""
+    for row in rows {
+        if row.header {
+            section = row.name.clone()
+            continue
+        }
+        if row.expandable {
+            continue
+        }
+        let chain: Vec<CustomInterfaceRow> = match parents.get_cloned(row.id) {
+            .Some(chain) => chain,
+            .None => continue,
+        }
+        let terms: str = ""
+        let items: Vec<CustomInterfaceRow> = [row.clone()]
+        for parent in chain.view_of() {
+            items.push(parent.clone())
+        }
+        for item in items.view_of() {
+            let item_terms: str = match item.terms {
+                .Some(t) => t.clone(),
+                .None => "",
+            }
+            let piece: str = "${item.name} ${item_terms}"
+            if opts.match_section_and_info {
+                match panel_get(item.clone(), "info") {
+                    .Some(info) => {
+                        piece = "${piece} ${info}"
+                    },
+                    .None => {},
+                }
+            }
+            terms = if terms.is_empty() { piece } else { "${terms} ${piece}" }
+        }
+        let text: str = if opts.match_section_and_info { "${section} ${terms}" } else { terms }
+        if !std.text.contains(std.text.lower(text), term) {
+            continue
+        }
+        matching.insert(row.id)
+        for parent in chain.view_of() {
+            matching.insert(parent.id)
+        }
+    }
+    let result: Vec<CustomInterfaceRow> = []
+    let header: Option<CustomInterfaceRow> = .None
+    for row in rows {
+        if row.header {
+            header = .Some(row.clone())
+            continue
+        }
+        if row.search_only.is_some() && term.is_empty() {
+            continue
+        }
+        if !matching.contains(row.id) {
+            continue
+        }
+        if !opts.reveal_all && !(term.is_empty() == false && opts.expand_search) {
+            match parents.get_cloned(row.id) {
+                .Some(chain) => {
+                    let hidden_by_parent: bool = false
+                    for parent in chain.view_of() {
+                        let open: bool = match expansion.get_cloned(parent.id) {
+                            .Some(open) => open,
+                            .None => !parent.collapsed,
+                        }
+                        if !open {
+                            hidden_by_parent = true
+                        }
+                    }
+                    if hidden_by_parent {
+                        continue
+                    }
+                },
+                .None => {},
+            }
+        }
+        match header {
+            .Some(h) => {
+                result.push(h.clone())
+                header = .None
+            },
+            .None => {},
+        }
+        result.push(row.clone())
+    }
+    result
+}
+
+/// Gives each header a grid row of its own: the row before it is filled
+/// out with blanks, and blanks follow the header. A blank is a header with
+/// no name.
+pub fn span_headers(rows: Vec<CustomInterfaceRow>, columns: i32) -> Vec<CustomInterfaceRow> {
+    let cols: u64 = if columns > 0 { columns.to_u64() } else { 1 }
+    let result: Vec<CustomInterfaceRow> = []
+    for row in rows.view_of() {
+        if row.header {
+            while result.len() % cols != 0 {
+                result.push(CustomInterfaceRow { header: true })
+            }
+            result.push(row.clone())
+            while result.len() % cols != 0 {
+                result.push(CustomInterfaceRow { header: true })
+            }
+        } else {
+            result.push(row.clone())
+        }
+    }
+    result
+}
+
+pub fn sanitize(value: Option<str>) -> str {
+    let text: str = match value {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let bytes: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b != 60 && b != 62 {
+            bytes.push(b)
+        }
+        at += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// JSON-escapes a string for the socket search requests.
+pub fn json_escape(text: str) -> str {
+    let out: str = "\""
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == 34 {
+            out = "${out}\\\""
+        } else if b == 92 {
+            out = "${out}\\\\"
+        } else if b == 10 {
+            out = "${out}\\n"
+        } else if b == 13 {
+            out = "${out}\\r"
+        } else if b == 9 {
+            out = "${out}\\t"
+        } else if b < 32 {
+            out = "${out}\\u${std.text.fmt_hex_u64_upper(b.to_u64(), 4)}"
+        } else {
+            out = "${out}${text[at..at + 1].clone()}"
+        }
+        at += 1
+    }
+    "${out}\""
+}
+
+// ---------- runtime state ----------
+
+/// What the server sent an interface, and the player's place in it, kept
+/// over a re-mount. `rows` is sparse (whole list length) while paging.
+pub struct SocketSearchResult {
+    pub query: str = "",
+    pub rows: Vec<Option<CustomInterfaceRow>> = [],
+    pub total: i32 = 0,
+    pub pages: Option<std.Map<i32, Vec<CustomInterfaceRow>>> = .None
+}
+
+/// An interface's state after it closed, kept for its next open.
+pub struct ParkedState {
+    pub focused: bool = false,
+    pub query: str = "",
+    pub data_parts: Vec<Vec<CustomInterfaceRow>> = [],
+    pub tab_layouts: Vec<Vec<TabLayoutEntry>> = [],
+    pub active_tab: i32 = 0,
+    pub selected_row_id: Option<i32> = .None,
+    pub label_actions: std.Map<i32, Vec<Option<str>>> = std.Map.new(),
+    pub expansion: std.Map<i32, bool> = std.Map.new(),
+    pub scroll_y: Option<i32> = .None,
+    pub socket_session: str = "",
+    pub socket_sequence: i32 = 0,
+    pub socket_result: Option<SocketSearchResult> = .None
+}
+
+/// One entry of a tab layout: a catalog row id, or a section header.
+pub enum TabLayoutEntry {
+    Row(i32),
+    Header(str)
+}
+
+/// The fetch lifecycle, as the original's `fetchState`.
+@derive(Copy, Eq, Show)
+pub enum FetchState {
+    Idle,
+    Loading,
+    Error
+}
+
+/// An open overlay panel by group.
+pub struct OverlayEntry {
+    pub declaration: CustomInterfaceDeclaration,
+    pub raw_x: Option<i32> = .None
+}
+
+/// A widget's own shape to put back after a row style borrowed it.
+pub struct WidgetStyleSnapshot {
+    pub raw_x: Option<i32> = .None,
+    pub raw_width: Option<i32> = .None,
+    pub raw_height: Option<i32> = .None,
+    pub width_mode: Option<i32> = .None,
+    pub height_mode: Option<i32> = .None,
+    pub x_position_mode: Option<i32> = .None,
+    pub y_position_mode: Option<i32> = .None,
+    pub x_text_alignment: Option<i32> = .None,
+    pub font_id: Option<i32> = .None,
+    pub text_color: Option<i32> = .None,
+    pub color: Option<i32> = .None,
+    pub actions: Vec<Option<str>> = []
+}
+
+/// A slot widget's own shape, saved/restored around spanning headers.
+pub struct WidgetShapeSnapshot {
+    pub raw_x: Option<i32> = .None,
+    pub x: i32 = 0,
+    pub raw_width: Option<i32> = .None,
+    pub width: i32 = 0,
+    pub raw_height: Option<i32> = .None,
+    pub height: i32 = 0,
+    pub x_text_alignment: Option<i32> = .None,
+    pub y_text_alignment: Option<i32> = .None,
+    pub text_color: Option<i32> = .None,
+    pub color: Option<i32> = .None,
+    pub font_id: Option<i32> = .None,
+    pub opacity: Option<i32> = .None,
+    pub filled: bool = false
+}
+
+/// A preview widget's original model fields, restored when no row previews.
+pub struct WidgetPreviewSnapshot {
+    pub widget_type: Option<i32> = .None,
+    pub is_npc_chathead: bool = false,
+    pub is_player_chathead: bool = false,
+    pub npc_type_id: Option<i32> = .None,
+    pub model_type: Option<i32> = .None,
+    pub model_id: Option<i32> = .None
+}
+
+/// Server-declared behaviour for one widget group at a time (plus any open
+/// overlay panels). Held on `game.App` as `custom_interfaces`.
+pub struct CustomInterfaceRuntime {
+    pub declaration: Option<CustomInterfaceDeclaration> = .None,
+    pub focused: bool = false,
+    pub query: str = "",
+    /// The rows to draw; sparse (`None` holes) while socket paging fills them.
+    pub rows: Vec<Option<CustomInterfaceRow>> = [],
+    pub source_rows: Vec<CustomInterfaceRow> = [],
+    pub total: i32 = 0,
+    pub rendered_version: i32 = -1,
+    pub version: i32 = 0,
+    pub visible_start_row: i32 = -1,
+    pub list_size: str = "",
+    pub row_offsets: Vec<i32> = [],
+    pub card_placements: Vec<CardPlacement> = [],
+    pub card_group_backdrops: Vec<CardGroupBackdrop> = [],
+    pub card_group_backdrop_pool: CardGroupBackdropPool = CardGroupBackdropPool.new(),
+    pub expansion: std.Map<i32, bool> = std.Map.new(),
+    /// Each slot widget's own style, saved before the first row style touches it.
+    pub row_style_defaults: std.Map<i32, WidgetStyleSnapshot> = std.Map.new(),
+    /// Row shown in each list slot, for clickable lists.
+    pub slot_rows: Vec<Option<CustomInterfaceRow>> = [],
+    pub label_actions: std.Map<i32, Vec<Option<str>>> = std.Map.new(),
+    /// The label's and background's own shape, for when a spanning header leaves the slot.
+    pub slot_shapes: std.Map<i32, Vec<WidgetShapeSnapshot>> = std.Map.new(),
+    /// Each row part's own y inside its row, read once from the definition.
+    pub row_part_offsets: std.Map<i32, i32> = std.Map.new(),
+    pub preview_models: std.Map<i32, WidgetPreviewSnapshot> = std.Map.new(),
+    pub selected_row_id: Option<i32> = .None,
+    pub catalog: std.Map<i32, CustomInterfaceRow> = std.Map.new(),
+    pub data_parts: Vec<Vec<CustomInterfaceRow>> = [],
+    pub tab_layouts: Vec<Vec<TabLayoutEntry>> = [],
+    pub active_tab: i32 = 0,
+    pub pending_tab: Option<i32> = .None,
+    pub pending_visibility: std.OrderedMap<i32, bool> = std.OrderedMap.new(),
+    pub scrollbar_state: std.Map<i32, str> = std.Map.new(),
+    pub fetch_due_ms: f64 = -1.0,
+    pub fetch_query: str = "",
+    pub fetch_kind: FetchKind = .None,
+    pub fetch_socket_sequence: i32 = 0,
+    pub fetch_socket_page: Option<i32> = .None,
+    pub fetch_sequence: i32 = 0,
+    pub fetch_state: FetchState = .Idle,
+    pub http_req: Option<i32> = .None,
+    pub http_sequence: i32 = 0,
+    pub http_query: str = "",
+    /// Request ids start at 3,000,000 so they cannot collide with the other
+    /// subsystems sharing the page's `tsps_http_done` entry.
+    pub next_http_req: i32 = 3000000,
+    pub socket_session: str = "",
+    pub socket_sequence: i32 = 0,
+    pub socket_pages_pending: std.Set<i32> = std.Set.new(),
+    pub socket_result: Option<SocketSearchResult> = .None,
+    /// The last closed interface, until the next one opens; and the
+    /// preserved ones, by group, oldest first.
+    pub retained: std.OrderedMap<i32, ParkedState> = std.OrderedMap.new(),
+    pub parked_group: i32 = -1,
+    pub parked: Option<ParkedState> = .None,
+    /// Open overlay panels by group.
+    pub overlays: std.OrderedMap<i32, OverlayEntry> = std.OrderedMap.new(),
+    pub tops: Vec<i32> = [0],
+    pub tops_version: i32 = -1
+}
+
+pub fn CustomInterfaceRuntime.new() -> CustomInterfaceRuntime {
+    CustomInterfaceRuntime {}
+}
+
+/// Dispatches a widget's JS scroll-wheel listener (`jsListeners.onScrollWheel({mouseY})`
+/// in the original, where `mouseY` is the wheel step, -1 up or 1 down), following the
+/// `run_widget_js_op` pattern: the listener is data on the app, looked up by uid. A
+/// ChatCommand listener is an op listener, not a wheel listener, so it does not fire.
+pub fn CustomInterfaceRuntime.invoke_js_scroll_wheel(mut rt: CustomInterfaceRuntime, mut app: game.App, uid: i32, wheel_step: i32) {
+    let _ = wheel_step
+    let .Some(listener) = app.widget_js_listeners.get_cloned(uid) else {
+        return
+    }
+    match listener {
+        .ChatCommand(_) => {},
+        .ScrollWheel => {},
+    }
+}
+
+pub fn group_uid(group_id: i32, component: i32) -> i32 {
+    ((group_id & 0xffff) << 16) | (component & 0xffff)
+}
+
+pub fn decl_group_id(rt: CustomInterfaceRuntime) -> i32 {
+    match rt.declaration {
+        .Some(d) => d.group_id,
+        .None => 0,
+    }
+}
+
+pub fn rt_uid(rt: CustomInterfaceRuntime, component: i32) -> i32 {
+    group_uid(decl_group_id(rt), component)
+}
+
+pub fn is_attached(app: game.App, rt: CustomInterfaceRuntime) -> bool {
+    match rt.declaration {
+        .Some(d) => app.widget_manager.get_interface_parent_container_uid(d.group_id).is_some(),
+        .None => false,
+    }
+}
+
+/// Whether the search box currently takes the keys.
+pub fn CustomInterfaceRuntime.is_search_focused(rt: CustomInterfaceRuntime) -> bool {
+    rt.focused
+}
+
+/// The search box's text while it takes the keys.
+pub fn CustomInterfaceRuntime.get_search_text(app: game.App, rt: CustomInterfaceRuntime) -> Option<str> {
+    match rt.declaration {
+        .Some(d) => {
+            match d.search {
+                .Some(_) => {
+                    if rt.focused && rt.pending_tab.is_none() && is_attached(app, rt) {
+                        .Some(rt.query.clone())
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// The declaration the store holds for this group, decoded.
+fn stored_declaration(app: game.App, group_id: i32) -> Option<CustomInterfaceDeclaration> {
+    match app.gamemode_content_store.get_custom_interface(group_id) {
+        .Some(v) => .Some(CustomInterfaceDeclaration.from_json(group_id, v)),
+        .None => .None,
+    }
+}
+
+/// True when this group is server-declared, i.e. the runtime owns its
+/// behaviour. `remount` is the same open mounted again by the client; a new
+/// open from the server starts afresh.
+pub fn CustomInterfaceRuntime.on_interface_opened(mut rt: CustomInterfaceRuntime, mut app: game.App, group_id: i32, remount: bool) -> bool needs { host.Clock, host.Net, host.Log, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let .Some(declaration) = stored_declaration(app, group_id) else { return false }
+    if declaration.overlay {
+        rt.overlays.insert(group_id, OverlayEntry { declaration, raw_x: .None })
+        rt.tick_overlays(mut app)
+        return true
+    }
+    let parked_state: Option<ParkedState> = if remount && rt.parked_group == group_id {
+        match rt.parked {
+            .Some(state) => .Some(state.clone()),
+            .None => .None,
+        }
+    } else if declaration.preserve_state {
+        rt.retained.get_cloned(group_id)
+    } else {
+        .None
+    }
+    rt.parked = .None
+    rt.parked_group = -1
+    rt.reset_runtime(mut app)
+    // Paged socket results have unloaded slots. Use the fixed layout for those declarations.
+    let paged_socket: bool = match declaration.search {
+        .Some(s) => match s.socket {
+            .Some(socket) => socket.page_size.is_some(),
+            .None => false,
+        },
+        .None => false,
+    }
+    let paged_cards: bool = match declaration.list {
+        .Some(l) => l.cards.is_some(),
+        .None => false,
+    }
+    if paged_socket && paged_cards {
+        match declaration.list {
+            .Some(l) => {
+                let stripped = l.clone()
+                stripped.cards = .None
+                declaration.list = .Some(stripped)
+            },
+            .None => {},
+        }
+    }
+    let has_search: bool = declaration.search.is_some()
+    let focus_on_open: bool = match declaration.search {
+        .Some(s) => match s.focus_on_open {
+            .Some(v) => v,
+            .None => true,
+        },
+        .None => false,
+    }
+    rt.declaration = .Some(declaration.clone())
+    rt.focused = has_search && focus_on_open
+    let parked_scroll: Option<i32> = match parked_state {
+        .Some(state) => {
+            rt.focused = state.focused
+            rt.query = state.query.clone()
+            rt.data_parts = state.data_parts.clone()
+            rt.tab_layouts = state.tab_layouts.clone()
+            rt.active_tab = state.active_tab
+            rt.selected_row_id = state.selected_row_id
+            rt.label_actions = state.label_actions.clone()
+            rt.expansion = state.expansion.clone()
+            rt.socket_session = state.socket_session.clone()
+            rt.socket_sequence = state.socket_sequence
+            rt.socket_result = state.socket_result.clone()
+            rt.apply_data()
+            state.scroll_y
+        },
+        .None => .None,
+    }
+    rt.sync_input(mut app)
+    rt.apply_hint(mut app)
+    rt.apply_tab_labels(mut app)
+    rt.apply_scroll_regions(mut app)
+    if parked_state.is_some() && has_search {
+        // Its widgets stayed loaded, scroll position included.
+        rt.schedule_fetch(mut app, false)
+        let view_uid: Option<i32> = match declaration.list {
+            .Some(l) => .Some(group_uid(declaration.group_id, l.view_component)),
+            .None => .None,
+        }
+        match view_uid {
+            .Some(uid) => {
+                match parked_scroll {
+                    .Some(scroll_y) => {
+                        let restored: bool = false
+                        match app.widget_manager.widget_by_uid(uid) {
+                            .Some(view) => {
+                                let max_scroll: i32 = view.scroll_height - view.height
+                                let clamped: i32 = if scroll_y < max_scroll { scroll_y } else { max_scroll }
+                                let clamped: i32 = if clamped < 0 { 0 } else { clamped }
+                                let w = view.to_owned()
+                                w.scroll_y = clamped
+                                app.widget_manager.replace_widget(move w)
+                                restored = true
+                            },
+                            .None => {},
+                        }
+                        let _ = restored
+                        rt.refresh_visible_slots(mut app, true)
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        match rt.selected_row_id {
+            .Some(row_id) => rt.apply_selection(mut app, row_id),
+            .None => {},
+        }
+    } else {
+        rt.render_rows(mut app, true)
+    }
+    true
+}
+
+/// The interface closed: park its state for a re-mount (and retain it when
+/// the declaration preserves state), then reset.
+pub fn CustomInterfaceRuntime.on_interface_closed(mut rt: CustomInterfaceRuntime, mut app: game.App, group_id: i32) needs { host.Clock } {
+    if rt.overlays.remove(group_id).is_some() {
+        return
+    }
+    let is_current: bool = decl_group_id(rt) == group_id && rt.declaration.is_some()
+    if !is_current {
+        return
+    }
+    let scroll_y: i32 = match rt.declaration {
+        .Some(d) => match d.list {
+            .Some(l) => match app.widget_manager.widget_by_uid(group_uid(d.group_id, l.view_component)) {
+                .Some(view) => view.scroll_y,
+                .None => 0,
+            },
+            .None => 0,
+        },
+        .None => 0,
+    }
+    let state = ParkedState {
+        focused: rt.focused,
+        query: rt.query.clone(),
+        data_parts: rt.data_parts.clone(),
+        tab_layouts: rt.tab_layouts.clone(),
+        active_tab: rt.active_tab,
+        selected_row_id: rt.selected_row_id,
+        label_actions: rt.label_actions.clone(),
+        expansion: rt.expansion.clone(),
+        scroll_y: .Some(scroll_y),
+        socket_session: rt.socket_session.clone(),
+        socket_sequence: rt.socket_sequence,
+        socket_result: rt.socket_result.clone(),
+    }
+    rt.parked_group = group_id
+    let preserve: bool = match rt.declaration {
+        .Some(d) => d.preserve_state,
+        .None => false,
+    }
+    rt.parked = .Some(state.clone())
+    if preserve {
+        if rt.retained.len() >= 8 {
+            match rt.retained.key_view_at(0) {
+                .Some(first) => {
+                    let first = first.clone()
+                    rt.retained.remove(first)
+                },
+                .None => {},
+            }
+        }
+        rt.retained.insert(group_id, move state)
+    }
+    rt.reset_runtime(mut app)
+}
+
+/// Resets everything, including parked and retained state (world change).
+pub fn CustomInterfaceRuntime.reset_session(mut rt: CustomInterfaceRuntime, mut app: game.App) needs { host.Clock } {
+    rt.reset_runtime(mut app)
+    rt.parked = .None
+    rt.parked_group = -1
+    rt.retained.clear()
+    rt.overlays.clear()
+}
+
+fn set_op_base(mut app: game.App, uid: i32, text: str) {
+    match app.widget_manager.widget_mut(uid) {
+        .Some(w) => {
+            let name: str = sanitize(.Some(text.clone()))
+            w.op_base = if name.is_empty() { .Some("") } else { .Some("<col=ff9040>${name}</col>") }
+            widgets.mark_widget_interaction_dirty(mut w)
+            let _ = app.widget_manager.replace_widget(move w)
+        },
+        .None => {},
+    }
+}
+
+pub fn socket_rows_from(value: std.json.Value) -> Vec<CustomInterfaceRow> {
+    let received: Vec<CustomInterfaceRow> = []
+    match value.get_view("rows") {
+        .Some(list) => {
+            if list.is_array() {
+                let at: u64 = 0
+                while at < list.len() {
+                    match j_at(list.clone(), at) {
+                        .Some(row) => {
+                            let ok_id: bool = match row.get_view("id") {
+                                .Some(x) => x.as_i64().is_some(),
+                                .None => false,
+                            }
+                            let ok_name: bool = match row.get_view("name") {
+                                .Some(x) => x.as_str().is_some(),
+                                .None => false,
+                            }
+                            let id_pos: bool = match row.get_view("id") {
+                                .Some(x) => match x.as_i64() {
+                                    .Some(n) => n > 0,
+                                    .None => false,
+                                },
+                                .None => false,
+                            }
+                            if ok_id && ok_name && id_pos {
+                                received.push(CustomInterfaceRow.from_json(row))
+                            }
+                        },
+                        .None => {},
+                    }
+                    at += 1
+                }
+            }
+        },
+        .None => {},
+    }
+    received
+}
+
+/// The server can drive the query too — prefill, clear, or correct it.
+/// True when the text was this runtime's.
+pub fn CustomInterfaceRuntime.handle_set_text(mut rt: CustomInterfaceRuntime, mut app: game.App, uid: i32, text: str) -> bool needs { host.Clock, host.Net, host.Log, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    // A declared target names its row, whether the modal or an open overlay declares it.
+    let group_of_uid: i32 = js.ushr(uid, 16)
+    let component_of_uid: i32 = uid & 0xffff
+    let is_target: bool = false
+    match rt.declaration {
+        .Some(d) => {
+            for component in d.target_components.view_of() {
+                if component_of_uid == component && group_of_uid == d.group_id {
+                    is_target = true
+                }
+            }
+        },
+        .None => {},
+    }
+    if !is_target {
+        match rt.overlays.get_cloned(group_of_uid) {
+            .Some(entry) => {
+                for component in entry.declaration.target_components.view_of() {
+                    if component_of_uid == component {
+                        is_target = true
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if is_target {
+        set_op_base(mut app, uid, text)
+        return true
+    }
+    let decl_group: i32 = decl_group_id(rt)
+    let search: Option<SearchDecl> = match rt.declaration {
+        .Some(d) => d.search.clone(),
+        .None => .None,
+    }
+    let .Some(search) = search else {
+        // No search declared: still answer the tabs layout below if any.
+        return rt.handle_set_text_tabs(mut app, uid, text)
+    }
+    match search.socket {
+        .Some(socket) => {
+            let socket = socket.clone()
+            if uid == group_uid(decl_group, socket.session_component) {
+                if rt.socket_session != text {
+                    rt.socket_session = text.clone()
+                    rt.socket_sequence = 0
+                    rt.socket_result = .None
+                    rt.socket_pages_pending.clear()
+                    if rt.socket_search_active() {
+                        rt.schedule_fetch(mut app, true)
+                    }
+                }
+                return true
+            }
+            if uid == group_uid(decl_group, socket.response_component) {
+                return rt.handle_socket_response(mut app, text, socket)
+            }
+        },
+        .None => {},
+    }
+    // Data components carrying the rows.
+    let data_components = rt.data_components()
+    let part_at: i32 = {
+        let at: u64 = 0
+        let found: i32 = -1
+        while at < data_components.len() {
+            if found == -1 && uid == group_uid(decl_group, data_components[at]) {
+                found = at.to_i32()
+            }
+            at += 1
+        }
+        found
+    }
+    if part_at >= 0 {
+        let parsed_rows: Vec<CustomInterfaceRow> = []
+        match try std.json.Value.parse(text) {
+            .Ok(parsed) => {
+                if parsed.is_array() {
+                    let at: u64 = 0
+                    while at < parsed.len() {
+                        match j_at(parsed.clone(), at) {
+                            .Some(row) => {
+                                let ok_id: bool = match row.get_view("id") {
+                                    .Some(x) => match x.as_i64() {
+                                        .Some(n) => n > 0,
+                                        .None => false,
+                                    },
+                                    .None => false,
+                                }
+                                let ok_name: bool = match row.get_view("name") {
+                                    .Some(x) => x.as_str().is_some(),
+                                    .None => false,
+                                }
+                                if ok_id && ok_name {
+                                    parsed_rows.push(CustomInterfaceRow.from_json(row))
+                                }
+                            },
+                            .None => {},
+                        }
+                        at += 1
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+        let section_before_header: bool = if rt.source_rows.is_empty() { false } else { rt.source_rows[0].header }
+        let section_before_name: str = if rt.source_rows.is_empty() { "".clone() } else { rt.source_rows[0].name.clone() }
+        while part_at.to_u64() >= rt.data_parts.len() {
+            rt.data_parts.push([])
+        }
+        rt.data_parts[part_at.to_u64()] = parsed_rows
+        rt.apply_data()
+        let section_now_header: bool = if rt.source_rows.is_empty() { false } else { rt.source_rows[0].header }
+        let section_now_name: str = if rt.source_rows.is_empty() { "".clone() } else { rt.source_rows[0].name.clone() }
+        let other_list: bool = section_before_header && section_now_header && section_before_name != section_now_name
+        if !rt.socket_search_active() {
+            rt.schedule_fetch(mut app, other_list)
+        }
+        match rt.selected_row_id {
+            .Some(row_id) => rt.apply_selection(mut app, row_id),
+            .None => {},
+        }
+        return true
+    }
+    if rt.handle_set_text_tabs(mut app, uid, text) {
+        return true
+    }
+    if uid != group_uid(decl_group, search.input_component) {
+        return false
+    }
+    rt.query = sanitize(.Some(text.clone()))
+    rt.sync_input(mut app)
+    rt.schedule_fetch(mut app, true)
+    true
+}
+
+pub fn CustomInterfaceRuntime.handle_socket_response(
+    mut rt: CustomInterfaceRuntime,
+    mut app: game.App,
+    text: str,
+    socket: SocketDecl,
+) -> bool needs { host.Clock, host.Net, host.Log, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let result: std.json.Value = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => return true,
+    }
+    if !rt.socket_search_active() || rt.socket_session.is_empty() {
+        return true
+    }
+    let result_session: str = match result.get_view("session") {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => "",
+        },
+        .None => "",
+    }
+    let result_sequence: i32 = match result.get_view("sequence") {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => n.to_i32(),
+            .None => -2147483648,
+        },
+        .None => -2147483648,
+    }
+    let result_query: str = match result.get_view("query") {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => "",
+        },
+        .None => "",
+    }
+    if result_session != rt.socket_session || result_sequence != rt.socket_sequence || result_query != rt.query {
+        return true
+    }
+    let refresh: bool = match rt.socket_result {
+        .Some(current) => current.query == rt.query,
+        .None => false,
+    }
+    // Older hosts still send one complete result without page metadata.
+    let declared_page_size: Option<i32> = match result.get_view("pageSize") {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => .Some(n.to_i32()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if declared_page_size.is_some() && declared_page_size != socket.page_size {
+        return true
+    }
+    let page_size: Option<i32> = if declared_page_size == socket.page_size && socket.page_size.is_some() {
+        socket.page_size
+    } else {
+        .None
+    }
+    let offset: i32 = match result.get_view("offset") {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => n.to_i32(),
+            .None => 0,
+        },
+        .None => 0,
+    }
+    match page_size {
+        .Some(size) => {
+            if size <= 0 || offset < 0 || offset % size != 0 {
+                return true
+            }
+            let known_page: bool = match rt.socket_result {
+                .Some(current) => match current.pages {
+                    .Some(pages) => pages.contains(offset),
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !rt.socket_pages_pending.contains(offset) && !known_page {
+                return true
+            }
+        },
+        .None => {},
+    }
+    let received = socket_rows_from(result.clone())
+    let total: i32 = match result.get_view("total") {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => {
+                if n >= 0 { n.to_i32() } else { received.len().to_i32() }
+            },
+            .None => received.len().to_i32(),
+        },
+        .None => received.len().to_i32(),
+    }
+    match page_size {
+        .Some(size) => {
+            rt.socket_pages_pending.remove(offset)
+            if received.len().to_i32() > size || offset > total || offset + received.len().to_i32() > total {
+                return true
+            }
+            let pages: std.Map<i32, Vec<CustomInterfaceRow>> = if refresh {
+                match rt.socket_result {
+                    .Some(current) => match current.pages {
+                        .Some(p) => p.clone(),
+                        .None => std.Map.new(),
+                    },
+                    .None => std.Map.new(),
+                }
+            } else {
+                std.Map.new()
+            }
+            pages.insert(offset, received.clone())
+            let sparse: Vec<Option<CustomInterfaceRow>> = {
+                let reuse: bool = match rt.socket_result {
+                    .Some(previous) => refresh && previous.total == total,
+                    .None => false,
+                }
+                if reuse {
+                    match rt.socket_result {
+                        .Some(previous) => previous.rows.clone(),
+                        .None => [],
+                    }
+                } else {
+                    let blank: Vec<Option<CustomInterfaceRow>> = []
+                    let at: u64 = 0
+                    while at < total.to_u64() {
+                        blank.push(.None)
+                        at += 1
+                    }
+                    blank
+                }
+            }
+            while sparse.len() < total.to_u64() {
+                sparse.push(.None)
+            }
+            let at: u64 = 0
+            while at < received.len() {
+                sparse[(offset.to_u64() + at)] = .Some(received[at].clone())
+                at += 1
+            }
+            rt.socket_result = .Some(SocketSearchResult {
+                query: rt.query.clone(),
+                rows: sparse,
+                total,
+                pages: .Some(pages),
+            })
+        },
+        .None => {
+            rt.socket_pages_pending.clear()
+            let dense: Vec<Option<CustomInterfaceRow>> = []
+            for row in received.view_of() {
+                dense.push(.Some(row.clone()))
+            }
+            rt.socket_result = .Some(SocketSearchResult {
+                query: rt.query.clone(),
+                rows: dense,
+                total,
+                pages: .None,
+            })
+        },
+    }
+    let has_error: bool = match result.get_view("error") {
+        .Some(x) => match x.clone() {
+            .Bool { value } => value,
+            .Null => false,
+            _ => true,
+        },
+        .None => false,
+    }
+    rt.fetch_state = if has_error { .Error } else { .Idle }
+    match rt.socket_result {
+        .Some(current) => {
+            rt.rows = current.rows.clone()
+            rt.total = current.total
+        },
+        .None => {},
+    }
+    rt.version += 1
+    rt.render_rows(mut app, !refresh)
+    match rt.selected_row_id {
+        .Some(row_id) => rt.apply_selection(mut app, row_id),
+        .None => {},
+    }
+    true
+}
+
+pub fn data_components_of(rt: CustomInterfaceRuntime) -> Vec<i32> {
+    match rt.declaration {
+        .Some(d) => match d.search {
+            .Some(s) => match s.data_component {
+                .Some(first) => {
+                    let out: Vec<i32> = [first]
+                    for extra in s.extra_data_components.view_of() {
+                        out.push(extra)
+                    }
+                    out
+                },
+                .None => [],
+            },
+            .None => [],
+        },
+        .None => [],
+    }
+}
+
+pub fn CustomInterfaceRuntime.data_components(rt: CustomInterfaceRuntime) -> Vec<i32> {
+    data_components_of(rt)
+}
+
+/// Every data part's rows: the catalog the tabs draw from, or else the list itself.
+pub fn CustomInterfaceRuntime.apply_data(mut rt: CustomInterfaceRuntime) {
+    let rows: Vec<CustomInterfaceRow> = []
+    let components = data_components_of(rt)
+    let at: u64 = 0
+    while at < components.len() && at < rt.data_parts.len() {
+        let part = rt.data_parts[at].clone()
+        for row in part.view_of() {
+            rows.push(row.clone())
+        }
+        at += 1
+    }
+    if rt.declaration.is_some() {
+        let has_tabs: bool = match rt.declaration {
+            .Some(d) => d.tabs.is_some(),
+            .None => false,
+        }
+        if has_tabs {
+            let catalog: std.Map<i32, CustomInterfaceRow> = std.Map.new()
+            for row in rows.view_of() {
+                catalog.insert(row.id, row.clone())
+            }
+            rt.catalog = catalog
+            rt.source_rows = rt.tab_rows()
+            return
+        }
+    }
+    rt.source_rows = rows
+}
+
+/// The active tab's rows from the catalog, with its section headers.
+pub fn CustomInterfaceRuntime.tab_rows(rt: CustomInterfaceRuntime) -> Vec<CustomInterfaceRow> {
+    let rows: Vec<CustomInterfaceRow> = []
+    if rt.active_tab < 0 || rt.active_tab.to_u64() >= rt.tab_layouts.len() {
+        return rows
+    }
+    let layout = rt.tab_layouts[rt.active_tab.to_u64()].clone()
+    let index: u64 = 0
+    while index < layout.len() {
+        match layout[index].clone() {
+            .Row(id) => {
+                match rt.catalog.get_cloned(id) {
+                    .Some(row) => rows.push(row),
+                    .None => {},
+                }
+            },
+            .Header(name) => {
+                rows.push(CustomInterfaceRow { id: -1 - index.to_i32(), name, header: true })
+            },
+        }
+        index += 1
+    }
+    rows
+}
+
+fn apply_rect(mut w: widgets.WidgetNode, rect: RectDecl) {
+    match rect.raw_x {
+        .Some(v) => { w.raw_x = .Some(v) },
+        .None => {},
+    }
+    match rect.raw_y {
+        .Some(v) => { w.raw_y = .Some(v) },
+        .None => {},
+    }
+    match rect.raw_width {
+        .Some(v) => { w.raw_width = .Some(v) },
+        .None => {},
+    }
+    match rect.raw_height {
+        .Some(v) => { w.raw_height = .Some(v) },
+        .None => {},
+    }
+}
+
+/// The tabs' geometry, label texts and colours, and static visibility.
+pub fn CustomInterfaceRuntime.apply_tab_labels(mut rt: CustomInterfaceRuntime, mut app: game.App) needs { host.Clock } {
+    let tabs: TabsDecl = match rt.declaration {
+        .Some(d) => match d.tabs {
+            .Some(t) => t.clone(),
+            .None => return,
+        },
+        .None => return,
+    }
+    let decl_group = decl_group_id(rt)
+    for entry in tabs.geometry.view_of() {
+        let uid = group_uid(decl_group, entry.component)
+        match app.widget_manager.widget_mut(uid) {
+            .Some(w) => {
+                apply_rect(mut w, entry.base.clone())
+                for (tab, rect) in entry.overrides.view_of() {
+                    if tab == rt.active_tab {
+                        apply_rect(mut w, rect.clone())
+                    }
+                }
+                app.widget_manager.replace_widget(move w)
+                app.widget_manager.invalidate_widget(uid, "custom-interface-tab-layout")
+            },
+            .None => {},
+        }
+    }
+    let index: u64 = 0
+    while index < tabs.label_components.len() {
+        let active_index: i32 = {
+            let found: i32 = rt.active_tab
+            for (tab, label_index) in tabs.active_label_indices.view_of() {
+                if tab == rt.active_tab {
+                    found = label_index
+                }
+            }
+            found
+        }
+        let active: bool = index.to_i32() == active_index
+        let plate_uid: Option<i32> = if index < tabs.components.len() {
+            .Some(group_uid(decl_group, tabs.components[index]))
+        } else {
+            .None
+        }
+        let color: Option<i32> = if active { tabs.active_color } else { tabs.inactive_color }
+        match color {
+            .Some(c) => {
+                match plate_uid {
+                    .Some(uid) => {
+                        match app.widget_manager.widget_mut(uid) {
+                            .Some(w) => {
+                                w.color = .Some(c)
+                                app.widget_manager.replace_widget(move w)
+                                app.widget_manager.invalidate_widget_render(uid, "custom-interface-tab-label")
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        let template: str = if active {
+            match tabs.active_template {
+                .Some(t) => t.clone(),
+                .None => "%s".clone(),
+            }
+        } else {
+            match tabs.inactive_template {
+                .Some(t) => t.clone(),
+                .None => "%s".clone(),
+            }
+        }
+        let label_text: str = if index < tabs.labels.len() {
+            tabs.labels[index].clone()
+        } else {
+            ""
+        }
+        rt.set_text(mut app, .Some(tabs.label_components[index]), std.text.replace(template, "%s", label_text))
+        index += 1
+    }
+    for entry in tabs.visibility.view_of() {
+        let shown: bool = false
+        for tab in entry.tabs.view_of() {
+            if tab == rt.active_tab {
+                shown = true
+            }
+        }
+        rt.set_component_hidden(mut app, entry.component, !shown)
+    }
+}
+
+/// The tabs layout component's text: the server's per-tab row lists.
+pub fn CustomInterfaceRuntime.handle_set_text_tabs(mut rt: CustomInterfaceRuntime, mut app: game.App, uid: i32, text: str) -> bool needs { host.Clock, host.Net, host.Log, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let tabs: TabsDecl = match rt.declaration {
+        .Some(d) => match d.tabs {
+            .Some(t) => t.clone(),
+            .None => return false,
+        },
+        .None => return false,
+    }
+    if uid != group_uid(decl_group_id(rt), tabs.layout_component) {
+        return false
+    }
+    let layouts: Vec<Vec<TabLayoutEntry>> = []
+    let layout_active: Option<i32> = .None
+    let visibility_entries: Vec<(i32, bool)> = []
+    let focus_search: bool = false
+    match try std.json.Value.parse(text) {
+        .Ok(layout) => {
+            match layout.get_view("tabs") {
+                .Some(tabs_value) => {
+                    if tabs_value.is_array() {
+                        let at: u64 = 0
+                        while at < tabs_value.len() {
+                            match j_at(tabs_value.clone(), at) {
+                                .Some(tab_value) => {
+                                    let entries: Vec<TabLayoutEntry> = []
+                                    if tab_value.is_array() {
+                                        let k: u64 = 0
+                                        while k < tab_value.len() {
+                                            match j_at(tab_value.clone(), k) {
+                                                .Some(entry) => {
+                                                    match entry.as_i64() {
+                                                        .Some(n) => entries.push(.Row(n.to_i32())),
+                                                        .None => {
+                                                            match entry.get_view("header") {
+                                                                .Some(h) => match h.as_str() {
+                                                                    .Some(name) => entries.push(.Header(name)),
+                                                                    .None => {},
+                                                                },
+                                                                .None => {},
+                                                            }
+                                                        },
+                                                    }
+                                                },
+                                                .None => {},
+                                            }
+                                            k += 1
+                                        }
+                                    }
+                                    layouts.push(move entries)
+                                },
+                                .None => layouts.push([]),
+                            }
+                            at += 1
+                        }
+                    }
+                },
+                .None => {},
+            }
+            match layout.get_view("active") {
+                .Some(x) => match x.as_i64() {
+                    .Some(n) => layout_active = .Some(n.to_i32()),
+                    .None => {},
+                },
+                .None => {},
+            }
+            match layout.get_view("visibility") {
+                .Some(list) => {
+                    if list.is_array() {
+                        let at: u64 = 0
+                        while at < list.len() {
+                            match j_at(list.clone(), at) {
+                                .Some(entry) => {
+                                    let component: Option<i32> = match entry.get_view("component") {
+                                        .Some(x) => match x.as_i64() {
+                                            .Some(n) => .Some(n.to_i32()),
+                                            .None => .None,
+                                        },
+                                        .None => .None,
+                                    }
+                                    let hidden: Option<bool> = match entry.get_view("hidden") {
+                                        .Some(x) => x.as_bool(),
+                                        .None => .None,
+                                    }
+                                    match component {
+                                        .Some(c) => match hidden {
+                                            .Some(h) => visibility_entries.push((c, h)),
+                                            .None => {},
+                                        },
+                                        .None => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                            at += 1
+                        }
+                    }
+                },
+                .None => {},
+            }
+            match layout.get_view("focusSearch") {
+                .Some(x) => {
+                    focus_search = x.as_bool() ?? false
+                },
+                .None => {},
+            }
+        },
+        .Err(_) => {},
+    }
+    rt.tab_layouts = layouts
+    let opened: bool = layout_active.is_some()
+    let previous_tab: i32 = rt.active_tab
+    let pending: Option<i32> = rt.pending_tab
+    match layout_active {
+        .Some(active) => {
+            rt.active_tab = active
+        },
+        .None => {},
+    }
+    let search: Option<SearchDecl> = match rt.declaration {
+        .Some(d) => d.search.clone(),
+        .None => .None,
+    }
+    if opened && tabs.server_driven && tabs.clear_query && previous_tab != rt.active_tab {
+        rt.query = ""
+        rt.sync_input(mut app)
+    }
+    let finished: bool = opened && (pending.is_none() || pending == .Some(rt.active_tab))
+    if finished {
+        rt.finish_tab_transition(mut app)
+    }
+    rt.apply_tab_labels(mut app)
+    for (component, hidden) in visibility_entries.view_of() {
+        rt.set_component_hidden(mut app, component, hidden)
+    }
+    let focus_on_tabs: Option<Vec<i32>> = match search {
+        .Some(s) => s.focus_on_tabs.clone(),
+        .None => .None,
+    }
+    if opened && tabs.server_driven && previous_tab != rt.active_tab {
+        match focus_on_tabs {
+            .Some(list) => {
+                let listed: bool = false
+                for tab in list.view_of() {
+                    if tab == rt.active_tab {
+                        listed = true
+                    }
+                }
+                if !listed {
+                    rt.set_focus(mut app, false)
+                }
+            },
+            .None => {},
+        }
+    }
+    if opened && rt.pending_tab.is_none() && (previous_tab != rt.active_tab || pending.is_some() || focus_search) {
+        match focus_on_tabs {
+            .Some(list) => {
+                let listed: bool = false
+                for tab in list.view_of() {
+                    if tab == rt.active_tab {
+                        listed = true
+                    }
+                }
+                if listed {
+                    rt.set_focus(mut app, true)
+                }
+            },
+            .None => {},
+        }
+    }
+    rt.source_rows = rt.tab_rows()
+    if !rt.socket_search_active() || opened {
+        rt.schedule_fetch(mut app, opened)
+    }
+    match rt.selected_row_id {
+        .Some(row_id) => rt.apply_selection(mut app, row_id),
+        .None => {},
+    }
+    true
+}
+
+/// The id of the row a clickable list shows in the clicked slot: `.Some(None)`
+/// for a header or an empty slot (the original's null), `None` when the
+/// component is not one of the list's slots (undefined).
+pub fn CustomInterfaceRuntime.row_id_at(mut rt: CustomInterfaceRuntime, group_id: i32, child_id: i32) -> Option<Option<i32>> {
+    let declaration: CustomInterfaceDeclaration = match rt.declaration {
+        .Some(d) => d.clone(),
+        .None => return .None,
+    }
+    let list: ListDecl = match declaration.list {
+        .Some(l) => l.clone(),
+        .None => return .None,
+    }
+    if !list.clickable || js.to_int32(group_id.to_f64()) != declaration.group_id {
+        return .None
+    }
+    let starts: Vec<i32> = [list.icon_start, list.background_start]
+    match list.label_start {
+        .Some(s) => starts.push(s),
+        .None => {},
+    }
+    for column in list.text_columns.view_of() {
+        starts.push(column.start)
+    }
+    for action in list.row_actions.view_of() {
+        starts.push(action.start)
+    }
+    for start in starts.view_of() {
+        let slot: i32 = js.to_int32(child_id.to_f64()) - start.clone()
+        if slot >= 0 && slot < list.slot_count {
+            if slot.to_u64() < rt.slot_rows.len() {
+                return match rt.slot_rows[slot.to_u64()] {
+                    .Some(row) => {
+                        if row.header {
+                            .Some(.None)
+                        } else {
+                            .Some(.Some(row.id))
+                        }
+                    },
+                    .None => .Some(.None),
+                }
+            }
+            return .Some(.None)
+        }
+    }
+    .None
+}
+
+/// A widget op was sent: a declared tab switches its list, and a jump button
+/// scrolls it, now, not a tick later.
+pub fn CustomInterfaceRuntime.handle_widget_op(mut rt: CustomInterfaceRuntime, mut app: game.App, group_id: i32, child_id: i32) needs { host.Clock, host.Net, host.Log, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let declaration: CustomInterfaceDeclaration = match rt.declaration {
+        .Some(d) => d.clone(),
+        .None => return,
+    }
+    if js.to_int32(group_id.to_f64()) != declaration.group_id {
+        return
+    }
+    let jump: i32 = -1
+    match declaration.list {
+        .Some(l) => {
+            let at: u64 = 0
+            while at < l.jump_components.len() {
+                if jump == -1 && l.jump_components[at] == child_id {
+                    jump = at.to_i32()
+                }
+                at += 1
+            }
+            if jump >= 0 && l.jump_clears_query && !rt.query.is_empty() {
+                rt.query = ""
+                rt.set_focus(mut app, false)
+                rt.sync_input(mut app)
+                rt.schedule_fetch(mut app, false)
+            }
+        },
+        .None => {},
+    }
+    rt.jump_to_section(mut app, jump)
+    let tabs: TabsDecl = match declaration.tabs {
+        .Some(t) => t.clone(),
+        .None => return,
+    }
+    let index: i32 = -1
+    let at: u64 = 0
+    while at < tabs.components.len() {
+        if index == -1 && tabs.components[at] == child_id {
+            index = at.to_i32()
+        }
+        at += 1
+    }
+    let at2: u64 = 0
+    while at2 < tabs.label_components.len() {
+        if index == -1 && tabs.label_components[at2] == child_id {
+            index = at2.to_i32()
+        }
+        at2 += 1
+    }
+    if index < 0 {
+        return
+    }
+    let has_clear: bool = match declaration.list {
+        .Some(l) => match l.select {
+            .Some(s) => !s.clear_components.is_empty(),
+            .None => false,
+        },
+        .None => false,
+    }
+    if has_clear {
+        rt.clear_selection(mut app)
+    }
+    if tabs.server_driven {
+        rt.pending_tab = .Some(index)
+        rt.set_focus(mut app, false)
+        if tabs.clear_query {
+            rt.query = ""
+            rt.sync_input(mut app)
+        }
+        for component in tabs.pending_components.view_of() {
+            let uid = group_uid(declaration.group_id, component)
+            match app.widget_manager.widget_by_uid(uid) {
+                .Some(view) => {
+                    if !rt.pending_visibility.contains(component) {
+                        rt.pending_visibility.insert(component, view.hidden || view.is_hidden)
+                    }
+                    rt.write_hidden(mut app, component, true)
+                },
+                .None => {},
+            }
+        }
+        return
+    }
+    let previous_tab: i32 = rt.active_tab
+    rt.active_tab = index
+    rt.apply_tab_labels(mut app)
+    rt.source_rows = rt.tab_rows()
+    if tabs.clear_query {
+        rt.query = ""
+        rt.sync_input(mut app)
+    }
+    rt.schedule_fetch(mut app, true)
+    if previous_tab != index {
+        match declaration.search {
+            .Some(s) => match s.focus_on_tabs {
+                .Some(list) => {
+                    let listed: bool = false
+                    for tab in list.view_of() {
+                        if tab == index {
+                            listed = true
+                        }
+                    }
+                    if listed {
+                        rt.set_focus(mut app, true)
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+}
+
+/// Hold incoming visibility behind a pending view's mask until its layout commits.
+pub fn CustomInterfaceRuntime.handle_set_hidden(mut rt: CustomInterfaceRuntime, uid: i32, hidden: bool) -> bool {
+    if rt.pending_tab.is_none() {
+        return false
+    }
+    match rt.declaration {
+        .Some(d) => {
+            if js.ushr(uid, 16) != d.group_id {
+                return false
+            }
+        },
+        .None => return false,
+    }
+    let component: i32 = uid & 0xffff
+    if !rt.pending_visibility.contains(component) {
+        return false
+    }
+    rt.pending_visibility.insert(component, hidden)
+    true
+}
+
+pub fn CustomInterfaceRuntime.set_component_hidden(mut rt: CustomInterfaceRuntime, mut app: game.App, component: i32, hidden: bool) needs { host.Clock } {
+    if rt.handle_set_hidden(rt_uid(rt, component), hidden) {
+        return
+    }
+    rt.write_hidden(mut app, component, hidden)
+}
+
+pub fn CustomInterfaceRuntime.write_hidden(mut rt: CustomInterfaceRuntime, mut app: game.App, component: i32, hidden: bool) needs { host.Clock } {
+    let uid = rt_uid(rt, component)
+    match app.widget_manager.widget_mut(uid) {
+        .Some(w) => {
+            if w.hidden == hidden && w.is_hidden == hidden {
+                return
+            }
+            w.hidden = hidden
+            w.is_hidden = hidden
+            widgets.mark_widget_interaction_dirty(mut w)
+            app.widget_manager.replace_widget(move w)
+            app.widget_manager.invalidate_widget(uid, "custom-interface-view")
+        },
+        .None => {},
+    }
+}
+
+pub fn CustomInterfaceRuntime.finish_tab_transition(mut rt: CustomInterfaceRuntime, mut app: game.App) needs { host.Clock } {
+    rt.pending_tab = .None
+    for (component, hidden) in rt.pending_visibility.entries() {
+        rt.write_hidden(mut app, component, hidden)
+    }
+    rt.pending_visibility.clear()
+}
+
+/// A clickable row was sent with this op: the select op shows the row's details now.
+pub fn CustomInterfaceRuntime.handle_row_op(mut rt: CustomInterfaceRuntime, mut app: game.App, row_id: i32, op_id: i32) needs { host.Clock, host.Net, host.Log } {
+    let select: SelectDecl = match rt.declaration {
+        .Some(d) => match d.list {
+            .Some(l) => match l.select {
+                .Some(s) => s.clone(),
+                .None => return,
+            },
+            .None => return,
+        },
+        .None => return,
+    }
+    if op_id != (select.op ?? 1) {
+        return
+    }
+    rt.apply_selection(mut app, row_id)
+}
+
+fn find_source_row(rt: CustomInterfaceRuntime, row_id: i32) -> Option<CustomInterfaceRow> {
+    match rt.catalog.get_cloned(row_id) {
+        .Some(row) => .Some(row),
+        .None => {
+            for candidate in rt.source_rows.view_of() {
+                if candidate.id == row_id && !candidate.header {
+                    return .Some(candidate.clone())
+                }
+            }
+            .None
+        },
+    }
+}
+
+pub fn CustomInterfaceRuntime.apply_selection(mut rt: CustomInterfaceRuntime, mut app: game.App, row_id: i32) needs { host.Clock, host.Net, host.Log } {
+    let select: SelectDecl = match rt.declaration {
+        .Some(d) => match d.list {
+            .Some(l) => match l.select {
+                .Some(s) => s.clone(),
+                .None => return,
+            },
+            .None => return,
+        },
+        .None => return,
+    }
+    let row: CustomInterfaceRow = if rt.socket_search_active() {
+        match rt.socket_result {
+            .Some(result) => {
+                let found: Option<CustomInterfaceRow> = .None
+                for candidate in result.rows.view_of() {
+                    match candidate {
+                        .Some(c) => {
+                            if c.id == row_id {
+                                found = .Some(c.clone())
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                match found {
+                    .Some(r) => r.clone(),
+                    .None => return,
+                }
+            },
+            .None => return,
+        }
+    } else {
+        match find_source_row(rt, row_id) {
+            .Some(r) => r,
+            .None => return,
+        }
+    }
+    rt.selected_row_id = .Some(row_id)
+    rt.set_selection_empty(mut app, false)
+    for (field, component) in select.texts.view_of() {
+        let text: str = match panel_get(row, field) {
+            .Some(t) => t,
+            .None => "",
+        }
+        rt.set_text(mut app, .Some(component.clone()), text)
+    }
+    match select.icon_component {
+        .Some(icon_component) => {
+            let uid = rt_uid(rt, icon_component)
+            match app.widget_manager.widget_mut(uid) {
+                .Some(w) => {
+                    rt.apply_row_preview(mut w, .Some(row.clone()))
+                    match select.auto_hide_icon {
+                        .Some(true) => {
+                            w.hidden = row.icon.is_none() && row.npc.is_none()
+                            w.is_hidden = w.hidden
+                        },
+                        _ => {},
+                    }
+                    widgets.mark_widget_interaction_dirty(mut w)
+                    app.widget_manager.replace_widget(move w)
+                    app.widget_manager.invalidate_widget_render(uid, "custom-interface-select")
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    for action in select.action_components.view_of() {
+        let show: bool = panel_get(row, action.field).is_some()
+        for component in action.components.view_of() {
+            let uid = rt_uid(rt, component)
+            match app.widget_manager.widget_mut(uid) {
+                .Some(w) => {
+                    w.hidden = !show
+                    w.is_hidden = !show
+                    widgets.mark_widget_interaction_dirty(mut w)
+                    app.widget_manager.replace_widget(move w)
+                    app.widget_manager.invalidate_widget(uid, "custom-interface-action-state")
+                },
+                .None => {},
+            }
+        }
+    }
+    for component in select.show_components.view_of() {
+        let uid = rt_uid(rt, component)
+        match app.widget_manager.widget_mut(uid) {
+            .Some(w) => {
+                if w.hidden || w.is_hidden {
+                    w.hidden = false
+                    w.is_hidden = false
+                    widgets.mark_widget_interaction_dirty(mut w)
+                    app.widget_manager.replace_widget(move w)
+                    // Showing can change layout, which hidden widgets skip.
+                    app.widget_manager.invalidate_widget(uid, "custom-interface-select")
+                }
+            },
+            .None => {},
+        }
+    }
+    if select.background_color.is_some() {
+        rt.refresh_visible_slots(mut app, true)
+    }
+}
+
+pub fn CustomInterfaceRuntime.set_selection_empty(mut rt: CustomInterfaceRuntime, mut app: game.App, empty: bool) needs { host.Clock } {
+    let component: Option<i32> = match rt.declaration {
+        .Some(d) => match d.list {
+            .Some(l) => match l.select {
+                .Some(s) => s.empty_component,
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match component {
+        .Some(c) => {
+            let uid = rt_uid(rt, c)
+            match app.widget_manager.widget_mut(uid) {
+                .Some(w) => {
+                    w.hidden = !empty
+                    w.is_hidden = !empty
+                    app.widget_manager.replace_widget(move w)
+                    app.widget_manager.invalidate_widget_render(uid, "custom-interface-select")
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+/// The row-preview model fields (an NPC chathead body for `row.npc`), and
+/// the icon item for `row.icon`.
+pub fn CustomInterfaceRuntime.apply_row_preview(mut rt: CustomInterfaceRuntime, mut w: widgets.WidgetNode, row: Option<CustomInterfaceRow>) {
+    let npc: Option<i32> = match row {
+        .Some(r) => r.npc,
+        .None => .None,
+    }
+    let animation: Option<i32> = match row {
+        .Some(r) => r.animation,
+        .None => .None,
+    }
+    match npc {
+        .Some(npc_id) => {
+            if !rt.preview_models.contains(w.uid) {
+                rt.preview_models.insert(w.uid, WidgetPreviewSnapshot {
+                    widget_type: w.widget_type,
+                    is_npc_chathead: w.is_npc_chathead,
+                    is_player_chathead: w.is_player_chathead,
+                    npc_type_id: w.model_id,
+                    model_type: w.model_type,
+                    model_id: w.model_id,
+                })
+            }
+            if w.model_id != .Some(npc_id) || w.sequence_id != animation {
+                w.model_frame = 0
+                w.model_frame_cycle = 0
+                w.model_anim = animation
+                w.sequence_id = animation
+            }
+            w.widget_type = .Some(6)
+            w.is_npc_chathead = true
+            w.is_player_chathead = false
+            w.model_type = .Some(2)
+            w.model_id = .Some(npc_id)
+        },
+        .None => {
+            match rt.preview_models.get_cloned(w.uid) {
+                .Some(original) => {
+                    w.widget_type = original.widget_type
+                    w.is_npc_chathead = original.is_npc_chathead
+                    w.is_player_chathead = original.is_player_chathead
+                    w.model_type = original.model_type
+                    w.model_id = original.model_id
+                    rt.preview_models.remove(w.uid)
+                    w.model_anim = .Some(-1)
+                    w.sequence_id = .Some(-1)
+                    w.model_frame = 0
+                    w.model_frame_cycle = 0
+                },
+                .None => {},
+            }
+        },
+    }
+    let icon: i32 = match row {
+        .Some(r) => r.icon ?? -1,
+        .None => -1,
+    }
+    w.item_id = icon
+    w.item_quantity = if icon >= 0 { 1 } else { 0 }
+    w.item_amount = .Some(w.item_quantity)
+}
+
+pub fn CustomInterfaceRuntime.clear_selection(mut rt: CustomInterfaceRuntime, mut app: game.App) needs { host.Clock, host.Net } {
+    rt.selected_row_id = .None
+    rt.set_selection_empty(mut app, true)
+    let select: SelectDecl = match rt.declaration {
+        .Some(d) => match d.list {
+            .Some(l) => match l.select {
+                .Some(s) => s.clone(),
+                .None => SelectDecl {},
+            },
+            .None => SelectDecl {},
+        },
+        .None => SelectDecl {},
+    }
+    for (_, component) in select.texts.view_of() {
+        rt.set_text(mut app, .Some(component.clone()), "")
+    }
+    for component in select.clear_components.view_of() {
+        let uid = rt_uid(rt, component)
+        match app.widget_manager.widget_mut(uid) {
+            .Some(w) => {
+                w.hidden = true
+                w.is_hidden = true
+                widgets.mark_widget_interaction_dirty(mut w)
+                app.widget_manager.replace_widget(move w)
+                app.widget_manager.invalidate_widget(uid, "custom-interface-clear-selection")
+            },
+            .None => {},
+        }
+    }
+}
+
+/// A press on a declared list row or scroll reset, when it is not sent on
+/// to the server as an op. True when the press was the runtime's.
+pub fn CustomInterfaceRuntime.handle_widget_click(mut rt: CustomInterfaceRuntime, mut app: game.App, group_id: i32, child_id: i32, op_id: i32) -> bool needs { host.Clock, host.Net, host.Log, host.Http, host.Cache, host.Storage, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let declaration: CustomInterfaceDeclaration = match rt.declaration {
+        .Some(d) => d.clone(),
+        .None => {
+            return rt.handle_widget_focus(mut app, group_id, child_id)
+        },
+    }
+    if group_id == declaration.group_id {
+        for scroll_region in declaration.scroll.view_of() {
+            let resets: bool = false
+            for component in scroll_region.reset_on_components.view_of() {
+                if component == child_id {
+                    resets = true
+                }
+            }
+            if resets {
+                let uid = group_uid(declaration.group_id, scroll_region.view_component)
+                match app.widget_manager.widget_mut(uid) {
+                    .Some(w) => {
+                        w.scroll_y = 0
+                        app.widget_manager.replace_widget(move w)
+                        app.widget_manager.invalidate_scroll(uid)
+                    },
+                    .None => {},
+                }
+                rt.refresh_scrollbar(mut app, .Some(scroll_region.view_component), scroll_region.scrollbar_component)
+            }
+        }
+        let list: ListDecl = match declaration.list {
+            .Some(l) => l.clone(),
+            .None => {
+                return rt.handle_widget_focus(mut app, group_id, child_id)
+            },
+        }
+        let local_select: bool = match list.select {
+            .Some(s) => s.local,
+            .None => false,
+        }
+        if list.collapsible || local_select {
+            let starts: Vec<i32> = [list.icon_start, list.background_start]
+            match list.label_start {
+                .Some(s) => starts.push(s),
+                .None => {},
+            }
+            match list.row_chrome {
+                .Some(chrome) => {
+                    starts.push(chrome.toggle_start)
+                    starts.push(chrome.toggle_glyph_start)
+                },
+                .None => {},
+            }
+            for action in list.row_actions.view_of() {
+                starts.push(action.start)
+            }
+            for column in list.text_columns.view_of() {
+                starts.push(column.start)
+            }
+            for start in starts.view_of() {
+                let slot: i32 = child_id - start
+                if slot < 0 || slot >= list.slot_count {
+                    continue
+                }
+                let row: Option<CustomInterfaceRow> = if slot.to_u64() < rt.slot_rows.len() {
+                    rt.slot_rows[slot.to_u64()].clone()
+                } else {
+                    .None
+                }
+                let .Some(row) = row else { return true }
+                if row.header {
+                    return true
+                }
+                rt.set_focus(mut app, false)
+                if op_id == ROW_INFO_OP {
+                    match list.actions {
+                        .Some(actions) => match actions.info {
+                            .Some(info) => {
+                                match panel_get(row, info.field) {
+                                    .Some(text) => {
+                                        app.add_game_message(text)
+                                    },
+                                    .None => {},
+                                }
+                                return true
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+                if op_id == ROW_EXAMINE_OP {
+                    let has_examine: bool = match list.actions {
+                        .Some(a) => a.examine,
+                        .None => false,
+                    }
+                    if has_examine {
+                        let item_id: i32 = row.examine_id ?? row.icon ?? -1
+                        if item_id >= 0 {
+                            game.examine_widget_item(mut app, .Some(item_id), .Some(1))
+                        }
+                        return true
+                    }
+                }
+                if op_id != ROW_PRIMARY_OP && list.actions.is_some() {
+                    return true
+                }
+                if row.expandable && op_id != ROW_PRIMARY_OP && op_id - 1 >= 0 && (op_id - 1).to_u64() < list.group_actions.len() && !list.group_actions[(op_id - 1).to_u64()].is_empty() {
+                    return false
+                }
+                if !row.expandable && !local_select {
+                    return false
+                }
+                if local_select {
+                    rt.apply_selection(mut app, row.id)
+                }
+                let searching: bool = !std.text.trim_view(rt.query).is_empty()
+                let expands: bool = match list.search_expands_groups {
+                    .Some(v) => v,
+                    .None => true,
+                }
+                if list.collapsible && row.expandable && (!searching || !expands) {
+                    let open_now: bool = match rt.expansion.get_cloned(row.id) {
+                        .Some(open) => open,
+                        .None => !row.collapsed,
+                    }
+                    rt.expansion.insert(row.id, !open_now)
+                    rt.schedule_fetch(mut app, false)
+                }
+                return true
+            }
+        }
+    }
+    rt.handle_widget_focus(mut app, group_id, child_id)
+}
+
+/// Update focus for any press without executing a row's action a second time.
+pub fn CustomInterfaceRuntime.handle_widget_focus(mut rt: CustomInterfaceRuntime, mut app: game.App, group_id: i32, child_id: i32) -> bool needs { host.Clock } {
+    let search: SearchDecl = match rt.declaration {
+        .Some(d) => match d.search {
+            .Some(s) => s.clone(),
+            .None => return false,
+        },
+        .None => return false,
+    }
+    let decl_group = decl_group_id(rt)
+    let focus_components: Vec<i32> = match search.focus_components {
+        .Some(list) => list.clone(),
+        .None => match search.background_component {
+            .Some(bg) => [search.input_component, bg],
+            .None => [search.input_component, search.input_component],
+        },
+    }
+    let is_focus_click: bool = false
+    if js.to_int32(group_id.to_f64()) == decl_group {
+        for component in focus_components.view_of() {
+            if component.clone() == js.to_int32(child_id.to_f64()) {
+                is_focus_click = true
+            }
+        }
+    }
+    if rt.focused && !is_focus_click {
+        rt.set_focus(mut app, false)
+    }
+    if is_focus_click {
+        rt.set_focus(mut app, true)
+        return true
+    }
+    false
+}
+
+/// Where each row of the list starts, and after the last one where the
+/// list ends. Rows are `rowHeight` tall, except a spanning header given a
+/// height of its own.
+pub fn CustomInterfaceRuntime.row_tops(mut rt: CustomInterfaceRuntime) -> Vec<i32> {
+    if rt.tops_version == rt.version {
+        return rt.tops.clone()
+    }
+    let (columns, row_height, header_height, group_height): (i32, i32, i32, i32) = match rt.declaration {
+        .Some(d) => match d.list {
+            .Some(l) => {
+                let cols: i32 = if l.columns > 1 { l.columns } else { 1 }
+                let span_h: Option<i32> = match l.header_span {
+                    .Some(s) => s.height,
+                    .None => .None,
+                }
+                let style_h: Option<i32> = if cols == 1 {
+                    match l.header_style {
+                        .Some(s) => .Some(s.height),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                let hh: i32 = span_h ?? style_h ?? l.row_height
+                (cols, l.row_height, hh, l.group_height ?? l.row_height)
+            },
+            .None => (1, 0, 0, 0),
+        },
+        .None => (1, 0, 0, 0),
+    }
+    let tops: Vec<i32> = [0]
+    let at: u64 = 0
+    let step: u64 = columns.to_u64()
+    while at < rt.rows.len() {
+        let row = rt.rows[at].clone()
+        let is_header: bool = match row {
+            .Some(r) => r.header,
+            .None => false,
+        }
+        let is_expandable: bool = match row {
+            .Some(r) => r.expandable,
+            .None => false,
+        }
+        let height: i32 = if is_header {
+            header_height
+        } else if columns == 1 && is_expandable {
+            group_height
+        } else {
+            row_height
+        }
+        let gained: i32 = if height > 1 { height } else { 1 }
+        let last: i32 = tops[tops.len() - 1]
+        tops.push(last + gained)
+        at += step
+    }
+    rt.tops = tops.clone()
+    rt.tops_version = rt.version
+    tops
+}
+
+pub fn CustomInterfaceRuntime.row_top(mut rt: CustomInterfaceRuntime, row: i32) -> i32 {
+    let tops = rt.row_tops()
+        let last: u64 = tops.len() - 1
+    if row.to_u64() <= last {
+        let clamped: i32 = if row < 0 { 0 } else { row }
+        tops[clamped.to_u64()]
+    } else {
+        let row_height: i32 = match rt.declaration {
+            .Some(d) => match d.list {
+                .Some(l) => l.row_height,
+                .None => 0,
+            },
+            .None => 0,
+        }
+        tops[last] + (row - last.to_i32()) * row_height
+    }
+}
+
+/// The row drawn at this scroll position.
+pub fn CustomInterfaceRuntime.row_at(mut rt: CustomInterfaceRuntime, y: i32) -> i32 {
+    let tops = rt.row_tops()
+    let row: u64 = 0
+    while row + 1 < tops.len() - 1 && tops[row + 1] <= y {
+        row += 1
+    }
+    row.to_i32()
+}
+
+/// Scrolls the list so its nth header is the top row.
+pub fn CustomInterfaceRuntime.jump_to_section(mut rt: CustomInterfaceRuntime, mut app: game.App, section: i32) needs { host.Clock, host.Net, host.Log, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let list: ListDecl = match rt.declaration {
+        .Some(d) => match d.list {
+            .Some(l) => l.clone(),
+            .None => return,
+        },
+        .None => return,
+    }
+    if section < 0 {
+        return
+    }
+    let uid = group_uid(decl_group_id(rt), list.view_component)
+    let view: widgets.WidgetNode = match app.widget_manager.widget_by_uid(uid) {
+        .Some(w) => w.to_owned(),
+        .None => return,
+    }
+    let headers: Vec<u64> = []
+    let at: u64 = 0
+    while at < rt.rows.len() {
+        match rt.rows[at] {
+            .Some(r) => {
+                if r.header && !r.name.is_empty() {
+                    headers.push(at)
+                }
+            },
+            .None => {},
+        }
+        at += 1
+    }
+    if section.to_u64() >= headers.len() {
+        return
+    }
+    rt.light_jump(mut app, section)
+    let columns: i32 = if list.columns > 1 { list.columns } else { 1 }
+    let top: i32 = rt.row_top((headers[section.to_u64()] / columns.to_u64()).to_i32())
+    let max_scroll: i32 = view.scroll_height - view.height
+    let clamped: i32 = if top < max_scroll { top } else { max_scroll }
+    let clamped: i32 = if clamped < 0 { 0 } else { clamped }
+    match app.widget_manager.widget_mut(uid) {
+        .Some(w) => {
+            w.scroll_y = clamped
+            app.widget_manager.replace_widget(move w)
+            app.widget_manager.invalidate_scroll(uid)
+        },
+        .None => {},
+    }
+    rt.refresh_visible_slots(mut app, false)
+    rt.refresh_scrollbar(mut app, .None, .None)
+}
+
+fn strip_col_tags(text: str) -> str {
+    // Remove `<col=9370db>` style tags, as the original's replace does.
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == 60 {
+            // Find the closing '>' of a col tag.
+            let k: u64 = at + 1
+            let is_col: bool = k + 2 < text.len() && text.byte(k) == 99 && text.byte(k + 1) == 111 && text.byte(k + 2) == 108
+            if is_col {
+                k += 3
+                if k < text.len() && text.byte(k) == 61 {
+                    k += 1
+                    while k < text.len() && text.byte(k) != 62 {
+                        k += 1
+                    }
+                }
+                if k < text.len() && text.byte(k) == 62 {
+                    at = k + 1
+                    continue
+                }
+            }
+            out = "${out}<"
+            at += 1
+            continue
+        }
+        out = "${out}${text[at..at + 1].clone()}"
+        at += 1
+    }
+    out
+}
+
+pub fn CustomInterfaceRuntime.light_jump(mut rt: CustomInterfaceRuntime, mut app: game.App, section: i32) needs { host.Clock } {
+    let (components, template, jump_components): (Vec<i32>, Option<str>, Vec<i32>) = match rt.declaration {
+        .Some(d) => match d.list {
+            .Some(l) => match l.jump_lit {
+                .Some(lit) => (lit.components.clone(), lit.text_template.clone(), l.jump_components.clone()),
+                .None => return,
+            },
+            .None => return,
+        },
+        .None => return,
+    }
+    let decl_group = decl_group_id(rt)
+    let index: u64 = 0
+    while index < components.len() {
+        let uid = group_uid(decl_group, components[index])
+        let hidden: bool = index.to_i32() != section
+        match app.widget_manager.widget_mut(uid) {
+            .Some(w) => {
+                if w.hidden != hidden || w.is_hidden != hidden {
+                    w.hidden = hidden
+                    w.is_hidden = hidden
+                    app.widget_manager.replace_widget(move w)
+                    app.widget_manager.invalidate_widget(uid, "custom-interface-jump")
+                }
+            },
+            .None => {},
+        }
+        let label_uid: Option<i32> = match template {
+            .Some(_) => {
+                if index < jump_components.len() {
+                    .Some(group_uid(decl_group, jump_components[index]))
+                } else {
+                    .Some(group_uid(decl_group, -1))
+                }
+            },
+            .None => .None,
+        }
+        match label_uid {
+            .Some(luid) => {
+                match app.widget_manager.widget_mut(luid) {
+                    .Some(w) => {
+                        let plain: str = strip_col_tags(match w.text {
+                            .Some(t) => t.clone(),
+                            .None => "",
+                        })
+                        let template_text: str = match template {
+                            .Some(t) => t.clone(),
+                            .None => "",
+                        }
+                        let rendered: str = if hidden {
+                            plain.clone()
+                        } else {
+                            std.text.replace(template_text, "%s", plain)
+                        }
+                        if w.text != .Some(rendered.clone()) {
+                            w.text = .Some(rendered)
+                            app.widget_manager.replace_widget(move w)
+                            app.widget_manager.invalidate_widget_render(luid, "custom-interface-jump")
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        index += 1
+    }
+}
+
+/// One key event for `handle_search_key_events` (the original's
+/// `{keyTyped, keyPressed}` pair).
+pub struct SearchKeyEvent {
+    pub key_typed: i32,
+    pub key_pressed: i32
+}
+
+/// Types into the search box. True when the runtime took the keys.
+pub fn CustomInterfaceRuntime.handle_search_key_events(mut rt: CustomInterfaceRuntime, mut app: game.App, key_events: [SearchKeyEvent]) -> bool needs { host.Clock, host.Net, host.Log, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let search: SearchDecl = match rt.declaration {
+        .Some(d) => match d.search {
+            .Some(s) => s.clone(),
+            .None => return false,
+        },
+        .None => return false,
+    }
+    if !rt.focused || rt.pending_tab.is_some() {
+        return false
+    }
+    if !is_attached(app, rt) {
+        rt.reset_runtime(mut app)
+        return false
+    }
+    let max_length: i32 = search.max_length ?? DEFAULT_MAX_LENGTH
+    let changed: bool = false
+    for key_event in key_events {
+        let typed: i32 = js.to_int32(key_event.key_typed.to_f64())
+        if typed == OSRS_KEY_ESCAPE {
+            rt.set_focus(mut app, false)
+            continue
+        }
+        if typed == OSRS_KEY_ENTER {
+            continue
+        }
+        if typed == OSRS_KEY_BACKSPACE {
+            if !rt.query.is_empty() {
+                let cut: u64 = rt.query.len() - 1
+                rt.query = rt.query[..cut].clone()
+                changed = true
+            }
+            continue
+        }
+        if js.to_int32(key_event.key_pressed.to_f64()) <= 0 || rt.query.len().to_i32() >= max_length {
+            continue
+        }
+        let code: i32 = js.to_int32(key_event.key_pressed.to_f64())
+        if code < 32 || code > 126 {
+            continue
+        }
+        rt.query = "${rt.query}${char_from_code(code)}"
+        changed = true
+    }
+    if changed {
+        rt.sync_input(mut app)
+        rt.schedule_fetch(mut app, true)
+    }
+    true
+}
+
+fn char_from_code(code: i32) -> str {
+    // String.fromCharCode for the printable ASCII the search accepts.
+    let bytes: Vec<u8> = [code.to_u8()]
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// A pressed key, for `handle_hotkey` (the DOM KeyboardEvent's used fields).
+pub struct HotkeyEvent {
+    pub key: str,
+    pub repeat: bool = false,
+    pub ctrl: bool = false,
+    pub alt: bool = false,
+    pub meta: bool = false
+}
+
+/// A declared hotkey of an open overlay panel: sends its component's first
+/// op and returns true, so the key does nothing else (an F-key would
+/// otherwise switch the side panel).
+pub fn CustomInterfaceRuntime.handle_hotkey(mut rt: CustomInterfaceRuntime, mut app: game.App, event: HotkeyEvent) -> bool needs { host.Net, host.Log, host.Clock } {
+    if event.repeat || event.ctrl || event.alt || event.meta {
+        return false
+    }
+    for (group_id, entry) in rt.overlays.entries() {
+        let hotkeys: InterfaceHotkeys = match entry.declaration.hotkeys {
+            .Some(h) => h.clone(),
+            .None => continue,
+        }
+        let component: Option<i32> = .None
+        for candidate in hotkeys.keys.view_of() {
+            if candidate.key == event.key {
+                component = .Some(candidate.component)
+            }
+        }
+        let .Some(component) = component else { continue }
+        match hotkeys.gate {
+            .Some(gate) => {
+                match app.widget_manager.widget_by_uid(group_uid(group_id, gate)) {
+                    .Some(w) => {
+                        if w.hidden || w.is_hidden || app.widget_manager.is_effectively_hidden(w.uid) {
+                            continue
+                        }
+                    },
+                    .None => continue,
+                }
+            },
+            .None => {},
+        }
+        let target_uid: i32 = group_uid(group_id, component)
+        let visible: bool = match app.widget_manager.widget_by_uid(target_uid) {
+            .Some(w) => !(w.hidden || w.is_hidden || app.widget_manager.is_effectively_hidden(w.uid)),
+            .None => false,
+        }
+        if !visible {
+            continue
+        }
+        network.server_connection.outgoing.widgets.send_widget_action(mut app, game.widgets.WidgetActionClientPayload {
+            widget_id: target_uid,
+            group_id,
+            child_id: component,
+            op_id: .Some(1),
+        })
+        return true
+    }
+    false
+}
+
+/// Side panel per resizable frame (RuneLite's Viewport widgets).
+fn side_panel_uid(root_interface: i32) -> Option<i32> {
+    if root_interface == 161 {
+        // Resizable classic: ToplevelOsrsStretch.SIDE_CONTAINER.
+        .Some((161 << 16) | 73)
+    } else if root_interface == 164 {
+        // Resizable modern: ToplevelPreEoc.SIDE_BACKGROUND.
+        .Some((164 << 16) | 70)
+    } else {
+        .None
+    }
+}
+
+fn CustomInterfaceRuntime.dock_overlay(mut rt: CustomInterfaceRuntime, mut app: game.App, group_id: i32) needs { host.Clock } {
+    let root_uid: i32 = group_uid(group_id, 0)
+    let root: widgets.WidgetNode = match app.widget_manager.widget_mut(root_uid) {
+        .Some(w) => w,
+        .None => return,
+    }
+    let raw_x: i32 = match rt.overlays.get_cloned(group_id) {
+        .Some(entry) => match entry.raw_x {
+            .Some(x) => x,
+            .None => {
+                let x: i32 = root.raw_x ?? 0
+                match rt.overlays.get_cloned(group_id) {
+                    .Some(e) => {
+                        e.raw_x = .Some(x)
+                        rt.overlays.insert(group_id, move e)
+                    },
+                    .None => {},
+                }
+                x
+            },
+        },
+        .None => return,
+    }
+    let side_uid: Option<i32> = side_panel_uid(app.widget_manager.root_interface)
+    let container_uid: Option<i32> = app.widget_manager.get_interface_parent_container_uid(group_id)
+    match side_uid {
+        .Some(side) => {
+            match container_uid {
+                .Some(container) => {
+                    let side_abs_x: Option<i32> = match app.widget_manager.widget_by_uid(side) {
+                        .Some(sw) => {
+                            if sw.hidden || sw.is_hidden {
+                                .None
+                            } else {
+                                sw.abs_logical_x
+                            }
+                        },
+                        .None => .None,
+                    }
+                    let container_abs_x_width: Option<i32> = match app.widget_manager.widget_by_uid(container) {
+                        .Some(cw) => match cw.abs_logical_x {
+                            .Some(cx) => .Some(cx + cw.width),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                    match side_abs_x {
+                        .Some(side_x) => match container_abs_x_width {
+                            .Some(edge) => {
+                                raw_x = edge - side_x
+                                if raw_x < 0 {
+                                    raw_x = 0
+                                }
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    if root.raw_x == .Some(raw_x) {
+        return
+    }
+    root.raw_x = .Some(raw_x)
+    match container_uid {
+        .Some(container) => {
+            match app.widget_manager.widget_by_uid(container) {
+                .Some(cw) => {
+                    root.x = cw.width - root.width - raw_x
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    app.widget_manager.replace_widget(move root)
+    app.widget_manager.invalidate_widget(root_uid, "custom-interface-dock")
+}
+
+/// Keeps each open side panel docked.
+pub fn CustomInterfaceRuntime.tick_overlays(mut rt: CustomInterfaceRuntime, mut app: game.App) needs { host.Clock } {
+    for (group_id, entry) in rt.overlays.entries() {
+        if entry.declaration.dock_beside_side_panel {
+            rt.dock_overlay(mut app, group_id)
+        }
+    }
+}

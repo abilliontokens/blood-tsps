@@ -1,0 +1,589 @@
+namespace game.audio
+
+/// One tracked ambient emitter (`ActiveAmbientSound`). The gain timeline is
+/// evaluated here against the clock each frame: `gain_current` follows the
+/// ramp started by the last `adjust_ambient_gain`, exactly where the TS
+/// AudioParam timeline would be, and is pushed to the voices with
+/// `host.Audio.set`.
+struct ActiveAmbientSound {
+    key: str
+    instance: AmbientSoundInstance
+    sound_key: str
+    loop_voice: i32 = -1
+    loop_sound_id: Option<i32> = .None
+    overlay_voice: i32 = -1
+    next_change_time: f64 = NEVER_TIME
+    pending_overlay_delay_sec: Option<f64> = .None
+    current_sound_index: i32 = -1
+    waiting_sound_index: Option<i32> = .None
+    stop_at: Option<f64> = .None
+    fade_out_active: bool = false
+    swap_pending: bool = false
+    fade_in_duration_sec: f64 = 0.3
+    fade_out_duration_sec: f64 = 0.3
+    gain_target: Option<f64> = .None
+    gain_override: str = ""
+    keyed_sound_id: Option<i32> = .None
+    keyed_sound_ids: Option<Vec<i32>> = .None
+    keyed_sound_key: Option<str> = .None
+    gain_current: f64 = 0.0
+    ramp_from: f64 = 0.0
+    ramp_to: f64 = 0.0
+    ramp_start_ms: f64 = 0.0
+    ramp_duration_ms: f64 = 0.0
+    ramp_curve: i32 = 0
+    voice_gain_sent: f64 = -1.0
+}
+
+pub fn SoundEffectSystem.find_ambient_index(s: SoundEffectSystem, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.ambient_sounds.len() {
+        if s.ambient_sounds[i].key == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn sound_key_of(instance: AmbientSoundInstance) -> str {
+    let ids_text: str = ""
+    match instance.sound_ids {
+        .Some(ids) => {
+            let i: u64 = 0
+            while i < ids.len() {
+                if i > 0u64 {
+                    ids_text = "$ids_text,"
+                }
+                ids_text = "$ids_text${ids[i]}"
+                i += 1
+            }
+        }
+        .None => {},
+    }
+    "${instance.sound_id}|$ids_text"
+}
+
+/// The emitter's key, rebuilt only when its loc id or position changed.
+pub fn ambient_key(mut instance: AmbientSoundInstance) -> str {
+    match instance.key_cache {
+        .Some(cache) => {
+            if cache.loc_id == instance.loc_id && cache.x == instance.x && cache.y == instance.y && cache.z == instance.z {
+                return cache.key.clone()
+            }
+        }
+        .None => {},
+    }
+    let key = "${instance.loc_id}_${quant_ambient(instance.x).to_i64()}_${quant_ambient(instance.y).to_i64()}_${quant_ambient(instance.z).to_i64()}"
+    instance.key_cache = .Some(AmbientKeyCache { loc_id: instance.loc_id, x: instance.x, y: instance.y, z: instance.z, key: key.clone() })
+    key
+}
+
+fn eval_gain(active: ActiveAmbientSound, now_ms: f64) -> f64 {
+    if active.ramp_duration_ms <= 0.0 {
+        return active.ramp_to
+    }
+    let progress = (now_ms - active.ramp_start_ms) / active.ramp_duration_ms
+    if progress >= 1.0 {
+        return active.ramp_to
+    }
+    if progress <= 0.0 {
+        return active.ramp_from
+    }
+    let shaped = SoundEffectSystem.ease(progress, active.ramp_curve)
+    active.ramp_from + (active.ramp_to - active.ramp_from) * shaped
+}
+
+fn opt_curve(o: Option<i32>) -> i32 {
+    match o {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+fn adjust_ambient_gain_at(mut act: ActiveAmbientSound, target_gain: f64, now_ms: f64, override_duration_sec: Option<f64>, override_curve: Option<i32>) {
+    // A target already scheduled with the same fade is left to play out.
+    let override_text: str = match override_duration_sec {
+        .Some(d) => {
+            let curve_text: str = match override_curve {
+                .Some(c) => "$c",
+                .None => "",
+            }
+            "$d:$curve_text"
+        }
+        .None => "",
+    }
+    match act.gain_target {
+        .Some(t) => {
+            if (t - target_gain).abs() < 0.001 && act.gain_override == override_text {
+                return
+            }
+        }
+        .None => {},
+    }
+    act.gain_target = .Some(target_gain)
+    act.gain_override = override_text
+    let current = eval_gain(act, now_ms)
+    act.gain_current = current
+    if (current - target_gain).abs() < 0.001 {
+        act.ramp_from = current
+        act.ramp_to = current
+        act.ramp_duration_ms = 0.0
+        return
+    }
+    let increasing = target_gain > current
+    let base_duration: f64 = 0.0
+    let curve_id: i32 = 0
+    match override_duration_sec {
+        .Some(d) => {
+            base_duration = d
+            curve_id = opt_curve(override_curve)
+        }
+        .None => {
+            if increasing {
+                base_duration = if act.fade_in_duration_sec > 0.0 { act.fade_in_duration_sec } else { 0.05 }
+                curve_id = opt_curve(act.instance.fade_in_curve)
+            } else {
+                base_duration = if act.fade_out_duration_sec > 0.0 { act.fade_out_duration_sec } else { 0.05 }
+                curve_id = opt_curve(act.instance.fade_out_curve)
+            }
+        }
+    }
+    // Smaller volume changes get proportionally shorter fades.
+    let delta = (current - target_gain).abs()
+    let ramp = if delta >= 1.0 { base_duration } else { base_duration * delta }
+    if ramp > 0.001 {
+        act.ramp_from = current
+        act.ramp_to = target_gain
+        act.ramp_start_ms = now_ms
+        act.ramp_duration_ms = ramp * 1000.0
+        act.ramp_curve = curve_id
+    } else {
+        act.ramp_from = target_gain
+        act.ramp_to = target_gain
+        act.ramp_duration_ms = 0.0
+    }
+}
+
+pub fn SoundEffectSystem.push_emitter_gain(mut s: SoundEffectSystem, act_index: u64) needs { host.Audio } {
+    let gain = s.ambient_sounds[act_index].gain_current
+    if (gain - s.ambient_sounds[act_index].voice_gain_sent).abs() < 0.000000001 {
+        return
+    }
+    s.ambient_sounds[act_index].voice_gain_sent = gain
+    let loop_voice = s.ambient_sounds[act_index].loop_voice
+    let overlay_voice = s.ambient_sounds[act_index].overlay_voice
+    if loop_voice >= 0 {
+        s.set_voice_gain(loop_voice, gain)
+    }
+    if overlay_voice >= 0 {
+        s.set_voice_gain(overlay_voice, gain)
+    }
+}
+
+fn snapshot_instance(instance: AmbientSoundInstance, previous: Option<AmbientSoundInstance>) -> AmbientSoundInstance {
+    // Cheap refresh: the sound id list only changes identity when the loc
+    // type's resolved set changes; reuse the previous copy when equal.
+    match previous {
+        .Some(prev) => {
+            let same_ids: bool = match prev.sound_ids {
+                .Some(old_ids) => {
+                    match instance.sound_ids {
+                        .Some(new_ids) => old_ids == new_ids,
+                        .None => false,
+                    }
+                }
+                .None => instance.sound_ids.is_none(),
+            }
+            if same_ids {
+                let next = prev.clone()
+                next.loc_id = instance.loc_id
+                next.sound_id = instance.sound_id
+                next.x = instance.x
+                next.y = instance.y
+                next.z = instance.z
+                next.max_distance = instance.max_distance
+                next.min_distance = instance.min_distance
+                next.size_x = instance.size_x
+                next.size_y = instance.size_y
+                next.orientation = instance.orientation
+                next.change_ticks_min = instance.change_ticks_min
+                next.change_ticks_max = instance.change_ticks_max
+                next.fade_in_duration_ms = instance.fade_in_duration_ms
+                next.fade_out_duration_ms = instance.fade_out_duration_ms
+                next.fade_in_curve = instance.fade_in_curve
+                next.fade_out_curve = instance.fade_out_curve
+                next.distance_fade_curve = instance.distance_fade_curve
+                next.distance_override = instance.distance_override
+                next.loop_sequentially = instance.loop_sequentially
+                next.defer_swap = instance.defer_swap
+                next.exact_position = instance.exact_position
+                next.reset_on_loop = instance.reset_on_loop
+                return next
+            }
+            instance.clone()
+        }
+        .None => instance.clone(),
+    }
+}
+
+/// Runs the ambient emitters for one frame: starts loops once audible,
+/// schedules overlays, fades swaps and departures out.
+pub fn SoundEffectSystem.update_ambient_sounds(mut s: SoundEffectSystem, mut instances: [AmbientSoundInstance]) needs { host.Audio, host.Cache, host.Clock, host.Log, host.Random } {
+    if s.disposed {
+        return
+    }
+    if !s.ensure_context() {
+        return
+    }
+    if !s.loader.available() {
+        return
+    }
+    s.poll()
+    let now_ms = host.Clock.now_ms()
+    let now = now_ms / 1000.0
+    let dt: f64 = if s.last_ambient_update_ms >= 0.0 {
+        let raw = (now_ms - s.last_ambient_update_ms) / 1000.0
+        if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+    } else {
+        0.0
+    }
+    s.last_ambient_update_ms = now_ms
+    s.active_keys.clear()
+    let i: u64 = 0
+    while i < instances.len() {
+        let key = ambient_key(mut instances[i])
+        s.active_keys.insert(key.clone())
+        let act_index: u64 = match s.find_ambient_index(key.clone()) {
+            .Some(idx) => idx,
+            .None => {
+                let fresh = ActiveAmbientSound {
+                    key: key.clone(),
+                    instance: instances[i].clone(),
+                    sound_key: sound_key_of(instances[i]),
+                }
+                s.ambient_sounds.push(move fresh)
+                s.ambient_sounds.len() - 1u64
+            }
+        }
+        let prev_instance = s.ambient_sounds[act_index].instance.clone()
+        s.ambient_sounds[act_index].instance = snapshot_instance(instances[i], .Some(prev_instance))
+        let fade_in_ms = opt_or_f64(instances[i].fade_in_duration_ms, 300.0)
+        let fade_out_ms = opt_or_f64(instances[i].fade_out_duration_ms, 300.0)
+        if fade_in_ms > 0.0 {
+            s.ambient_sounds[act_index].fade_in_duration_sec = fade_in_ms / 1000.0
+        } else {
+            s.ambient_sounds[act_index].fade_in_duration_sec = 0.0
+        }
+        if fade_out_ms > 0.0 {
+            s.ambient_sounds[act_index].fade_out_duration_sec = fade_out_ms / 1000.0
+        } else {
+            s.ambient_sounds[act_index].fade_out_duration_sec = 0.0
+        }
+        s.ambient_sounds[act_index].fade_out_active = false
+        s.ambient_sounds[act_index].stop_at = .None
+        let sound_key = s.sound_key_for_index(act_index, instances[i])
+        if sound_key != s.ambient_sounds[act_index].sound_key {
+            s.ambient_sounds[act_index].swap_pending = true
+        }
+        if s.ambient_sounds[act_index].swap_pending {
+            adjust_ambient_gain_at(mut s.ambient_sounds[act_index], 0.0, now_ms, .None, .None)
+            s.ambient_sounds[act_index].gain_current = eval_gain(s.ambient_sounds[act_index], now_ms)
+            s.push_emitter_gain(act_index)
+            if s.ambient_sounds[act_index].gain_current <= 0.001 {
+                s.stop_active_sources(act_index)
+                s.ambient_sounds[act_index].sound_key = sound_key.clone()
+                s.ambient_sounds[act_index].current_sound_index = -1
+                s.ambient_sounds[act_index].waiting_sound_index = .None
+                s.ambient_sounds[act_index].next_change_time = NEVER_TIME
+                s.ambient_sounds[act_index].pending_overlay_delay_sec = .None
+                s.ambient_sounds[act_index].swap_pending = false
+            }
+            i += 1
+            continue
+        }
+        if instances[i].z != s.listener_z {
+            // Quick 150ms linear fade on plane mismatch; the overlay
+            // countdown is frozen.
+            adjust_ambient_gain_at(mut s.ambient_sounds[act_index], 0.0, now_ms, .Some(0.15), .Some(0))
+            s.ambient_sounds[act_index].gain_current = eval_gain(s.ambient_sounds[act_index], now_ms)
+            s.push_emitter_gain(act_index)
+            if s.ambient_sounds[act_index].next_change_time != NEVER_TIME {
+                let nt = s.ambient_sounds[act_index].next_change_time + dt
+                s.ambient_sounds[act_index].next_change_time = nt
+            }
+            i += 1
+            continue
+        }
+        let volume = s.compute_ambient_volume(instances[i])
+        adjust_ambient_gain_at(mut s.ambient_sounds[act_index], volume, now_ms, .None, .None)
+        s.ambient_sounds[act_index].gain_current = eval_gain(s.ambient_sounds[act_index], now_ms)
+        s.push_emitter_gain(act_index)
+        let desired_loop: Option<i32> = if instances[i].sound_id >= 0 { .Some(instances[i].sound_id) } else { .None }
+        match desired_loop {
+            .Some(loop_id) => {
+                if s.ambient_sounds[act_index].loop_voice < 0 && s.ambient_sounds[act_index].loop_sound_id != .Some(loop_id) && volume > 0.0 {
+                    s.start_loop_source(act_index, loop_id, now_ms)
+                }
+            }
+            .None => {},
+        }
+        let has_alts = has_alternate_ambient_sound(match instances[i].sound_ids {
+            .Some(ids) => .Some(ids.view_of()),
+            .None => .None,
+        })
+        if !has_alts {
+            s.ambient_sounds[act_index].next_change_time = NEVER_TIME
+            if s.ambient_sounds[act_index].overlay_voice >= 0 {
+                let voice = s.ambient_sounds[act_index].overlay_voice
+                s.ambient_sounds[act_index].overlay_voice = -1
+                s.stop_voice(voice)
+            }
+        } else if s.ambient_sounds[act_index].overlay_voice < 0 {
+            if s.ambient_sounds[act_index].next_change_time == NEVER_TIME {
+                let delay = s.compute_overlay_delay_sec(instances[i])
+                s.ambient_sounds[act_index].next_change_time = now + delay
+            }
+            if now >= s.ambient_sounds[act_index].next_change_time && volume > 0.0 {
+                s.play_overlay_sound(act_index, instances[i], now_ms)
+            }
+        }
+        i += 1
+    }
+    // Fade out sounds whose emitters no longer exist (map unload, loc removed).
+    let j: u64 = 0
+    while j < s.ambient_sounds.len() {
+        let key = s.ambient_sounds[j].key.clone()
+        if !s.active_keys.contains(key.clone()) {
+            s.begin_ambient_fade_out(j, now_ms)
+            s.ambient_sounds[j].gain_current = eval_gain(s.ambient_sounds[j], now_ms)
+            s.push_emitter_gain(j)
+        }
+        let should_stop: bool = match s.ambient_sounds[j].stop_at {
+            .Some(stop_at) => s.ambient_sounds[j].fade_out_active && now >= stop_at,
+            .None => false,
+        }
+        if should_stop {
+            match try s.ambient_sounds.remove(j) {
+                .Ok(_) => continue,
+                .Err(_) => {},
+            }
+        }
+        j += 1
+    }
+}
+
+pub fn SoundEffectSystem.sound_key_for_index(mut s: SoundEffectSystem, act_index: u64, instance: AmbientSoundInstance) -> str {
+    let cached_key = s.ambient_sounds[act_index].keyed_sound_key.clone()
+    match cached_key {
+        .Some(ck) => {
+            if s.ambient_sounds[act_index].keyed_sound_id == .Some(instance.sound_id) && s.ambient_sounds[act_index].keyed_sound_ids == instance.sound_ids {
+                return ck
+            }
+        }
+        .None => {},
+    }
+    let key = sound_key_of(instance)
+    s.ambient_sounds[act_index].keyed_sound_id = .Some(instance.sound_id)
+    s.ambient_sounds[act_index].keyed_sound_ids = instance.sound_ids.clone()
+    s.ambient_sounds[act_index].keyed_sound_key = .Some(key.clone())
+    key
+}
+
+pub fn SoundEffectSystem.stop_active_sources(mut s: SoundEffectSystem, act_index: u64) needs { host.Audio } {
+    let loop_voice = s.ambient_sounds[act_index].loop_voice
+    let overlay_voice = s.ambient_sounds[act_index].overlay_voice
+    s.ambient_sounds[act_index].loop_voice = -1
+    s.ambient_sounds[act_index].loop_sound_id = .None
+    s.ambient_sounds[act_index].overlay_voice = -1
+    if loop_voice >= 0 {
+        s.stop_voice(loop_voice)
+    }
+    if overlay_voice >= 0 {
+        s.stop_voice(overlay_voice)
+    }
+}
+
+pub fn SoundEffectSystem.start_loop_source(mut s: SoundEffectSystem, act_index: u64, sound_id: i32, now_ms: f64) needs { host.Audio, host.Cache, host.Clock, host.Log } {
+    let buffer_key = match s.ambient_sound_key(sound_id) {
+        .Some(k) => k,
+        .None => return,
+    }
+    let meta = match s.decoded_meta(buffer_key) {
+        .Some(m) => m,
+        .None => return,
+    }
+    let voice = s.alloc_voice_id()
+    let gain = s.ambient_sounds[act_index].gain_current
+    let effective = gain * s.ambient_volume
+    host.Audio.play(voice, meta.buffer_id, effective, 0.0, 1.0, 1, 0.0, 0.0)
+    s.register_voice(move VoiceRec { id: voice, base_gain: gain, bus: 1, pan: 0.0, rate: 1.0, loop_on: 1 })
+    s.ambient_sounds[act_index].loop_voice = voice
+    s.ambient_sounds[act_index].loop_sound_id = .Some(sound_id)
+    let _ = now_ms
+}
+
+pub fn SoundEffectSystem.compute_overlay_delay_sec(s: SoundEffectSystem, instance: AmbientSoundInstance) -> f64 needs { host.Random } {
+    if instance.defer_swap {
+        return NEVER_TIME
+    }
+    let min_delay = instance.change_ticks_min
+    if min_delay < 0 {
+        min_delay = 0
+    }
+    let max_delay = instance.change_ticks_max
+    if max_delay < min_delay {
+        max_delay = min_delay
+    }
+    if min_delay == 0 && max_delay == 0 {
+        return NEVER_TIME
+    }
+    let range = (max_delay - min_delay).to_f64()
+    let extra = if range > 0.0 { host.Random.next_f64() * range } else { 0.0 }
+    (min_delay.to_f64() + extra) * CYCLE_LENGTH_SECONDS
+}
+
+pub fn SoundEffectSystem.play_overlay_sound(mut s: SoundEffectSystem, act_index: u64, instance: AmbientSoundInstance, now_ms: f64) needs { host.Audio, host.Cache, host.Clock, host.Log, host.Random } {
+    let valid_ids: Vec<i32> = []
+    match instance.sound_ids {
+        .Some(ids) => {
+            let i: u64 = 0
+            while i < ids.len() {
+                if ids[i] >= 0 {
+                    valid_ids.push(ids[i])
+                }
+                i += 1
+            }
+        }
+        .None => {},
+    }
+    if valid_ids.is_empty() {
+        s.ambient_sounds[act_index].next_change_time = NEVER_TIME
+        return
+    }
+    let next_index: i32 = match s.ambient_sounds[act_index].waiting_sound_index {
+        .Some(w) => {
+            if w < valid_ids.len().to_i32() {
+                w
+            } else if instance.loop_sequentially {
+                (s.ambient_sounds[act_index].current_sound_index + 1) % valid_ids.len().to_i32()
+            } else {
+                (host.Random.next_f64() * valid_ids.len().to_f64()).floor().to_i32()
+            }
+        }
+        .None => {
+            if instance.loop_sequentially {
+                (s.ambient_sounds[act_index].current_sound_index + 1) % valid_ids.len().to_i32()
+            } else {
+                (host.Random.next_f64() * valid_ids.len().to_f64()).floor().to_i32()
+            }
+        }
+    }
+    let idx = next_index
+    if idx < 0 {
+        idx = 0
+    }
+    if idx >= valid_ids.len().to_i32() {
+        idx = valid_ids.len().to_i32() - 1
+    }
+    let next_sound_id = valid_ids[idx.to_u64()]
+    let buffer_key = s.ambient_sound_key(next_sound_id)
+    match buffer_key {
+        .Some(_) => {
+            s.ambient_sounds[act_index].waiting_sound_index = .None
+        }
+        .None => {
+            s.ambient_sounds[act_index].waiting_sound_index = .Some(idx)
+            return
+        }
+    }
+    let meta = match s.decoded_meta(cache_key(next_sound_id, false)) {
+        .Some(m) => m,
+        .None => return,
+    }
+    let voice = s.alloc_voice_id()
+    let gain = s.ambient_sounds[act_index].gain_current
+    let effective = gain * s.ambient_volume
+    host.Audio.play(voice, meta.buffer_id, effective, 0.0, 1.0, 0, 0.0, 0.0)
+    s.register_voice(move VoiceRec { id: voice, base_gain: gain, bus: 1, pan: 0.0, rate: 1.0, loop_on: 0 })
+    // The next delay is drawn when the overlay starts, but only begins
+    // counting down once the overlay has finished playing.
+    let delay_sec = s.compute_overlay_delay_sec(instance)
+    s.ambient_sounds[act_index].pending_overlay_delay_sec = .Some(delay_sec)
+    s.ambient_sounds[act_index].next_change_time = NEVER_TIME
+    s.ambient_sounds[act_index].overlay_voice = voice
+    s.ambient_sounds[act_index].current_sound_index = idx
+    let _ = now_ms
+}
+
+pub fn SoundEffectSystem.begin_ambient_fade_out(mut s: SoundEffectSystem, act_index: u64, now_ms: f64) {
+    if s.ambient_sounds[act_index].fade_out_active {
+        return
+    }
+    s.ambient_sounds[act_index].gain_target = .Some(0.0)
+    s.ambient_sounds[act_index].gain_override = "fade-out"
+    let current = eval_gain(s.ambient_sounds[act_index], now_ms)
+    s.ambient_sounds[act_index].gain_current = current
+    s.ambient_sounds[act_index].ramp_from = current
+    s.ambient_sounds[act_index].ramp_to = 0.0
+    s.ambient_sounds[act_index].ramp_start_ms = now_ms
+    s.ambient_sounds[act_index].ramp_duration_ms = 150.0
+    s.ambient_sounds[act_index].ramp_curve = 0
+    s.ambient_sounds[act_index].fade_out_active = true
+    s.ambient_sounds[act_index].stop_at = .Some(now_ms / 1000.0 + 0.15)
+}
+
+pub fn SoundEffectSystem.stop_ambient_at(mut s: SoundEffectSystem, act_index: u64) needs { host.Audio } {
+    s.stop_active_sources(act_index)
+    match try s.ambient_sounds.remove(act_index) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Stops every ambient emitter.
+pub fn SoundEffectSystem.stop_all_ambient_sounds(mut s: SoundEffectSystem) needs { host.Audio } {
+    while !s.ambient_sounds.is_empty() {
+        s.stop_ambient_at(0u64)
+    }
+}
+
+/// Distance-based volume for an ambient instance.
+pub fn SoundEffectSystem.compute_ambient_volume(s: SoundEffectSystem, instance: AmbientSoundInstance) -> f64 {
+    let sx = instance.size_x
+    let sy = instance.size_y
+    if sx == 0 {
+        sx = 1
+    }
+    if sy == 0 {
+        sy = 1
+    }
+    if instance.orientation == 1 || instance.orientation == 3 {
+        let tmp = sx
+        sx = sy
+        sy = tmp
+    }
+    let min_x = instance.x - 64.0
+    let min_y = instance.y - 64.0
+    let max_x = min_x + sx.to_f64() * 128.0
+    let max_y = min_y + sy.to_f64() * 128.0
+    let dist = SoundEffectSystem.distance_to_rect(s.listener_x, s.listener_y, min_x, min_y, max_x, max_y)
+    let max_dist_tiles: f64 = match instance.distance_override {
+        .Some(ov) => {
+            if ov >= 0.0 { ov } else { instance.max_distance }
+        }
+        .None => instance.max_distance,
+    }
+    let max_dist = max_dist_tiles * 128.0
+    let min_dist = (instance.min_distance - 1.0) * 128.0
+    if min_dist < 0.0 {
+        min_dist = 0.0
+    }
+    if min_dist < max_dist {
+        let curve_id = opt_curve(instance.distance_fade_curve)
+        let progress = (max_dist - dist) / (max_dist - min_dist)
+        SoundEffectSystem.ease(clamp01(progress), curve_id)
+    } else {
+        1.0
+    }
+}

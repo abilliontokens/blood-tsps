@@ -1,0 +1,1181 @@
+namespace game.audio.music.realtime
+
+// The worklet synth itself: the inline `MusicWorkletProcessor` class from
+// `RealtimeMidiSynth.ts`, ported as a plain struct. `synth_wasm` drives it
+// from the audio thread; golden tests drive it directly. All mixing math is
+// the original's integer pipeline (16-bit samples, >>14 mix), with the same
+// 50 Hz envelope tick and sample-accurate scheduled-event dispatch.
+
+/// One loaded sample (`loadSample` message payload).
+pub struct SynthSample {
+    pub samples: Vec<f32>,
+    pub sample_rate: i32,
+    pub looped: bool,
+    pub loop_start: i32,
+    pub loop_end: i32
+}
+
+/// Per-channel MIDI state (`createDefaultChannelState`).
+pub struct SynthChannelState {
+    pub volume: i32,
+    pub pan: i32,
+    pub expression: i32,
+    pub pitch_bend: i32,
+    pub pitch_bend_range: i32,
+    pub modulation: i32,
+    pub sustain: bool,
+    pub portamento: bool,
+    pub portamento_rate: i32,
+    pub portamento_control: bool,
+    pub program: i32,
+    pub sostenuto: bool,
+    pub rpn_msb: i32,
+    pub rpn_lsb: i32,
+    pub data_entry_msb: i32,
+    pub data_entry_lsb: i32,
+    pub sample_offset: i32,
+    pub sostenuto_notes: std.Set<u64>
+}
+
+/// One sounding note (the worklet's note objects).
+pub struct SynthNote {
+    pub note_id: u64,
+    pub channel: i32,
+    pub key: i32,
+    pub velocity: i32,
+    pub sample_index: i32,
+    pub base_pitch: i32,
+    pub patch_volume: i32,
+    pub pan: i32,
+    pub exclusive_class: i32,
+    pub looped: bool,
+    pub loop_start: i32,
+    pub loop_end: i32,
+    pub sample_rate: i32,
+    pub sample_position: f64,
+    pub pitch_slide_target: i32,
+    pub pitch_slide_progress: i32,
+    pub release_progress: i64,
+    pub volume_env_position: i64,
+    pub volume_env_index: i32,
+    pub release_env_position: i64,
+    pub release_env_index: i32,
+    pub vibrato_phase: i32,
+    pub vibrato_ticks: i32,
+    pub decay_position: i64,
+    pub ticks_elapsed: i32,
+    pub active: bool,
+    pub note_off_received: bool,
+    pub volume_envelope: Option<Vec<u8>>,
+    pub release_envelope: Option<Vec<u8>>,
+    pub decay_rate: i32,
+    pub volume_env_rate: i32,
+    pub release_env_rate: i32,
+    pub decay_modifier: i32,
+    pub vibrato_depth: i32,
+    pub vibrato_rate: i32,
+    pub vibrato_delay: i32,
+    pub cached_rate: f64,
+    pub cached_volume: i32,
+    pub cached_pan: i32,
+    pub cached_left: i32,
+    pub cached_right: i32
+}
+
+/// A message waiting for its scheduled time.
+pub struct ScheduledMessage {
+    pub time: f64,
+    pub message: WorkletMessage
+}
+
+struct GainRampState {
+    from: f64,
+    to: f64,
+    duration_sec: f64,
+    start: Option<f64>
+}
+
+/// The synth processor state between render quanta.
+pub struct SynthEngine {
+    pub samples: std.Map<i32, SynthSample>,
+    pub active_notes: Vec<SynthNote>,
+    pub note_map: std.Map<i32, u64>,
+    pub channels: Vec<SynthChannelState>,
+    pub master_volume: i32,
+    pub next_note_id: u64,
+    pub note_on_count: u64,
+    pub note_added_count: u64,
+    pub channel_adds: std.Map<i32, i32>,
+    pub event_queue: Vec<ScheduledMessage>,
+    pub event_queue_read_index: u64,
+    pub mix_l: Vec<i32>,
+    pub mix_r: Vec<i32>,
+    pub samples_per_tick: i32,
+    pub ln2_over_3072: f64,
+    pub sample_rate: i32,
+    pub global_tick_counter: u64,
+    pub global_sample_counter: i32,
+    pub sin_table: Vec<i32>,
+    pub output_gain: f64,
+    pub gain_ramp: Option<GainRampState>,
+    pub env_term_count: u64,
+    pub env_term_chans: std.Map<i32, u64>,
+    pub rel_term_count: u64,
+    pub rel_term_chans: std.Map<i32, u64>,
+    pub fade_term_count: u64,
+    pub fade_term_chans: std.Map<i32, u64>
+}
+
+/// Default channel state, as in the worklet constructor.
+pub fn SynthEngine.create_default_channel_state() -> SynthChannelState {
+    SynthChannelState {
+        volume: 12800,
+        pan: 8192,
+        expression: 16383,
+        pitch_bend: 8192,
+        pitch_bend_range: 256,
+        modulation: 0,
+        sustain: false,
+        portamento: false,
+        portamento_rate: 8192,
+        portamento_control: false,
+        program: 0,
+        sostenuto: false,
+        rpn_msb: 127,
+        rpn_lsb: 127,
+        data_entry_msb: 0,
+        data_entry_lsb: 0,
+        sample_offset: 0,
+        sostenuto_notes: std.Set.new()
+    }
+}
+
+/// A fresh synth at the AudioContext's sample rate.
+pub fn SynthEngine.new(sample_rate: i32) -> SynthEngine {
+    let sin_table: Vec<i32> = []
+    let i: i32 = 0
+    while i < 512 {
+        let v = i.to_f64() * 3.141592653589793 / 256.0
+        // Math.round(sin * 32768): round half up, as (x + 0.5) floored.
+        sin_table.push(js.to_int32((v.sin() * 32768.0 + 0.5).floor()))
+        i += 1
+    }
+    let channels: Vec<SynthChannelState> = []
+    let c: i32 = 0
+    while c < 16 {
+        channels.push(SynthEngine.create_default_channel_state())
+        c += 1
+    }
+    SynthEngine {
+        samples: std.Map.new(),
+        active_notes: [],
+        note_map: std.Map.new(),
+        channels,
+        master_volume: 256,
+        next_note_id: 0u64,
+        note_on_count: 0u64,
+        note_added_count: 0u64,
+        channel_adds: std.Map.new(),
+        event_queue: [],
+        event_queue_read_index: 0u64,
+        mix_l: Vec.filled(128u64, 0i32),
+        mix_r: Vec.filled(128u64, 0i32),
+        samples_per_tick: sample_rate / 50,
+        ln2_over_3072: 0.6931471805599453 / 3072.0,
+        sample_rate,
+        global_tick_counter: 0u64,
+        global_sample_counter: 0,
+        sin_table,
+        output_gain: 1.0,
+        gain_ramp: .None,
+        env_term_count: 0u64,
+        env_term_chans: std.Map.new(),
+        rel_term_count: 0u64,
+        rel_term_chans: std.Map.new(),
+        fade_term_count: 0u64,
+        fade_term_chans: std.Map.new()
+    }
+}
+
+fn channel_ok(channel: i32) -> bool {
+    channel >= 0 && channel < 16
+}
+
+fn note_key(channel: i32, key: i32) -> i32 {
+    channel * 256 + key
+}
+
+/// Index of the note with this worklet note id, when sounding.
+pub fn SynthEngine.find_note_index(s: SynthEngine, note_id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.active_notes.len() {
+        if s.active_notes[i].note_id == note_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Index of the note currently mapped to (channel, key), when any.
+pub fn SynthEngine.note_index_by_channel_key(s: SynthEngine, channel: i32, key: i32) -> Option<u64> {
+    match s.note_map.get_cloned(note_key(channel, key)) {
+        .Some(id) => s.find_note_index(id),
+        .None => .None
+    }
+}
+
+fn bump_term(mut chans: std.Map<i32, u64>, channel: i32) {
+    let cur: u64 = match chans.get_cloned(channel) {
+        .Some(v) => v,
+        .None => 0u64
+    }
+    chans.insert(channel, cur + 1u64)
+}
+
+/// Entry point for one message from the main thread: scheduled messages join
+/// the time-ordered queue, the rest dispatch immediately.
+pub fn SynthEngine.handle_message(mut s: SynthEngine, move msg: WorkletMessage) {
+    match msg.time() {
+        .Some(t) => s.insert_into_queue(t, move msg),
+        .None => s.dispatch_message(move msg)
+    }
+}
+
+pub fn SynthEngine.insert_into_queue(mut s: SynthEngine, time: f64, move msg: WorkletMessage) {
+    // Drop the already-consumed prefix so inserts stay correct.
+    if s.event_queue_read_index > 0u64 {
+        let rest: Vec<ScheduledMessage> = []
+        let i = s.event_queue_read_index
+        while i < s.event_queue.len() {
+            rest.push(s.event_queue[i].clone())
+            i += 1u64
+        }
+        s.event_queue = rest
+        s.event_queue_read_index = 0u64
+    }
+    let scheduled = ScheduledMessage { time, message: msg }
+    if s.event_queue.len() == 0u64 || time >= s.event_queue[s.event_queue.len() - 1u64].time {
+        s.event_queue.push(move scheduled)
+        return
+    }
+    let scan_i: i64 = s.event_queue.len().to_i64() - 1i64
+    while scan_i >= 0i64 && s.event_queue[scan_i.to_u64()].time > time {
+        scan_i -= 1i64
+    }
+    // Stable insertion: after every queued message with time <= this one.
+    let at = (scan_i + 1i64).to_u64()
+    let merged: Vec<ScheduledMessage> = []
+    let j: u64 = 0
+    while j < at {
+        merged.push(s.event_queue[j].clone())
+        j += 1u64
+    }
+    merged.push(move scheduled)
+    let k = at
+    while k < s.event_queue.len() {
+        merged.push(s.event_queue[k].clone())
+        k += 1u64
+    }
+    s.event_queue = merged
+}
+
+pub fn SynthEngine.dispatch_message(mut s: SynthEngine, move msg: WorkletMessage) {
+    match move msg {
+        .LoadSample { index, samples, sample_rate, looped, loop_start, loop_end } => {
+            s.samples.insert(index, SynthSample { samples, sample_rate, looped, loop_start, loop_end })
+        } ,
+        .NoteOn {
+            time: _,
+            note_id: _,
+            channel,
+            key,
+            velocity,
+            sample_index,
+            base_pitch,
+            patch_volume,
+            pan,
+            exclusive_class,
+            looped,
+            loop_start,
+            loop_end,
+            sample_rate,
+            volume_envelope,
+            release_envelope,
+            decay_rate,
+            volume_env_rate,
+            release_env_rate,
+            decay_modifier,
+            vibrato_depth,
+            vibrato_rate,
+            vibrato_delay
+        } => {
+            s.handle_note_on(
+                channel,
+                key,
+                velocity,
+                sample_index,
+                base_pitch,
+                patch_volume,
+                pan,
+                exclusive_class,
+                looped,
+                loop_start,
+                loop_end,
+                sample_rate,
+                move volume_envelope,
+                move release_envelope,
+                decay_rate,
+                volume_env_rate,
+                release_env_rate,
+                decay_modifier,
+                vibrato_depth,
+                vibrato_rate,
+                vibrato_delay
+            )
+        } ,
+        .NoteOff { time: _, channel, key } => s.handle_note_off(channel, key),
+        .ControlChange { time: _, channel, controller, value } => {
+            s.handle_control_change(channel, controller, value)
+        } ,
+        .PitchBend { time: _, channel, value } => {
+            if channel_ok(channel) {
+                s.channels[channel.to_u64()].pitch_bend = value
+                s.refresh_channel_note_caches(channel)
+            }
+        } ,
+        .ProgramChange { time: _, channel, program } => {
+            if channel_ok(channel) {
+                s.channels[channel.to_u64()].program = program
+            }
+        } ,
+        .SetVolume { volume } => {
+            s.master_volume = volume
+            let i: u64 = 0
+            while i < s.active_notes.len() {
+                if s.active_notes[i].active {
+                    s.refresh_note_audio_cache(i)
+                }
+                i += 1u64
+            }
+        } ,
+        .SetOutputGain { gain } => {
+            s.output_gain = gain
+            s.gain_ramp = .None
+        } ,
+        .GainRamp { from, to, duration_sec } => {
+            s.gain_ramp = .Some(GainRampState { from, to, duration_sec, start: .None })
+        } ,
+        .StopAll => {
+            s.active_notes.clear()
+            s.note_map.clear()
+            s.event_queue.clear()
+            s.event_queue_read_index = 0u64
+            let c: i32 = 0
+            while c < 16 {
+                s.channels[c.to_u64()] = SynthEngine.create_default_channel_state()
+                c += 1
+            }
+            s.note_on_count = 0u64
+            s.note_added_count = 0u64
+            s.channel_adds.clear()
+            s.global_tick_counter = 0u64
+            s.global_sample_counter = 0
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn SynthEngine.handle_note_on(
+    mut s: SynthEngine,
+    channel: i32,
+    key: i32,
+    velocity: i32,
+    sample_index: i32,
+    base_pitch: i32,
+    patch_volume: i32,
+    pan: i32,
+    exclusive_class: i32,
+    looped: bool,
+    loop_start: i32,
+    loop_end: i32,
+    sample_rate: i32,
+    move volume_envelope: Option<Vec<u8>>,
+    move release_envelope: Option<Vec<u8>>,
+    decay_rate: i32,
+    volume_env_rate: i32,
+    release_env_rate: i32,
+    decay_modifier: i32,
+    vibrato_depth: i32,
+    vibrato_rate: i32,
+    vibrato_delay: i32
+) {
+    s.note_on_count += 1u64
+    if !channel_ok(channel) { return }
+    let sample_len: i64 = match s.samples.get_view(sample_index) {
+        .Some(sm) => sm.samples.len().to_i64(),
+        .None => {
+            // noteOn: sample not found — the original warns and returns.
+            return
+        }
+    }
+    let sm_loop_start: i32 = match s.samples.get_view(sample_index) {
+        .Some(sm) => sm.loop_start,
+        .None => 0
+    }
+    let sm_loop_end: i32 = match s.samples.get_view(sample_index) {
+        .Some(sm) => sm.loop_end,
+        .None => 0
+    }
+
+    // Exclusive class: stop sounding notes of the same class on this channel.
+    if exclusive_class >= 0 {
+        let i: u64 = 0
+        while i < s.active_notes.len() {
+            let n = s.active_notes[i].clone()
+            if n.channel == channel && n.exclusive_class == exclusive_class && n.release_progress < 0i64 {
+                s.active_notes[i].release_progress = 0i64
+            }
+            i += 1u64
+        }
+    }
+
+    // Portamento: slide an existing note on this channel to the new key.
+    if s.channels[channel.to_u64()].portamento {
+        let i: u64 = 0
+        while i < s.active_notes.len() {
+            let n = s.active_notes[i].clone()
+            if n.channel == channel && n.release_progress < 0i64 {
+                let old_key = note_key(channel, n.key)
+                if s.note_map.get_cloned(old_key) == .Some(n.note_id) {
+                    let _ = s.note_map.remove(old_key)
+                }
+                let current_pitch = js.sar(n.pitch_slide_progress * n.pitch_slide_target, 12) + n.base_pitch
+                let new_base = n.base_pitch + ((key - n.key) << 8)
+                s.active_notes[i].base_pitch = new_base
+                s.active_notes[i].pitch_slide_target = current_pitch - new_base
+                s.active_notes[i].pitch_slide_progress = 4096
+                s.active_notes[i].key = key
+                s.note_map.insert(note_key(channel, key), n.note_id)
+                s.refresh_note_audio_cache(i)
+                return
+            }
+            i += 1u64
+        }
+    }
+
+    // Release an existing note on this key.
+    match s.note_map.get_cloned(note_key(channel, key)) {
+        .Some(existing_id) => match s.find_note_index(existing_id) {
+            .Some(idx) => {
+                if s.active_notes[idx].release_progress < 0i64 {
+                    s.active_notes[idx].release_progress = 0i64
+                }
+            } ,
+            .None => {}
+        } ,
+        .None => {}
+    }
+
+    // Sample offset (CC16/48): a 14-bit fraction of the sample.
+    let initial_position: i64 = 0i64
+    let sample_offset = s.channels[channel.to_u64()].sample_offset
+    if sample_offset > 0 {
+        let offset_samples = js.sar(js.imul(sample_len.to_i32(), sample_offset), 14).to_i64()
+        if looped && sm_loop_end > sm_loop_start {
+            let loop_len = (sm_loop_end - sm_loop_start).to_i64()
+            if offset_samples < sm_loop_end.to_i64() {
+                initial_position = offset_samples
+            } else {
+                initial_position = sm_loop_start.to_i64() + (offset_samples - sm_loop_start.to_i64()) % loop_len
+            }
+        } else {
+            let last = sample_len - 1i64
+            initial_position = if offset_samples < last { offset_samples } else { last }
+        }
+    }
+
+    let note = SynthNote {
+        note_id: s.next_note_id,
+        channel,
+        key,
+        velocity,
+        sample_index,
+        base_pitch,
+        patch_volume,
+        pan,
+        exclusive_class,
+        looped,
+        loop_start,
+        loop_end,
+        sample_rate,
+        sample_position: initial_position.to_f64(),
+        pitch_slide_target: 0,
+        pitch_slide_progress: 4096,
+        release_progress: -1i64,
+        volume_env_position: 0i64,
+        volume_env_index: 0,
+        release_env_position: 0i64,
+        release_env_index: 0,
+        vibrato_phase: 0,
+        vibrato_ticks: 0,
+        decay_position: 0i64,
+        ticks_elapsed: 0,
+        active: true,
+        note_off_received: false,
+        volume_envelope,
+        release_envelope,
+        decay_rate,
+        volume_env_rate,
+        release_env_rate,
+        decay_modifier,
+        vibrato_depth,
+        vibrato_rate,
+        vibrato_delay,
+        cached_rate: 1.0,
+        cached_volume: 0,
+        cached_pan: 8192,
+        cached_left: 0,
+        cached_right: 0
+    }
+    s.next_note_id += 1u64
+    s.active_notes.push(note)
+    let idx = s.active_notes.len() - 1u64
+    let new_id = s.active_notes[idx].note_id
+    s.note_map.insert(note_key(channel, key), new_id)
+    s.note_added_count += 1u64
+    let adds: i32 = match s.channel_adds.get_cloned(channel) {
+        .Some(v) => v,
+        .None => 0
+    }
+    s.channel_adds.insert(channel, adds + 1)
+    s.refresh_note_audio_cache(idx)
+}
+
+pub fn SynthEngine.handle_note_off(mut s: SynthEngine, channel: i32, key: i32) {
+    if !channel_ok(channel) { return }
+    let .Some(idx) = s.note_index_by_channel_key(channel, key) else { return }
+    let note = s.active_notes[idx].clone()
+    if note.release_progress >= 0i64 { return }
+    // Channel 10 (index 9) percussion one-shots ring out; looped notes release.
+    if channel == 9 && !note.looped { return }
+    s.active_notes[idx].note_off_received = true
+    let ch = s.channels[channel.to_u64()].clone()
+    if ch.sustain { return }
+    if ch.sostenuto && ch.sostenuto_notes.contains(note.note_id) { return }
+    s.active_notes[idx].release_progress = 0i64
+}
+
+pub fn SynthEngine.handle_control_change(mut s: SynthEngine, channel: i32, controller: i32, value: i32) {
+    if !channel_ok(channel) { return }
+    let ci = channel.to_u64()
+    if controller == 7 {
+        s.channels[ci].volume = (value << 7) + (s.channels[ci].volume & 127)
+        s.refresh_channel_note_caches(channel)
+        return
+    }
+    if controller == 39 {
+        s.channels[ci].volume = (s.channels[ci].volume & 16512) + value
+        s.refresh_channel_note_caches(channel)
+        return
+    }
+    if controller == 10 {
+        s.channels[ci].pan = (value << 7) + (s.channels[ci].pan & 127)
+        s.refresh_channel_note_caches(channel)
+        return
+    }
+    if controller == 42 {
+        s.channels[ci].pan = (s.channels[ci].pan & 16512) + value
+        s.refresh_channel_note_caches(channel)
+        return
+    }
+    if controller == 11 {
+        s.channels[ci].expression = (value << 7) + (s.channels[ci].expression & 127)
+        s.refresh_channel_note_caches(channel)
+        return
+    }
+    if controller == 43 {
+        s.channels[ci].expression = (s.channels[ci].expression & 16512) + value
+        s.refresh_channel_note_caches(channel)
+        return
+    }
+    if controller == 1 {
+        s.channels[ci].modulation = (value << 7) + (s.channels[ci].modulation & 127)
+        return
+    }
+    if controller == 33 {
+        s.channels[ci].modulation = (s.channels[ci].modulation & 16512) + value
+        return
+    }
+    if controller == 5 {
+        s.channels[ci].portamento_rate = (value << 7) + (s.channels[ci].portamento_rate & 127)
+        return
+    }
+    if controller == 37 {
+        s.channels[ci].portamento_rate = (s.channels[ci].portamento_rate & 16512) + value
+        return
+    }
+    if controller == 6 {
+        s.channels[ci].data_entry_msb = value
+        s.apply_data_entry(channel)
+        return
+    }
+    if controller == 38 {
+        s.channels[ci].data_entry_lsb = value
+        s.apply_data_entry(channel)
+        return
+    }
+    if controller == 16 {
+        s.channels[ci].sample_offset = (value << 7) + (s.channels[ci].sample_offset & 127)
+        return
+    }
+    if controller == 48 {
+        s.channels[ci].sample_offset = (s.channels[ci].sample_offset & 16512) + value
+        return
+    }
+    if controller == 64 {
+        if value >= 64 {
+            s.channels[ci].sustain = true
+        } else {
+            s.channels[ci].sustain = false
+            let i: u64 = 0
+            while i < s.active_notes.len() {
+                let n = s.active_notes[i].clone()
+                if n.channel == channel && n.release_progress < 0i64 && n.note_off_received {
+                    s.active_notes[i].release_progress = 0i64
+                }
+                i += 1u64
+            }
+        }
+        return
+    }
+    if controller == 65 {
+        if value >= 64 {
+            s.channels[ci].portamento = true
+        } else {
+            if s.channels[ci].portamento {
+                let i: u64 = 0
+                while i < s.active_notes.len() {
+                    let n = s.active_notes[i].clone()
+                    if n.channel == channel && n.release_progress < 0i64 {
+                        if s.note_map.get_cloned(note_key(channel, n.key)) != .Some(n.note_id) {
+                            s.active_notes[i].release_progress = 0i64
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+            s.channels[ci].portamento = false
+        }
+        return
+    }
+    if controller == 66 {
+        if value >= 64 {
+            s.channels[ci].sostenuto = true
+            s.channels[ci].sostenuto_notes.clear()
+            let i: u64 = 0
+            while i < s.active_notes.len() {
+                let n = s.active_notes[i].clone()
+                if n.channel == channel && n.release_progress < 0i64 {
+                    let id = n.note_id
+                    s.channels[ci].sostenuto_notes.insert(id)
+                }
+                i += 1u64
+            }
+        } else {
+            s.channels[ci].sostenuto = false
+            let held = s.channels[ci].sostenuto_notes.clone()
+            let i: u64 = 0
+            while i < s.active_notes.len() {
+                let n = s.active_notes[i].clone()
+                if n.channel == channel && n.release_progress < 0i64 && held.contains(n.note_id) && n.note_off_received {
+                    s.active_notes[i].release_progress = 0i64
+                }
+                i += 1u64
+            }
+            s.channels[ci].sostenuto_notes.clear()
+        }
+        return
+    }
+    if controller == 81 {
+        s.channels[ci].portamento_control = value >= 64
+        return
+    }
+    if controller == 100 {
+        s.channels[ci].rpn_lsb = value
+        return
+    }
+    if controller == 101 {
+        s.channels[ci].rpn_msb = value
+        return
+    }
+    if controller == 120 {
+        let kept: Vec<SynthNote> = []
+        let i: u64 = 0
+        while i < s.active_notes.len() {
+            let n = s.active_notes[i].clone()
+            if n.channel == channel {
+                let k = note_key(channel, n.key)
+                if s.note_map.get_cloned(k) == .Some(n.note_id) {
+                    let _ = s.note_map.remove(k)
+                }
+            } else {
+                kept.push(n)
+            }
+            i += 1u64
+        }
+        s.active_notes = kept
+        return
+    }
+    if controller == 121 {
+        s.channels[ci].volume = 12800
+        s.channels[ci].pan = 8192
+        s.channels[ci].expression = 16383
+        s.channels[ci].pitch_bend = 8192
+        s.channels[ci].pitch_bend_range = 256
+        s.channels[ci].modulation = 0
+        s.channels[ci].sustain = false
+        s.channels[ci].portamento = false
+        s.channels[ci].portamento_rate = 8192
+        s.channels[ci].portamento_control = false
+        s.channels[ci].sostenuto = false
+        s.channels[ci].sostenuto_notes.clear()
+        s.channels[ci].rpn_msb = 127
+        s.channels[ci].rpn_lsb = 127
+        s.channels[ci].sample_offset = 0
+        return
+    }
+    if controller == 123 {
+        let i: u64 = 0
+        while i < s.active_notes.len() {
+            let n = s.active_notes[i].clone()
+            if n.channel == channel && n.release_progress < 0i64 {
+                s.active_notes[i].release_progress = 0i64
+            }
+            i += 1u64
+        }
+    }
+}
+
+pub fn SynthEngine.apply_data_entry(mut s: SynthEngine, channel: i32) {
+    let ci = channel.to_u64()
+    let rpn = (s.channels[ci].rpn_msb << 7) | s.channels[ci].rpn_lsb
+    if rpn == 0 {
+        s.channels[ci].pitch_bend_range = s.channels[ci].data_entry_msb << 7
+    }
+}
+
+@overflow(wrap)
+pub fn SynthEngine.calculate_playback_rate(s: SynthEngine, idx: u64) -> f64 {
+    let n = s.active_notes[idx].clone()
+    let ch = s.channels[n.channel.to_u64()].clone()
+    let pitch = js.sar(n.pitch_slide_progress * n.pitch_slide_target, 12) + n.base_pitch
+    pitch += ((ch.pitch_bend - 8192) * ch.pitch_bend_range) >> 12
+    if n.vibrato_rate > 0 && (n.vibrato_depth > 0 || ch.modulation > 0) {
+        let depth = n.vibrato_depth << 2
+        let delay_ticks = n.vibrato_delay << 1
+        if n.vibrato_ticks < delay_ticks {
+            depth = (depth * n.vibrato_ticks) / delay_ticks
+        }
+        depth += ch.modulation >> 7
+        let lfo = s.sin_table[(n.vibrato_phase & 511).to_u64()]
+        pitch += (depth * lfo) >> 15
+    }
+    let actual_rate: i32 = match s.samples.get_view(n.sample_index) {
+        .Some(sm) => sm.sample_rate,
+        .None => n.sample_rate
+    }
+    let rate = actual_rate.to_f64() * (pitch.to_f64() * s.ln2_over_3072).exp() / s.sample_rate.to_f64()
+    if rate < 0.001 { 0.001 } else { rate }
+}
+
+@overflow(wrap)
+pub fn SynthEngine.calculate_volume(s: SynthEngine, idx: u64) -> i32 {
+    let n = s.active_notes[idx].clone()
+    let ch = s.channels[n.channel.to_u64()].clone()
+    let vol = ((ch.volume * ch.expression + 4096) >> 13)
+    vol = (vol * vol + 16384) >> 15
+    vol = (vol * n.patch_volume + 16384) >> 15
+    vol = (vol * s.master_volume + 128) >> 8
+    if n.decay_rate > 0 {
+        vol = js.to_int32(vol.to_f64() * (0.5f64).pow(n.decay_position.to_f64() * 1.953125e-5 * n.decay_rate.to_f64()) + 0.5)
+    }
+    match n.volume_envelope.clone() {
+        .Some(env) => {
+            if env.len() >= 2u64 {
+                let env_idx = n.volume_env_index.to_u64()
+                let env_amp = env[env_idx * 2u64 + 1u64].to_i32()
+                if env_idx * 2u64 + 2u64 < env.len() {
+                    let current_time = (env[env_idx * 2u64].to_i32() & 255) << 8
+                    let next_time = (env[env_idx * 2u64 + 2u64].to_i32() & 255) << 8
+                    let next_amp = env[env_idx * 2u64 + 3u64].to_i32()
+                    if next_time > current_time {
+                        let numerator = (n.volume_env_position - current_time.to_i64()).to_f64()
+                        let denominator = (next_time - current_time).to_f64()
+                        env_amp = js.to_int32(env_amp.to_f64() + ((next_amp - env_amp).to_f64() * numerator) / denominator)
+                    }
+                }
+                vol = (vol * env_amp + 32) >> 6
+            }
+        } ,
+        .None => {}
+    }
+    if n.release_progress > 0i64 {
+        let sostenuto_held = ch.sostenuto && ch.sostenuto_notes.contains(n.note_id)
+        let should_release = !ch.sustain && !sostenuto_held
+        if should_release {
+            let rel_env = n.release_envelope.clone()
+            let has_env: bool = match rel_env {
+                .Some(env) => env.len() >= 2u64,
+                .None => false
+            }
+            if has_env {
+                let .Some(env) = n.release_envelope.clone() else { return 0 }
+                let rel_idx = n.release_env_index.to_u64()
+                let rel_amp = env[rel_idx * 2u64 + 1u64].to_i32()
+                if rel_idx * 2u64 + 2u64 < env.len() {
+                    let current_time = (env[rel_idx * 2u64].to_i32() & 255) << 8
+                    let next_time = (env[rel_idx * 2u64 + 2u64].to_i32() & 255) << 8
+                    let next_amp = env[rel_idx * 2u64 + 3u64].to_i32()
+                    if next_time > current_time {
+                        let numerator = (n.release_progress - current_time.to_i64()).to_f64()
+                        let denominator = (next_time - current_time).to_f64()
+                        rel_amp = js.to_int32(rel_amp.to_f64() + ((next_amp - rel_amp).to_f64() * numerator) / denominator)
+                    }
+                }
+                vol = (rel_amp * vol + 32) >> 6
+            } else {
+                let fade_num: i64 = if n.release_progress >= 8192i64 { 0i64 } else { 8192i64 - n.release_progress }
+                vol = js.sar(js.to_int32(vol.to_f64() * fade_num.to_f64()), 13)
+            }
+        }
+    }
+    if vol < 0 { 0 } else { vol }
+}
+
+@overflow(wrap)
+pub fn SynthEngine.calculate_pan(s: SynthEngine, idx: u64) -> i32 {
+    let n = s.active_notes[idx].clone()
+    let ch_pan = s.channels[n.channel.to_u64()].pan
+    if ch_pan < 8192 {
+        (ch_pan * n.pan + 32) >> 6
+    } else {
+        16384 - (((128 - n.pan) * (16384 - ch_pan) + 32) >> 6)
+    }
+}
+
+/// Recomputes a note's cached rate/volume/pan (50 Hz tick and CC changes).
+pub fn SynthEngine.refresh_note_audio_cache(mut s: SynthEngine, idx: u64) {
+    let rate = s.calculate_playback_rate(idx)
+    let vol = s.calculate_volume(idx)
+    let pan = s.calculate_pan(idx)
+    let left = js.to_int32(vol.to_f64() * ((16384 - pan).to_f64() / 8192.0).sqrt() + 0.5)
+    let right = js.to_int32(vol.to_f64() * (pan.to_f64() / 8192.0).sqrt() + 0.5)
+    s.active_notes[idx].cached_rate = rate
+    s.active_notes[idx].cached_volume = vol
+    s.active_notes[idx].cached_pan = pan
+    s.active_notes[idx].cached_left = left
+    s.active_notes[idx].cached_right = right
+}
+
+pub fn SynthEngine.refresh_channel_note_caches(mut s: SynthEngine, channel: i32) {
+    let i: u64 = 0
+    while i < s.active_notes.len() {
+        if s.active_notes[i].active && s.active_notes[i].channel == channel {
+            s.refresh_note_audio_cache(i)
+        }
+        i += 1u64
+    }
+}
+
+fn floor_i64(x: f64) -> i64 {
+    x.floor().to_i64()
+}
+
+@overflow(wrap)
+pub fn SynthEngine.update_note_state(mut s: SynthEngine, idx: u64) {
+    let n0 = s.active_notes[idx].clone()
+    let ch = s.channels[n0.channel.to_u64()].clone()
+    let sostenuto_held = ch.sostenuto && ch.sostenuto_notes.contains(n0.note_id)
+
+    let slide_progress = n0.pitch_slide_progress
+    if slide_progress > 0 {
+        let decay_amount = js.to_int32((16.0 * (2.0f64).pow(4.921259842519685e-4 * ch.portamento_rate.to_f64()) + 0.5).floor())
+        slide_progress -= decay_amount
+        if slide_progress < 0 { slide_progress = 0 }
+    }
+    let vibrato_ticks = n0.vibrato_ticks + 1
+    let vibrato_phase = n0.vibrato_phase + n0.vibrato_rate
+    let current_pitch_offset = js.sar(n0.pitch_slide_target * slide_progress, 12)
+    let pitch_scale = (((n0.key - 60) << 8) + current_pitch_offset).to_f64() * 5.086263020833333e-6
+
+    let decay_position = n0.decay_position
+    if n0.decay_rate > 0 {
+        if n0.decay_modifier > 0 {
+            decay_position += floor_i64(128.0 * (2.0f64).pow(pitch_scale * n0.decay_modifier.to_f64()) + 0.5)
+        } else {
+            decay_position += 128i64
+        }
+    }
+
+    let active = n0.active
+    let volume_env_position = n0.volume_env_position
+    let volume_env_index = n0.volume_env_index
+
+    match n0.volume_envelope.clone() {
+        .Some(env) => {
+            if env.len() >= 2u64 {
+                if n0.volume_env_rate > 0 {
+                    volume_env_position += floor_i64(128.0 * (2.0f64).pow(pitch_scale * n0.volume_env_rate.to_f64()) + 0.5)
+                } else {
+                    volume_env_position += 128i64
+                }
+                while volume_env_index.to_u64() * 2u64 + 2u64 < env.len() && volume_env_position > (env[volume_env_index.to_u64() * 2u64 + 2u64].to_i64() << 8) {
+                    volume_env_index += 1
+                }
+                if volume_env_index.to_u64() * 2u64 == env.len() - 2u64 && env[volume_env_index.to_u64() * 2u64 + 1u64].to_i32() == 0 {
+                    active = false
+                    s.env_term_count += 1u64
+                    bump_term(mut s.env_term_chans, n0.channel)
+                }
+            }
+        } ,
+        .None => {}
+    }
+
+    let release_progress = n0.release_progress
+    let release_env_index = n0.release_env_index
+    let sustain_held = ch.sustain || sostenuto_held
+    if release_progress >= 0i64 && !sustain_held {
+        let rel_env = n0.release_envelope.clone()
+        let has_env: bool = match rel_env {
+            .Some(env) => env.len() >= 2u64,
+            .None => false
+        }
+        if has_env {
+            let .Some(env) = n0.release_envelope.clone() else { return }
+            if n0.release_env_rate > 0 {
+                release_progress += floor_i64(128.0 * (2.0f64).pow(pitch_scale * n0.release_env_rate.to_f64()) + 0.5)
+            } else {
+                release_progress += 128i64
+            }
+            while release_env_index.to_u64() * 2u64 < env.len() - 2u64 && release_progress > (env[release_env_index.to_u64() * 2u64 + 2u64].to_i64() << 8) {
+                release_env_index += 1
+            }
+            if release_env_index.to_u64() * 2u64 >= env.len() - 2u64 {
+                active = false
+                s.rel_term_count += 1u64
+                bump_term(mut s.rel_term_chans, n0.channel)
+            }
+        } else {
+            release_progress += 128i64
+            if release_progress > 8192i64 {
+                active = false
+                s.fade_term_count += 1u64
+                bump_term(mut s.fade_term_chans, n0.channel)
+            }
+        }
+    }
+
+    s.active_notes[idx].pitch_slide_progress = slide_progress
+    s.active_notes[idx].vibrato_ticks = vibrato_ticks
+    s.active_notes[idx].vibrato_phase = vibrato_phase
+    s.active_notes[idx].decay_position = decay_position
+    s.active_notes[idx].volume_env_position = volume_env_position
+    s.active_notes[idx].volume_env_index = volume_env_index
+    s.active_notes[idx].release_progress = release_progress
+    s.active_notes[idx].release_env_index = release_env_index
+    s.active_notes[idx].active = active
+    s.active_notes[idx].ticks_elapsed = n0.ticks_elapsed + 1
+    s.refresh_note_audio_cache(idx)
+}
+
+@overflow(wrap)
+pub fn SynthEngine.render_note(mut s: SynthEngine, idx: u64, from: u64, to: u64) {
+    let n0 = s.active_notes[idx].clone()
+    let .Some(sample) = s.samples.remove(n0.sample_index) else { return }
+    let data_len = sample.samples.len()
+    if data_len == 0u64 {
+        s.samples.insert(n0.sample_index, move sample)
+        return
+    }
+    let rate = n0.cached_rate
+    let vol_l = n0.cached_left
+    let vol_r = n0.cached_right
+    let looped = n0.looped
+    let has_points = sample.loop_end > sample.loop_start
+    let loop_start: i64 = if has_points { sample.loop_start.to_i64() } else { 0i64 }
+    let end: i64 = if looped && has_points { sample.loop_end.to_i64() } else { data_len.to_i64() }
+    let loop_len = end - loop_start
+    let pos = n0.sample_position
+    let active = n0.active
+
+    if vol_l == 0 && vol_r == 0 {
+        // Silent notes only move on (the original skips their samples);
+        // a held sustain pedal keeps them, silenced, exactly as in OSRS.
+        pos += rate * (to - from).to_f64()
+        if pos >= end.to_f64() {
+            if looped && loop_len > 0i64 {
+                pos = loop_start.to_f64() + (pos - loop_start.to_f64()) % loop_len.to_f64()
+            } else {
+                active = false
+            }
+        }
+        s.active_notes[idx].sample_position = pos
+        s.active_notes[idx].active = active
+        s.samples.insert(n0.sample_index, move sample)
+        return
+    }
+
+    let i = from
+    while i < to {
+        let idx0 = pos.floor().to_i64()
+        let idx1 = idx0 + 1i64
+        if looped && idx1 >= end {
+            idx1 = loop_start + (idx1 - end)
+        }
+        let s0: f64 = if idx0 >= 0i64 && idx0 < data_len.to_i64() { sample.samples[idx0.to_u64()].to_f64() } else { 0.0 }
+        let s1: f64 = if idx1 >= 0i64 && idx1 < data_len.to_i64() { sample.samples[idx1.to_u64()].to_f64() } else { 0.0 }
+        let value = js.to_int32((s0 + (s1 - s0) * (pos - idx0.to_f64())) * 32768.0)
+        s.mix_l[i] += (value * vol_l) >> 14
+        s.mix_r[i] += (value * vol_r) >> 14
+        pos += rate
+        if pos >= end.to_f64() {
+            if looped {
+                if loop_len > 0i64 {
+                    pos = loop_start.to_f64() + (pos - loop_start.to_f64()) % loop_len.to_f64()
+                }
+            } else {
+                active = false
+                break
+            }
+        }
+        i += 1u64
+    }
+    s.active_notes[idx].sample_position = pos
+    s.active_notes[idx].active = active
+    s.samples.insert(n0.sample_index, move sample)
+}
+
+pub fn SynthEngine.render_notes(mut s: SynthEngine, from: u64, to: u64) {
+    if from >= to { return }
+    let i: u64 = 0
+    while i < s.active_notes.len() {
+        if s.active_notes[i].active {
+            s.render_note(i, from, to)
+        }
+        i += 1u64
+    }
+}
+
+pub fn SynthEngine.current_gain(mut s: SynthEngine, now: f64) -> f64 {
+    match s.gain_ramp.clone() {
+        .Some(ramp) => {
+            let start: f64 = match ramp.start {
+                .Some(t) => t,
+                .None => {
+                    s.gain_ramp = .Some(GainRampState { from: ramp.from, to: ramp.to, duration_sec: ramp.duration_sec, start: .Some(now) })
+                    now
+                }
+            }
+            if ramp.duration_sec <= 0.0 {
+                s.gain_ramp = .None
+                s.output_gain = ramp.to
+                return ramp.to
+            }
+            let p = (now - start) / ramp.duration_sec
+            if p < 0.0 { p = 0.0 }
+            if p > 1.0 { p = 1.0 }
+            let g = ramp.from + (ramp.to - ramp.from) * p
+            s.output_gain = g
+            if p >= 1.0 {
+                s.gain_ramp = .None
+            }
+            g
+        } ,
+        .None => s.output_gain
+    }
+}
+
+/// Renders one block: `now` is the AudioContext time at the block start and
+/// both channels are fully written, silences included.
+pub fn SynthEngine.process(mut s: SynthEngine, now: f64, mut left: [f32], mut right: [f32]) {
+    let block = left.len()
+    if block == 0u64 { return }
+    if s.mix_l.len() < block {
+        s.mix_l = Vec.filled(block, 0i32)
+        s.mix_r = Vec.filled(block, 0i32)
+    }
+    let z: u64 = 0
+    while z < block {
+        s.mix_l[z] = 0
+        s.mix_r[z] = 0
+        z += 1u64
+    }
+    let seconds_per_sample: f64 = if s.sample_rate != 0 { 1.0 / s.sample_rate.to_f64() } else { 0.0 }
+    let mixed: u64 = 0u64
+    let i: u64 = 0
+    while i < block {
+        let sample_time = now + i.to_f64() * seconds_per_sample
+        while s.event_queue_read_index < s.event_queue.len() && s.event_queue[s.event_queue_read_index].time <= sample_time {
+            s.render_notes(mixed, i)
+            mixed = i
+            let msg = s.event_queue[s.event_queue_read_index].message.clone()
+            s.event_queue_read_index += 1u64
+            s.dispatch_message(move msg)
+        }
+        s.global_sample_counter += 1
+        if s.global_sample_counter >= s.samples_per_tick {
+            s.render_notes(mixed, i)
+            mixed = i
+            s.global_sample_counter = 0
+            s.global_tick_counter += 1u64
+            // Update + compact inactive notes once per tick (not per sample).
+            let kept: Vec<SynthNote> = []
+            let r: u64 = 0
+            while r < s.active_notes.len() {
+                let n = s.active_notes[r].clone()
+                if !n.active {
+                    let k = note_key(n.channel, n.key)
+                    if s.note_map.get_cloned(k) == .Some(n.note_id) {
+                        let _ = s.note_map.remove(k)
+                    }
+                } else {
+                    s.update_note_state(r)
+                    kept.push(s.active_notes[r].clone())
+                }
+                r += 1u64
+            }
+            s.active_notes = kept
+        }
+        i += 1u64
+    }
+    s.render_notes(mixed, block)
+    let gain = s.current_gain(now)
+    let j: u64 = 0
+    while j < block {
+        let li = s.mix_l[j]
+        let ri = s.mix_r[j]
+        let lc = if li < -32768 { -32768 } else if li > 32767 { 32767 } else { li }
+        let rc = if ri < -32768 { -32768 } else if ri > 32767 { 32767 } else { ri }
+        left[j] = (lc.to_f64() / 32768.0 * gain).to_f32()
+        if j < right.len() {
+            right[j] = (rc.to_f64() / 32768.0 * gain).to_f32()
+        }
+        j += 1u64
+    }
+    // Compact consumed queue entries once per block.
+    if s.event_queue_read_index > 0u64 {
+        if s.event_queue_read_index >= s.event_queue.len() {
+            s.event_queue.clear()
+            s.event_queue_read_index = 0u64
+        } else if s.event_queue_read_index > 32u64 {
+            let rest: Vec<ScheduledMessage> = []
+            let k = s.event_queue_read_index
+            while k < s.event_queue.len() {
+                rest.push(s.event_queue[k].clone())
+                k += 1u64
+            }
+            s.event_queue = rest
+            s.event_queue_read_index = 0u64
+        }
+    }
+}

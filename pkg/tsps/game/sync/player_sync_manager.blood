@@ -1,0 +1,858 @@
+// Coordinates player sync frames with ECS state (`game/sync/
+// PlayerSyncManager.ts`): movement, animation, and update blocks, driving
+// interpolation like the reference client. The original held the ECS and
+// callback closures; here the manager holds only its own state and the
+// operations take `mut app: game.App`, with the callbacks becoming direct
+// game.App calls (`on_player_public_chat`, `on_player_appearance_update`,
+// `on_player_world_view_assignment`, `overhead_chat_text`,
+// `resolve_player_plane`, actor hooks and the renderer).
+namespace game.sync
+
+priv const OVERHEAD_CHAT_LINGER_TICKS: i32 = 150
+
+// Pattern palette used by extended public chat colours (13..20).
+priv const CHAT_PATTERN_PALETTE_RGB: [i32; 36] = [
+    16777215, 14942979, 16747520, 16772352, 32806, 2375822, 7547266, 16720268, 11884176, 5261772,
+    10724259, 13970688, 15693351, 16577588, 494960, 2208255, 10178454, 16756679, 13722276, 8105443,
+    16751190, 2543274, 7591918, 10246609, 10021057, 11894492, 2894892, 9699842, 6371605, 13680896,
+    4882723, 14504, 8388736, 14025328, 10682978, 4004472,
+]
+
+fn decode_chat_pattern(extra: Option<Vec<u8>>) -> Option<Vec<i32>> {
+    match extra {
+        .Some(bytes) => {
+            if bytes.is_empty() || bytes.len() > 8 {
+                return .None
+            }
+            let out: Vec<i32> = []
+            for b in bytes.view_of() {
+                let idx = b.to_i32() & 0xff
+                if idx < 0 || idx.to_u64() >= CHAT_PATTERN_PALETTE_RGB.len() {
+                    return .None
+                }
+                out.push(CHAT_PATTERN_PALETTE_RGB[idx.to_u64()] & 0xffffff)
+            }
+            .Some(out)
+        }
+        .None => .None,
+    }
+}
+
+fn default_sub(tile: i32) -> i32 {
+    js.shl(tile, 7) + 64
+}
+
+/// The colour/effect/pattern a public chat message will reuse for the
+/// speaker's forced chat in the next frame.
+@derive(Eq, Show)
+pub struct PublicChatStyle {
+    pub color: i32,
+    pub effect: i32,
+    pub pattern: Option<Vec<u8>> = .None,
+}
+
+/// Spawn walking-queue diagnostics.
+@derive(Copy, Eq, Show)
+pub struct SpawnQueueDiagnostics {
+    pub preserved: i32,
+    pub cleared: i32,
+}
+
+/// The tile the server last placed a player on.
+@derive(Copy, Eq, Show)
+pub struct ServerTile {
+    pub tile_x: i32,
+    pub tile_y: i32,
+}
+
+/// Player-sync coordination state (the ECS itself lives in `game.App`).
+pub struct PlayerSyncManager {
+    pub has_processed_frame: bool = false,
+    pub last_server_tick: i32 = 0,
+    pub public_chat_styles: std.Map<i32, PublicChatStyle> = std.Map.new(),
+    priv spawn_queue_preserved: i32 = 0,
+    priv spawn_queue_cleared: i32 = 0,
+}
+
+pub fn PlayerSyncManager.new() -> PlayerSyncManager {
+    PlayerSyncManager {}
+}
+
+/// The colour and effect of a public message, from its CHAT_MESSAGE, for
+/// the speaker's forced chat in the next frame.
+pub fn PlayerSyncManager.set_public_chat_style(mut m: PlayerSyncManager, server_id: i32, move style: PublicChatStyle) {
+    m.public_chat_styles.insert(server_id, move style)
+}
+
+pub fn PlayerSyncManager.advance_server_tick(mut m: PlayerSyncManager, tick: i32) {
+    if tick > m.last_server_tick {
+        m.last_server_tick = tick
+    }
+}
+
+pub fn PlayerSyncManager.has_seen_frame(m: PlayerSyncManager) -> bool {
+    m.has_processed_frame
+}
+
+pub fn PlayerSyncManager.get_spawn_queue_diagnostics(m: PlayerSyncManager) -> SpawnQueueDiagnostics {
+    SpawnQueueDiagnostics { preserved: m.spawn_queue_preserved, cleared: m.spawn_queue_cleared }
+}
+
+/// Optional placement inputs for `ensure_player`.
+pub struct EnsurePlayerOpts {
+    pub tile_x: Option<i32> = .None,
+    pub tile_y: Option<i32> = .None,
+    pub level: Option<i32> = .None,
+    pub sub_x: Option<i32> = .None,
+    pub sub_y: Option<i32> = .None,
+    pub running: Option<bool> = .None,
+}
+
+/// Apply one decoded player-sync frame to the ECS/movement sync.
+pub fn handle_player_sync_frame(mut app: game.App, frame: PlayerSyncFrame) needs { host.Cache, host.Log, host.Clock } {
+    let frame_tick = frame.loop_cycle
+    if frame_tick > app.player_sync_manager.last_server_tick {
+        app.player_sync_manager.last_server_tick = frame_tick
+    }
+    let actions = frame_to_actions(frame)
+    let movement_context: std.Map<i32, game.movement.MovementUpdate> = std.Map.new()
+
+    // Remove despawned players first.
+    for removal in actions.removals.view_of() {
+        let server_id = removal.server_id
+        // Keep the OSRS-style global player index array in sync.
+        if server_id >= 0 && server_id.to_u64() < app.client_state.players.len() {
+            app.client_state.players[server_id.to_u64()] = .None
+        }
+        match app.player_ecs.get_index_for_server_id(server_id) {
+            .Some(_) => {
+                app.player_anim_controller.release(mut app.player_ecs, server_id)
+                app.player_movement_sync.unregister(server_id)
+                app.player_ecs.deallocate_player(server_id)
+            }
+            .None => {}
+        }
+    }
+
+    // Ensure spawns are registered before movement updates are applied.
+    for spawn in actions.spawns.view_of() {
+        let effective_level = app.resolve_player_plane(spawn.tile.x, spawn.tile.y, spawn.tile.level)
+        let ecs_index = ensure_player(mut app, spawn.server_id, EnsurePlayerOpts {
+            tile_x: .Some(spawn.tile.x),
+            tile_y: .Some(spawn.tile.y),
+            level: .Some(effective_level),
+            sub_x: .Some(spawn.sub_x),
+            sub_y: .Some(spawn.sub_y),
+        })
+        app.player_ecs.teleport(ecs_index, spawn.tile.x, spawn.tile.y, .Some(effective_level))
+        app.player_ecs.set_level(ecs_index, effective_level)
+        app.player_ecs.set_running(ecs_index, false)
+        let world_view_id: i32 = match spawn.world_view_id {
+            .Some(id) => {
+                if id >= 0 { id } else { -1 }
+            }
+            .None => -1,
+        }
+        app.player_ecs.set_world_view_id(ecs_index, world_view_id)
+        app.on_player_world_view_assignment(ecs_index, world_view_id)
+
+        match move app.player_movement_sync.get_state(spawn.server_id) {
+            .Some(state) => {
+                state.set_tile(game.movement.TileCoord { x: spawn.tile.x, y: spawn.tile.y }, spawn.sub_x, spawn.sub_y, effective_level)
+                if !spawn.preserve_queue {
+                    state.set_last_steps([])
+                    app.player_movement_sync.replace_state(state)
+                    app.player_sync_manager.spawn_queue_cleared += 1
+                    host.Log.line("[player-sync] cleared walking queue for spawn ${spawn.server_id}")
+                } else {
+                    app.player_movement_sync.replace_state(state)
+                    app.player_sync_manager.spawn_queue_preserved += 1
+                    host.Log.line("[player-sync] preserved walking queue for spawn ${spawn.server_id}")
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Movement updates that apply immediately.
+    for movement in mut actions.movements_pre {
+        apply_movement_update(mut app, mut movement)
+        movement_context.insert(movement.server_id, movement.clone())
+    }
+
+    // Animations (one-shot sequences or movement blends).
+    for (server_id, anim) in actions.animations.entries() {
+        match app.player_ecs.get_index_for_server_id(server_id) {
+            .Some(_) => {
+                let delay: i32 = if anim.delay < 0 { 0 } else { anim.delay }
+                let seq_lookup = game.PreloadedSeqLookup.for_app(mut app, [app.player_anim_controller.state_for(server_id).seq_id, anim.seq_id])
+                app.player_anim_controller.handle_server_sequence(mut app.player_ecs, mut seq_lookup, server_id, anim.seq_id, delay)
+            }
+            .None => {}
+        }
+    }
+
+    // Forced movements.
+    for (server_id, forced) in actions.forced_movements.entries() {
+        let movement = movement_context.get_cloned(server_id)
+        schedule_forced_movement(mut app, server_id, forced, movement)
+    }
+
+    // Appearances.
+    for (server_id, appearance) in actions.appearances.entries() {
+        apply_appearance_update(mut app, server_id, appearance)
+    }
+
+    // Spot animations.
+    for (server_id, spots) in actions.spot_animations.entries() {
+        emit_spot_animation(mut app, server_id, spots)
+    }
+
+    // Face entity / direction.
+    for (server_id, face) in actions.face_entities.entries() {
+        set_interaction_target(mut app, server_id, .Some(face))
+    }
+    for (server_id, dir) in actions.face_dirs.entries() {
+        apply_face_dir(mut app, server_id, dir)
+    }
+
+    // Public chats.
+    for (server_id, chat) in actions.chats.entries() {
+        if chat.text.is_empty() {
+            continue
+        }
+        let ecs_index: i32 = match app.player_ecs.get_index_for_server_id(server_id) {
+            .Some(idx) => idx,
+            .None => ensure_player(mut app, server_id, EnsurePlayerOpts {}),
+        }
+        if app.player_ecs.get_is_hidden(ecs_index) {
+            continue
+        }
+        let mod_icon = rs.chat.player_type_id_to_mod_icon(.Some(chat.player_type))
+        let pattern = decode_chat_pattern(chat.extra.clone())
+        let text = app.overhead_chat_text(server_id, chat.text.clone())
+        app.player_ecs.set_overhead_chat(ecs_index, game.ecs.OverheadChatOpts {
+            text,
+            color: .Some(chat.color),
+            effect: .Some(chat.effect),
+            mod_icon: .Some(-1),
+            duration: .Some(OVERHEAD_CHAT_LINGER_TICKS),
+            pattern,
+        })
+        app.on_player_public_chat(server_id, chat.text.clone(), chat.player_type, .Some(mod_icon), chat.auto_chat)
+    }
+
+    // Forced chats, styled by their public-chat messages.
+    for (server_id, forced) in actions.forced_chats.entries() {
+        if forced.is_empty() {
+            continue
+        }
+        let ecs_index: i32 = match app.player_ecs.get_index_for_server_id(server_id) {
+            .Some(idx) => idx,
+            .None => ensure_player(mut app, server_id, EnsurePlayerOpts {}),
+        }
+        let style = app.player_sync_manager.public_chat_styles.get_cloned(server_id)
+        let style_color: i32 = match style.clone() {
+            .Some(s) => s.color,
+            .None => 0,
+        }
+        let style_effect: i32 = match style.clone() {
+            .Some(s) => s.effect,
+            .None => 0,
+        }
+        let style_pattern: Option<Vec<i32>> = match style {
+            .Some(s) => decode_chat_pattern(s.pattern),
+            .None => .None,
+        }
+        let text = app.overhead_chat_text(server_id, forced.clone())
+        app.player_ecs.set_overhead_chat(ecs_index, game.ecs.OverheadChatOpts {
+            text,
+            color: .Some(style_color),
+            effect: .Some(style_effect),
+            mod_icon: .Some(-1),
+            duration: .Some(OVERHEAD_CHAT_LINGER_TICKS),
+            pattern: style_pattern,
+        })
+    }
+    app.player_sync_manager.public_chat_styles.clear()
+
+    // Hitsplats.
+    for (server_id, hits) in actions.hitsplats.entries() {
+        for entry in hits.view_of() {
+            let payload = game.HitsplatEventPayload {
+                target_kind: .Player,
+                target_id: server_id,
+                damage: entry.damage,
+                style: .Some(entry.type_),
+                tick: .Some(frame_tick),
+                type2: .Some(entry.type2),
+                damage2: .Some(entry.damage2),
+                delay_cycles: .Some(entry.delay_cycles),
+            }
+            app.actor_event_hooks.notify_actor_hitsplat(payload.clone())
+            match move app.renderer {
+                .Some(renderer) => {
+                    app.renderer = .None
+                    renderer.register_hitsplat(mut app, payload.clone())
+                    app.renderer = match move app.renderer {
+                        .Some(existing) => {
+                            render.WebGLOsrsRenderer.release(move existing)
+                            .Some(move renderer)
+                        },
+                        .None => .Some(move renderer),
+                    }
+                }
+                .None => {
+                    app.renderer = .None
+                    app.hitsplat_flush.queue_hitsplat(game.HitsplatPayload {
+                        target_type: "player".clone(),
+                        target_id: payload.target_id,
+                        damage: payload.damage,
+                        style: payload.style,
+                        type2: payload.type2,
+                        damage2: payload.damage2,
+                        delay_cycles: payload.delay_cycles,
+                        tick: payload.tick ?? 0,
+                    })
+                }
+            }
+        }
+    }
+
+    // Health bars.
+    for (server_id, bars) in actions.health_bars.entries() {
+        for bar in bars.view_of() {
+            app.actor_event_hooks.notify_actor_health(game.HealthBarEvent {
+                actor_kind: .Player,
+                server_id,
+                bar_id: bar.id,
+                health: bar.health,
+                health2: bar.health2,
+                removed: bar.removed,
+            })
+            let entry = render.PlayerHealthBarUpdateEvent {
+                server_id,
+                bar: render.PlayerHealthBarUpdate {
+                    id: bar.id,
+                    cycle: bar.cycle,
+                    health: bar.health,
+                    health2: bar.health2,
+                    cycle_offset: bar.cycle_offset,
+                    removed: if bar.removed { .Some(true) } else { .None },
+                },
+            }
+            match move app.renderer {
+                .Some(renderer) => {
+                    app.renderer = .None
+                    renderer.register_player_health_bar_update(mut app, entry)
+                    app.renderer = match move app.renderer {
+                        .Some(existing) => {
+                            render.WebGLOsrsRenderer.release(move existing)
+                            .Some(move renderer)
+                        },
+                        .None => .Some(move renderer),
+                    }
+                }
+                .None => {
+                    app.renderer = .None
+                    app.hitsplat_flush.queue_player_health_bar(game.HealthBarPayload {
+                        server_id: entry.server_id,
+                        bar_id: entry.bar.id,
+                        health: entry.bar.health,
+                        health2: entry.bar.health2,
+                        cycle: entry.bar.cycle,
+                        cycle_offset: entry.bar.cycle_offset,
+                        removed: entry.bar.removed,
+                    })
+                }
+            }
+        }
+    }
+
+    // Actor HSL color override (poison/freeze/venom tints).
+    for (server_id, override) in actions.color_overrides.entries() {
+        match app.player_ecs.get_index_for_server_id(server_id) {
+            .Some(ecs_index) => app.player_ecs.set_color_override(
+                ecs_index,
+                override.hue,
+                override.sat,
+                override.lum,
+                override.amount,
+                override.start_cycle,
+                override.end_cycle,
+            ),
+            .None => {}
+        }
+    }
+
+    // Deferred movement after update blocks.
+    for movement in mut actions.movements_post {
+        apply_movement_update(mut app, mut movement)
+    }
+
+    app.player_sync_manager.has_processed_frame = true
+}
+
+/// The tile the server last placed a player on (not the interpolated draw
+/// position).
+pub fn get_player_server_tile(app: game.App, server_id: i32) -> Option<ServerTile> {
+    resolve_base_tile(app, server_id, .None)
+}
+
+/// Apply an interaction index to a player (public entry, TS
+/// `applyInteractionIndex`).
+pub fn apply_player_interaction_index(mut app: game.App, server_id: i32, interaction_index: Option<i32>) needs { host.Cache, host.Log, host.Clock } {
+    set_interaction_target(mut app, server_id, interaction_index)
+}
+
+fn ensure_player(mut app: game.App, server_id: i32, opts: EnsurePlayerOpts) -> i32 needs { host.Log, host.Cache, host.Clock } {
+    let ecs_index: i32 = match app.player_ecs.get_index_for_server_id(server_id) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = app.player_ecs.allocate_player(server_id)
+            let fallback_tile_x: i32 = match opts.tile_x {
+                .Some(v) => v,
+                .None => 0,
+            }
+            let fallback_tile_y: i32 = match opts.tile_y {
+                .Some(v) => v,
+                .None => 0,
+            }
+            let sub_x: i32 = match opts.sub_x {
+                .Some(v) => v,
+                .None => default_sub(fallback_tile_x),
+            }
+            let sub_y: i32 = match opts.sub_y {
+                .Some(v) => v,
+                .None => default_sub(fallback_tile_y),
+            }
+            let tile_x: i32 = match opts.tile_x {
+                .Some(v) => v,
+                .None => js.sar(sub_x, 7),
+            }
+            let tile_y: i32 = match opts.tile_y {
+                .Some(v) => v,
+                .None => js.sar(sub_y, 7),
+            }
+            let base_level: i32 = match opts.level {
+                .Some(v) => v,
+                .None => 0,
+            }
+            let level = app.resolve_player_plane(tile_x, tile_y, base_level)
+            app.player_ecs.teleport(idx, tile_x, tile_y, .Some(level))
+            app.player_ecs.set_running(idx, match opts.running {
+                .Some(r) => r,
+                .None => false,
+            })
+            match move app.player_movement_sync.get_state(server_id) {
+                .Some(_) => {}
+                .None => app.player_movement_sync.register_entity(server_id, idx, game.movement.TileCoord { x: tile_x, y: tile_y }, level, sub_x, sub_y),
+            }
+            idx
+        }
+    }
+    // Keep the OSRS-style global player index array in sync.
+    if server_id >= 0 && server_id.to_u64() < app.client_state.players.len() {
+        app.client_state.players[server_id.to_u64()] = .Some(game.ClientEntity { index: .Some(server_id) })
+    }
+    ecs_index
+}
+
+fn apply_movement_update(mut app: game.App, mut movement: game.movement.MovementUpdate) needs { host.Cache, host.Log, host.Clock } {
+    let ecs_index = ensure_player(mut app, movement.server_id, EnsurePlayerOpts {
+        sub_x: movement.sub_x,
+        sub_y: movement.sub_y,
+        level: .Some(movement.level),
+        running: movement.running,
+    })
+    let sub_x: i32 = match movement.sub_x {
+        .Some(v) => v,
+        .None => default_sub(js.sar(app.player_ecs.get_x(ecs_index), 7)),
+    }
+    let sub_y: i32 = match movement.sub_y {
+        .Some(v) => v,
+        .None => default_sub(js.sar(app.player_ecs.get_y(ecs_index), 7)),
+    }
+    let tile_x = js.sar(sub_x, 7)
+    let tile_y = js.sar(sub_y, 7)
+    let effective_level = app.resolve_player_plane(tile_x, tile_y, movement.level)
+    movement.sub_x = .Some(sub_x)
+    movement.sub_y = .Some(sub_y)
+    movement.ecs_index = ecs_index
+    movement.level = effective_level
+    let cancel_server_id: i32 = -1
+    let sync = game.movement.PlayerMovementSync.new()
+    std.mem.swap(mut sync, mut app.player_movement_sync)
+    let player_ecs = game.ecs.PlayerEcs.new()
+    std.mem.swap(mut player_ecs, mut app.player_ecs)
+    let npc_ecs = game.ecs.NpcEcs.new()
+    std.mem.swap(mut npc_ecs, mut app.npc_ecs)
+    let (path, teleported) = sync.receive_update(
+        mut player_ecs,
+        mut npc_ecs,
+        true,
+        mut movement,
+        { (x, y, plane) -> i32 => app.resolve_player_plane(x, y, plane) },
+        true,
+        { (x, y, plane) -> i32 =>
+            match app.renderer {
+                .Some(r) => game.collision_flag_view(r, app, plane, x, y),
+                .None => 0,
+            }
+        },
+        true,
+        { (entity_index, fine_x, fine_y) -> Option<(i32, i32)> =>
+            match app.renderer {
+                .Some(r) => match r.project_deck_to_world(entity_index, fine_x.to_f64(), fine_y.to_f64()) {
+                    .Some(point) => .Some((point.x.to_i32(), point.y.to_i32())),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+        { entity_index =>
+            match app.world_view_manager.get_world_entity(entity_index) {
+                .Some(entity) => if entity.has_position { .Some(entity.position.orientation.to_i32()) } else { .None },
+                .None => .None,
+            }
+        },
+        true,
+        { server_id => cancel_server_id = server_id },
+    )
+    std.mem.swap(mut sync, mut app.player_movement_sync)
+    std.mem.swap(mut player_ecs, mut app.player_ecs)
+    std.mem.swap(mut npc_ecs, mut app.npc_ecs)
+    if cancel_server_id >= 0 {
+        let seq_lookup = game.PreloadedSeqLookup.for_app(mut app, [app.player_anim_controller.state_for(cancel_server_id).seq_id])
+        app.player_anim_controller.cancel_sequence_on_move(mut app.player_ecs, mut seq_lookup, cancel_server_id)
+    }
+    match movement.running {
+        .Some(running) => app.player_ecs.set_running(ecs_index, running),
+        .None => {}
+    }
+    app.player_ecs.set_level(ecs_index, effective_level)
+    // Avoid forcing targetRot to the final orientation when the update
+    // includes step directions (each step carries its own rotation).
+    match movement.orientation {
+        .Some(orientation) => {
+            let has_step_directions = match movement.directions {
+                .Some(dirs) => !dirs.is_empty(),
+                .None => false,
+            }
+            if !has_step_directions {
+                app.player_ecs.set_target_rot(ecs_index, orientation)
+            }
+        }
+        .None => {
+            match movement.rotation {
+                .Some(rotation) => {
+                    if movement.snap == .Some(true) {
+                        app.player_ecs.set_rotation_immediate(ecs_index, rotation)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if teleported {
+        app.player_ecs.teleport(ecs_index, tile_x, tile_y, .Some(movement.level))
+        if movement.server_id == app.client_state.local_player_index {
+            app.client_state.destination_x = 0
+            app.client_state.destination_y = 0
+            app.client_state.destination_world_x = 0
+            app.client_state.destination_world_y = 0
+        }
+    }
+}
+
+fn schedule_forced_movement(mut app: game.App, server_id: i32, update: ForcedMovementUpdate, movement: Option<game.movement.MovementUpdate>) {
+    let ecs_index = match app.player_ecs.get_index_for_server_id(server_id) {
+        .Some(idx) => idx,
+        .None => return,
+    }
+    let has_abs = update.start_tile_x.is_some() && update.start_tile_y.is_some() && update.end_tile_x.is_some() && update.end_tile_y.is_some()
+    let base: Option<ServerTile> = if has_abs { .None } else { resolve_base_tile(app, server_id, movement) }
+    if !has_abs && base.is_none() {
+        return
+    }
+    let start_tile_x: i32 = match update.start_tile_x {
+        .Some(v) => v,
+        .None => match base {
+            .Some(b) => b.tile_x + update.start_delta_x,
+            .None => update.start_delta_x,
+        },
+    }
+    let start_tile_y: i32 = match update.start_tile_y {
+        .Some(v) => v,
+        .None => match base {
+            .Some(b) => b.tile_y + update.start_delta_y,
+            .None => update.start_delta_y,
+        },
+    }
+    let end_tile_x: i32 = match update.end_tile_x {
+        .Some(v) => v,
+        .None => match base {
+            .Some(b) => b.tile_x + update.end_delta_x,
+            .None => update.end_delta_x,
+        },
+    }
+    let end_tile_y: i32 = match update.end_tile_y {
+        .Some(v) => v,
+        .None => match base {
+            .Some(b) => b.tile_y + update.end_delta_y,
+            .None => update.end_delta_y,
+        },
+    }
+    let start_sub_x = js.shl(start_tile_x, 7) + 64
+    let start_sub_y = js.shl(start_tile_y, 7) + 64
+    let end_sub_x = js.shl(end_tile_x, 7) + 64
+    let end_sub_y = js.shl(end_tile_y, 7) + 64
+    let end_cycle = update.end_cycle
+    // Forced-move orientation is already in RS rotation units (0..2047).
+    let orientation = update.direction & 2047
+    app.player_ecs.start_forced_movement(ecs_index, update.start_cycle, end_cycle, start_sub_x, start_sub_y, end_sub_x, end_sub_y, orientation)
+    app.player_ecs.set_running(ecs_index, false)
+    match move app.player_movement_sync.get_state(server_id) {
+        .Some(state) => {
+            state.set_tile(game.movement.TileCoord { x: end_tile_x, y: end_tile_y }, end_sub_x, end_sub_y, app.player_ecs.get_level(ecs_index))
+            state.last_orientation = orientation
+            app.player_movement_sync.replace_state(state)
+        }
+        .None => {}
+    }
+}
+
+fn emit_spot_animation(mut app: game.App, server_id: i32, updates: Vec<SpotAnimationUpdate>) needs { host.Log, host.Cache, host.Clock } {
+    if updates.is_empty() {
+        return
+    }
+    let ecs_index = match app.player_ecs.get_index_for_server_id(server_id) {
+        .Some(idx) => idx,
+        .None => return,
+    }
+    for update in updates.view_of() {
+        let spot_id = update.id
+        let start_cycle = update.delay
+        if spot_id >= 0 {
+            app.last_cast_spot_start_cycle_by_player.insert(server_id, start_cycle)
+            app.last_spot_graphic_by_player.insert(server_id, spot_id)
+        } else {
+            let _ = app.last_cast_spot_start_cycle_by_player.remove(server_id)
+            let _ = app.last_spot_graphic_by_player.remove(server_id)
+        }
+        app.register_spot_animation(server_id, ecs_index, spot_id, update.height, start_cycle)
+        app.actor_event_hooks.notify_actor_graphic(game.ActorGraphicUpdate {
+            actor_kind: .Player,
+            server_id,
+            graphic: spot_id,
+        })
+    }
+}
+
+fn apply_appearance_update(mut app: game.App, server_id: i32, appearance: AppearanceUpdate) needs { host.Cache, host.Log, host.Clock } {
+    if appearance.payload.is_empty() {
+        return
+    }
+    let decoded = match decode_appearance_binary(appearance.payload.view_of()) {
+        .Some(decoded) => decoded,
+        .None => return,
+    }
+    // Ammo is not part of the 12-slot composition wire format; splice it in.
+    let equip = decoded.equipment.clone()
+    if decoded.ammo_item_id > 0 && equip.len() > 10 {
+        equip[10] = decoded.ammo_item_id
+    }
+    let equip_qty: Vec<i32> = std.Vec.filled(14, 0)
+    equip_qty[3] = if decoded.weapon_quantity < 0 { 0 } else { decoded.weapon_quantity }
+    equip_qty[10] = if decoded.ammo_quantity < 0 { 0 } else { decoded.ammo_quantity }
+    let data = game.BitstreamAppearance {
+        name: decoded.name.clone(),
+        combat_level: .Some(decoded.combat_level),
+        is_hidden: decoded.is_hidden,
+        appearance: .Some(game.PlayerAppearancePayload {
+            gender: decoded.gender,
+            pronouns: .Some(decoded.pronouns),
+            colors: .Some(decoded.colors.clone()),
+            kits: .Some(decoded.kits.clone()),
+            equip: .Some(equip),
+            equip_qty: .Some(equip_qty),
+            prayer_icon: decoded.head_icon_prayer,
+            skull_icon: if decoded.head_icon_pk >= 0 { decoded.head_icon_pk } else { -1 },
+            npc_transformation_id: decoded.npc_transformation_id,
+            color_texture_overrides: decoded.color_texture_overrides.clone(),
+            jaw_item: decoded.jaw_item_id,
+        }),
+        anim: .Some(game.ecs.PlayerAnimSet {
+            idle: .Some(decoded.anim.idle),
+            walk: .Some(decoded.anim.walk),
+            walk_back: .Some(decoded.anim.walk_back),
+            walk_left: .Some(decoded.anim.walk_left),
+            walk_right: .Some(decoded.anim.walk_right),
+            run: .Some(decoded.anim.run),
+        }),
+    }
+    app.on_player_appearance_update(server_id, data)
+}
+
+fn apply_face_dir(mut app: game.App, server_id: i32, dir: i32) needs { host.Cache, host.Log, host.Clock } {
+    let ecs_index = match app.player_ecs.get_index_for_server_id(server_id) {
+        .Some(idx) => idx,
+        .None => return,
+    }
+    let orientation = dir & 2047
+    let is_moving = app.player_ecs.is_moving(ecs_index)
+    // Face direction is assigned immediately when idle.
+    if !is_moving {
+        app.player_ecs.set_target_rot(ecs_index, orientation)
+        match move app.player_movement_sync.get_state(server_id) {
+            .Some(state) => {
+                state.last_orientation = orientation
+                app.player_movement_sync.replace_state(state)
+            }
+            .None => {}
+        }
+    } else {
+        app.player_ecs.set_face_dir(ecs_index, orientation)
+    }
+}
+
+fn resolve_base_tile(app: game.App, server_id: i32, movement: Option<game.movement.MovementUpdate>) -> Option<ServerTile> {
+    match movement.clone() {
+        .Some(m) => {
+            match m.sub_x {
+                .Some(sub_x) => {
+                    match m.sub_y {
+                        .Some(sub_y) => {
+                            return .Some(ServerTile { tile_x: js.sar(sub_x, 7), tile_y: js.sar(sub_y, 7) })
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match move app.player_movement_sync.get_state(server_id) {
+        .Some(state) => {
+            return .Some(ServerTile { tile_x: state.tile_x, tile_y: state.tile_y })
+        }
+        .None => {}
+    }
+    match app.player_ecs.get_index_for_server_id(server_id) {
+        .Some(ecs_index) => .Some(ServerTile {
+            tile_x: js.sar(app.player_ecs.get_x(ecs_index), 7),
+            tile_y: js.sar(app.player_ecs.get_y(ecs_index), 7),
+        }),
+        .None => .None,
+    }
+}
+
+fn compute_orientation(own_x: i32, own_y: i32, target_x: i32, target_y: i32) -> Option<i32> {
+    if own_x == target_x && own_y == target_y {
+        return .None
+    }
+    .Some(rs.utils.face_angle_rs(own_x.to_f64(), own_y.to_f64(), target_x.to_f64(), target_y.to_f64()))
+}
+
+fn set_interaction_target(mut app: game.App, server_id: i32, interaction_index: Option<i32>) needs { host.Cache, host.Log, host.Clock } {
+    let ecs_index = match app.player_ecs.get_index_for_server_id(server_id) {
+        .Some(idx) => idx,
+        .None => return,
+    }
+    let normalized: i32 = match interaction_index {
+        .Some(v) => {
+            if v >= 0 && rs.interaction.is_valid_interaction_index(v) { v } else { rs.interaction.NO_INTERACTION }
+        }
+        .None => rs.interaction.NO_INTERACTION,
+    }
+
+    if normalized == rs.interaction.NO_INTERACTION {
+        app.player_ecs.set_interaction_index(ecs_index, .None)
+        app.on_player_interaction_index(server_id, normalized)
+        return
+    }
+
+    app.player_ecs.set_interaction_index(ecs_index, .Some(normalized))
+    app.on_player_interaction_index(server_id, normalized)
+
+    let decoded = match rs.interaction.decode_interaction_index(normalized) {
+        .Some(target) => target,
+        .None => return,
+    }
+    let own_x = app.player_ecs.get_x(ecs_index)
+    let own_y = app.player_ecs.get_y(ecs_index)
+
+    let target_pos: Option<(i32, i32)> = match decoded.target_type {
+        .Npc => {
+            match app.npc_ecs.get_ecs_id_for_server(decoded.id) {
+                .Some(npc_index) => {
+                    let map_id = app.npc_ecs.get_map_id(npc_index)
+                    let map_x = js.ushr(map_id, 8) & 0xff
+                    let map_y = map_id & 0xff
+                    let local_x = app.npc_ecs.get_x(npc_index)
+                    let local_y = app.npc_ecs.get_y(npc_index)
+                    .Some((js.shl(map_x, 13) + local_x, js.shl(map_y, 13) + local_y))
+                }
+                .None => .None,
+            }
+        }
+        .Player => {
+            match app.player_ecs.get_index_for_server_id(decoded.id) {
+                .Some(target_ecs) => .Some((app.player_ecs.get_x(target_ecs), app.player_ecs.get_y(target_ecs))),
+                .None => .None,
+            }
+        }
+    }
+    let (target_x, target_y) = match target_pos {
+        .Some(pos) => pos,
+        .None => return,
+    }
+    let orientation = match compute_orientation(own_x, own_y, target_x, target_y) {
+        .Some(v) => v,
+        .None => return,
+    }
+    // TargetIndex-facing is applied even while moving.
+    app.player_ecs.set_target_rot(ecs_index, orientation)
+    match move app.player_movement_sync.get_state(server_id) {
+        .Some(state) => {
+            state.last_orientation = orientation
+            app.player_movement_sync.replace_state(state)
+        }
+        .None => {}
+    }
+}
+
+/// Distinct movement sequences of one player (ported for parity; the TS
+/// helper is currently uncalled).
+fn collect_movement_seqs(ecs: game.ecs.PlayerEcs, ecs_index: i32) -> Vec<i32> {
+    let seqs: Vec<i32> = []
+    let keys: [game.ecs.PlayerAnimKey; 8] = [
+        .Walk,
+        .WalkBack,
+        .WalkLeft,
+        .WalkRight,
+        .Run,
+        .RunBack,
+        .RunLeft,
+        .RunRight,
+    ]
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let key = keys[ki]
+        ki += 1
+        let seq = ecs.get_anim_seq(ecs_index, key)
+        if seq >= 0 {
+            let seen = false
+            for existing in seqs.view_of() {
+                if existing == seq {
+                    seen = true
+                }
+            }
+            if !seen {
+                seqs.push(seq)
+            }
+        }
+    }
+    seqs
+}

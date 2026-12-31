@@ -10,7 +10,9 @@ export interface GlEnv {
     imageSource?: (id: number) => TexImageSource;
 }
 
-export function glImports(env: GlEnv) {
+// Every `gl_*` import crosses the wasm boundary as JS numbers (i32/f32/f64
+// parameters and i32 returns; slices arrive as pointer/length number pairs).
+export function glImports(env: GlEnv): Record<string, (...args: number[]) => number | void> {
     const contexts = [env.canvases.scene, env.canvases.ui].map((c) => {
         const gl = c.getContext("webgl2");
         if (!gl) throw new Error("WebGL2 is not available");
@@ -39,7 +41,7 @@ export function glImports(env: GlEnv) {
     const programs = new Map<number, WebGLProgram>();
     const shaders = new Map<number, WebGLShader>();
     const buffers = new Map<number, WebGLBuffer>();
-    const vertexArrays = new Map<number, WebGLVertexArray>();
+    const vertexArrays = new Map<number, WebGLVertexArrayObject>();
     const textures = new Map<number, WebGLTexture>();
     const framebuffers = new Map<number, WebGLFramebuffer>();
     const renderbuffers = new Map<number, WebGLRenderbuffer>();
@@ -57,7 +59,7 @@ export function glImports(env: GlEnv) {
         const key = programId + ":" + name;
         const existing = locationByKey.get(key);
         if (existing !== undefined) return existing;
-        const loc = gl.getUniformLocation(program, name);
+        const loc = gl.getUniformLocation(program as WebGLProgram, name);
         if (!loc) return 0;
         const id = nextId++;
         locations.set(id, loc);
@@ -67,7 +69,10 @@ export function glImports(env: GlEnv) {
     const locOf = (id: number) => (id === 0 ? null : locations.get(id) ?? null);
     const blobBytes = (id: number, offset: number, len: number) => env.blob(id).subarray(offset, offset + len);
     const blobView = (bytes: Uint8Array, type: number) => {
-        const ctors: Record<number, new (buffer: ArrayBufferLike, byteOffset: number, length: number) => ArrayBufferView> = {
+        const ctors: Record<
+            number,
+            { new (buffer: ArrayBufferLike, byteOffset: number, length: number): ArrayBufferView; BYTES_PER_ELEMENT: number }
+        > = {
             [gl.FLOAT]: Float32Array,
             [gl.INT]: Int32Array,
             [gl.UNSIGNED_INT]: Uint32Array,
@@ -82,7 +87,7 @@ export function glImports(env: GlEnv) {
         } catch {
             const buf = new ArrayBuffer(count * Ctor.BYTES_PER_ELEMENT);
             new Uint8Array(buf).set(bytes.subarray(0, count * Ctor.BYTES_PER_ELEMENT));
-            return new Ctor(buf);
+            return new Ctor(buf, 0, count);
         }
     };
     const extCache = new Map<string, unknown>();
@@ -130,6 +135,15 @@ export function glImports(env: GlEnv) {
         },
         gl_disable: (cap) => {
             gl.disable(cap >>> 0);
+        },
+        gl_is_enabled: (cap) => {
+            return gl.isEnabled(cap >>> 0) ? 1 : 0;
+        },
+        gl_provoking_vertex: (mode) => {
+            const epv = ext("WEBGL_provoking_vertex") as { provokingVertexWEBGL(mode: number): void } | null;
+            if (!epv) return 0;
+            epv.provokingVertexWEBGL(mode >>> 0);
+            return 1;
         },
         gl_color_mask: (red, green, blue, alpha) => {
             gl.colorMask(red !== 0, green !== 0, blue !== 0, alpha !== 0);
@@ -218,55 +232,55 @@ export function glImports(env: GlEnv) {
             shaders.delete(shader);
         },
         gl_shader_source: (shader, sourcePtr, sourceLen) => {
-            gl.shaderSource(shaders.get(shader) ?? null, str(sourcePtr, sourceLen));
+            gl.shaderSource(shaders.get(shader)!, str(sourcePtr, sourceLen));
         },
         gl_compile_shader: (shader) => {
-            gl.compileShader(shaders.get(shader) ?? null);
+            gl.compileShader(shaders.get(shader)!);
         },
         gl_get_shader_parameter: (shader, pname) => {
-            return paramNum(gl.getShaderParameter(shaders.get(shader) ?? null, pname >>> 0));
+            return paramNum(gl.getShaderParameter(shaders.get(shader)!, pname >>> 0));
         },
         gl_get_shader_info_log: (shader, outPtr, outLen) => {
-            return writeText(outPtr, outLen, gl.getShaderInfoLog(shaders.get(shader) ?? null) ?? "");
+            return writeText(outPtr, outLen, gl.getShaderInfoLog(shaders.get(shader)!) ?? "");
         },
         gl_attach_shader: (program, shader) => {
-            gl.attachShader(programs.get(program) ?? null, shaders.get(shader) ?? null);
+            gl.attachShader(programs.get(program)!, shaders.get(shader)!);
         },
         gl_link_program: (program) => {
-            gl.linkProgram(programs.get(program) ?? null);
+            gl.linkProgram(programs.get(program)!);
         },
         gl_get_program_parameter: (program, pname) => {
-            return paramNum(gl.getProgramParameter(programs.get(program) ?? null, pname >>> 0));
+            return paramNum(gl.getProgramParameter(programs.get(program)!, pname >>> 0));
         },
         gl_get_program_info_log: (program, outPtr, outLen) => {
-            return writeText(outPtr, outLen, gl.getProgramInfoLog(programs.get(program) ?? null) ?? "");
+            return writeText(outPtr, outLen, gl.getProgramInfoLog(programs.get(program)!) ?? "");
         },
         gl_use_program: (program) => {
-            gl.useProgram(programs.get(program) ?? null);
+            gl.useProgram(programs.get(program)!);
         },
         gl_get_uniform_location: (program, namePtr, nameLen) => {
-            return uniformLocation(programs.get(program) ?? null, program, str(namePtr, nameLen));
+            return uniformLocation(programs.get(program)!, program, str(namePtr, nameLen));
         },
         gl_active_uniform_name: (program, index, outPtr, outLen) => {
-            return writeText(outPtr, outLen, gl.getActiveUniform(programs.get(program) ?? null, index)?.name ?? "");
+            return writeText(outPtr, outLen, gl.getActiveUniform(programs.get(program)!, index)?.name ?? "");
         },
         gl_active_uniform_type: (program, index) => {
-            return gl.getActiveUniform(programs.get(program) ?? null, index)?.type ?? 0;
+            return gl.getActiveUniform(programs.get(program)!, index)?.type ?? 0;
         },
         gl_active_uniform_size: (program, index) => {
-            return gl.getActiveUniform(programs.get(program) ?? null, index)?.size ?? 0;
+            return gl.getActiveUniform(programs.get(program)!, index)?.size ?? 0;
         },
         gl_get_uniform_block_index: (program, namePtr, nameLen) => {
-            return gl.getUniformBlockIndex(programs.get(program) ?? null, str(namePtr, nameLen));
+            return gl.getUniformBlockIndex(programs.get(program)!, str(namePtr, nameLen));
         },
         gl_active_uniform_block_name: (program, index, outPtr, outLen) => {
-            return writeText(outPtr, outLen, gl.getActiveUniformBlockName(programs.get(program) ?? null, index) ?? "");
+            return writeText(outPtr, outLen, gl.getActiveUniformBlockName(programs.get(program)!, index) ?? "");
         },
         gl_uniform_block_binding: (program, block_index, base) => {
-            gl.uniformBlockBinding(programs.get(program) ?? null, block_index >>> 0, base >>> 0);
+            gl.uniformBlockBinding(programs.get(program)!, block_index >>> 0, base >>> 0);
         },
         gl_bind_attrib_location: (program, index, namePtr, nameLen) => {
-            gl.bindAttribLocation(programs.get(program) ?? null, index, str(namePtr, nameLen));
+            gl.bindAttribLocation(programs.get(program)!, index, str(namePtr, nameLen));
         },
         gl_create_buffer: () => {
             return addId(buffers, gl.createBuffer());
@@ -277,10 +291,10 @@ export function glImports(env: GlEnv) {
             buffers.delete(buffer);
         },
         gl_bind_buffer: (target, buffer) => {
-            gl.bindBuffer(target >>> 0, buffers.get(buffer) ?? null);
+            gl.bindBuffer(target >>> 0, buffers.get(buffer)!);
         },
         gl_bind_buffer_base: (target, index, buffer) => {
-            gl.bindBufferBase(target >>> 0, index >>> 0, buffers.get(buffer) ?? null);
+            gl.bindBufferBase(target >>> 0, index >>> 0, buffers.get(buffer)!);
         },
         gl_buffer_data_size: (target, byte_length, usage) => {
             gl.bufferData(target >>> 0, byte_length, usage >>> 0);
@@ -336,7 +350,7 @@ export function glImports(env: GlEnv) {
             vertexArrays.delete(vertex_array);
         },
         gl_bind_vertex_array: (vertex_array) => {
-            gl.bindVertexArray(vertexArrays.get(vertex_array) ?? null);
+            gl.bindVertexArray(vertexArrays.get(vertex_array)!);
         },
         gl_vertex_attrib_pointer: (index, size, type_, normalized, stride, offset) => {
             gl.vertexAttribPointer(index, size, type_ >>> 0, normalized !== 0, stride, offset);
@@ -365,7 +379,7 @@ export function glImports(env: GlEnv) {
             textures.delete(texture);
         },
         gl_bind_texture: (target, texture) => {
-            gl.bindTexture(target >>> 0, textures.get(texture) ?? null);
+            gl.bindTexture(target >>> 0, textures.get(texture)!);
         },
         gl_active_texture: (unit) => {
             gl.activeTexture((gl.TEXTURE0 + (unit >>> 0)) >>> 0);
@@ -451,16 +465,16 @@ export function glImports(env: GlEnv) {
             framebuffers.delete(framebuffer);
         },
         gl_bind_framebuffer: (target, framebuffer) => {
-            gl.bindFramebuffer(target >>> 0, framebuffers.get(framebuffer) ?? null);
+            gl.bindFramebuffer(target >>> 0, framebuffers.get(framebuffer)!);
         },
         gl_framebuffer_texture_2d: (target, attachment, tex_target, texture, level) => {
-            gl.framebufferTexture2D(target >>> 0, attachment >>> 0, tex_target >>> 0, textures.get(texture) ?? null, level);
+            gl.framebufferTexture2D(target >>> 0, attachment >>> 0, tex_target >>> 0, textures.get(texture)!, level);
         },
         gl_framebuffer_texture_layer: (target, attachment, texture, level, layer) => {
-            gl.framebufferTextureLayer(target >>> 0, attachment >>> 0, textures.get(texture) ?? null, level, layer);
+            gl.framebufferTextureLayer(target >>> 0, attachment >>> 0, textures.get(texture)!, level, layer);
         },
         gl_framebuffer_renderbuffer: (target, attachment, rb_target, renderbuffer) => {
-            gl.framebufferRenderbuffer(target >>> 0, attachment >>> 0, rb_target >>> 0, renderbuffers.get(renderbuffer) ?? null);
+            gl.framebufferRenderbuffer(target >>> 0, attachment >>> 0, rb_target >>> 0, renderbuffers.get(renderbuffer)!);
         },
         gl_draw_buffers: (buffersPtr, buffersLen) => {
             gl.drawBuffers(Array.from(u32v(buffersPtr, buffersLen)));
@@ -477,7 +491,7 @@ export function glImports(env: GlEnv) {
             renderbuffers.delete(renderbuffer);
         },
         gl_bind_renderbuffer: (target, renderbuffer) => {
-            gl.bindRenderbuffer(target >>> 0, renderbuffers.get(renderbuffer) ?? null);
+            gl.bindRenderbuffer(target >>> 0, renderbuffers.get(renderbuffer)!);
         },
         gl_renderbuffer_storage_multisample: (target, samples, internal_format, width, height) => {
             gl.renderbufferStorageMultisample(target >>> 0, samples, internal_format >>> 0, width, height);
@@ -611,13 +625,13 @@ export function glImports(env: GlEnv) {
             queries.delete(query);
         },
         gl_begin_query: (target, query) => {
-            gl.beginQuery(target >>> 0, queries.get(query) ?? null);
+            gl.beginQuery(target >>> 0, queries.get(query)!);
         },
         gl_end_query: (target) => {
             gl.endQuery(target >>> 0);
         },
         gl_get_query_parameter: (query, pname) => {
-            return Number(gl.getQueryParameter(queries.get(query) ?? null, pname >>> 0));
+            return Number(gl.getQueryParameter(queries.get(query)!, pname >>> 0));
         },
         gl_read_pixels_u8: (x, y, width, height, format, type_, outPtr, outLen) => {
             gl.readPixels(x, y, width, height, format >>> 0, type_ >>> 0, u8v(outPtr, outLen));

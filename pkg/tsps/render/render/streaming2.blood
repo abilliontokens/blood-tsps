@@ -1,0 +1,346 @@
+// Port of render/render/streaming2.ts: square input snapshots and the async
+// map load. The TS `await` becomes a job registration plus a completion
+// entry point: `queue_load_map` posts the worker job (or parks on an early
+// teleport build) and `complete_load_map` runs the post-await logic when
+// the shell routes the finished job here. Methods on
+// render.WebGLOsrsRenderer (TS `host.`); `host.osrsClient.*` becomes `app.*`.
+// Plugin object settings, HD materials, roof cutaway geometry and weather
+// ground are dropped (off branch kept).
+namespace render
+
+/// One in-flight `queueLoadMap` continuation (job id is the map key).
+pub struct PendingMapLoad {
+    pub map_x: i32
+    pub map_y: i32
+    pub stream_generation: Option<i32>
+    pub loc_reload_batch_id: Option<i32>
+    pub definition_epoch: i32
+    pub loc_reload_version: i32
+    pub queued_at: f64
+    pub region_replacements: std.Map<i32, render.MapRegionReplacement>
+    pub input: render.loader.SdMapLoaderInput
+}
+
+fn streaming2_same_replacement(a: render.MapRegionReplacement, b: render.MapRegionReplacement) -> bool {
+    if a.terrain_data.len() != b.terrain_data.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.terrain_data.len() {
+        if a.terrain_data[i] != b.terrain_data[i] {
+            return false
+        }
+        i += 1
+    }
+    let a_object: Vec<i8> = match a.object_data.clone() {
+        .Some(v) => v,
+        .None => []
+    }
+    let b_object: Vec<i8> = match b.object_data.clone() {
+        .Some(v) => v,
+        .None => []
+    }
+    if a_object.len() != b_object.len() {
+        return false
+    }
+    let j: u64 = 0
+    while j < a_object.len() {
+        if a_object[j] != b_object[j] {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+
+/// TS squareInput.
+pub fn WebGLOsrsRenderer.square_input(mut r: render.WebGLOsrsRenderer, mut app: game.App, map_x: i32, map_y: i32, door_only: bool, loc_only: bool, instance: Option<render.loader.InstanceInput>) -> render.loader.SdMapLoaderInput needs { host.Dom } {
+    // The scenery plugin is dropped: farOnly is always false.
+    let far_only: bool = false
+    let max_level: i32 = if r.max_level < 0 {
+        0
+    } else if r.max_level > rs.scene.MAX_LEVELS - 1 {
+        rs.scene.MAX_LEVELS - 1
+    } else {
+        r.max_level
+    }
+    let extra_locs: Vec<render.loader.SdMapExtraLoc> = match instance.clone() {
+        .Some(inst) => {
+            let _inst = inst
+            r.get_instance_extra_locs(map_x, map_y)
+        }
+        .None => {
+            r.get_extra_locs_for_map(map_x, map_y)
+        }
+    }
+    let loc_spawns: std.Map<str, render.LocSpawn> = match instance.clone() {
+        .Some(inst) => {
+            let _inst = inst
+            std.Map.new()
+        },
+        .None => r.loc_spawns.clone()
+    }
+    render.loader.snapshot_map_input(render.loader.SdMapLoaderInput {
+        far_only,
+        map_profile_enabled: render.is_map_profile_enabled(),
+        persistent_cache: true,
+        minimap_level: .Some(r.get_player_raw_plane(mut app)),
+        minimap_only: false,
+        map_x,
+        map_y,
+        max_level,
+        load_npcs: r.load_npcs && !far_only,
+        smooth_terrain: r.smooth_terrain,
+        minimize_draw_calls: !r.has_multi_draw,
+        door_only,
+        loc_only,
+        loaded_texture_ids: r.loaded_texture_ids.clone(),
+        loc_overrides: r.loc_overrides.clone(),
+        loc_spawns,
+        terrain_overrides: r.terrain_overrides.clone(),
+        map_region_replacements: r.map_region_replacements.clone(),
+        instance: match instance {
+            .Some(inp) => .Some(render.loader.InstanceInput { template_chunks: inp.template_chunks.clone(), region_x: inp.region_x, region_y: inp.region_y }),
+            .None => .None,
+        },
+        extra_locs,
+        extra_npcs: [],
+        override_render_pos: .None
+    })
+}
+
+/// TS queueLoadMap (the synchronous start; completions land in
+/// `complete_load_map`).
+pub fn WebGLOsrsRenderer.queue_load_map(mut r: render.WebGLOsrsRenderer, mut app: game.App, map_x: i32, map_y: i32, stream_generation: Option<i32>, loc_reload_batch_id: Option<i32>) needs { host.Clock, host.Log, host.Jobs, host.Dom, gl.Gl } {
+    let queued_at: f64 = host.Clock.now_ms()
+    let definition_epoch: i32 = r.definition_content_epoch
+
+    // Don't try to load maps before cache is initialized
+    if app.loaded_cache.is_none() {
+        return
+    }
+
+    // Suppress normal map streaming while an instance scene is active
+    if r.instance_active && loc_reload_batch_id.is_none() {
+        return
+    }
+
+    let _affected: std.Set<i32> = r.apply_gamemode_world_locs(mut app)
+
+    let map_id: i32 = rs.map.get_map_square_id(map_x, map_y)
+    let loc_reload_version: i32 = match r.loc_reload_versions.get_cloned(map_id) {
+        .Some(v) => v,
+        .None => 0
+    }
+    let has_batch: bool = loc_reload_batch_id.is_some()
+    let door_only: bool = has_batch && !r.pending_loc_updates.contains(map_id) && !r.pending_loc_geometry_updates.contains(map_id) && r.pending_door_loc_updates.contains(map_id)
+    let loc_only: bool = has_batch && !r.pending_loc_updates.contains(map_id) && !r.pending_door_loc_updates.contains(map_id) && r.pending_loc_geometry_updates.contains(map_id)
+    // A loc reload of the drawn instance scene builds it from its template chunks.
+    let instance: Option<render.loader.InstanceInput> = {
+        let scene: Option<render.InstanceSceneMap> = r.instance_scene_map.clone()
+        let template_chunks: Option<Vec<Vec<Vec<i32>>>> = r.instance_template_chunks.clone()
+        match scene {
+            .Some(s) => {
+                match template_chunks {
+                    .Some(chunks) => {
+                        if r.instance_active && s.map_x == map_x && s.map_y == map_y {
+                            .Some(render.loader.InstanceInput {
+                                template_chunks: chunks,
+                                region_x: r.instance_region_x,
+                                region_y: r.instance_region_y
+                            })
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
+    }
+    let input: render.loader.SdMapLoaderInput = r.square_input(mut app, map_x, map_y, door_only, loc_only, instance)
+
+    let pending: PendingMapLoad = PendingMapLoad {
+        map_x,
+        map_y,
+        stream_generation,
+        loc_reload_batch_id,
+        definition_epoch,
+        loc_reload_version,
+        queued_at,
+        region_replacements: r.map_region_replacements.clone(),
+        input: input.clone()
+    }
+
+    // A square this teleport's animation already built (GameRenderer.prepareTeleport).
+    let early_allowed: bool = stream_generation.is_none() || has_batch || input.far_only
+    if !early_allowed {
+        let dup_vm: rs.config.vartype.VarManager = app.var_manager.duplicate()
+        match r.early_scene.take(input.clone(), dup_vm) {
+            .Some(.Ready { blob_id, header }) => {
+                let _ = blob_id
+                rs.config.vartype.VarManager.release(move dup_vm)
+                r.finish_load_map(mut app, pending, false, .Some(header))
+                return
+            }
+            .Some(.Pending { job_id }) => {
+                rs.config.vartype.VarManager.release(move dup_vm)
+                r.pending_map_loads.insert(job_id, pending)
+                return
+            }
+            .Some(.Rejected { job_id }) => {
+                rs.config.vartype.VarManager.release(move dup_vm)
+                match move app.worker_pool {
+                    .Some(pool) => {
+                        let pool = pool
+                        pool.cancel_load(job_id)
+                        app.worker_pool = .Some(move pool)
+                    }
+                    .None => {
+                        app.worker_pool = .None
+                    }
+                }
+            }
+            .None => {
+                rs.config.vartype.VarManager.release(move dup_vm)
+            }
+        }
+    }
+
+    if input.map_profile_enabled {
+        host.Log.line("[map-profile] ${map_x},${map_y} queued for region build")
+    }
+    match move app.worker_pool {
+        .Some(pool) => {
+            let pool = pool
+            let job_id: i32 = pool.queue_load(input.clone())
+            app.worker_pool = .Some(move pool)
+            r.pending_map_loads.insert(job_id, pending)
+        }
+        .None => {
+            app.worker_pool = .None
+            r.finish_load_map(mut app, pending, true, .None)
+        }
+    }
+}
+
+/// The job-done routing entry point for map loads: runs the post-await
+/// logic of `queueLoadMap` for a registered job.
+pub fn WebGLOsrsRenderer.complete_load_map(mut r: render.WebGLOsrsRenderer, mut app: game.App, job_id: i32, failed: bool, map_data: Option<render.loader.SdMapData>) needs { host.Clock, host.Log, host.Jobs, host.Dom, gl.Gl } {
+    let pending: PendingMapLoad = match r.pending_map_loads.remove(job_id) {
+        .Some(p) => p,
+        .None => return
+    }
+    r.finish_load_map(mut app, pending, failed, map_data)
+}
+
+fn streaming2_failed_cleanup(mut r: render.WebGLOsrsRenderer, map_x: i32, map_y: i32, loc_reload_batch_id: Option<i32>) needs { host.Clock } {
+    let map_id: i32 = rs.map.get_map_square_id(map_x, map_y)
+    match loc_reload_batch_id {
+        .Some(batch_id) => r.resolve_loc_reload_batch_map(batch_id, map_id, .None),
+        .None => r.map_manager.defer_failed_map_load(map_x, map_y)
+    }
+    r.pending_loc_updates.remove(map_id)
+    r.pending_loc_geometry_updates.remove(map_id)
+    r.pending_door_loc_updates.remove(map_id)
+    let _ = r.queued_loc_reload_batch_by_map.remove(map_id)
+}
+
+/// The post-await half of TS queueLoadMap.
+pub fn WebGLOsrsRenderer.finish_load_map(mut r: render.WebGLOsrsRenderer, mut app: game.App, pending: PendingMapLoad, failed: bool, map_data: Option<render.loader.SdMapData>) needs { host.Clock, host.Log, host.Jobs, host.Dom, gl.Gl } {
+    let map_x: i32 = pending.map_x
+    let map_y: i32 = pending.map_y
+    let map_id: i32 = rs.map.get_map_square_id(map_x, map_y)
+    let definition_epoch: i32 = pending.definition_epoch
+
+    if failed {
+        if definition_epoch != r.definition_content_epoch {
+            return
+        }
+        host.Log.line("[render.WebGLOsrsRenderer] map load failed for (${map_x}, ${map_y})")
+        streaming2_failed_cleanup(mut r, map_x, map_y, pending.loc_reload_batch_id)
+        return
+    }
+
+    // An obsolete build must not enter a newly rebuilt grid or mutate its
+    // loading/error state, even when its map coordinates are the same.
+    if definition_epoch != r.definition_content_epoch {
+        return
+    }
+
+    // Terrain includes neighbouring regions in its border. A replacement
+    // arriving during this load invalidates both geometry and height data.
+    let replacements_changed: bool = {
+        let changed: bool = pending.region_replacements.len() != r.map_region_replacements.len()
+        if !changed {
+            for entry in r.map_region_replacements.entries() {
+                match pending.region_replacements.get_cloned(entry.0) {
+                    .Some(snapshot) => {
+                        if !streaming2_same_replacement(snapshot, entry.1.clone()) {
+                            changed = true
+                        }
+                    }
+                    .None => {
+                        changed = true
+                    }
+                }
+            }
+        }
+        changed
+    }
+    if replacements_changed {
+        r.queue_load_map(mut app, map_x, map_y, pending.stream_generation, pending.loc_reload_batch_id)
+        return
+    }
+    let current_version: i32 = match r.loc_reload_versions.get_cloned(map_id) {
+        .Some(v) => v,
+        .None => 0
+    }
+    if pending.loc_reload_version != current_version {
+        r.queue_load_map(mut app, map_x, map_y, pending.stream_generation, pending.loc_reload_batch_id)
+        return
+    }
+
+    let valid: bool = match map_data.clone() {
+        .Some(data) => r.is_valid_map_data(mut app, data),
+        .None => false
+    }
+    if valid {
+        let data: render.loader.SdMapData = match map_data.clone() {
+            .Some(d) => d,
+            .None => return
+        }
+        data.minimap_input = .Some(pending.input.clone())
+        data.loc_reload_version = .Some(pending.loc_reload_version)
+        let profiled: render.loader.SdMapData = data.clone()
+        render.mark_map_worker_ready(mut profiled, pending.queued_at)
+        data = profiled
+        match pending.loc_reload_batch_id {
+            .Some(batch_id) => {
+                r.resolve_loc_reload_batch_map(batch_id, map_id, .Some(data))
+                return
+            }
+            .None => {}
+        }
+        r.queue_stream_map_data(move data, pending.stream_generation)
+    } else {
+        match map_data {
+            .Some(_invalid) => {
+                r.map_manager.loading_map_ids.remove(map_id)
+            }
+            .None => {
+                r.map_manager.add_invalid_map(map_x, map_y)
+            }
+        }
+        r.pending_loc_updates.remove(map_id)
+        r.pending_loc_geometry_updates.remove(map_id)
+        r.pending_door_loc_updates.remove(map_id)
+        let _ = r.queued_loc_reload_batch_by_map.remove(map_id)
+        match pending.loc_reload_batch_id {
+            .Some(batch_id) => r.resolve_loc_reload_batch_map(batch_id, map_id, .None),
+            .None => {}
+        }
+    }
+}

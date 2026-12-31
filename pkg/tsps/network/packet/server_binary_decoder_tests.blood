@@ -1,0 +1,188 @@
+namespace network.packet.tests
+
+// Ported TS-side behaviour: ServerPacketReader primitives (byte/short/int/
+// long/string/smart/transformed reads and bit access), packet framing
+// (null for empty/truncated/unknown), batched decoding with stall resync,
+// and malformed-body failures. Packet fixtures live in
+// server_binary_decoder_packets_tests.blood.
+
+test "byte and short reads" {
+    let r = network.packet.ServerPacketReader.new([0u8, 127u8, 128u8, 255u8, 0x12u8, 0x34u8, 0xffu8, 0xffu8, 0x80u8, 0x00u8])
+    assert r.read_byte()? == 0
+    assert r.read_byte()? == 127
+    assert r.remaining() == 8i64
+    assert r.read_signed_byte()? == -128
+    assert r.read_signed_byte()? == -1
+    assert r.read_short()? == 0x1234
+    assert r.read_short()? == 65535
+    assert r.read_signed_short()? == -32768
+    assert r.remaining() == 0i64
+    assert (try r.read_byte()) is .Err(.Truncated)
+}
+
+test "int long and medium reads" {
+    let r = network.packet.ServerPacketReader.new([0x80u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 5u8, 1u8, 3u8, 2u8])
+    assert r.read_int()? == -2147483648
+    assert r.read_long()? == -4294967291i64
+    assert r.read_unsigned_medium_ime()? == 66051
+    assert (try r.read_int()) is .Err(.Truncated)
+    let neg = network.packet.ServerPacketReader.new([0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8])
+    assert neg.read_long()? == -1i64
+}
+
+test "string boolean and smart reads" {
+    let r = network.packet.ServerPacketReader.new([0u8, 1u8, 104u8, 105u8, 0u8, 233u8, 0u8, 5u8, 0x80u8, 0xc8u8])
+    assert r.read_boolean()? == false
+    assert r.read_boolean()? == true
+    assert r.read_string()? == "hi"
+    assert r.read_string()? == "é"
+    assert r.read_smart_byte_short()? == 5
+    assert r.read_smart_byte_short()? == 200
+    let open = network.packet.ServerPacketReader.new([65u8, 66u8])
+    assert (try open.read_string()) is .Err(.Truncated)
+    let bytes = network.packet.ServerPacketReader.new([9u8, 8u8, 7u8])
+    let got = bytes.read_bytes(2)?
+    assert got == [9u8, 8u8]
+    assert bytes.read_bytes(0)?.len() == 0u64
+    assert (try bytes.read_bytes(-1)) is .Err(.BadFormat)
+    assert (try bytes.read_bytes(5)) is .Err(.Truncated)
+}
+
+test "transformed byte and short reads" {
+    let r = network.packet.ServerPacketReader.new([200u8, 200u8, 200u8, 10u8, 10u8, 200u8])
+    assert r.read_byte_add()? == 72
+    assert r.read_byte_neg()? == 56
+    assert r.read_byte_sub()? == 184
+    assert r.read_signed_byte_add()? == -118
+    assert r.read_signed_byte_neg()? == -10
+    assert r.read_signed_byte_sub()? == -72
+    let s = network.packet.ServerPacketReader.new([0x12u8, 0xb4u8, 0xb4u8, 0x12u8, 0x34u8, 0x12u8, 0xffu8, 0xffu8])
+    assert s.read_short_add()? == 0x1234
+    assert s.read_short_add_le()? == 0x1234
+    assert s.read_short_le()? == 0x1234
+    assert s.read_signed_short_le()? == -1
+    let short = network.packet.ServerPacketReader.new([0x34u8])
+    assert (try short.read_short_add()) is .Err(.Truncated)
+}
+
+test "little and middle endian int reads" {
+    let le = network.packet.ServerPacketReader.new([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x80u8])
+    assert le.read_int_le()? == 1
+    assert le.read_int_le()? == -2147483648
+    let me = network.packet.ServerPacketReader.new([2u8, 1u8, 4u8, 3u8, 3u8, 4u8, 1u8, 2u8])
+    assert me.read_int_me()? == 16909060
+    assert me.read_int_ime()? == 16909060
+}
+
+test "bit access reads MSB first and realigns" {
+    let r = network.packet.ServerPacketReader.new([177u8, 192u8, 77u8])
+    r.init_bit_access()
+    assert r.read_bits(1)? == 1
+    assert r.read_bits(3)? == 3
+    assert r.read_bits(4)? == 1
+    assert r.read_bits(2)? == 3
+    r.finish_bit_access()
+    assert r.offset == 2u64
+    assert r.read_byte()? == 77
+    let wide = network.packet.ServerPacketReader.new([0xffu8, 0xffu8, 0xffu8, 0xc0u8])
+    wide.init_bit_access()
+    assert wide.read_bits(1)? == 1
+    assert wide.read_bits(26)? == 67108863
+    wide.finish_bit_access()
+    assert wide.offset == 4u64
+    let short = network.packet.ServerPacketReader.new([0xffu8])
+    short.init_bit_access()
+    assert (try short.read_bits(9)) is .Err(.Truncated)
+    assert (try short.read_bits(33)) is .Err(.BadFormat)
+}
+
+test "framing returns none for empty truncated and unknown packets" {
+    let empty: Vec<u8> = []
+    let .None = network.packet.decode_server_packet(empty.view_of())? else { assert false; return }
+    let welcome = fx_welcome()
+    let .None = network.packet.decode_server_packet(welcome[0u64..5u64])? else { assert false; return }
+    let .None = network.packet.decode_server_packet([2u8])? else { assert false; return }
+    let .None = network.packet.decode_server_packet([199u8, 1u8, 2u8])? else { assert false; return }
+    let .None = network.packet.decode_server_packet(fx_varp_batch_null().view_of())? else { assert false; return }
+    let .None = network.packet.decode_server_packet(fx_hitsplat_null().view_of())? else { assert false; return }
+    let .None = network.packet.decode_server_packet(fx_debug_opcode_null().view_of())? else { assert false; return }
+}
+
+test "type names and binary packet check" {
+    let .Some(welcome) = network.packet.decode_server_packet(fx_welcome().view_of())? else { assert false; return }
+    assert welcome.type_name() == "welcome"
+    let .Some(script) = network.packet.decode_server_packet(fx_run_client_script().view_of())? else { assert false; return }
+    assert script.type_name() == "runClientScript"
+    assert network.packet.is_binary_packet([0u8])
+    assert !network.packet.is_binary_packet([0x7bu8, 0x7du8])
+    let empty: Vec<u8> = []
+    assert !network.packet.is_binary_packet(empty.view_of())
+}
+
+test "batched packets decode in order" {
+    let batch = network.packet.decode_batched_server_packets(fx_batch_three().view_of())
+    assert batch.stalled == false
+    assert batch.messages.len() == 3u64
+    let .Welcome(p) = batch.messages[0].clone() else { assert false; return }
+    assert p.tick_ms == 1
+    assert p.server_time == 2
+}
+
+test "batched unknown opcode stalls keeping the prefix" {
+    let batch = network.packet.decode_batched_server_packets(fx_batch_unknown_mid().view_of())
+    assert batch.stalled == true
+    assert batch.messages.len() == 1u64
+}
+
+test "batched truncated packet stalls keeping the prefix" {
+    let bytes = fx_welcome()
+    let tick = fx_tick()
+    for i in 0u64..4u64 { bytes.push(tick[i]) }
+    let batch = network.packet.decode_batched_server_packets(bytes.view_of())
+    assert batch.stalled == true
+    assert batch.messages.len() == 1u64
+    let empty: Vec<u8> = []
+    let clean = network.packet.decode_batched_server_packets(empty.view_of())
+    assert clean.stalled == false
+    assert clean.messages.len() == 0u64
+}
+
+test "batched malformed packet stalls keeping the prefix" {
+    // WELCOME, then a widget-set-actions packet declaring 33 actions, then TICK.
+    let bytes = fx_welcome()
+    bytes.push(171u8)
+    bytes.push(0u8)
+    bytes.push(5u8)
+    bytes.push(0u8)
+    bytes.push(0u8)
+    bytes.push(0u8)
+    bytes.push(42u8)
+    bytes.push(33u8)
+    for b in fx_tick().view_of() { bytes.push(b) }
+    let batch = network.packet.decode_batched_server_packets(bytes.view_of())
+    assert batch.stalled == true
+    assert batch.messages.len() == 1u64
+    let .Welcome(p) = batch.messages[0].clone() else { assert false; return }
+    assert p.tick_ms == 123456
+}
+
+test "malformed bodies fail instead of trapping" {
+    // 33 widget actions in one packet.
+    let actions = [171u8, 0u8, 5u8, 0u8, 0u8, 0u8, 42u8, 33u8]
+    assert (try network.packet.decode_server_packet(actions)) is .Err(.BadFormat)
+    // Unterminated option string inside the declared packet length.
+    let option = [88u8, 3u8, 0u8, 1u8, 65u8]
+    assert (try network.packet.decode_server_packet(option)) is .Err(.Truncated)
+    // Region replacement with a trailing byte past its declared sections.
+    let region_bytes = fx_region_replacement()
+    region_bytes.push(99u8)
+    assert (try network.packet.decode_server_packet(region_bytes.view_of())) is .Err(.BadFormat)
+    // Compressed region with a negative declared terrain length.
+    let bad_lengths = [147u8, 0u8, 11u8, 0u8, 1u8, 1u8, 255u8, 255u8, 255u8, 251u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try network.packet.decode_server_packet(bad_lengths)) is .Err(.BadFormat)
+    // Compressed region whose bytes are not a zlib stream.
+    let garbage = [147u8, 0u8, 14u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8]
+    assert (try network.packet.decode_server_packet(garbage)) is .Err(.BadFormat)
+    // Spell result with an out-of-range target type byte.
+    assert (try network.packet.decode_server_packet(fx_spell_result_unknown_target().view_of())) is .Err(.BadFormat)
+}

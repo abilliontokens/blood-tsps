@@ -1,0 +1,302 @@
+namespace network.server_connection.outgoing.connection_info
+
+// Connection info and server switching (`outgoing/connectionInfo.ts`).
+// Transport resolution is a request-id exchange: `resolve_server_transport`
+// issues the relay `/worlds` fetch and `complete_resolve_server_transport`
+// applies the answer when the page reports it done.
+
+/// Teleport the local player (level absent = 0).
+pub fn send_teleport(mut app: game.App, to_x: i32, to_y: i32, level: Option<i32>) needs { host.Net, host.Log } {
+    network.server_connection.connection.send(mut app, .Teleport { to: network.packet.TilePoint { x: to_x, y: to_y }, level: level ?? 0 })
+}
+
+/// Whether the game socket is open.
+pub fn is_server_connected(app: game.App) -> bool {
+    app.server_conn.socket_open
+}
+
+/// The currently selected server URL.
+pub fn get_last_url(app: game.App) -> str {
+    app.server_conn.last_url.clone()
+}
+
+fn config_eq(a: Option<network.server_connection.connection.WebRtcConnectionConfig>, b: Option<network.server_connection.connection.WebRtcConnectionConfig>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false
+        },
+        .None => match b {
+            .Some(_) => false,
+            .None => true
+        }
+    }
+}
+
+fn browser_host_config() -> Option<network.server_connection.connection.WebRtcConnectionConfig> {
+    // Off-branch: the browser-host world lives in the page URL, which no
+    // config helper exposes in wasm yet, so there is never a default
+    // WebRTC config to apply.
+    .None
+}
+
+/// Choose a server. Passing no config (`.None` here is the TS `null`)
+/// selects the plain websocket at `url`.
+pub fn set_server_url(mut app: game.App, url: str, web_rtc_config: Option<network.server_connection.connection.WebRtcConnectionConfig>) needs { host.Net } {
+    apply_server_url(mut app, url.clone(), web_rtc_config, false)
+}
+
+/// Choose a server with no explicit config: a browser-host world in the
+/// page URL (the TS `undefined` argument) wins when present.
+pub fn set_server_url_default(mut app: game.App, url: str) needs { host.Net } {
+    match browser_host_config() {
+        .Some(cfg) => {
+            let signal: str = cfg.signal_url.clone()
+            apply_server_url(mut app, signal, .Some(cfg), false)
+        }
+        .None => apply_server_url(mut app, url.clone(), .None, false)
+    }
+}
+
+/// Apply a server choice, resetting login/reconnect state when it changed
+/// and closing the previous socket.
+pub fn apply_server_url(mut app: game.App, url: str, config: Option<network.server_connection.connection.WebRtcConnectionConfig>, preserve_login: bool) needs { host.Net } {
+    let changed: bool = app.server_conn.last_url != url || !config_eq(app.server_conn.web_rtc_config.clone(), config.clone())
+    if changed {
+        network.server_connection.connection.clear_login_connect_retry_timer(mut app)
+        app.server_conn.has_reconnect_timer = false
+        app.server_conn.is_reconnecting = false
+        app.server_conn.reconnect_attempts = 0
+        app.server_conn.pending_login = .None
+        app.server_conn.last_welcome = .None
+        network.server_connection.protocol_compatibility.reset_protocol_compatibility(mut app)
+        if !preserve_login {
+            app.server_conn.login_connect_attempt_id += 1
+            app.server_conn.session_username = .None
+            app.server_conn.session_password = .None
+            app.server_conn.session_login_flags = 0
+            app.server_conn.has_logged_in = false
+        }
+    }
+    if changed && app.server_conn.conn_id != 0 {
+        let previous: i32 = app.server_conn.conn_id
+        app.server_conn.conn_id = 0
+        app.server_conn.socket_open = false
+        network.packet.set_packet_socket(mut app, -1)
+        network.packet.set_packet_socket_open(mut app, false)
+        host.Net.close(previous, 1000)
+    }
+    app.server_conn.last_url = url.clone()
+    app.server_conn.web_rtc_config = config.clone()
+}
+
+fn http_origin(url: str) -> Option<str> {
+    let bytes: [u8] = url
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let scheme_end: u64 = 0u64
+    while i + 2u64 < n {
+        if bytes[i] == 58 && bytes[i + 1u64] == 47 && bytes[i + 2u64] == 47 {
+            scheme_end = i
+            i = n
+        } else {
+            i += 1u64
+        }
+    }
+    if scheme_end == 0u64 {
+        return .None
+    }
+    let scheme: str = url[0u64..scheme_end].clone()
+    let rest_start: u64 = scheme_end + 3u64
+    let host_end: u64 = n
+    let j: u64 = rest_start
+    while j < n {
+        if bytes[j] == 47 {
+            host_end = j
+            j = n
+        } else {
+            j += 1u64
+        }
+    }
+    let host: str = url[rest_start..host_end].clone()
+    if host.len() == 0 {
+        return .None
+    }
+    let http_scheme: str = if scheme == "wss" { "https" } else if scheme == "ws" { "http" } else { scheme.clone() }
+    .Some("${http_scheme}://${host}")
+}
+
+/// Split a websocket URL into (secure, host+path+query); rejects userinfo
+/// and fragments, as the relay entry builder does.
+fn websocket_address(url: str) -> Option<(bool, str)> {
+    let bytes: [u8] = url
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let scheme_end: u64 = 0u64
+    while i + 2u64 < n {
+        if bytes[i] == 58 && bytes[i + 1u64] == 47 && bytes[i + 2u64] == 47 {
+            scheme_end = i
+            i = n
+        } else {
+            i += 1u64
+        }
+    }
+    if scheme_end == 0u64 {
+        return .None
+    }
+    let scheme: str = url[0u64..scheme_end].clone()
+    if scheme != "ws" && scheme != "wss" {
+        return .None
+    }
+    let rest: str = url[scheme_end + 3u64..n].clone()
+    let rest_bytes: [u8] = rest
+    let m: u64 = rest_bytes.len()
+    let seen_slash: bool = false
+    let k: u64 = 0u64
+    while k < m {
+        let b: u8 = rest_bytes[k]
+        if b == 47 {
+            seen_slash = true
+        }
+        if b == 64 && !seen_slash {
+            return .None
+        }
+        if b == 35 {
+            return .None
+        }
+        k += 1u64
+    }
+    if rest.len() == 0 {
+        return .None
+    }
+    .Some((scheme == "wss", rest))
+}
+
+/// Resolve deep links and saved WebRTC choices before any ICE/TURN request.
+/// Returns true when settled (no config, or the fetch already answered);
+/// false while the `/worlds` fetch is in flight.
+pub fn resolve_server_transport(mut app: game.App) -> bool needs { host.Http, host.Log } {
+    let config: network.server_connection.connection.WebRtcConnectionConfig = match app.server_conn.web_rtc_config.clone() {
+        .Some(cfg) => cfg,
+        .None => return true
+    }
+    let origin: str = match http_origin(config.signal_url.clone()) {
+        .Some(o) => o,
+        .None => return true
+    }
+    let req: i32 = app.server_conn.http_next_req_id
+    app.server_conn.http_next_req_id += 1
+    app.server_conn.transport_req = req
+    app.server_conn.transport_signal_url = config.signal_url.clone()
+    app.server_conn.transport_world_id = config.world_id.clone()
+    app.server_conn.transport_last_url = app.server_conn.last_url.clone()
+    app.server_conn.http_pending.insert(req, .RelayWorlds)
+    let url: str = "${origin}/worlds"
+    let url_bytes: [u8] = url
+    host.Http.get(req, url_bytes, 5000)
+    false
+}
+
+/// Completion of the relay `/worlds` fetch: if this world is actually a
+/// websocket world, switch to its address (keeping any login session).
+pub fn complete_resolve_server_transport(mut app: game.App, req: i32, status: i32, body: [u8]) -> bool needs { host.Net } {
+    if req != app.server_conn.transport_req {
+        return true
+    }
+    app.server_conn.transport_req = 0
+    let current: network.server_connection.connection.WebRtcConnectionConfig = match app.server_conn.web_rtc_config.clone() {
+        .Some(cfg) => cfg,
+        .None => return false
+    }
+    if current.signal_url != app.server_conn.transport_signal_url || current.world_id != app.server_conn.transport_world_id || app.server_conn.last_url != app.server_conn.transport_last_url {
+        return false
+    }
+    if status < 200 || status > 299 {
+        return true
+    }
+    let doc: std.json.Value = match try std.json.Value.parse_bytes(body) {
+        .Ok(v) => v,
+        .Err(_) => return true
+    }
+    let worlds: std.json.Value = match try doc.get("worlds") {
+        .Ok(w) => w,
+        .Err(_) => return true
+    }
+    if !worlds.is_array() {
+        return true
+    }
+    let count: u64 = worlds.len()
+    let idx: u64 = 0u64
+    while idx < count {
+        let item: std.json.Value = match try worlds.at(idx) {
+            .Ok(v) => v,
+            .Err(_) => std.json.Value.Null
+        }
+        idx += 1u64
+        if item.is_null() {
+            continue
+        }
+        let world_id_opt: Option<str> = json_str_field(item.clone(), "worldId")
+        if world_id_opt.is_none() {
+            continue
+        }
+        let world_id: str = match world_id_opt {
+            .Some(s) => s,
+            .None => ""
+        }
+        if world_id != current.world_id {
+            continue
+        }
+        let transport_opt: Option<str> = json_str_field(item.clone(), "transport")
+        if transport_opt.is_none() {
+            continue
+        }
+        let transport: str = match transport_opt {
+            .Some(s) => s,
+            .None => ""
+        }
+        if transport != "websocket" {
+            return true
+        }
+        let ws_url: str = match json_str_field(item.clone(), "webSocketUrl") {
+            .Some(s) => s,
+            .None => return true
+        }
+        match websocket_address(ws_url.clone()) {
+            .Some((secure, address)) => {
+                let url: str = "${if secure { "wss" } else { "ws" }}://${address}"
+                apply_server_url(mut app, url, .None, true)
+            }
+            .None => {}
+        }
+        return true
+    }
+    true
+}
+
+fn json_str_field(item: std.json.Value, key: str) -> Option<str> {
+    match try item.get(key) {
+        .Ok(v) => v.as_str(),
+        .Err(_) => .None
+    }
+}
+
+/// `game.App` dot-call twin of `send_teleport`.
+pub fn game.App.send_teleport(mut app: game.App, to_x: i32, to_y: i32, level: Option<i32>) needs { host.Net, host.Log } {
+    send_teleport(mut app, to_x, to_y, level)
+}
+
+/// `game.App` dot-call twin of `is_server_connected`.
+pub fn game.App.is_server_connected(app: game.App) -> bool {
+    is_server_connected(app)
+}
+
+/// `game.App` dot-call twin of `get_last_url`.
+pub fn game.App.get_last_url(app: game.App) -> str {
+    get_last_url(app)
+}
+
+/// `game.App` dot-call twin of `set_server_url`.
+pub fn game.App.set_server_url(mut app: game.App, url: str, web_rtc_config: Option<network.server_connection.connection.WebRtcConnectionConfig>) needs { host.Net } {
+    set_server_url(mut app, url, web_rtc_config)
+}

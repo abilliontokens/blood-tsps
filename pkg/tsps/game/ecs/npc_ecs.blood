@@ -1,0 +1,1438 @@
+namespace game.ecs
+
+// Minimal specialized ECS for NPCs using a dense id space and typed arrays.
+// Focused on providing fast, GC-light storage for per-frame render data.
+//
+// Blood differences from the original, by the porting rules: the typed-array
+// columns are `Vec<i32>` (values masked on write exactly as the original
+// masks them); `mutationListeners` (a stored-closure set whose only
+// subscribers were the dropped WebGPU renderer and the plugin bridge) is a
+// pending queue drained with `drain_mutations`; the constructor's
+// `onServerUnmapped` callback (see create_npc_ecs.blood) is the
+// `pending_unmapped` queue drained with `drain_unmapped`.
+
+/// Slots in one NPC's server path (`NpcEcs.MAX_SERVER_PATH`).
+pub const MAX_SERVER_PATH: i32 = 10
+/// Slots in one NPC's pending step queue (`NpcEcs.MAX_PENDING_PATH`).
+pub const MAX_PENDING_PATH: i32 = 9
+
+/// The overhead (forced chat / say) state of one NPC.
+pub struct NpcOverheadText {
+    pub text: str,
+    pub remaining: i32
+}
+
+/// The server's base animation block for one NPC: the five movement slots the
+/// renderer's movement-sequence set reads (`-1` = not overridden). The
+/// original carried these as a partial string-keyed record; the server only
+/// ever writes idle/walk/turnLeft/turnRight (see `set_base_animations`).
+pub struct MovementOverrides {
+    pub idle: i32 = -1,
+    pub walk: i32 = -1,
+    pub walk_back: i32 = -1,
+    pub walk_left: i32 = -1,
+    pub walk_right: i32 = -1,
+    pub run: i32 = -1,
+    pub run_back: i32 = -1,
+    pub run_left: i32 = -1,
+    pub run_right: i32 = -1,
+    pub crawl: i32 = -1,
+    pub crawl_back: i32 = -1,
+    pub crawl_left: i32 = -1,
+    pub crawl_right: i32 = -1,
+    pub turn_left: i32 = -1,
+    pub turn_right: i32 = -1
+}
+
+/// One entry of the server's base animation block (`setBaseAnimations`).
+pub struct BaseAnimationEntry {
+    pub slot: i32,
+    pub seq_id: i32
+}
+
+/// A transparency fade in progress or held (OSRS npc transparency), by NPC.
+pub struct NpcFade {
+    pub start_cycle: i32,
+    pub end_cycle: i32,
+    pub from: i32,
+    pub to: i32
+}
+
+/// The server state of one NPC, as stored by `set_server_state`.
+pub struct NpcServerState {
+    pub sub_x: i32,
+    pub sub_y: i32,
+    pub tile_x: i32,
+    pub tile_y: i32,
+    pub plane: i32
+}
+
+/// One legacy NPC instance's transform, for `sync_from_npcs` (the original
+/// read these fields off untyped instances). `npc_type_id` is present only
+/// when the instance carries a typed type.
+pub struct NpcSyncSource {
+    pub x: i32,
+    pub y: i32,
+    pub level: i32,
+    pub rotation: i32,
+    pub npc_type_id: Option<i32> = .None,
+    pub movement_frame: i32,
+    pub movement_seq_id: i32,
+    pub walk_seq_id: i32
+}
+
+fn filled_i32(n: i32, fill: i32) -> Vec<i32> {
+    if n <= 0 { [] } else { Vec.filled(n.to_u64(), fill) }
+}
+
+fn grow_i32(mut col: Vec<i32>, new_len: i32, fill: i32) {
+    while col.len().to_i64() < new_len.to_i64() {
+        col.push(fill)
+    }
+}
+
+fn in_range(e: NpcEcs, id: i32) -> bool {
+    id >= 0 && id < e.capacity
+}
+
+/// The NPC store: one `Vec` column per component, indexed by dense ECS id
+/// (0 is invalid; ids come from the free list or the running counter).
+pub struct NpcEcs {
+    priv capacity: i32 = 0,
+    priv free_list: Vec<i32> = [],
+    priv next_id: i32 = 1,
+    priv seq_type_loader: Option<rs.config.seqtype.SeqTypeLoader> = .None,
+    priv pending_mutations: Vec<ActorMutation> = [],
+    priv pending_unmapped: Vec<i32> = [],
+    priv continuing: std.Set<i32> = std.Set.new(),
+    priv model_height_overrides: std.Map<i32, i32> = std.Map.new(),
+    priv movement_overrides: std.Map<i32, MovementOverrides> = std.Map.new(),
+    priv fades: std.Map<i32, NpcFade> = std.Map.new(),
+    priv enabled_ops: std.Map<i32, i32> = std.Map.new(),
+    priv per_map: std.OrderedMap<i32, Vec<i32>> = std.OrderedMap.new(),
+    priv server_id_lookup: std.OrderedMap<i32, i32> = std.OrderedMap.new(),
+    priv render_fraction: f64 = 1.0,
+    priv cycle: i32 = 0,
+    // Presence
+    priv active: Vec<i32> = [],
+    // Spatial/render
+    priv x: Vec<i32> = [],
+    priv y: Vec<i32> = [],
+    // World position when the last cycle ended, and the cycle before: a frame is drawn between
+    // the two (see RenderGlide). World, not local: local wraps at a map square's edge.
+    priv cycle_end_x: Vec<i32> = [],
+    priv cycle_end_y: Vec<i32> = [],
+    priv glide_from_x: Vec<i32> = [],
+    priv glide_from_y: Vec<i32> = [],
+    priv level: Vec<i32> = [],
+    priv rotation: Vec<i32> = [],
+    priv npc_type_id: Vec<i32> = [],
+    priv size: Vec<i32> = [],
+    priv clipped: Vec<i32> = [],
+    priv map_id: Vec<i32> = [],
+    priv server_id: Vec<i32> = [],
+    priv has_server_state: Vec<i32> = [],
+    priv server_sub_x: Vec<i32> = [],
+    priv server_sub_y: Vec<i32> = [],
+    priv server_tile_x: Vec<i32> = [],
+    priv server_tile_y: Vec<i32> = [],
+    priv server_plane: Vec<i32> = [],
+    priv interaction_index: Vec<i32> = [],
+    // Overhead text (forced chat / say)
+    priv overhead_text: Vec<Option<str>> = [],
+    priv overhead_cycle: Vec<i32> = [],
+    // Animation state (per-frame)
+    priv frame_index: Vec<i32> = [],
+    priv seq_id: Vec<i32> = [],
+    priv seq_delay: Vec<i32> = [],
+    priv seq_path_length: Vec<i32> = [],
+    priv use_walk_anim: Vec<i32> = [],
+    priv movement_frame_index: Vec<i32> = [],
+    priv movement_seq_id: Vec<i32> = [],
+    priv movement_anim_tick: Vec<i32> = [],
+    priv movement_loop_count: Vec<i32> = [],
+    // Client-side interpolation targets and timing
+    priv target_x: Vec<i32> = [],
+    priv target_y: Vec<i32> = [],
+    priv target_rot: Vec<i32> = [],
+    // Exact moves (OSRS npc exact_move): a glide between two tiles in world sub-tile units,
+    // timed against `cycle`, which counts this ECS's client cycles.
+    priv exact_active: Vec<i32> = [],
+    priv exact_start: Vec<i32> = [],
+    priv exact_end: Vec<i32> = [],
+    priv exact_from_x: Vec<i32> = [],
+    priv exact_from_y: Vec<i32> = [],
+    priv exact_to_x: Vec<i32> = [],
+    priv exact_to_y: Vec<i32> = [],
+    priv exact_rot: Vec<i32> = [],
+    priv base_speed: Vec<i32> = [],
+    priv anim_tick: Vec<i32> = [],
+    priv loop_count: Vec<i32> = [],
+    priv seq_start_cycle: Vec<i32> = [],
+    priv step_queue_x: Vec<i32> = [],
+    priv step_queue_y: Vec<i32> = [],
+    priv step_queue_speed: Vec<i32> = [],
+    priv step_queue_head: Vec<i32> = [],
+    priv step_queue_tail: Vec<i32> = [],
+    priv step_queue_len: Vec<i32> = [],
+    priv step_active: Vec<i32> = [],
+    priv current_step_speed: Vec<i32> = [],
+    priv current_step_rot: Vec<i32> = [],
+    priv movement_delay_counter: Vec<i32> = [],
+    // Color override (damage/poison/freeze tints) — mirrors Actor.colorOverride in OSRS
+    priv color_override_hue: Vec<i32> = [],
+    priv color_override_sat: Vec<i32> = [],
+    priv color_override_lum: Vec<i32> = [],
+    priv color_override_amount: Vec<i32> = [],
+    priv color_override_start_cycle: Vec<i32> = [],
+    priv color_override_end_cycle: Vec<i32> = [],
+    priv spawn_tile_x: Vec<i32> = [],
+    priv spawn_tile_y: Vec<i32> = [],
+    priv rot_speed: Vec<i32> = [],
+    // Occupancy (committed tile)
+    priv occ_tile_x: Vec<i32> = [],
+    priv occ_tile_y: Vec<i32> = [],
+    priv occ_plane: Vec<i32> = [],
+    // WorldView assignment (-1 = overworld, >= 0 = world entity)
+    priv world_view_id: Vec<i32> = [],
+    // Actor path buffers are length 10 with pathLength capped to 9.
+    priv server_path_x: Vec<i32> = [],
+    priv server_path_y: Vec<i32> = [],
+    priv server_path_len: Vec<i32> = []
+}
+
+pub fn NpcEcs.new(initial_capacity: i32 = 1024) -> NpcEcs {
+    let cap: i32 = initial_capacity
+    let e = NpcEcs { capacity: cap }
+    e.active = filled_i32(cap, 0)
+    e.x = filled_i32(cap, 0)
+    e.y = filled_i32(cap, 0)
+    e.cycle_end_x = filled_i32(cap, 0)
+    e.cycle_end_y = filled_i32(cap, 0)
+    e.glide_from_x = filled_i32(cap, 0)
+    e.glide_from_y = filled_i32(cap, 0)
+    e.level = filled_i32(cap, 0)
+    e.rotation = filled_i32(cap, 0)
+    e.npc_type_id = filled_i32(cap, 0)
+    e.size = filled_i32(cap, 0)
+    e.clipped = filled_i32(cap, 0)
+    e.map_id = filled_i32(cap, 0)
+    e.server_id = filled_i32(cap, 0)
+    e.has_server_state = filled_i32(cap, 0)
+    e.server_sub_x = filled_i32(cap, 0)
+    e.server_sub_y = filled_i32(cap, 0)
+    e.server_tile_x = filled_i32(cap, 0)
+    e.server_tile_y = filled_i32(cap, 0)
+    e.server_plane = filled_i32(cap, 0)
+    e.interaction_index = filled_i32(cap, rs.interaction.NO_INTERACTION)
+    let none_text: Option<str> = .None
+    e.overhead_text = if cap <= 0 { [] } else { Vec.filled(cap.to_u64(), none_text) }
+    e.overhead_cycle = filled_i32(cap, 0)
+    e.frame_index = filled_i32(cap, 0)
+    e.seq_id = filled_i32(cap, 0)
+    e.seq_delay = filled_i32(cap, 0)
+    e.seq_path_length = filled_i32(cap, 0)
+    e.use_walk_anim = filled_i32(cap, 0)
+    e.movement_frame_index = filled_i32(cap, 0)
+    e.movement_seq_id = filled_i32(cap, -1)
+    e.movement_anim_tick = filled_i32(cap, 0)
+    e.movement_loop_count = filled_i32(cap, 0)
+    e.spawn_tile_x = filled_i32(cap, 0)
+    e.spawn_tile_y = filled_i32(cap, 0)
+    e.rot_speed = filled_i32(cap, 0)
+    e.server_path_x = filled_i32(cap * MAX_SERVER_PATH, 0)
+    e.server_path_y = filled_i32(cap * MAX_SERVER_PATH, 0)
+    e.server_path_len = filled_i32(cap, 0)
+    e.occ_tile_x = filled_i32(cap, 0)
+    e.occ_tile_y = filled_i32(cap, 0)
+    e.occ_plane = filled_i32(cap, 0)
+    e.world_view_id = filled_i32(cap, -1)
+    e.target_x = filled_i32(cap, 0)
+    e.target_y = filled_i32(cap, 0)
+    e.target_rot = filled_i32(cap, 0)
+    e.exact_active = filled_i32(cap, 0)
+    e.exact_start = filled_i32(cap, 0)
+    e.exact_end = filled_i32(cap, 0)
+    e.exact_from_x = filled_i32(cap, 0)
+    e.exact_from_y = filled_i32(cap, 0)
+    e.exact_to_x = filled_i32(cap, 0)
+    e.exact_to_y = filled_i32(cap, 0)
+    e.exact_rot = filled_i32(cap, 0)
+    e.base_speed = filled_i32(cap, 0)
+    e.anim_tick = filled_i32(cap, 0)
+    e.loop_count = filled_i32(cap, 0)
+    e.seq_start_cycle = filled_i32(cap, 0)
+    e.step_queue_x = filled_i32(cap * MAX_SERVER_PATH, 0)
+    e.step_queue_y = filled_i32(cap * MAX_SERVER_PATH, 0)
+    e.step_queue_speed = filled_i32(cap * MAX_SERVER_PATH, 0)
+    e.step_queue_head = filled_i32(cap, 0)
+    e.step_queue_tail = filled_i32(cap, 0)
+    e.step_queue_len = filled_i32(cap, 0)
+    e.step_active = filled_i32(cap, 0)
+    e.current_step_speed = filled_i32(cap, 0)
+    e.current_step_rot = filled_i32(cap, 65535)
+    e.movement_delay_counter = filled_i32(cap, 0)
+    e.color_override_hue = filled_i32(cap, 0)
+    e.color_override_sat = filled_i32(cap, 0)
+    e.color_override_lum = filled_i32(cap, 0)
+    e.color_override_amount = filled_i32(cap, 0)
+    e.color_override_start_cycle = filled_i32(cap, 0)
+    e.color_override_end_cycle = filled_i32(cap, 0)
+    e
+}
+
+fn NpcEcs.ensure_capacity(mut e: NpcEcs, id: i32) {
+    if id < e.capacity { return }
+    let new_cap: i32 = e.capacity
+    while new_cap <= id {
+        let doubled: i32 = new_cap * 2
+        new_cap = if doubled > 16 { doubled } else { 16 }
+    }
+    grow_i32(mut e.active, new_cap, 0)
+    grow_i32(mut e.x, new_cap, 0)
+    grow_i32(mut e.y, new_cap, 0)
+    grow_i32(mut e.cycle_end_x, new_cap, 0)
+    grow_i32(mut e.cycle_end_y, new_cap, 0)
+    grow_i32(mut e.glide_from_x, new_cap, 0)
+    grow_i32(mut e.glide_from_y, new_cap, 0)
+    grow_i32(mut e.level, new_cap, 0)
+    grow_i32(mut e.rotation, new_cap, 0)
+    grow_i32(mut e.npc_type_id, new_cap, 0)
+    grow_i32(mut e.size, new_cap, 0)
+    grow_i32(mut e.clipped, new_cap, 0)
+    grow_i32(mut e.map_id, new_cap, 0)
+    grow_i32(mut e.server_id, new_cap, 0)
+    grow_i32(mut e.has_server_state, new_cap, 0)
+    grow_i32(mut e.server_sub_x, new_cap, 0)
+    grow_i32(mut e.server_sub_y, new_cap, 0)
+    grow_i32(mut e.server_tile_x, new_cap, 0)
+    grow_i32(mut e.server_tile_y, new_cap, 0)
+    grow_i32(mut e.server_plane, new_cap, 0)
+    grow_i32(mut e.interaction_index, new_cap, rs.interaction.NO_INTERACTION)
+    while e.overhead_text.len().to_i64() < new_cap.to_i64() {
+        e.overhead_text.push(.None)
+    }
+    grow_i32(mut e.overhead_cycle, new_cap, 0)
+    grow_i32(mut e.frame_index, new_cap, 0)
+    grow_i32(mut e.seq_id, new_cap, 0)
+    grow_i32(mut e.seq_delay, new_cap, 0)
+    grow_i32(mut e.seq_path_length, new_cap, 0)
+    grow_i32(mut e.use_walk_anim, new_cap, 0)
+    grow_i32(mut e.movement_frame_index, new_cap, 0)
+    grow_i32(mut e.movement_seq_id, new_cap, -1)
+    grow_i32(mut e.movement_anim_tick, new_cap, 0)
+    grow_i32(mut e.movement_loop_count, new_cap, 0)
+    grow_i32(mut e.spawn_tile_x, new_cap, 0)
+    grow_i32(mut e.spawn_tile_y, new_cap, 0)
+    grow_i32(mut e.rot_speed, new_cap, 0)
+    grow_i32(mut e.server_path_x, new_cap * MAX_SERVER_PATH, 0)
+    grow_i32(mut e.server_path_y, new_cap * MAX_SERVER_PATH, 0)
+    grow_i32(mut e.server_path_len, new_cap, 0)
+    grow_i32(mut e.target_x, new_cap, 0)
+    grow_i32(mut e.target_y, new_cap, 0)
+    grow_i32(mut e.target_rot, new_cap, 0)
+    grow_i32(mut e.exact_active, new_cap, 0)
+    grow_i32(mut e.exact_start, new_cap, 0)
+    grow_i32(mut e.exact_end, new_cap, 0)
+    grow_i32(mut e.exact_from_x, new_cap, 0)
+    grow_i32(mut e.exact_from_y, new_cap, 0)
+    grow_i32(mut e.exact_to_x, new_cap, 0)
+    grow_i32(mut e.exact_to_y, new_cap, 0)
+    grow_i32(mut e.exact_rot, new_cap, 0)
+    grow_i32(mut e.base_speed, new_cap, 0)
+    grow_i32(mut e.anim_tick, new_cap, 0)
+    grow_i32(mut e.loop_count, new_cap, 0)
+    grow_i32(mut e.seq_start_cycle, new_cap, 0)
+    grow_i32(mut e.step_queue_x, new_cap * MAX_SERVER_PATH, 0)
+    grow_i32(mut e.step_queue_y, new_cap * MAX_SERVER_PATH, 0)
+    grow_i32(mut e.step_queue_speed, new_cap * MAX_SERVER_PATH, 0)
+    grow_i32(mut e.step_queue_head, new_cap, 0)
+    grow_i32(mut e.step_queue_tail, new_cap, 0)
+    grow_i32(mut e.step_queue_len, new_cap, 0)
+    grow_i32(mut e.step_active, new_cap, 0)
+    grow_i32(mut e.current_step_speed, new_cap, 0)
+    grow_i32(mut e.current_step_rot, new_cap, 65535)
+    grow_i32(mut e.movement_delay_counter, new_cap, 0)
+    grow_i32(mut e.color_override_hue, new_cap, 0)
+    grow_i32(mut e.color_override_sat, new_cap, 0)
+    grow_i32(mut e.color_override_lum, new_cap, 0)
+    grow_i32(mut e.color_override_amount, new_cap, 0)
+    grow_i32(mut e.color_override_start_cycle, new_cap, 0)
+    grow_i32(mut e.color_override_end_cycle, new_cap, 0)
+    grow_i32(mut e.occ_tile_x, new_cap, 0)
+    grow_i32(mut e.occ_tile_y, new_cap, 0)
+    grow_i32(mut e.occ_plane, new_cap, 0)
+    grow_i32(mut e.world_view_id, new_cap, -1)
+    e.capacity = new_cap
+}
+
+fn NpcEcs.alloc_id(mut e: NpcEcs) -> i32 {
+    let id: i32 = 0
+    if !e.free_list.is_empty() {
+        id = e.free_list.try_pop() ?? 0
+    } else {
+        id = e.next_id
+        e.next_id += 1
+    }
+    e.ensure_capacity(id)
+    id
+}
+
+fn NpcEcs.notify_mutation(mut e: NpcEcs, move mutation: ActorMutation) {
+    e.pending_mutations.push(move mutation)
+}
+
+/// Every mutation recorded since the last drain (the original's
+/// `mutationListeners` subscribers; see the file header).
+pub fn NpcEcs.drain_mutations(mut e: NpcEcs) -> Vec<ActorMutation> {
+    let out: Vec<ActorMutation> = e.pending_mutations.clone()
+    e.pending_mutations.clear()
+    out
+}
+
+fn NpcEcs.queue_unmapped(mut e: NpcEcs, server_id: i32) {
+    if server_id > 0 && !e.continuing.contains(server_id) {
+        e.pending_unmapped.push(server_id)
+    }
+}
+
+/// Every server id unmapped since the last drain, in order (the original's
+/// `onServerUnmapped` callback: spot animations and head icons to drop).
+pub fn NpcEcs.drain_unmapped(mut e: NpcEcs) -> Vec<i32> {
+    let out: Vec<i32> = e.pending_unmapped.clone()
+    e.pending_unmapped.clear()
+    out
+}
+
+pub fn NpcEcs.create_npc(
+    mut e: NpcEcs,
+    map_x: i32,
+    map_y: i32,
+    npc_type_id: i32,
+    size: i32,
+    x: i32,
+    y: i32,
+    level: i32,
+    rotation: i32,
+    spawn_tile_x: i32,
+    spawn_tile_y: i32,
+    rotation_speed: i32 = 64,
+    is_clipped: bool = true,
+) -> i32 {
+    let id: i32 = e.alloc_id()
+    let mid: i32 = rs.map.get_map_square_id(map_x, map_y)
+    let _ = e.movement_overrides.remove(id)
+    let _ = e.model_height_overrides.remove(id)
+    let _ = e.fades.remove(id)
+    let _ = e.enabled_ops.remove(id)
+    let u: u64 = id.to_u64()
+    e.active[u] = 1
+    e.map_id[u] = mid
+    e.npc_type_id[u] = npc_type_id
+    e.size[u] = size
+    e.x[u] = x
+    e.y[u] = y
+    e.level[u] = level
+    e.rotation[u] = rotation
+    e.spawn_tile_x[u] = spawn_tile_x & 63
+    e.spawn_tile_y[u] = spawn_tile_y & 63
+    e.rot_speed[u] = rotation_speed & 65535
+    e.clipped[u] = if is_clipped { 1 } else { 0 }
+    e.server_id[u] = 0
+    e.has_server_state[u] = 0
+    e.interaction_index[u] = rs.interaction.NO_INTERACTION
+    e.overhead_text[u] = .None
+    e.overhead_cycle[u] = 0
+    e.server_path_len[u] = 0
+    let cwx: i32 = e.cycle_world_x(id)
+    let cwy: i32 = e.cycle_world_y(id)
+    e.cycle_end_x[u] = cwx
+    e.glide_from_x[u] = cwx
+    e.cycle_end_y[u] = cwy
+    e.glide_from_y[u] = cwy
+    e.target_x[u] = x
+    e.target_y[u] = y
+    e.target_rot[u] = rotation
+    e.base_speed[u] = 4
+    e.anim_tick[u] = 0
+    e.loop_count[u] = 0
+    e.seq_start_cycle[u] = 0
+    e.seq_id[u] = -1
+    e.seq_delay[u] = 0
+    e.seq_path_length[u] = 0
+    e.movement_frame_index[u] = 0
+    e.movement_seq_id[u] = -1
+    e.movement_anim_tick[u] = 0
+    e.movement_loop_count[u] = 0
+    e.occ_tile_x[u] = spawn_tile_x & 63
+    e.occ_tile_y[u] = spawn_tile_y & 63
+    e.occ_plane[u] = level & 3
+    e.step_queue_head[u] = 0
+    e.step_queue_tail[u] = 0
+    e.step_queue_len[u] = 0
+    e.step_active[u] = 0
+    e.current_step_speed[u] = 0
+    e.current_step_rot[u] = 65535
+    e.movement_delay_counter[u] = 0
+    e.exact_active[u] = 0
+    match e.per_map.get_cloned(mid) {
+        .Some(list) => {
+            let copy: Vec<i32> = list
+            copy.push(id)
+            e.per_map.insert(mid, move copy)
+        },
+        .None => {
+            let list: Vec<i32> = [id]
+            e.per_map.insert(mid, move list)
+        },
+    }
+    id
+}
+
+pub fn NpcEcs.destroy_npc(mut e: NpcEcs, id: i32) {
+    if id == 0 || !in_range(e, id) || e.active[id.to_u64()] == 0 { return }
+    e.notify_mutation(ActorMutation { index: id, kind: .Despawn })
+    let u: u64 = id.to_u64()
+    let mid: i32 = e.map_id[u]
+    match e.per_map.get_cloned(mid) {
+        .Some(list) => {
+            let copy: Vec<i32> = list
+            let at: i64 = -1
+            let k: u64 = 0
+            while k < copy.len() {
+                if copy[k] == id && at < 0 { at = k.to_i64() }
+                k += 1
+            }
+            if at >= 0 {
+                match try copy.remove(at.to_u64()) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+            }
+            if copy.is_empty() {
+                let _ = e.per_map.remove(mid)
+            } else {
+                e.per_map.insert(mid, move copy)
+            }
+        },
+        .None => {},
+    }
+    let _ = e.movement_overrides.remove(id)
+    let _ = e.model_height_overrides.remove(id)
+    let _ = e.fades.remove(id)
+    let _ = e.enabled_ops.remove(id)
+    e.active[u] = 0
+    e.free_list.push(id)
+    let sid: i32 = e.server_id[u]
+    if sid > 0 {
+        let _ = e.server_id_lookup.remove(sid)
+        e.queue_unmapped(sid)
+    }
+    e.server_id[u] = 0
+    e.has_server_state[u] = 0
+    e.interaction_index[u] = rs.interaction.NO_INTERACTION
+    e.clipped[u] = 0
+    e.world_view_id[u] = -1
+    e.exact_active[u] = 0
+}
+
+/// Applies one NPC_INFO's removals: each removal's NPC is destroyed, and a
+/// server id the same frame spawns again is continuing, so its unmapping is
+/// suppressed (its spot graphics continue across the type change).
+pub fn NpcEcs.remove_for_npc_info(mut e: NpcEcs, removals: [i32], spawn_server_ids: [i32]) {
+    let continuing: std.Set<i32> = std.Set.new()
+    for sid in spawn_server_ids {
+        continuing.insert(sid)
+    }
+    e.continuing = continuing
+    for sid in removals {
+        match e.get_ecs_id_for_server(sid) {
+            .Some(ecs_id) => e.destroy_npc(ecs_id),
+            .None => {},
+        }
+    }
+    e.continuing = std.Set.new()
+}
+
+pub fn NpcEcs.destroy_npcs_for_map(mut e: NpcEcs, map_x: i32, map_y: i32, keep_server_npcs: bool = false) {
+    let mid: i32 = rs.map.get_map_square_id(map_x, map_y)
+    let list: Vec<i32> = match e.per_map.get_cloned(mid) {
+        .Some(v) => v,
+        .None => return,
+    }
+    // Who looks from afar keeps them, also where the map isn't loaded: the server doesn't send them again.
+    // (The remote-view provider came from plugins, dropped with them, so that
+    // half of the original's keep test is always false here.)
+    let keep: bool = keep_server_npcs
+    let kept: Vec<i32> = []
+    for id in list.view_of() {
+        let u: u64 = id.to_u64()
+        if keep && e.server_id[u] > 0 {
+            kept.push(id)
+            continue
+        }
+        e.notify_mutation(ActorMutation { index: id, kind: .Despawn })
+        let _ = e.movement_overrides.remove(id)
+        let _ = e.model_height_overrides.remove(id)
+        let _ = e.fades.remove(id)
+        let _ = e.enabled_ops.remove(id)
+        e.active[u] = 0
+        e.free_list.push(id)
+        e.interaction_index[u] = rs.interaction.NO_INTERACTION
+        let sid: i32 = e.server_id[u]
+        if sid > 0 {
+            let _ = e.server_id_lookup.remove(sid)
+            e.queue_unmapped(sid)
+        }
+        e.server_id[u] = 0
+        e.has_server_state[u] = 0
+    }
+    if kept.is_empty() {
+        let _ = e.per_map.remove(mid)
+    } else {
+        e.per_map.insert(mid, move kept)
+    }
+}
+
+/// Reset all NPC state - used on disconnect/logout to prevent memory leaks.
+/// Clears all NPCs, mappings, and caches.
+pub fn NpcEcs.reset(mut e: NpcEcs) needs { host.Log } {
+    let id: i32 = 1
+    while id < e.capacity {
+        if e.active[id.to_u64()] != 0 {
+            e.destroy_npc(id)
+        }
+        id += 1
+    }
+    e.per_map.clear()
+    e.server_id_lookup.clear()
+    e.free_list.clear()
+    let slot: i32 = e.capacity - 1
+    while slot >= 1 {
+        e.free_list.push(slot)
+        slot -= 1
+    }
+    host.Log.line("[NpcEcs] Reset complete - all NPCs cleared")
+}
+
+pub fn NpcEcs.query_by_map(e: NpcEcs, map_x: i32, map_y: i32) -> Vec<i32> {
+    let mid: i32 = rs.map.get_map_square_id(map_x, map_y)
+    match e.per_map.get_cloned(mid) {
+        .Some(v) => v,
+        .None => [],
+    }
+}
+
+pub fn NpcEcs.set_seq_type_loader(mut e: NpcEcs, move loader: Option<rs.config.seqtype.SeqTypeLoader>) {
+    e.seq_type_loader = loader
+}
+
+/// Query NPCs at a specific world tile position.
+/// Returns ECS IDs of NPCs whose center is on the given tile.
+pub fn NpcEcs.query_by_tile(e: NpcEcs, world_tile_x: i32, world_tile_y: i32) -> Vec<i32> {
+    let map_x: i32 = js.sar(world_tile_x, 6)
+    let map_y: i32 = js.sar(world_tile_y, 6)
+    let local_tile_x: i32 = world_tile_x & 63
+    let local_tile_y: i32 = world_tile_y & 63
+    let result: Vec<i32> = []
+    let npc_ids: Vec<i32> = e.query_by_map(map_x, map_y)
+    for id in npc_ids.view_of() {
+        if !in_range(e, id) || e.active[id.to_u64()] == 0 { continue }
+        // NPC x,y are signed sub-tile coordinates (128 units per tile).
+        // Use arithmetic shifts so map-boundary rebases with negative locals stay correct.
+        let npc_tile_x: i32 = js.sar(e.x[id.to_u64()], 7)
+        let npc_tile_y: i32 = js.sar(e.y[id.to_u64()], 7)
+        if npc_tile_x == local_tile_x && npc_tile_y == local_tile_y {
+            result.push(id)
+        }
+    }
+    result
+}
+
+// Sync transform from legacy Npc instances into ECS for a given map.
+pub fn NpcEcs.sync_from_npcs(mut e: NpcEcs, npcs: [NpcSyncSource], npc_entity_ids: [i32]) {
+    let len: u64 = npcs.len()
+    if npc_entity_ids.len() < len { len = npc_entity_ids.len() }
+    let i: u64 = 0
+    while i < len {
+        let id: i32 = npc_entity_ids[i]
+        if id != 0 && in_range(e, id) {
+            let n: NpcSyncSource = npcs[i].clone()
+            let u: u64 = id.to_u64()
+            e.x[u] = n.x
+            e.y[u] = n.y
+            e.level[u] = n.level
+            e.rotation[u] = n.rotation
+            // npc type might be swapped at runtime; keep it in sync
+            match n.npc_type_id {
+                .Some(type_id) => e.set_npc_type_id(id, type_id),
+                .None => {},
+            }
+            // animation state from legacy controller
+            if n.movement_frame >= 0 {
+                e.movement_frame_index[u] = n.movement_frame & 65535
+            }
+            e.use_walk_anim[u] = if n.movement_seq_id == n.walk_seq_id { 1 } else { 0 }
+        }
+        i += 1
+    }
+}
+
+// Accessors for renderer
+
+/// The position to use: the cycle's, or while a frame is drawn the one it shows.
+pub fn NpcEcs.get_x(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { return 0 }
+    e.x[id.to_u64()] + e.glide_x(id)
+}
+
+pub fn NpcEcs.get_y(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { return 0 }
+    e.y[id.to_u64()] + e.glide_y(id)
+}
+
+/// How far the frame being drawn is into the current cycle (0 to 1). The renderer sets it
+/// for the length of a frame and puts it back to 1, so game logic reads cycle positions.
+pub fn NpcEcs.set_render_fraction(mut e: NpcEcs, fraction: f64) {
+    e.render_fraction = if fraction >= 0.0 && fraction < 1.0 { fraction } else { 1.0 }
+}
+
+fn NpcEcs.cycle_world_x(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { return 0 }
+    js.shl(e.get_map_x(id), 13) + e.x[id.to_u64()]
+}
+
+fn NpcEcs.cycle_world_y(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { return 0 }
+    js.shl(e.get_map_y(id), 13) + e.y[id.to_u64()]
+}
+
+fn NpcEcs.glide_x(e: NpcEcs, id: i32) -> i32 {
+    if e.render_fraction >= 1.0 { return 0 }
+    glide_offset(e.glide_from_x[id.to_u64()], e.cycle_world_x(id), e.render_fraction)
+}
+
+fn NpcEcs.glide_y(e: NpcEcs, id: i32) -> i32 {
+    if e.render_fraction >= 1.0 { return 0 }
+    glide_offset(e.glide_from_y[id.to_u64()], e.cycle_world_y(id), e.render_fraction)
+}
+
+pub fn NpcEcs.get_level(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.level[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_world_view_id(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.world_view_id[id.to_u64()] }
+}
+
+pub fn NpcEcs.set_world_view_id(mut e: NpcEcs, id: i32, view_id: i32) {
+    if in_range(e, id) { e.world_view_id[id.to_u64()] = view_id }
+}
+
+pub fn NpcEcs.get_rotation(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.rotation[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_npc_type_id(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.npc_type_id[id.to_u64()] }
+}
+
+/// Re-points the render type (server transform, or a model customisation's synthetic id).
+pub fn NpcEcs.set_npc_type_id(mut e: NpcEcs, id: i32, type_id: i32) {
+    if !in_range(e, id) { return }
+    let u: u64 = id.to_u64()
+    let old_id: i32 = e.npc_type_id[u]
+    e.npc_type_id[u] = type_id
+    if old_id != type_id {
+        e.notify_mutation(ActorMutation { index: id, kind: .Composition, old_id: .Some(old_id) })
+    }
+}
+
+pub fn NpcEcs.get_model_height_override(e: NpcEcs, index: i32) -> Option<i32> {
+    e.model_height_overrides.get_cloned(index)
+}
+
+pub fn NpcEcs.set_model_height_override(mut e: NpcEcs, index: i32, height: i32) {
+    e.model_height_overrides.insert(index, height)
+}
+
+pub fn NpcEcs.get_movement_overrides(e: NpcEcs, id: i32) -> Option<MovementOverrides> {
+    e.movement_overrides.get_cloned(id)
+}
+
+pub fn NpcEcs.set_movement_override(mut e: NpcEcs, id: i32, key: str, sequence: i32) {
+    let values: MovementOverrides = match e.movement_overrides.get_cloned(id) {
+        .Some(v) => v,
+        .None => MovementOverrides {},
+    }
+    match key {
+        "idle" => values.idle = sequence,
+        "walk" => values.walk = sequence,
+        "walkBack" => values.walk_back = sequence,
+        "walkLeft" => values.walk_left = sequence,
+        "walkRight" => values.walk_right = sequence,
+        "run" => values.run = sequence,
+        "runBack" => values.run_back = sequence,
+        "runLeft" => values.run_left = sequence,
+        "runRight" => values.run_right = sequence,
+        "crawl" => values.crawl = sequence,
+        "crawlBack" => values.crawl_back = sequence,
+        "crawlLeft" => values.crawl_left = sequence,
+        "crawlRight" => values.crawl_right = sequence,
+        "turnLeft" => values.turn_left = sequence,
+        "turnRight" => values.turn_right = sequence,
+        _ => {},
+    }
+    e.movement_overrides.insert(id, values)
+}
+
+/// The server's base animation block: slots 0-3 the stand, walk, turn-left and turn-right sequences; an empty list resets them.
+pub fn NpcEcs.set_base_animations(mut e: NpcEcs, id: i32, entries: [BaseAnimationEntry]) {
+    if entries.is_empty() {
+        let _ = e.movement_overrides.remove(id)
+        return
+    }
+    for entry in entries {
+        let key: str = match entry.slot {
+            0 => "idle",
+            1 => "walk",
+            2 => "turnLeft",
+            3 => "turnRight",
+            _ => "",
+        }
+        if !key.is_empty() {
+            e.set_movement_override(id, key, entry.seq_id)
+        }
+    }
+}
+
+pub fn NpcEcs.set_overhead_text(mut e: NpcEcs, id: i32, text: str, duration_cycles: i32 = 100) {
+    if !in_range(e, id) { return }
+    let u: u64 = id.to_u64()
+    let old: Option<str> = e.overhead_text[u].clone()
+    e.overhead_text[u] = .Some(text.clone())
+    e.overhead_cycle[u] = duration_cycles
+    if old != .Some(text.clone()) {
+        e.notify_mutation(ActorMutation { index: id, kind: .Overhead, text: .Some(text.clone()) })
+    }
+}
+
+pub fn NpcEcs.get_overhead_text(e: NpcEcs, id: i32) -> Option<NpcOverheadText> {
+    if !in_range(e, id) { return .None }
+    let u: u64 = id.to_u64()
+    let text: str = match e.overhead_text[u].clone() {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    if text.is_empty() { return .None }
+    let remaining: i32 = e.overhead_cycle[u]
+    if remaining <= 0 { return .None }
+    .Some(NpcOverheadText { text, remaining })
+}
+
+pub fn NpcEcs.get_overhead_text_raw(e: NpcEcs, index: i32) -> Option<str> {
+    if !in_range(e, index) { .None } else { e.overhead_text[index.to_u64()].clone() }
+}
+
+pub fn NpcEcs.set_overhead_text_raw(mut e: NpcEcs, index: i32, text: Option<str>) {
+    if !in_range(e, index) { return }
+    let u: u64 = index.to_u64()
+    let old: Option<str> = e.overhead_text[u].clone()
+    e.overhead_text[u] = text.clone()
+    if old != text {
+        let shown: str = match text.clone() {
+            .Some(t) => t,
+            .None => "",
+        }
+        e.notify_mutation(ActorMutation { index, kind: .Overhead, text: .Some(shown) })
+    }
+}
+
+pub fn NpcEcs.get_overhead_cycle(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.overhead_cycle[id.to_u64()] }
+}
+
+pub fn NpcEcs.set_overhead_cycle(mut e: NpcEcs, id: i32, cycles: i32) {
+    if in_range(e, id) {
+        e.overhead_cycle[id.to_u64()] = if cycles > 0 { cycles } else { 0 }
+    }
+}
+
+pub fn NpcEcs.tick_overhead_text(mut e: NpcEcs, id: i32) {
+    if !in_range(e, id) { return }
+    let u: u64 = id.to_u64()
+    if e.overhead_cycle[u] > 0 {
+        e.overhead_cycle[u] -= 1
+        if e.overhead_cycle[u] <= 0 {
+            e.overhead_text[u] = .None
+            e.notify_mutation(ActorMutation { index: id, kind: .Overhead, text: .Some("") })
+        }
+    }
+}
+
+pub fn NpcEcs.set_sequence_id(mut e: NpcEcs, index: i32, sequence: i32) {
+    if !in_range(e, index) { return }
+    let u: u64 = index.to_u64()
+    let old: i32 = e.seq_id[u]
+    e.seq_id[u] = sequence
+    if old != sequence {
+        e.notify_mutation(ActorMutation { index, kind: .Animation })
+    }
+}
+
+pub fn NpcEcs.get_map_id(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.map_id[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_map_x(e: NpcEcs, id: i32) -> i32 {
+    js.sar(e.get_map_id(id), 8) & 255
+}
+
+pub fn NpcEcs.get_map_y(e: NpcEcs, id: i32) -> i32 {
+    e.get_map_id(id) & 255
+}
+
+pub fn NpcEcs.get_world_x(e: NpcEcs, id: i32) -> i32 {
+    e.cycle_world_x(id) + e.glide_x(id)
+}
+
+pub fn NpcEcs.get_world_y(e: NpcEcs, id: i32) -> i32 {
+    e.cycle_world_y(id) + e.glide_y(id)
+}
+
+pub fn NpcEcs.get_local_x_for_map(e: NpcEcs, id: i32, map_x: i32) -> i32 {
+    e.get_world_x(id) - js.shl(map_x, 13)
+}
+
+pub fn NpcEcs.get_local_y_for_map(e: NpcEcs, id: i32, map_y: i32) -> i32 {
+    e.get_world_y(id) - js.shl(map_y, 13)
+}
+
+pub fn NpcEcs.get_server_id(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.server_id[id.to_u64()] }
+}
+
+pub fn NpcEcs.is_linked(e: NpcEcs, id: i32) -> bool {
+    e.get_server_id(id) > 0
+}
+
+pub fn NpcEcs.is_active(e: NpcEcs, id: i32) -> bool {
+    in_range(e, id) && e.active[id.to_u64()] == 1
+}
+
+pub fn NpcEcs.get_active_count(e: NpcEcs) -> i32 {
+    let count: i32 = 0
+    let i: i32 = 1
+    while i < e.capacity {
+        if e.active[i.to_u64()] == 1 { count += 1 }
+        i += 1
+    }
+    count
+}
+
+pub fn NpcEcs.for_each_active(mut e: NpcEcs, f: (i32) -> ()) {
+    let i: i32 = 1
+    while i < e.capacity {
+        if e.active[i.to_u64()] == 1 { f(i) }
+        i += 1
+    }
+}
+
+/// The entity ids of every active npc, in id order (the collecting form
+/// of `for_each_active`, for callers that then read the ecs again).
+pub fn NpcEcs.active_ids(e: NpcEcs) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let i: i32 = 1
+    while i < e.capacity {
+        if e.active[i.to_u64()] == 1 { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+pub fn NpcEcs.get_frame_index(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.frame_index[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_movement_frame_index(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.movement_frame_index[id.to_u64()] }
+}
+
+pub fn NpcEcs.is_walking(e: NpcEcs, id: i32) -> bool {
+    in_range(e, id) && e.use_walk_anim[id.to_u64()] == 1
+}
+
+pub fn NpcEcs.get_spawn_tile_x(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.spawn_tile_x[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_spawn_tile_y(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.spawn_tile_y[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_rotation_speed(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.rot_speed[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_size(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.size[id.to_u64()] }
+}
+
+pub fn NpcEcs.set_xy(mut e: NpcEcs, id: i32, x: i32, y: i32) {
+    if !in_range(e, id) { return }
+    let u: u64 = id.to_u64()
+    e.x[u] = x
+    e.y[u] = y
+    // Keep occupancy telemetry aligned with movement updates.
+    e.occ_tile_x[u] = js.sar(x, 7) & 63
+    e.occ_tile_y[u] = js.sar(y, 7) & 63
+    e.occ_plane[u] = e.level[u] & 3
+}
+
+pub fn NpcEcs.set_level(mut e: NpcEcs, id: i32, level: i32) {
+    if !in_range(e, id) { return }
+    let u: u64 = id.to_u64()
+    e.level[u] = level & 3
+    e.occ_plane[u] = e.level[u] & 3
+}
+
+pub fn NpcEcs.set_rotation(mut e: NpcEcs, id: i32, rot: i32) {
+    if in_range(e, id) { e.rotation[id.to_u64()] = rot & 2047 }
+}
+
+pub fn NpcEcs.set_walking(mut e: NpcEcs, id: i32, walking: bool) {
+    if in_range(e, id) { e.use_walk_anim[id.to_u64()] = if walking { 1 } else { 0 } }
+}
+
+pub fn NpcEcs.set_frame_index(mut e: NpcEcs, id: i32, idx: i32) {
+    if in_range(e, id) { e.frame_index[id.to_u64()] = idx & 65535 }
+}
+
+pub fn NpcEcs.set_movement_frame_index(mut e: NpcEcs, id: i32, idx: i32) {
+    if in_range(e, id) { e.movement_frame_index[id.to_u64()] = idx & 65535 }
+}
+
+pub fn NpcEcs.set_target_xy(mut e: NpcEcs, id: i32, x: i32, y: i32) {
+    if in_range(e, id) {
+        e.target_x[id.to_u64()] = x
+        e.target_y[id.to_u64()] = y
+    }
+}
+
+pub fn NpcEcs.set_target_rot(mut e: NpcEcs, id: i32, rot: i32) {
+    if in_range(e, id) { e.target_rot[id.to_u64()] = rot & 2047 }
+}
+
+pub fn NpcEcs.get_target_x(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.target_x[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_target_y(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.target_y[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_target_rot(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.target_rot[id.to_u64()] }
+}
+
+pub fn NpcEcs.set_interaction_index(mut e: NpcEcs, id: i32, index: Option<i32>) {
+    if !in_range(e, id) { return }
+    let u: u64 = id.to_u64()
+    let old: i32 = e.interaction_index[u]
+    e.interaction_index[u] = match index {
+        .Some(v) => if v >= 0 { v } else { rs.interaction.NO_INTERACTION },
+        .None => rs.interaction.NO_INTERACTION,
+    }
+    if old != e.interaction_index[u] {
+        e.notify_mutation(ActorMutation { index: id, kind: .Interacting })
+    }
+}
+
+pub fn NpcEcs.clear_interaction(mut e: NpcEcs, id: i32) {
+    e.set_interaction_index(id, .None)
+}
+
+pub fn NpcEcs.get_interaction_index(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { rs.interaction.NO_INTERACTION } else { e.interaction_index[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_interacting_id(e: NpcEcs, id: i32) -> Option<i32> {
+    match rs.interaction.decode_interaction_index(e.get_interaction_index(id)) {
+        .Some(t) => .Some(t.id),
+        .None => .None,
+    }
+}
+
+pub fn NpcEcs.get_interacting_type(e: NpcEcs, id: i32) -> Option<rs.interaction.InteractionTargetType> {
+    match rs.interaction.decode_interaction_index(e.get_interaction_index(id)) {
+        .Some(t) => .Some(t.target_type),
+        .None => .None,
+    }
+}
+
+pub fn NpcEcs.get_base_speed(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.base_speed[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_anim_tick(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.anim_tick[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_movement_anim_tick(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.movement_anim_tick[id.to_u64()] }
+}
+
+pub fn NpcEcs.set_anim_tick(mut e: NpcEcs, id: i32, v: i32) {
+    if in_range(e, id) { e.anim_tick[id.to_u64()] = v & 65535 }
+}
+
+pub fn NpcEcs.set_movement_anim_tick(mut e: NpcEcs, id: i32, v: i32) {
+    if in_range(e, id) { e.movement_anim_tick[id.to_u64()] = v & 65535 }
+}
+
+pub fn NpcEcs.get_loop_count(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.loop_count[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_movement_loop_count(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.movement_loop_count[id.to_u64()] }
+}
+
+pub fn NpcEcs.set_loop_count(mut e: NpcEcs, id: i32, v: i32) {
+    if in_range(e, id) { e.loop_count[id.to_u64()] = v & 65535 }
+}
+
+pub fn NpcEcs.set_movement_loop_count(mut e: NpcEcs, id: i32, v: i32) {
+    if in_range(e, id) { e.movement_loop_count[id.to_u64()] = v & 65535 }
+}
+
+pub fn NpcEcs.get_seq_id(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.seq_id[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_movement_seq_id(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.movement_seq_id[id.to_u64()] }
+}
+
+pub fn NpcEcs.set_movement_seq_id(mut e: NpcEcs, id: i32, seq_id: i32) {
+    if in_range(e, id) { e.movement_seq_id[id.to_u64()] = seq_id }
+}
+
+pub fn NpcEcs.get_seq_delay(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.seq_delay[id.to_u64()] }
+}
+
+pub fn NpcEcs.set_seq_delay(mut e: NpcEcs, id: i32, delay: i32) {
+    if in_range(e, id) {
+        e.seq_delay[id.to_u64()] = (if delay > 0 { delay } else { 0 }) & 255
+    }
+}
+
+pub fn NpcEcs.get_seq_path_length(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.seq_path_length[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_movement_delay_counter(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.movement_delay_counter[id.to_u64()] }
+}
+
+// Occupancy
+
+pub fn NpcEcs.get_occ_tile_x(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.occ_tile_x[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_occ_tile_y(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.occ_tile_y[id.to_u64()] }
+}
+
+pub fn NpcEcs.get_occ_plane(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { 0 } else { e.occ_plane[id.to_u64()] }
+}
+
+pub fn NpcEcs.set_occ_tile(mut e: NpcEcs, id: i32, x: i32, y: i32, plane: i32) {
+    if !in_range(e, id) { return }
+    let u: u64 = id.to_u64()
+    e.occ_tile_x[u] = x & 63
+    e.occ_tile_y[u] = y & 63
+    e.occ_plane[u] = plane & 3
+}
+
+pub fn NpcEcs.get_ecs_id_for_server(e: NpcEcs, server_id: i32) -> Option<i32> {
+    e.server_id_lookup.get_cloned(server_id)
+}
+
+/// Iterates server-linked NPC ECS IDs in view-entry order (Map insertion
+/// order): retained NPCs keep their position, new arrivals append. Used
+/// where draw-order tie-breaks depend on the npc list ordering.
+pub fn NpcEcs.get_server_linked_ecs_ids(e: NpcEcs) -> Vec<i32> {
+    e.server_id_lookup.values()
+}
+
+/// Iterates over all active NPC ECS IDs (all NPCs, not just server-linked).
+pub fn NpcEcs.get_all_active_ids(e: NpcEcs) -> Vec<i32> {
+    let result: Vec<i32> = []
+    for ids in e.per_map.values() {
+        for id in ids.view_of() {
+            if in_range(e, id) && e.active[id.to_u64()] != 0 {
+                result.push(id)
+            }
+        }
+    }
+    result
+}
+
+pub fn NpcEcs.set_server_mapping(mut e: NpcEcs, id: i32, server_id: i32) {
+    if !in_range(e, id) { return }
+    let u: u64 = id.to_u64()
+    let sid: i32 = server_id
+    let prev: i32 = e.server_id[u]
+    // Avoid churn: remapping the same ECS id to the same server id must be a no-op.
+    // WebGL map-square refreshes can call this repeatedly every frame.
+    if prev == sid { return }
+    if prev > 0 {
+        e.notify_mutation(ActorMutation { index: id, kind: .Despawn })
+        let _ = e.server_id_lookup.remove(prev)
+        e.queue_unmapped(prev)
+        e.has_server_state[u] = 0
+    }
+    if sid > 0 {
+        match e.server_id_lookup.get_cloned(sid) {
+            .Some(existing) => {
+                if existing != id {
+                    e.notify_mutation(ActorMutation { index: existing, kind: .Despawn })
+                    // Transfer mapping ownership without treating this server id as "unmapped".
+                    if in_range(e, existing) {
+                        e.server_id[existing.to_u64()] = 0
+                        e.has_server_state[existing.to_u64()] = 0
+                    }
+                }
+            },
+            .None => {},
+        }
+        e.server_id_lookup.insert(sid, id)
+    }
+    e.server_id[u] = sid
+    if sid > 0 {
+        e.notify_mutation(ActorMutation { index: id, kind: .Spawn })
+    }
+}
+
+/// Updates the owning map square for this NPC (used when streaming NPCs by world position).
+/// Does not change coordinates; callers must ensure x/y are in the new map's local space.
+pub fn NpcEcs.set_map_square(mut e: NpcEcs, id: i32, map_x: i32, map_y: i32) {
+    if id == 0 || !in_range(e, id) || e.active[id.to_u64()] == 0 { return }
+    let u: u64 = id.to_u64()
+    let next_mid: i32 = rs.map.get_map_square_id(map_x, map_y)
+    let prev_mid: i32 = e.map_id[u]
+    if prev_mid == next_mid { return }
+    match e.per_map.get_cloned(prev_mid) {
+        .Some(list) => {
+            let copy: Vec<i32> = list
+            let at: i64 = -1
+            let k: u64 = 0
+            while k < copy.len() {
+                if copy[k] == id && at < 0 { at = k.to_i64() }
+                k += 1
+            }
+            if at >= 0 {
+                match try copy.remove(at.to_u64()) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+            }
+            if copy.is_empty() {
+                let _ = e.per_map.remove(prev_mid)
+            } else {
+                e.per_map.insert(prev_mid, move copy)
+            }
+        },
+        .None => {},
+    }
+    let has: bool = false
+    match e.per_map.get_cloned(next_mid) {
+        .Some(list) => {
+            let copy: Vec<i32> = list
+            let k: u64 = 0
+            while k < copy.len() {
+                if copy[k] == id { has = true }
+                k += 1
+            }
+            if !has { copy.push(id) }
+            e.per_map.insert(next_mid, move copy)
+        },
+        .None => {
+            let list: Vec<i32> = [id]
+            e.per_map.insert(next_mid, move list)
+        },
+    }
+    e.map_id[u] = next_mid & 65535
+}
+
+/// Move an NPC to a new owning map square while preserving world-space position.
+///
+/// NPC fine coordinates are stored map-local; when the owning map changes we must rebase
+/// current/target/queued local coordinates so world-space placement is unchanged.
+pub fn NpcEcs.rebase_to_map_square(mut e: NpcEcs, id: i32, map_x: i32, map_y: i32) {
+    if id == 0 || !in_range(e, id) || e.active[id.to_u64()] == 0 { return }
+    let u: u64 = id.to_u64()
+    let prev_mid: i32 = e.map_id[u]
+    let prev_map_x: i32 = js.sar(prev_mid, 8) & 255
+    let prev_map_y: i32 = prev_mid & 255
+    let next_map_x: i32 = map_x
+    let next_map_y: i32 = map_y
+    if prev_map_x == next_map_x && prev_map_y == next_map_y { return }
+    let prev_base_x: i32 = js.shl(prev_map_x, 13)
+    let prev_base_y: i32 = js.shl(prev_map_y, 13)
+    let next_base_x: i32 = js.shl(next_map_x, 13)
+    let next_base_y: i32 = js.shl(next_map_y, 13)
+    let delta_x: i32 = prev_base_x - next_base_x
+    let delta_y: i32 = prev_base_y - next_base_y
+    e.x[u] = e.x[u] + delta_x
+    e.y[u] = e.y[u] + delta_y
+    e.target_x[u] = e.target_x[u] + delta_x
+    e.target_y[u] = e.target_y[u] + delta_y
+    let off: i64 = id.to_i64() * MAX_SERVER_PATH.to_i64()
+    let i: i32 = 0
+    while i < MAX_SERVER_PATH {
+        let at: u64 = (off + i.to_i64()).to_u64()
+        e.step_queue_x[at] = e.step_queue_x[at] + delta_x
+        e.step_queue_y[at] = e.step_queue_y[at] + delta_y
+        i += 1
+    }
+    // Maintain world-space occupancy tile after rebasing local coordinates.
+    let world_x: i32 = next_base_x + e.x[u]
+    let world_y: i32 = next_base_y + e.y[u]
+    e.occ_tile_x[u] = js.sar(world_x, 7) & 63
+    e.occ_tile_y[u] = js.sar(world_y, 7) & 63
+    e.occ_plane[u] = e.level[u] & 3
+    e.set_map_square(id, next_map_x, next_map_y)
+}
+
+pub fn NpcEcs.find_by_spawn(
+    e: NpcEcs,
+    map_x: i32,
+    map_y: i32,
+    spawn_tile_x: i32,
+    spawn_tile_y: i32,
+    level: i32,
+    type_id: i32,
+) -> Option<i32> {
+    let mid: i32 = rs.map.get_map_square_id(map_x, map_y)
+    let ids: Vec<i32> = match e.per_map.get_cloned(mid) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let stx: i32 = spawn_tile_x & 63
+    let sty: i32 = spawn_tile_y & 63
+    let lvl: i32 = level
+    let tid: i32 = type_id
+    for id in ids.view_of() {
+        if !in_range(e, id) || e.active[id.to_u64()] == 0 { continue }
+        let u: u64 = id.to_u64()
+        if e.spawn_tile_x[u] != stx { continue }
+        if e.spawn_tile_y[u] != sty { continue }
+        if e.level[u] != lvl { continue }
+        if e.npc_type_id[u] != tid { continue }
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn NpcEcs.get_path_length_like(e: NpcEcs, id: i32) -> i32 {
+    if !in_range(e, id) { return 0 }
+    let u: u64 = id.to_u64()
+    (if e.step_active[u] != 0 { 1 } else { 0 }) + e.step_queue_len[u]
+}
+
+// ── Color override (Actor HSL tint) ──────────────────────────────────
+
+/// The color override of one NPC: hue/saturation/luminance 0..127, amount
+/// 0..255 (0 = none, 255 = full), and the cycle window it applies in.
+pub struct NpcColorOverride {
+    pub hue: i32,
+    pub sat: i32,
+    pub lum: i32,
+    pub amount: i32,
+    pub start_cycle: i32,
+    pub end_cycle: i32
+}
+
+pub fn NpcEcs.get_color_override(e: NpcEcs, i: i32) -> NpcColorOverride {
+    if !in_range(e, i) {
+        return NpcColorOverride { hue: 0, sat: 0, lum: 0, amount: 0, start_cycle: 0, end_cycle: 0 }
+    }
+    let u: u64 = i.to_u64()
+    NpcColorOverride {
+        hue: e.color_override_hue[u],
+        sat: e.color_override_sat[u],
+        lum: e.color_override_lum[u],
+        amount: e.color_override_amount[u],
+        start_cycle: e.color_override_start_cycle[u],
+        end_cycle: e.color_override_end_cycle[u],
+    }
+}
+
+pub fn NpcEcs.set_color_override(
+    mut e: NpcEcs,
+    i: i32,
+    hue: i32,
+    sat: i32,
+    lum: i32,
+    amount: i32,
+    start_cycle: i32,
+    end_cycle: i32,
+) {
+    if !in_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.color_override_hue[u] = hue & 127
+    e.color_override_sat[u] = sat & 127
+    e.color_override_lum[u] = lum & 127
+    e.color_override_amount[u] = amount & 255
+    e.color_override_start_cycle[u] = start_cycle
+    e.color_override_end_cycle[u] = end_cycle
+}
+
+pub fn NpcEcs.clear_color_override(mut e: NpcEcs, i: i32) {
+    if in_range(e, i) { e.color_override_amount[i.to_u64()] = 0 }
+}
+
+// ── Enabled options (OSRS npc enabled ops) ───────────────────────────
+
+/// Bit i set: this one NPC offers option i+1.
+pub fn NpcEcs.set_enabled_ops(mut e: NpcEcs, i: i32, mask: i32) {
+    e.enabled_ops.insert(i, mask & 31)
+}
+
+/// The options this one NPC offers, or undefined for all its type's.
+pub fn NpcEcs.get_enabled_ops(e: NpcEcs, i: i32) -> Option<i32> {
+    e.enabled_ops.get_cloned(i)
+}
+
+// ── Transparency (OSRS npc transparency: fades) ──────────────────────
+
+/// Starts a fade: from `from` (-1: its transparency now) to `to`, 0 opaque to 255 invisible,
+/// between client cycles `start_cycle` and `end_cycle`; it stays at `to` after.
+pub fn NpcEcs.set_transparency(mut e: NpcEcs, i: i32, start_cycle: i32, end_cycle: i32, from: i32, to: i32, now: i32) {
+    let start: i32 = if from >= 0 { from } else { e.get_transparency(i, now) }
+    if start == 0 && to == 0 {
+        let _ = e.fades.remove(i)
+        return
+    }
+    e.fades.insert(i, NpcFade { start_cycle, end_cycle, from: start, to })
+}
+
+/// The NPC's transparency at a client cycle (0 opaque, 255 invisible).
+pub fn NpcEcs.get_transparency(e: NpcEcs, i: i32, cycle: i32) -> i32 {
+    match e.fades.get_cloned(i) {
+        .Some(fade) => {
+            if cycle <= fade.start_cycle { return fade.from }
+            if cycle >= fade.end_cycle { return fade.to }
+            let span: f64 = (fade.end_cycle - fade.start_cycle).to_f64()
+            let denom: f64 = if span > 1.0 { span } else { 1.0 }
+            let t: f64 = (cycle - fade.start_cycle).to_f64() / denom
+            js.to_int32((fade.from.to_f64() + (fade.to - fade.from).to_f64() * t).round())
+        },
+        .None => 0,
+    }
+}

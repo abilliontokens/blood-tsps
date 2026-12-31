@@ -1,0 +1,427 @@
+namespace render.loader
+
+/// Repeated scenery merges into the map square's shared geometry when its
+/// copies total fewer faces than this; above it, the model is drawn
+/// instanced. Each instanced model is a draw of its own, and where multi-draw
+/// is emulated every one costs a real draw call: at 100 faces, Edgeville drew
+/// ~1,000 per frame. 3,000 merges ~9/10 of them for ~12 MB per six map
+/// squares; big clusters (a forest of one tree) stay instanced.
+priv const MERGE_INSTANCED_FACES: i32 = 3000
+
+priv fn floor_div_pow2(v: i32, shift: i32) -> i32 {
+    js.sar(v, shift)
+}
+
+priv fn instances_of(models: [render.buffer.SceneModel], indices: [i32]) -> Vec<render.buffer.ModelInfo> {
+    let out: Vec<render.buffer.ModelInfo> = []
+    for i in indices { out.push(models[i.to_u64()].info.clone()) }
+    out
+}
+
+priv fn plane_cull_of(info: render.buffer.ModelInfo) -> i32 {
+    match info.plane_cull_level {
+        .Some(p) => p,
+        .None => info.level,
+    }
+}
+
+/// Group keyed by (level, plane cull): instances share the native plane
+/// cutoff. Index lists into `models`.
+priv fn group_indices_by_level_and_plane(models: [render.buffer.SceneModel], indices: [i32]) -> std.OrderedMap<(i32, i32), Vec<i32>> {
+    let groups: std.OrderedMap<(i32, i32), Vec<i32>> = std.OrderedMap.new()
+    for i in indices {
+        let sm = models[i.to_u64()].clone()
+        let key = (sm.info.level, plane_cull_of(sm.info))
+        match groups.get_cloned(key) {
+            .Some(list0) => {
+                let list = list0
+                list.push(i)
+                groups.insert(key, move list)
+            },
+            .None => groups.insert(key, [i]),
+        }
+    }
+    groups
+}
+
+/// Whether every level/plane group would draw one copy: then merging costs
+/// no duplication.
+priv fn only_single_copy_groups(models: [render.buffer.SceneModel], indices: [i32]) -> bool {
+    for group in group_indices_by_level_and_plane(models, indices).values() {
+        if group.len() > 1 { return false }
+    }
+    true
+}
+
+/// `get_model_faces` split by transparency, each in model order.
+priv fn split_model_faces(model: rs.model.Model, texture_loader: rs.texture.TextureLoader) -> (Vec<render.buffer.ModelFace>, Vec<render.buffer.ModelFace>) {
+    let opaque: Vec<render.buffer.ModelFace> = []
+    let transparent: Vec<render.buffer.ModelFace> = []
+    for face in render.buffer.get_model_faces(model) {
+        if render.buffer.is_model_face_transparent(texture_loader, face.clone()) {
+            transparent.push(move face)
+        } else {
+            opaque.push(move face)
+        }
+    }
+    (opaque, transparent)
+}
+
+/// Merge-group key for one pass: the packed culling key, chunk x and chunk z.
+priv fn create_model_groups(mut groups: std.OrderedMap<(i32, i32, i32), render.buffer.ModelMergeGroup>, models: [render.buffer.SceneModel], indices: [i32], transparent: bool) {
+    for i in indices {
+        let sm = models[i.to_u64()].clone()
+        let key_number = (if transparent { 1 } else { 0 }) | (if sm.low_detail { 2 } else { 0 }) |
+            (sm.info.level << 2) | (sm.info.priority << 4) | (plane_cull_of(sm.info) << 7)
+        let key = (key_number, floor_div_pow2(sm.info.scene_x, 10), floor_div_pow2(sm.info.scene_z, 10))
+        match groups.get_cloned(key) {
+            .Some(group0) => {
+                let group = group0
+                group.models.push(sm)
+                groups.insert(key, move group)
+            },
+            .None => groups.insert(key, render.buffer.ModelMergeGroup {
+                transparent,
+                low_detail: sm.low_detail,
+                level: sm.info.level,
+                priority: sm.info.priority,
+                plane_cull_level: plane_cull_of(sm.info),
+                models: [sm],
+            }),
+        }
+    }
+}
+
+priv fn level_plane_commands(mut scene_buf: render.buffer.SceneBuffer, models: [render.buffer.SceneModel], instanced: [i32], lod: [i32], offset: i32, elements: i32, alpha: bool, mut single_out: Vec<i32>) {
+    let by_level_and_plane = group_indices_by_level_and_plane(models, instanced)
+    let by_level_and_plane_lod = group_indices_by_level_and_plane(models, lod)
+    for (key, group) in by_level_and_plane.entries() {
+        if group.len() == 1 {
+            single_out.push(group[0])
+            continue
+        }
+        let command = render.buffer.DrawCommand {
+            offset,
+            elements,
+            instances: instances_of(models, group.view_of()),
+            chunk: .None,
+            roof_tile: .None,
+            bounds: .None,
+        }
+        if alpha {
+            scene_buf.draw_commands_alpha.push(command.clone())
+            scene_buf.draw_commands_interact_alpha.push(command)
+        } else {
+            scene_buf.draw_commands.push(command.clone())
+            scene_buf.draw_commands_interact.push(command)
+        }
+        match by_level_and_plane_lod.get_cloned(key) {
+            .Some(lod_group) => {
+                if !lod_group.is_empty() {
+                    let lod_command = render.buffer.DrawCommand {
+                        offset,
+                        elements,
+                        instances: instances_of(models, lod_group.view_of()),
+                        chunk: .None,
+                        roof_tile: .None,
+                        bounds: .None,
+                    }
+                    if alpha {
+                        scene_buf.draw_commands_lod_alpha.push(lod_command.clone())
+                        scene_buf.draw_commands_interact_lod_alpha.push(lod_command)
+                    } else {
+                        scene_buf.draw_commands_lod.push(lod_command.clone())
+                        scene_buf.draw_commands_interact_lod.push(lod_command)
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+/// Pack models into a buffer: identical models grouped, small groups merged,
+/// big groups instanced, plus the far tier appended unless `far`.
+pub fn add_scene_models(mut model_hash_buf: render.buffer.ModelHashBuffer, texture_loader: rs.texture.TextureLoader, mut scene_buf: render.buffer.SceneBuffer, scene_models: [render.buffer.SceneModel], minimize_draw_calls: bool, far: bool, far_only: bool) {
+    if far_only {
+        append_far_scene_models(mut model_hash_buf, texture_loader, mut scene_buf, scene_models)
+        return
+    }
+    let grouped: std.OrderedMap<(i32, i32, i32), Vec<i32>> = std.OrderedMap.new()
+    let index: i32 = 0
+    for sm in scene_models {
+        let model_hash = render.buffer.get_model_hash(mut model_hash_buf, sm.model, false)
+        let key: (i32, i32, i32) = (model_hash, if sm.info.double_sided { 1 } else { 0 }, floor_div_pow2(sm.info.scene_x, 10) * 100000 + floor_div_pow2(sm.info.scene_z, 10))
+        match grouped.get_cloned(key) {
+            .Some(list0) => {
+                let list = list0
+                list.push(index)
+                grouped.insert(key, move list)
+            },
+            .None => grouped.insert(key, [index]),
+        }
+        index += 1
+    }
+
+    let model_groups: std.OrderedMap<(i32, i32, i32), render.buffer.ModelMergeGroup> = std.OrderedMap.new()
+    for indices in grouped.values() {
+        let first = scene_models[indices[0].to_u64()].clone()
+        let (opaque_count, transparent_count) = render.buffer.count_model_faces(first.model, texture_loader)
+        let split: Option<(Vec<render.buffer.ModelFace>, Vec<render.buffer.ModelFace>)> = .None
+
+        let merge_indices: Vec<i32> = []
+        let instanced_indices: Vec<i32> = []
+        let lod_indices: Vec<i32> = []
+        for i in indices {
+            let sm = scene_models[i.to_u64()].clone()
+            if sm.force_merge {
+                merge_indices.push(i)
+            } else {
+                instanced_indices.push(i)
+                if !sm.low_detail { lod_indices.push(i) }
+            }
+        }
+
+        create_model_groups(mut model_groups, scene_models, merge_indices.view_of(), false)
+        if transparent_count > 0 {
+            create_model_groups(mut model_groups, scene_models, merge_indices.view_of(), true)
+        }
+
+        let instance_count = instanced_indices.len().to_i32()
+        let single_copies = instance_count > 1 && only_single_copy_groups(scene_models, instanced_indices.view_of())
+        let merge_opaque = instance_count == 1 || single_copies || instance_count * opaque_count < MERGE_INSTANCED_FACES || minimize_draw_calls
+        let merge_transparent = instance_count == 1 || single_copies || instance_count * transparent_count < MERGE_INSTANCED_FACES || minimize_draw_calls
+        let single_opaque: Vec<i32> = []
+        let single_transparent: Vec<i32> = []
+
+        if merge_opaque {
+            create_model_groups(mut model_groups, scene_models, instanced_indices.view_of(), false)
+        } else if opaque_count > 0 {
+            if split.is_none() { split = .Some(split_model_faces(first.model.clone(), texture_loader)) }
+            let faces = match split.clone() { .Some((o, _)) => o, .None => [] }
+            let index_offset = scene_buf.index_byte_offset()
+            scene_buf.add_model(first.model, faces.view_of(), .None, true, .None, first.info.double_sided, first.info.interact_id, render.buffer.MODEL_KIND_LOC, .None, .None)
+            let element_count = (scene_buf.index_byte_offset() - index_offset) / 4
+            level_plane_commands(mut scene_buf, scene_models, instanced_indices.view_of(), lod_indices.view_of(), index_offset, element_count, false, mut single_opaque)
+        }
+
+        if merge_transparent && transparent_count > 0 {
+            create_model_groups(mut model_groups, scene_models, instanced_indices.view_of(), true)
+        } else if transparent_count > 0 {
+            if split.is_none() { split = .Some(split_model_faces(first.model.clone(), texture_loader)) }
+            let faces = match split.clone() { .Some((_, t)) => t, .None => [] }
+            let index_offset = scene_buf.index_byte_offset()
+            scene_buf.add_model(first.model, faces.view_of(), .None, true, .None, first.info.double_sided, first.info.interact_id, render.buffer.MODEL_KIND_LOC, .None, .None)
+            let element_count = (scene_buf.index_byte_offset() - index_offset) / 4
+            level_plane_commands(mut scene_buf, scene_models, instanced_indices.view_of(), lod_indices.view_of(), index_offset, element_count, true, mut single_transparent)
+        }
+        if !single_opaque.is_empty() {
+            create_model_groups(mut model_groups, scene_models, single_opaque.view_of(), false)
+        }
+        if !single_transparent.is_empty() {
+            create_model_groups(mut model_groups, scene_models, single_transparent.view_of(), true)
+        }
+    }
+
+    for group in model_groups.values() {
+        scene_buf.add_model_group(group)
+    }
+    if !far {
+        append_far_scene_models(mut model_hash_buf, texture_loader, mut scene_buf, scene_models)
+    }
+}
+
+priv fn append_far_scene_models(mut model_hash_buf: render.buffer.ModelHashBuffer, texture_loader: rs.texture.TextureLoader, mut scene_buf: render.buffer.SceneBuffer, scene_models: [render.buffer.SceneModel]) {
+    let simplified: std.OrderedMap<(i32, i32, i32), rs.model.Model> = std.OrderedMap.new()
+    let far_models: Vec<render.buffer.SceneModel> = []
+    for sm in scene_models {
+        if sm.low_detail { continue }
+        let far_model = sm.clone()
+        if sm.ground_conforming || sm.info.priority == 3 || sm.info.contour_ground == .Vertex {
+            far_model.force_merge = true
+        } else {
+            let signature = render.buffer.get_model_signature(mut model_hash_buf, sm.model)
+            let key = (signature, sm.model.face_count, sm.model.vertices_count)
+            far_model.model = match simplified.get_cloned(key) {
+                .Some(mesh) => mesh,
+                .None => {
+                    let mesh = simplify_far_model(sm.model.clone())
+                    simplified.insert(key, mesh.clone())
+                    mesh
+                },
+            }
+            far_model.force_merge = true
+        }
+        far_models.push(move far_model)
+    }
+    let far_buffer = render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(texture_loader), scene_buf.texture_id_index_map.clone(), 1024, false, false)
+    add_scene_models(mut model_hash_buf, texture_loader, mut far_buffer, far_models.view_of(), true, true, false)
+    scene_buf.append_far_scenery(move far_buffer)
+}
+
+/// `add_scene_models` for a loc-only rebuild, chunk by chunk (the 8x8 tiles
+/// its models are already grouped by): a chunk whose models and positions
+/// match the last build of this square reuses its packed fragment, so
+/// felling one tree packs one chunk and not the whole square.
+pub fn add_scene_models_by_chunk(mut model_hash_buf: render.buffer.ModelHashBuffer, texture_loader: rs.texture.TextureLoader, mut scene_buf: render.buffer.SceneBuffer, scene_models: [render.buffer.SceneModel], minimize_draw_calls: bool, mut cache: SceneChunkCache, square_id: i32) {
+    // Chunk output also depends on the texture slots the buffer packs into.
+    let texture_slots = scene_buf.texture_id_index_map.len().to_i32()
+    for (id, slot) in scene_buf.texture_id_index_map.entries() {
+        texture_slots = js.imul(texture_slots, 31).wrapping_add(id.wrapping_mul(4099)).wrapping_add(slot)
+    }
+
+    let by_chunk: std.OrderedMap<i32, Vec<i32>> = std.OrderedMap.new()
+    let index: i32 = 0
+    for sm in scene_models {
+        let key = (floor_div_pow2(sm.info.scene_x, 10) + 16) * 64 + floor_div_pow2(sm.info.scene_z, 10) + 16
+        match by_chunk.get_cloned(key) {
+            .Some(list0) => {
+                let list = list0
+                list.push(index)
+                by_chunk.insert(key, move list)
+            },
+            .None => by_chunk.insert(key, [index]),
+        }
+        index += 1
+    }
+
+    let placed_keys: Vec<i32> = []
+    let placed_signatures: Vec<Vec<i32>> = []
+    let placed_chunks: Vec<render.buffer.SceneChunk> = []
+    for (key, indices) in by_chunk.entries() {
+        // Every input the packing reads, as numbers.
+        let sig: Vec<i32> = []
+        sig.push(if minimize_draw_calls { 1 } else { 0 })
+        sig.push(texture_slots)
+        sig.push(scene_buf.vertex_buf.stride)
+        for i in indices {
+            let sm = scene_models[i.to_u64()].clone()
+            sig.push(render.buffer.get_model_signature(mut model_hash_buf, sm.model))
+            sig.push(sm.model.face_count)
+            sig.push(sm.model.vertices_count)
+            sig.push(sm.info.interact_id)
+            sig.push(sm.info.interact_type.value())
+            sig.push(sm.info.level)
+            sig.push(plane_cull_of(sm.info))
+            sig.push(sm.info.priority)
+            sig.push(sm.info.scene_x)
+            sig.push(sm.info.scene_z)
+            sig.push(sm.scene_height)
+            sig.push(sm.info.height_offset)
+            sig.push(if sm.info.double_sided { 1 } else { 0 })
+            sig.push(if sm.low_detail { 1 } else { 0 })
+            sig.push(if sm.force_merge { 1 } else { 0 })
+            sig.push(if sm.ground_conforming { 1 } else { 0 })
+            sig.push(sm.info.contour_ground.value())
+        }
+        let stored_chunk: Option<CachedChunk> = match cache.chunks_of(square_id) {
+            .Some(chunks) => chunks.get_cloned(key),
+            .None => .None,
+        }
+        let kept = match stored_chunk.clone() {
+            .Some(chunk) => chunk.signature == sig,
+            .None => false,
+        }
+        let signature = sig.clone()
+        let chunk = if kept {
+            let stored = match stored_chunk.clone() {
+                .Some(chunk) => chunk,
+                .None => CachedChunk { signature: [], fragment: render.buffer.SceneFragment { vertices: [], vertex_count: 0, indices: [], index_base: .None, used_texture_ids: [], commands: [], byte_length: 0 }, vertex_byte_offset: 0, vertex_offset: 0, index_offset: 0 },
+            }
+            scene_buf.append_fragment(stored.fragment.clone())
+        } else {
+            let subset: Vec<render.buffer.SceneModel> = []
+            for i in indices { subset.push(scene_models[i.to_u64()].clone()) }
+            let ctx = scene_buf.begin_chunk()
+            add_scene_models(mut model_hash_buf, texture_loader, mut scene_buf, subset.view_of(), minimize_draw_calls, false, false)
+            scene_buf.end_chunk(ctx)
+        }
+        placed_keys.push(key)
+        placed_signatures.push(move signature)
+        placed_chunks.push(move chunk)
+    }
+    // The destination's own buffers keep growing and are handed off: keep one
+    // compact copy of the chunks for the next build, unless the cache would
+    // refuse it anyway.
+    if placed_chunks.is_empty() { return }
+    let last = placed_chunks[placed_chunks.len() - 1].clone()
+    let first_chunk = placed_chunks[0].clone()
+    let geometry_bytes = (last.vertex_offset + last.vertex_count - first_chunk.vertex_offset).to_i64() * scene_buf.vertex_buf.stride.to_i64() +
+        (last.index_offset + last.index_count - first_chunk.index_offset).to_i64() * 4
+    let signature_bytes: i64 = 0
+    for s in placed_signatures.view_of() { signature_bytes += s.len().to_i64() * 4 }
+    if !cache.fits(geometry_bytes + signature_bytes) {
+        cache.forget(square_id)
+        return
+    }
+    let fragments = scene_buf.chunk_fragments(placed_chunks.view_of())
+    let next: std.OrderedMap<i32, CachedChunk> = std.OrderedMap.new()
+    let at: i32 = 0
+    while at < placed_keys.len().to_i32() {
+        let chunk = placed_chunks[at.to_u64()].clone()
+        next.insert(placed_keys[at.to_u64()], CachedChunk {
+            signature: placed_signatures[at.to_u64()].clone(),
+            fragment: fragments[at.to_u64()].clone(),
+            vertex_byte_offset: chunk.vertex_offset * scene_buf.vertex_buf.stride,
+            vertex_offset: chunk.vertex_offset,
+            index_offset: chunk.index_offset,
+        })
+        at += 1
+    }
+    cache.store(square_id, move next)
+}
+
+priv fn draw_ranges_of(scene_buf: render.buffer.SceneBuffer, commands: [render.buffer.DrawCommand]) -> Vec<render.DrawRange> {
+    let out: Vec<render.DrawRange> = []
+    for command in commands {
+        out.push(scene_buf.create_draw_range(command.clone()))
+    }
+    out
+}
+
+priv fn draw_range_planes_of(commands: [render.buffer.DrawCommand]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for command in commands {
+        let plane = match command.instances.get_view(0) {
+            .Some(info) => plane_cull_of(info.clone()),
+            .None => 0,
+        }
+        out.push(plane.to_u8())
+    }
+    out
+}
+
+/// The loc geometry of a finished buffer, as owned arrays.
+pub fn build_loc_geometry_data(scene_buf: render.buffer.SceneBuffer) -> GeometryBuild {
+    GeometryBuild {
+        vertex_stride: scene_buf.vertex_buf.stride,
+        vertices: scene_buf.vertex_buf.bytes.slice(0u64, scene_buf.vertex_buf.byte_offset().to_u64()),
+        indices: scene_buf.indices.to_array(),
+        model_texture_data: [
+            render.buffer.create_model_info_texture_data(scene_buf.draw_commands.view_of()),
+            render.buffer.create_model_info_texture_data(scene_buf.draw_commands_alpha.view_of()),
+            render.buffer.create_model_info_texture_data(scene_buf.draw_commands_lod.view_of()),
+            render.buffer.create_model_info_texture_data(scene_buf.draw_commands_lod_alpha.view_of()),
+            render.buffer.create_model_info_texture_data(scene_buf.draw_commands_interact.view_of()),
+            render.buffer.create_model_info_texture_data(scene_buf.draw_commands_interact_alpha.view_of()),
+            render.buffer.create_model_info_texture_data(scene_buf.draw_commands_interact_lod.view_of()),
+            render.buffer.create_model_info_texture_data(scene_buf.draw_commands_interact_lod_alpha.view_of()),
+        ],
+        draw_ranges: draw_ranges_of(scene_buf, scene_buf.draw_commands.view_of()),
+        draw_ranges_alpha: draw_ranges_of(scene_buf, scene_buf.draw_commands_alpha.view_of()),
+        draw_ranges_planes: draw_range_planes_of(scene_buf.draw_commands.view_of()),
+        draw_ranges_alpha_planes: draw_range_planes_of(scene_buf.draw_commands_alpha.view_of()),
+        draw_ranges_lod: draw_ranges_of(scene_buf, scene_buf.draw_commands_lod.view_of()),
+        draw_ranges_lod_alpha: draw_ranges_of(scene_buf, scene_buf.draw_commands_lod_alpha.view_of()),
+        draw_ranges_lod_planes: draw_range_planes_of(scene_buf.draw_commands_lod.view_of()),
+        draw_ranges_lod_alpha_planes: draw_range_planes_of(scene_buf.draw_commands_lod_alpha.view_of()),
+        draw_ranges_interact: draw_ranges_of(scene_buf, scene_buf.draw_commands_interact.view_of()),
+        draw_ranges_interact_alpha: draw_ranges_of(scene_buf, scene_buf.draw_commands_interact_alpha.view_of()),
+        draw_ranges_interact_planes: draw_range_planes_of(scene_buf.draw_commands_interact.view_of()),
+        draw_ranges_interact_alpha_planes: draw_range_planes_of(scene_buf.draw_commands_interact_alpha.view_of()),
+        draw_ranges_interact_lod: draw_ranges_of(scene_buf, scene_buf.draw_commands_interact_lod.view_of()),
+        draw_ranges_interact_lod_alpha: draw_ranges_of(scene_buf, scene_buf.draw_commands_interact_lod_alpha.view_of()),
+        draw_ranges_interact_lod_planes: draw_range_planes_of(scene_buf.draw_commands_interact_lod.view_of()),
+        draw_ranges_interact_lod_alpha_planes: draw_range_planes_of(scene_buf.draw_commands_interact_lod_alpha.view_of()),
+    }
+}

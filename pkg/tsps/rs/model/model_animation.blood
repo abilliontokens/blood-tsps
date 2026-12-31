@@ -1,0 +1,768 @@
+namespace rs.model
+
+/// What keyframe posing writes into (`Model` here; the GPU label pose in
+/// `render/player/LabelPose.ts` subclasses `Model` in the original and
+/// overrides `transform0`/`postAnimate`, so the drivers are generic over
+/// this trait and Model's methods forward to them). Labels are vertex-label
+/// ids; transforms arrive with the frame's values (integers unblended,
+/// fractional when smoothing).
+pub trait PoseTarget {
+    fn pose_has_vertex_labels(t: Self) -> bool
+    fn pose_enable_fractional(mut t: Self)
+    fn pose_reset_origin(mut t: Self)
+    fn pose_transform0(mut t: Self, seq_type: rs.model.seq.SeqTransformType, labels: [i32], tx: f64, ty: f64, tz: f64, op14: bool)
+    fn pose_post_animate(mut t: Self)
+    fn pose_skeletal(mut t: Self, seq: rs.model.skeletal.SkeletalSeq, frame: i32)
+    fn pose_skeletal_masked(mut t: Self, seq: rs.model.skeletal.SkeletalSeq, frame: i32, masks: Option<Vec<bool>>, mask_match: bool, apply_alpha: Option<bool>)
+    fn pose_skeletal_composite(mut t: Self, base_seq: rs.model.skeletal.SkeletalSeq, base_frame: i32, masks: Option<Vec<bool>>, overlay_seq: rs.model.skeletal.SkeletalSeq, overlay_frame: i32)
+}
+
+/// One frame transform for blending (`BlendEntry` in the original), with its
+/// origin resets folded in as origin transforms.
+priv struct BlendEntry {
+    group: i32,
+    x: f64,
+    y: f64,
+    z: f64
+}
+
+/// The skeleton group tables for `group`: its type (Unknown(255) out of
+/// range, which transforms nothing), the neutral blend value, and labels.
+priv fn base_group(base: rs.model.seq.SeqBase, group: i32) -> (rs.model.seq.SeqTransformType, i32, Vec<i32>) {
+    if group < 0 || group.to_u64() >= base.types.len() || group.to_u64() >= base.labels.len() {
+        let empty_labels: Vec<i32> = []
+        return (.Unknown(255), 0, empty_labels)
+    }
+    let t: rs.model.seq.SeqTransformType = base.types[group.to_u64()]
+    let neutral: i32 = if t == .Scale || t == .Type10 { 128 } else { 0 }
+    let labels: Vec<i32> = base.labels[group.to_u64()].clone()
+    (t, neutral, labels)
+}
+
+priv fn base_mask(base: rs.model.seq.SeqBase, group: i32) -> i32 {
+    if group < 0 || group.to_u64() >= base.masks.len() { return 0 }
+    base.masks[group.to_u64()]
+}
+
+/// Applies one transform unless the combined mask turns it off (the
+/// original's `transform` mask gate).
+priv fn transform_op<T: PoseTarget>(mut t: T, type_t: rs.model.seq.SeqTransformType, labels: [i32], tx: f64, ty: f64, tz: f64, op14: bool, mask: i32) {
+    if mask == 65535 {
+        t.pose_transform0(type_t, labels, tx, ty, tz, op14)
+    }
+}
+
+/// Resets the animate origin at `reset_group`'s labels (skipped for -1).
+priv fn reset_origin_op<T: PoseTarget>(mut t: T, base: rs.model.seq.SeqBase, reset_group: i32, op14: bool, mask: i32) {
+    if reset_group == -1 { return }
+    let (_, _, labels) = base_group(base, reset_group)
+    transform_op(mut t, .Origin, labels.view_of(), 0.0, 0.0, 0.0, op14, base_mask(base, reset_group) & mask)
+}
+
+/// Whether group `group` is animated under `animate_labels`/`condition` (an
+/// origin group is always animated, as in the original).
+priv fn is_animated_group(base: rs.model.seq.SeqBase, group: i32, animate_labels: Option<Vec<bool>>, condition: bool) -> bool {
+    match animate_labels {
+        .Some(list) => {
+            let selected = group >= 0 && group.to_u64() < list.len() && list[group.to_u64()] == condition
+            let is_origin = group >= 0 && group.to_u64() < base.types.len() && base.types[group.to_u64()] == .Origin
+            selected || is_origin
+        },
+        .None => true,
+    }
+}
+
+/// Applies one frame without blending (the original's transform loop).
+priv fn apply_frame<T: PoseTarget>(mut t: T, base: rs.model.seq.SeqBase, frame: rs.model.seq.SeqFrame, animate_labels: Option<Vec<bool>>, condition: bool, op14: bool, mask: i32) {
+    let n = frame.transform_count
+    let i: i32 = 0
+    while i < n {
+        let group = at_i32(frame.transform_groups.view_of(), i)
+        if is_animated_group(base, group, animate_labels, condition) {
+            reset_origin_op(mut t, base, at_i32(frame.reset_origin_groups.view_of(), i), op14, mask)
+            let (type_t, _, labels) = base_group(base, group)
+            transform_op(mut t, type_t, labels.view_of(), at_i32(frame.transform_x.view_of(), i).to_f64(), at_i32(frame.transform_y.view_of(), i).to_f64(), at_i32(frame.transform_z.view_of(), i).to_f64(), op14, base_mask(base, group) & mask)
+        }
+        i += 1
+    }
+}
+
+/// A frame's transforms with origin resets as origin transforms, ordered by
+/// group (stable: a reset keeps its place relative to same-group entries).
+priv fn blend_entries(frame: rs.model.seq.SeqFrame) -> Vec<BlendEntry> {
+    let entries: Vec<BlendEntry> = []
+    let i: i32 = 0
+    while i < frame.transform_count {
+        let reset = at_i32(frame.reset_origin_groups.view_of(), i)
+        if reset != -1 {
+            entries.push(BlendEntry { group: reset, x: 0.0, y: 0.0, z: 0.0 })
+        }
+        entries.push(BlendEntry {
+            group: at_i32(frame.transform_groups.view_of(), i),
+            x: at_i32(frame.transform_x.view_of(), i).to_f64(),
+            y: at_i32(frame.transform_y.view_of(), i).to_f64(),
+            z: at_i32(frame.transform_z.view_of(), i).to_f64(),
+        })
+        i += 1
+    }
+    entries.sort_by_key { e => e.group }
+    entries
+}
+
+/// The signed shortest step from one 0-255 angle to another.
+priv fn angle_delta(from: f64, to: f64) -> i32 {
+    let delta = js.to_int32(to - from) & 255
+    if delta >= 128 { delta - 256 } else { delta }
+}
+
+/// Applies `frame`, blended toward `next` by `alpha` when given (the
+/// original's `transformInterpolated`): groups either frame transforms move
+/// partway (neutral 0, or 128 for scales), rotations take the short way
+/// (a half turn snaps to the start value), alphas are not blended. At
+/// `alpha >= 1` the exact next frame applies.
+priv fn transform_interpolated_op<T: PoseTarget>(mut t: T, base: rs.model.seq.SeqBase, frame: rs.model.seq.SeqFrame, next: Option<rs.model.seq.SeqFrame>, animate_labels: Option<Vec<bool>>, condition: bool, op14: bool, mask: i32, alpha: f64) {
+    match next {
+        .Some(next_frame) => {
+            if next_frame.base.id != base.id {
+                apply_frame(mut t, base, frame, animate_labels, condition, op14, mask)
+                return
+            }
+            if alpha >= 1.0 {
+                apply_frame(mut t, base, next_frame, animate_labels, condition, op14, mask)
+                return
+            }
+            if !(alpha > 0.0) {
+                apply_frame(mut t, base, frame, animate_labels, condition, op14, mask)
+                return
+            }
+            let from = blend_entries(frame)
+            let to = blend_entries(next_frame)
+            let i: u64 = 0
+            let n: u64 = 0
+            while i < from.len() || n < to.len() {
+                let g_from = if i < from.len() { from[i].group } else { 2147483647 }
+                let g_to = if n < to.len() { to[n].group } else { 2147483647 }
+                let group = if g_from < g_to { g_from } else { g_to }
+                let current: Option<BlendEntry> = if i < from.len() && from[i].group == group {
+                    let e = from[i].clone()
+                    i += 1
+                    Option.Some(e)
+                } else {
+                    Option.None
+                }
+                let next_e: Option<BlendEntry> = if n < to.len() && to[n].group == group {
+                    let e = to[n].clone()
+                    n += 1
+                    Option.Some(e)
+                } else {
+                    Option.None
+                }
+                if !is_animated_group(base, group, animate_labels, condition) { continue }
+                let (type_t, neutral, labels) = base_group(base, group)
+                let nf = neutral.to_f64()
+                let x0 = match current.clone() {
+                    .Some(e) => e.x,
+                    None => nf,
+                }
+                let y0 = match current.clone() {
+                    .Some(e) => e.y,
+                    None => nf,
+                }
+                let z0 = match current.clone() {
+                    .Some(e) => e.z,
+                    None => nf,
+                }
+                let x1 = match next_e.clone() {
+                    .Some(e) => e.x,
+                    None => nf,
+                }
+                let y1 = match next_e.clone() {
+                    .Some(e) => e.y,
+                    None => nf,
+                }
+                let z1 = match next_e.clone() {
+                    .Some(e) => e.z,
+                    None => nf,
+                }
+                let (x, y, z): (f64, f64, f64) = if type_t == .Rotate {
+                    let dx = angle_delta(x0, x1)
+                    let dy = angle_delta(y0, y1)
+                    let dz = angle_delta(z0, z1)
+                    if dx == -128 || dy == -128 || dz == -128 {
+                        (x0, y0, z0)
+                    } else {
+                        (
+                            ((x0 + dx.to_f64() * alpha) % 256.0 + 256.0) % 256.0,
+                            ((y0 + dy.to_f64() * alpha) % 256.0 + 256.0) % 256.0,
+                            ((z0 + dz.to_f64() * alpha) % 256.0 + 256.0) % 256.0,
+                        )
+                    }
+                } else if type_t == .Alpha {
+                    (x0, 0.0, 0.0)
+                } else {
+                    (x0 + (x1 - x0) * alpha, y0 + (y1 - y0) * alpha, z0 + (z1 - z0) * alpha)
+                }
+                transform_op(mut t, type_t, labels.view_of(), x, y, z, op14, base_mask(base, group) & mask)
+            }
+        },
+        .None => {
+            apply_frame(mut t, base, frame, animate_labels, condition, op14, mask)
+        },
+    }
+}
+
+/// Applies an interleaved frame pass (the original's `applyInterleaveFrame`):
+/// groups are walked against the interleave cursor; origins always apply.
+priv fn apply_interleave_frame_op<T: PoseTarget>(mut t: T, frame: rs.model.seq.SeqFrame, interleave: [i32], match_mask: bool, op14: bool) {
+    if !t.pose_has_vertex_labels() { return }
+    t.pose_reset_origin()
+    let mask_index: u64 = 0
+    let mask_value = if interleave.len() > 0 { interleave[0u64] } else { 9999999 }
+    mask_index += 1
+    let i: i32 = 0
+    while i < frame.transform_count {
+        let group = at_i32(frame.transform_groups.view_of(), i)
+        while group > mask_value {
+            mask_value = if mask_index < interleave.len() { interleave[mask_index] } else { 9999999 }
+            mask_index += 1
+        }
+        let in_range = group >= 0 && group.to_u64() < frame.base.types.len()
+        let is_origin = !in_range || frame.base.types[group.to_u64()] == .Origin
+        let selected = if match_mask { group == mask_value || is_origin } else { group != mask_value || is_origin }
+        if selected {
+            let reset_group = at_i32(frame.reset_origin_groups.view_of(), i)
+            if reset_group != -1 {
+                let (_, _, reset_labels) = base_group(frame.base, reset_group)
+                transform_op(mut t, .Origin, reset_labels.view_of(), 0.0, 0.0, 0.0, op14, 65535)
+            }
+            let (type_t, _, labels) = base_group(frame.base, group)
+            transform_op(mut t, type_t, labels.view_of(), at_i32(frame.transform_x.view_of(), i).to_f64(), at_i32(frame.transform_y.view_of(), i).to_f64(), at_i32(frame.transform_z.view_of(), i).to_f64(), op14, 65535)
+        }
+        i += 1
+    }
+}
+
+/// Applies an interleaved frame pass with blending (the original's
+/// `applyInterleaveFrameInterpolated`).
+priv fn apply_interleave_interpolated_op<T: PoseTarget>(mut t: T, frame: rs.model.seq.SeqFrame, next: Option<rs.model.seq.SeqFrame>, alpha: f64, interleave: [i32], match_mask: bool, op14: bool) {
+    if !t.pose_has_vertex_labels() { return }
+    t.pose_reset_origin()
+    let selected: Vec<bool> = Vec.filled(frame.base.count.to_u64(), false)
+    for g in interleave {
+        if g >= 0 && g.to_u64() < selected.len() {
+            selected[g.to_u64()] = true
+        }
+    }
+    transform_interpolated_op(mut t, frame.base, frame, next, .Some(selected), match_mask, op14, 65535, alpha)
+}
+
+/// Applies `frame` (optionally blending to `next` at `alpha` 0: the point
+/// pose), then post-animates. `next` is dropped when it uses another
+/// skeleton, as in the original.
+pub fn pose_animate<T: PoseTarget>(mut t: T, frame: rs.model.seq.SeqFrame, next: Option<rs.model.seq.SeqFrame>, op14: bool) {
+    if !t.pose_has_vertex_labels() { return }
+    t.pose_reset_origin()
+    transform_interpolated_op(mut t, frame.base, frame, next, .None, true, op14, 65535, 0.0)
+    t.pose_post_animate()
+}
+
+/// Applies `frame` blended toward `next` by `alpha`, in fractional mode,
+/// then post-animates.
+pub fn pose_animate_interpolated<T: PoseTarget>(mut t: T, frame: rs.model.seq.SeqFrame, next: Option<rs.model.seq.SeqFrame>, alpha: f64, op14: bool) {
+    t.pose_enable_fractional()
+    if !t.pose_has_vertex_labels() { return }
+    t.pose_reset_origin()
+    transform_interpolated_op(mut t, frame.base, frame, next, .None, true, op14, 65535, alpha)
+    t.pose_post_animate()
+}
+
+/// Applies one interleaved frame: with `alpha` present this enables
+/// fractional mode and blends toward `next`; without, the plain pass.
+pub fn pose_animate_interleaved_frame<T: PoseTarget>(mut t: T, frame: rs.model.seq.SeqFrame, op14: bool, interleave: Option<Vec<i32>>, match_mask: bool, next: Option<rs.model.seq.SeqFrame> = .None, alpha: Option<f64> = .None) {
+    match alpha {
+        .Some(a) => {
+            t.pose_enable_fractional()
+            match interleave {
+                .Some(list) => {
+                    if list.is_empty() {
+                        pose_animate_interpolated(mut t, frame, next, a, op14)
+                        return
+                    }
+                    apply_interleave_interpolated_op(mut t, frame, next, a, list.view_of(), match_mask, op14)
+                    t.pose_post_animate()
+                },
+                .None => pose_animate_interpolated(mut t, frame, next, a, op14),
+            }
+        },
+        .None => {
+            if !t.pose_has_vertex_labels() { return }
+            match interleave {
+                .Some(list) => {
+                    if list.is_empty() {
+                        pose_animate(mut t, frame, .None, op14)
+                        return
+                    }
+                    apply_interleave_frame_op(mut t, frame, list.view_of(), match_mask, op14)
+                    t.pose_post_animate()
+                },
+                .None => pose_animate(mut t, frame, .None, op14),
+            }
+        },
+    }
+}
+
+/// Applies a base frame pass and an overlay frame pass selected by
+/// `interleave`, then post-animates.
+pub fn pose_animate_interleaved_frames<T: PoseTarget>(mut t: T, base_frame: rs.model.seq.SeqFrame, base_op14: bool, overlay_frame: rs.model.seq.SeqFrame, overlay_op14: bool, interleave: [i32]) {
+    if !t.pose_has_vertex_labels() { return }
+    if interleave.is_empty() {
+        pose_animate(mut t, base_frame, .None, base_op14)
+        return
+    }
+    apply_interleave_frame_op(mut t, base_frame, interleave, false, base_op14)
+    apply_interleave_frame_op(mut t, overlay_frame, interleave, true, overlay_op14)
+    t.pose_post_animate()
+}
+
+/// Applies base and overlay frames blended toward their next frames, in
+/// fractional mode, selected by `interleave`, then post-animates.
+pub fn pose_animate_interleaved_frames_interpolated<T: PoseTarget>(mut t: T, base_frame: rs.model.seq.SeqFrame, next_base: Option<rs.model.seq.SeqFrame>, base_alpha: f64, base_op14: bool, overlay_frame: rs.model.seq.SeqFrame, next_overlay: Option<rs.model.seq.SeqFrame>, overlay_alpha: f64, overlay_op14: bool, interleave: [i32]) {
+    t.pose_enable_fractional()
+    if !t.pose_has_vertex_labels() { return }
+    if interleave.is_empty() {
+        pose_animate_interpolated(mut t, base_frame, next_base, base_alpha, base_op14)
+        return
+    }
+    apply_interleave_interpolated_op(mut t, base_frame, next_base, base_alpha, interleave, false, base_op14)
+    apply_interleave_interpolated_op(mut t, overlay_frame, next_overlay, overlay_alpha, interleave, true, overlay_op14)
+    t.pose_post_animate()
+}
+
+/// The SINE table entry for `i` (`(65536 * sin(i * ratio)) | 0`), recomputed
+/// exactly as the table is built (see rs.math_constants).
+priv fn sine_entry(i: i32) -> i32 {
+    js.to_int32(65536.0 * (i.to_f64() * (0.17578125 * rs.DEGREES_TO_RADIANS)).sin())
+}
+
+/// The COSINE table entry for `i`.
+priv fn cosine_entry(i: i32) -> i32 {
+    js.to_int32(65536.0 * (i.to_f64() * (0.17578125 * rs.DEGREES_TO_RADIANS)).cos())
+}
+
+/// The signed-byte value a TS Int8Array store would hold.
+priv fn wrap_i8(v: i32) -> i32 {
+    let r = v & 255
+    if r >= 128 { r - 256 } else { r }
+}
+
+/// Resets the animate origin to (0, 0, 0) (the original's static reset).
+pub fn Model.reset_animate_origin(mut m: Model) {
+    m.animate_origin_x = 0.0
+    m.animate_origin_y = 0.0
+    m.animate_origin_z = 0.0
+}
+
+/// Applies `frame` with whole-number steps (the original's `animateOld`).
+pub fn Model.animate_old(mut m: Model, frame: Option<rs.model.seq.SeqFrame>) {
+    match frame {
+        .Some(f) => {
+            if !m.vertex_labels.is_empty() {
+                m.reset_animate_origin()
+                let i: i32 = 0
+                while i < f.transform_count {
+                    let group = at_i32(f.transform_groups.view_of(), i)
+                    let (type_t, _, labels) = base_group(f.base, group)
+                    m.transform(type_t, labels, at_i32(f.transform_x.view_of(), i).to_f64(), at_i32(f.transform_y.view_of(), i).to_f64(), at_i32(f.transform_z.view_of(), i).to_f64())
+                    i += 1
+                }
+                m.post_animate()
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Applies `frame` (optionally blending to `next`), whole-number steps.
+pub fn Model.animate(mut m: Model, frame: rs.model.seq.SeqFrame, next: Option<rs.model.seq.SeqFrame>, op14: bool) {
+    pose_animate(mut m, frame, next, op14)
+}
+
+/// Applies `frame` blended toward `next`, keeping fractional results.
+pub fn Model.animate_interpolated(mut m: Model, frame: rs.model.seq.SeqFrame, next: Option<rs.model.seq.SeqFrame>, alpha: f64, op14: bool) {
+    pose_animate_interpolated(mut m, frame, next, alpha, op14)
+}
+
+/// Applies one interleaved frame (see `pose_animate_interleaved_frame`).
+pub fn Model.animate_interleaved_frame(mut m: Model, frame: rs.model.seq.SeqFrame, op14: bool, interleave: Option<Vec<i32>>, match_mask: bool, next: Option<rs.model.seq.SeqFrame> = .None, alpha: Option<f64> = .None) {
+    pose_animate_interleaved_frame(mut m, frame, op14, interleave, match_mask, next, alpha)
+}
+
+/// Applies base and overlay frames selected by `interleave`.
+pub fn Model.animate_interleaved_frames(mut m: Model, base_frame: rs.model.seq.SeqFrame, base_op14: bool, overlay_frame: rs.model.seq.SeqFrame, overlay_op14: bool, interleave: [i32]) {
+    pose_animate_interleaved_frames(mut m, base_frame, base_op14, overlay_frame, overlay_op14, interleave)
+}
+
+/// Applies base and overlay frames blended toward their next frames,
+/// selected by `interleave`.
+pub fn Model.animate_interleaved_frames_interpolated(mut m: Model, base_frame: rs.model.seq.SeqFrame, next_base: Option<rs.model.seq.SeqFrame>, base_alpha: f64, base_op14: bool, overlay_frame: rs.model.seq.SeqFrame, next_overlay: Option<rs.model.seq.SeqFrame>, overlay_alpha: f64, overlay_op14: bool, interleave: [i32]) {
+    pose_animate_interleaved_frames_interpolated(mut m, base_frame, next_base, base_alpha, base_op14, overlay_frame, next_overlay, overlay_alpha, overlay_op14, interleave)
+}
+
+/// Applies a blend of `frame` and `next_frame` (see the driver docs).
+pub fn Model.transform_interpolated(mut m: Model, base: rs.model.seq.SeqBase, frame: rs.model.seq.SeqFrame, next_frame: Option<rs.model.seq.SeqFrame>, animate_labels: Option<Vec<bool>>, condition: bool, op14: bool, mask: i32, alpha: f64) {
+    transform_interpolated_op(mut m, base, frame, next_frame, animate_labels, condition, op14, mask, alpha)
+}
+
+/// Applies one transform when the combined mask allows it (the original's
+/// `transform`: any mask other than 0xffff is a no-op in this port).
+pub fn Model.transform(mut m: Model, type_t: rs.model.seq.SeqTransformType, labels: [i32], tx: f64, ty: f64, tz: f64, op14: bool = false, mask: i32 = 65535) {
+    if mask == 65535 {
+        m.transform0(type_t, labels, tx, ty, tz, op14)
+    }
+}
+
+/// The whole-number (or, for alpha/light, always whole-number) transform
+/// step; fractional models route origin/translate/rotate/scale to
+/// `transform_fractional`.
+pub fn Model.transform0(mut m: Model, type_t: rs.model.seq.SeqTransformType, labels: [i32], tx: f64, ty: f64, tz: f64, op14: bool) {
+    if m.fractional_animation && type_t.value() <= 3 {
+        m.transform_fractional(type_t, labels, tx, ty, tz)
+        return
+    }
+    match type_t {
+        .Origin => {
+            m.reset_animate_origin()
+            let count: i32 = 0
+            for label in labels {
+                if label >= 0 && label.to_u64() < m.vertex_labels.len() {
+                    let verts: [i32] = m.vertex_labels[label.to_u64()].view_of()
+                    for v in verts {
+                        let u = v.to_u64()
+                        if v >= 0 && u < m.vertices_x.len() && u < m.vertices_y.len() && u < m.vertices_z.len() {
+                            m.animate_origin_x += m.vertices_x[u].to_f64()
+                            m.animate_origin_y += m.vertices_y[u].to_f64()
+                            m.animate_origin_z += m.vertices_z[u].to_f64()
+                            count += 1
+                        }
+                    }
+                }
+            }
+            if count > 0 {
+                let c = count.to_f64()
+                m.animate_origin_x = tx + js.to_int32(m.animate_origin_x / c).to_f64()
+                m.animate_origin_y = ty + js.to_int32(m.animate_origin_y / c).to_f64()
+                m.animate_origin_z = tz + js.to_int32(m.animate_origin_z / c).to_f64()
+            } else {
+                m.animate_origin_x = tx
+                m.animate_origin_y = ty
+                m.animate_origin_z = tz
+            }
+        },
+        .Translate => {
+            for label in labels {
+                if label >= 0 && label.to_u64() < m.vertex_labels.len() {
+                    let verts: [i32] = m.vertex_labels[label.to_u64()].view_of()
+                    for v in verts {
+                        let u = v.to_u64()
+                        if v >= 0 && u < m.vertices_x.len() {
+                            m.vertices_x[u] = js.to_int32(m.vertices_x[u].to_f64() + tx).to_f32()
+                        }
+                        if v >= 0 && u < m.vertices_y.len() {
+                            m.vertices_y[u] = js.to_int32(m.vertices_y[u].to_f64() + ty).to_f32()
+                        }
+                        if v >= 0 && u < m.vertices_z.len() {
+                            m.vertices_z[u] = js.to_int32(m.vertices_z[u].to_f64() + tz).to_f32()
+                        }
+                    }
+                }
+            }
+        },
+        .Rotate => {
+            let ox = js.to_int32(m.animate_origin_x)
+            let oy = js.to_int32(m.animate_origin_y)
+            let oz = js.to_int32(m.animate_origin_z)
+            let angle_x = (js.to_int32(tx) & 255) * 8
+            let angle_y = (js.to_int32(ty) & 255) * 8
+            let angle_z = (js.to_int32(tz) & 255) * 8
+            let sin_x = sine_entry(angle_x)
+            let cos_x = cosine_entry(angle_x)
+            let sin_y = sine_entry(angle_y)
+            let cos_y = cosine_entry(angle_y)
+            let sin_z = sine_entry(angle_z)
+            let cos_z = cosine_entry(angle_z)
+            for label in labels {
+                if label >= 0 && label.to_u64() < m.vertex_labels.len() {
+                    let verts: [i32] = m.vertex_labels[label.to_u64()].view_of()
+                    for v in verts {
+                        let u = v.to_u64()
+                        if v < 0 || u >= m.vertices_x.len() || u >= m.vertices_y.len() || u >= m.vertices_z.len() { continue }
+                        let vx = js.to_int32(m.vertices_x[u].to_f64()) - ox
+                        let vy = js.to_int32(m.vertices_y[u].to_f64()) - oy
+                        let vz = js.to_int32(m.vertices_z[u].to_f64()) - oz
+                        if angle_z != 0 {
+                            let temp = js.sar(js.to_int32(sin_z.to_f64() * vy.to_f64() + cos_z.to_f64() * vx.to_f64()), 16)
+                            vy = js.sar(js.to_int32(cos_z.to_f64() * vy.to_f64() - sin_z.to_f64() * vx.to_f64()), 16)
+                            vx = temp
+                        }
+                        if angle_x != 0 {
+                            let temp = js.sar(js.to_int32(cos_x.to_f64() * vy.to_f64() - sin_x.to_f64() * vz.to_f64()), 16)
+                            vz = js.sar(js.to_int32(sin_x.to_f64() * vy.to_f64() + cos_x.to_f64() * vz.to_f64()), 16)
+                            vy = temp
+                        }
+                        if angle_y != 0 {
+                            let temp = js.sar(js.to_int32(sin_y.to_f64() * vz.to_f64() + cos_y.to_f64() * vx.to_f64()), 16)
+                            vz = js.sar(js.to_int32(cos_y.to_f64() * vz.to_f64() - sin_y.to_f64() * vx.to_f64()), 16)
+                            vx = temp
+                        }
+                        m.vertices_x[u] = (vx.to_f64() + ox.to_f64()).to_f32()
+                        m.vertices_y[u] = (vy.to_f64() + oy.to_f64()).to_f32()
+                        m.vertices_z[u] = (vz.to_f64() + oz.to_f64()).to_f32()
+                    }
+                }
+            }
+        },
+        .Scale => {
+            let ox = js.to_int32(m.animate_origin_x)
+            let oy = js.to_int32(m.animate_origin_y)
+            let oz = js.to_int32(m.animate_origin_z)
+            for label in labels {
+                if label >= 0 && label.to_u64() < m.vertex_labels.len() {
+                    let verts: [i32] = m.vertex_labels[label.to_u64()].view_of()
+                    for v in verts {
+                        let u = v.to_u64()
+                        if v < 0 || u >= m.vertices_x.len() || u >= m.vertices_y.len() || u >= m.vertices_z.len() { continue }
+                        let vx = js.to_int32(m.vertices_x[u].to_f64()) - ox
+                        let vy = js.to_int32(m.vertices_y[u].to_f64()) - oy
+                        let vz = js.to_int32(m.vertices_z[u].to_f64()) - oz
+                        m.vertices_x[u] = (js.to_int32(tx * vx.to_f64() / 128.0).to_f64() + ox.to_f64()).to_f32()
+                        m.vertices_y[u] = (js.to_int32(ty * vy.to_f64() / 128.0).to_f64() + oy.to_f64()).to_f32()
+                        m.vertices_z[u] = (js.to_int32(tz * vz.to_f64() / 128.0).to_f64() + oz.to_f64()).to_f32()
+                    }
+                }
+            }
+        },
+        .Alpha => {
+            match m.face_alphas.clone() {
+                .Some(alphas) => {
+                    for label in labels {
+                        if label >= 0 && label.to_u64() < m.face_labels.len() {
+                            let faces: [i32] = m.face_labels[label.to_u64()].view_of()
+                            for f in faces {
+                                let u = f.to_u64()
+                                if f >= 0 && u < alphas.len() {
+                                    let na = (alphas[u] & 255).to_f64() + tx * 8.0
+                                    if na < 0.0 {
+                                        na = 0.0
+                                    } else if na > 255.0 {
+                                        na = 255.0
+                                    }
+                                    alphas[u] = wrap_i8(js.to_int32(na))
+                                }
+                            }
+                        }
+                    }
+                    m.face_alphas = .Some(alphas)
+                },
+                .None => {},
+            }
+        },
+        .Light => {
+            for label in labels {
+                if label < 0 || label.to_u64() >= m.face_labels.len() { continue }
+                let faces: [i32] = m.face_labels[label.to_u64()].view_of()
+                for f in faces {
+                    let u = f.to_u64()
+                    if f < 0 || u >= m.face_colors.len() { continue }
+                    let color = m.face_colors[u]
+                    let hue = (js.to_int32((color >> 10).to_f64()) + js.to_int32(tx)) & 63
+                    let saturation = ((color >> 7) & 7).to_f64() + ty
+                    if saturation < 0.0 {
+                        saturation = 0.0
+                    } else if saturation > 7.0 {
+                        saturation = 7.0
+                    }
+                    let lightness = (color & 127).to_f64() + tz
+                    if lightness < 0.0 {
+                        lightness = 0.0
+                    } else if lightness > 127.0 {
+                        lightness = 127.0
+                    }
+                    m.face_colors[u] = js.to_int32(hue.to_f64() * 1024.0 + saturation * 128.0 + lightness) & 65535
+                }
+                m.changed_light = true
+            }
+        },
+        _ => {},
+    }
+    let _ = op14
+}
+
+/// The fractional transform step (origin/translate/rotate/scale keep
+/// sub-unit results; other types round-trip the vertices unchanged).
+pub fn Model.transform_fractional(mut m: Model, type_t: rs.model.seq.SeqTransformType, labels: [i32], tx: f64, ty: f64, tz: f64) {
+    match type_t {
+        .Origin => {
+            m.reset_animate_origin()
+            let count: i32 = 0
+            for label in labels {
+                if label >= 0 && label.to_u64() < m.vertex_labels.len() {
+                    let verts: [i32] = m.vertex_labels[label.to_u64()].view_of()
+                    for v in verts {
+                        let u = v.to_u64()
+                        if v >= 0 && u < m.vertices_x.len() && u < m.vertices_y.len() && u < m.vertices_z.len() {
+                            m.animate_origin_x += m.vertices_x[u].to_f64()
+                            m.animate_origin_y += m.vertices_y[u].to_f64()
+                            m.animate_origin_z += m.vertices_z[u].to_f64()
+                            count += 1
+                        }
+                    }
+                }
+            }
+            if count > 0 {
+                let c = count.to_f64()
+                m.animate_origin_x = tx + m.animate_origin_x / c
+                m.animate_origin_y = ty + m.animate_origin_y / c
+                m.animate_origin_z = tz + m.animate_origin_z / c
+            } else {
+                m.animate_origin_x = tx
+                m.animate_origin_y = ty
+                m.animate_origin_z = tz
+            }
+        },
+        _ => {
+            let radians = 6.283185307179586 / 256.0
+            let rotate = type_t == .Rotate
+            let sx = if rotate { (tx * radians).sin() } else { 0.0 }
+            let cx = if rotate { (tx * radians).cos() } else { 1.0 }
+            let sy = if rotate { (ty * radians).sin() } else { 0.0 }
+            let cy = if rotate { (ty * radians).cos() } else { 1.0 }
+            let sz = if rotate { (tz * radians).sin() } else { 0.0 }
+            let cz = if rotate { (tz * radians).cos() } else { 1.0 }
+            for label in labels {
+                if label < 0 || label.to_u64() >= m.vertex_labels.len() { continue }
+                let verts: [i32] = m.vertex_labels[label.to_u64()].view_of()
+                for v in verts {
+                    let u = v.to_u64()
+                    if v < 0 || u >= m.vertices_x.len() || u >= m.vertices_y.len() || u >= m.vertices_z.len() { continue }
+                    if type_t == .Translate {
+                        m.vertices_x[u] = (m.vertices_x[u].to_f64() + tx).to_f32()
+                        m.vertices_y[u] = (m.vertices_y[u].to_f64() + ty).to_f32()
+                        m.vertices_z[u] = (m.vertices_z[u].to_f64() + tz).to_f32()
+                        continue
+                    }
+                    let x = m.vertices_x[u].to_f64() - m.animate_origin_x
+                    let y = m.vertices_y[u].to_f64() - m.animate_origin_y
+                    let z = m.vertices_z[u].to_f64() - m.animate_origin_z
+                    if rotate {
+                        let t1 = sz * y + cz * x
+                        y = cz * y - sz * x
+                        x = t1
+                        let t2 = cx * y - sx * z
+                        z = sx * y + cx * z
+                        y = t2
+                        let t3 = sy * z + cy * x
+                        z = cy * z - sy * x
+                        x = t3
+                    } else if type_t == .Scale {
+                        x *= tx / 128.0
+                        y *= ty / 128.0
+                        z *= tz / 128.0
+                    }
+                    m.vertices_x[u] = (x + m.animate_origin_x).to_f32()
+                    m.vertices_y[u] = (y + m.animate_origin_y).to_f32()
+                    m.vertices_z[u] = (z + m.animate_origin_z).to_f32()
+                }
+            }
+        },
+    }
+}
+
+/// Re-lights faces whose colour a LIGHT/skeletal transform changed, then
+/// invalidates bounds (the original's `postAnimate`).
+pub fn Model.post_animate(mut m: Model) {
+    if m.changed_light {
+        let textures: Vec<i32> = match m.face_textures.clone() {
+            .Some(list) => list,
+            .None => [],
+        }
+        let has_textures = m.face_textures.is_some()
+        let i: i32 = 0
+        while i < m.face_count {
+            let u = i.to_u64()
+            let texture_id = if has_textures { at_i32(textures.view_of(), i) } else { -1 }
+            if texture_id != -1 {
+                i += 1
+                continue
+            }
+            let color = at_i32(m.face_colors.view_of(), i) & 65535
+            let c3 = at_i32(m.face_colors3.view_of(), i)
+            if c3 == -1 {
+                if u < m.face_colors1.len() {
+                    let c1 = m.face_colors1[u] & -131072
+                    m.face_colors1[u] = c1 | rs.model.ModelData.adjust_lightness(color, js.sar(c1, 17))
+                }
+            } else if c3 != -2 {
+                if u < m.face_colors1.len() {
+                    let c1 = m.face_colors1[u] & -131072
+                    m.face_colors1[u] = c1 | rs.model.ModelData.adjust_lightness(color, js.sar(c1, 17))
+                }
+                if u < m.face_colors2.len() {
+                    let c2 = m.face_colors2[u] & -131072
+                    m.face_colors2[u] = c2 | rs.model.ModelData.adjust_lightness(color, js.sar(c2, 17))
+                }
+                if u < m.face_colors3.len() {
+                    let c3v = m.face_colors3[u] & -131072
+                    m.face_colors3[u] = c3v | rs.model.ModelData.adjust_lightness(color, js.sar(c3v, 17))
+                }
+            }
+            i += 1
+        }
+        m.changed_light = false
+    }
+    m.invalidate_bounds()
+}
+
+/// Blends vertex positions toward `target`'s by clamped `alpha` (both
+/// models share topology), invalidating bounds.
+pub fn Model.morph_lerp(mut m: Model, target: Model, alpha: f64) {
+    let t = if alpha < 0.0 { 0.0 } else if alpha > 1.0 { 1.0 } else { alpha }
+    if t == 0.0 { return }
+    let n1 = vert_len(m, m.vertices_count)
+    let n2 = vert_len(target, target.vertices_count)
+    let n = if n1 < n2 { n1 } else { n2 }
+    let i: u64 = 0
+    while i < n {
+        m.vertices_x[i] = js.to_int32(m.vertices_x[i].to_f64() + (target.vertices_x[i].to_f64() - m.vertices_x[i].to_f64()) * t).to_f32()
+        m.vertices_y[i] = js.to_int32(m.vertices_y[i].to_f64() + (target.vertices_y[i].to_f64() - m.vertices_y[i].to_f64()) * t).to_f32()
+        m.vertices_z[i] = js.to_int32(m.vertices_z[i].to_f64() + (target.vertices_z[i].to_f64() - m.vertices_z[i].to_f64()) * t).to_f32()
+        i += 1
+    }
+    m.invalidate_bounds()
+}
+
+impl rs.model.PoseTarget for Model {
+    fn pose_has_vertex_labels(m: Model) -> bool {
+        !m.vertex_labels.is_empty()
+    }
+    fn pose_enable_fractional(mut m: Model) {
+        m.enable_fractional_animation()
+    }
+    fn pose_reset_origin(mut m: Model) {
+        m.reset_animate_origin()
+    }
+    fn pose_transform0(mut m: Model, seq_type: rs.model.seq.SeqTransformType, labels: [i32], tx: f64, ty: f64, tz: f64, op14: bool) {
+        m.transform0(seq_type, labels, tx, ty, tz, op14)
+    }
+    fn pose_post_animate(mut m: Model) {
+        m.post_animate()
+    }
+    fn pose_skeletal(mut m: Model, seq: rs.model.skeletal.SkeletalSeq, frame: i32) {
+        m.animate_skeletal(seq, frame)
+    }
+    fn pose_skeletal_masked(mut m: Model, seq: rs.model.skeletal.SkeletalSeq, frame: i32, masks: Option<Vec<bool>>, mask_match: bool, apply_alpha: Option<bool>) {
+        m.animate_skeletal_masked(seq, frame, masks, mask_match, apply_alpha)
+    }
+    fn pose_skeletal_composite(mut m: Model, base_seq: rs.model.skeletal.SkeletalSeq, base_frame: i32, masks: Option<Vec<bool>>, overlay_seq: rs.model.skeletal.SkeletalSeq, overlay_frame: i32) {
+        m.animate_skeletal_composite(base_seq, base_frame, masks, overlay_seq, overlay_frame)
+    }
+}

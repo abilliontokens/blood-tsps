@@ -1,0 +1,199 @@
+namespace rs.model.skeletal
+
+/// Skeletal sequence loader (`SkeletalSeqLoader`/`IndexSkeletalSeqLoader` in
+/// `rs/model/skeletal/SkeletalSeqLoader.ts`): sequences decoded from the
+/// keyframes index (packed id, archive << 16 | file), or from a custom
+/// animation's keyframes, cached by id. Sequences are far too large to clone
+/// per call (their sampled curves), so `load` lends a view from the cache;
+/// `get` lends a second one after both are loaded. A missing group or
+/// skeleton loads as `None` for the caller to retry; corrupt bytes fail.
+/// Only the index form exists in this port, as a one-variant enum.
+pub enum SkeletalSeqLoader { Index(IndexSkeletalSeqLoader) }
+
+pub struct IndexSkeletalSeqLoader {
+    pub anim_index: rs.cache.CacheIndex,
+    priv base_loader: rs.model.seq.IndexSeqBaseLoader,
+    priv seqs: std.Map<i32, SkeletalSeq>,
+    priv archives: std.Map<i32, rs.cache.Archive>,
+    priv custom: Option<custom.animations.CustomAnimationRegistry> = .None,
+    priv animation_revision: i32 = 0
+}
+
+pub fn IndexSkeletalSeqLoader.new(move anim_index: rs.cache.CacheIndex, move base_loader: rs.model.seq.IndexSeqBaseLoader) -> IndexSkeletalSeqLoader {
+    IndexSkeletalSeqLoader { anim_index, base_loader, seqs: std.Map.new(), archives: std.Map.new() }
+}
+
+pub fn IndexSkeletalSeqLoader.with_custom(move anim_index: rs.cache.CacheIndex, move base_loader: rs.model.seq.IndexSeqBaseLoader, move custom: custom.animations.CustomAnimationRegistry) -> IndexSkeletalSeqLoader {
+    let animation_revision = custom.revision()
+    IndexSkeletalSeqLoader { anim_index, base_loader, seqs: std.Map.new(), archives: std.Map.new(), custom: .Some(custom), animation_revision }
+}
+
+/// A copy of this loader for a second owner: the custom registry handle is
+/// shared (its state is behind a mutex), the base loader duplicates the
+/// same way, and the caches are cloned.
+pub fn IndexSkeletalSeqLoader.duplicate(l: IndexSkeletalSeqLoader) -> IndexSkeletalSeqLoader {
+    let custom_dup: Option<custom.animations.CustomAnimationRegistry> = match l.custom {
+        .Some(reg) => std.Option.Some(custom.animations.CustomAnimationRegistry.share(reg)),
+        .None => .None,
+    }
+    IndexSkeletalSeqLoader {
+        anim_index: l.anim_index.clone(),
+        base_loader: rs.model.seq.IndexSeqBaseLoader.duplicate(l.base_loader),
+        seqs: l.seqs.clone(),
+        archives: l.archives.clone(),
+        custom: custom_dup,
+        animation_revision: l.animation_revision,
+    }
+}
+
+pub fn SkeletalSeqLoader.duplicate(l: SkeletalSeqLoader) -> SkeletalSeqLoader {
+    match l {
+        .Index(loader) => .Index(loader.duplicate()),
+    }
+}
+
+pub fn SkeletalSeqLoader.duplicate_opt(l: Option<SkeletalSeqLoader>) -> Option<SkeletalSeqLoader> {
+    match l {
+        .Some(s) => .Some(s.duplicate()),
+        .None => .None,
+    }
+}
+
+priv fn IndexSkeletalSeqLoader.current_revision(l: IndexSkeletalSeqLoader) -> i32 {
+    match l.custom {
+        .Some(reg) => reg.revision(),
+        .None => 0,
+    }
+}
+
+/// The skeletal sequence for `id`, lent from the cache.
+pub fn IndexSkeletalSeqLoader.load(mut l: IndexSkeletalSeqLoader, id: i32) -> Option<view SkeletalSeq> from { l } needs { host.Cache } fails { rs.cache.CacheError } {
+    if l.animation_revision != l.current_revision() { l.clear_cache() }
+    if l.seqs.contains(id) { return l.seqs.get_view(id) }
+    let archive_id = js.sar(id, 16)
+    let file_id = id & 65535
+    let custom_data: Option<Vec<u8>> = match l.custom {
+        .Some(reg) => reg.keyframes(archive_id),
+        .None => .None,
+    }
+    let data = match custom_data {
+        .Some(d) => d,
+        .None => {
+            if !l.archives.contains(archive_id) {
+                if !l.anim_index.archive_exists(archive_id) { fail .ArchiveNotFound { index: l.anim_index.id, archive: archive_id } }
+                let archive = match try l.anim_index.get_archive(archive_id, []) {
+                    .Ok(a) => a,
+                    .Err(.GroupMissing { .. }) => return .None,
+                    .Err(e) => fail e,
+                }
+                l.archives.insert(archive_id, archive.clone())
+            }
+            let archive = match l.archives.get_cloned(archive_id) {
+                .Some(a) => a,
+                .None => return .None,
+            }
+            match archive.file_data(file_id) {
+                .Some(bytes) => bytes.to_vec(),
+                .None => return .None,
+            }
+        },
+    }
+    let seq = match try SkeletalSeq.load(mut l.base_loader, id, data.view_of()) {
+        .Ok(s) => s,
+        .Err(.GroupMissing { .. }) => return .None,
+        .Err(e) => fail e,
+    }
+    let owned_seq = seq.clone()
+    l.seqs.insert(id, move owned_seq)
+    l.seqs.get_view(id)
+}
+
+/// The already-decoded sequence for `id` (no loading), lent from the cache:
+/// the second view when a base and overlay sequence are posed together.
+/// Read-only (two views can be live at once); `load` owns revision syncing.
+pub fn IndexSkeletalSeqLoader.get(l: IndexSkeletalSeqLoader, id: i32) -> Option<view SkeletalSeq> from { l } {
+    l.seqs.get_view(id)
+}
+
+pub fn IndexSkeletalSeqLoader.clear_cache(mut l: IndexSkeletalSeqLoader) {
+    l.animation_revision = l.current_revision()
+    l.seqs.clear()
+    l.archives.clear()
+}
+
+/// Consumes the loader: releases the base loader and the custom registry
+/// handle; the caches drop.
+pub fn IndexSkeletalSeqLoader.release(move l: IndexSkeletalSeqLoader) {
+    rs.model.seq.IndexSeqBaseLoader.release(move l.base_loader)
+    match move l.custom {
+        .Some(reg) => custom.animations.CustomAnimationRegistry.release(move reg),
+        .None => {}
+    }
+}
+
+pub fn SkeletalSeqLoader.release(move l: SkeletalSeqLoader) {
+    match move l {
+        .Index(i) => IndexSkeletalSeqLoader.release(move i),
+    }
+}
+
+pub fn SkeletalSeqLoader.load(mut l: SkeletalSeqLoader, id: i32) -> Option<view SkeletalSeq> from { l } needs { host.Cache } fails { rs.cache.CacheError } {
+    match move l {
+        .Index(loader) => {
+            let loader = loader
+            match try loader.load(id) {
+                .Ok(_) => {
+                    l = .Index(loader)
+                    match l {
+                        .Index(l2) => l2.seqs.get_view(id),
+                    }
+                }
+                .Err(e) => {
+                    l = .Index(loader)
+                    fail e
+                }
+            }
+        },
+    }
+}
+
+pub fn SkeletalSeqLoader.get(l: SkeletalSeqLoader, id: i32) -> Option<view SkeletalSeq> from { l } {
+    match l {
+        .Index(loader) => loader.seqs.get_view(id),
+    }
+}
+
+/// The skeletal sequence for `id` as an owned value; fails with the
+/// sequence's group when it is not available.
+pub fn IndexSkeletalSeqLoader.load_cloned(mut l: IndexSkeletalSeqLoader, id: i32) -> SkeletalSeq needs { host.Cache } fails { rs.cache.CacheError } {
+    match l.load(id)? {
+        .Some(seq) => seq.to_owned(),
+        .None => fail .GroupMissing { index: l.anim_index.id, archive: js.sar(id, 16) },
+    }
+}
+
+/// The skeletal sequence for `id` as an owned value (see
+/// `IndexSkeletalSeqLoader.load_cloned`).
+pub fn SkeletalSeqLoader.load_cloned(mut l: SkeletalSeqLoader, id: i32) -> SkeletalSeq needs { host.Cache } fails { rs.cache.CacheError } {
+    match move l {
+        .Index(loader) => {
+            let loader = loader
+            let result = try loader.load_cloned(id)
+            l = .Index(loader)
+            match result {
+                .Ok(seq) => seq,
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn SkeletalSeqLoader.clear_cache(mut l: SkeletalSeqLoader) {
+    match move l {
+        .Index(loader) => {
+            let loader = loader
+            loader.clear_cache()
+            l = .Index(loader)
+        },
+    }
+}

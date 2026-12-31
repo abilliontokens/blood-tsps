@@ -1,0 +1,164 @@
+namespace game.ecs.tests
+
+// Ported behavior assertions for PlayerEcs from tests/actor-frame-glide.test.ts,
+// tests/engine-event-hooks.test.ts (player mutations), tests/animation-stall.test.ts
+// (ECS half: steps queue while no sequence blocks) and the server-queue helpers.
+
+fn tile_centre(tile: i32) -> i32 {
+    (tile << 7) + 64
+}
+
+fn standing_player_ecs() -> (game.ecs.PlayerEcs, i32) needs { host.Cache, host.Log, host.Clock } {
+    let ecs = game.ecs.PlayerEcs.new()
+    let i: i32 = ecs.allocate_player(1)
+    // The original poked x/prevX/srvNextX/srvLastX/rotation/targetRot/srvT
+    // directly; teleport + facing setters are the public form.
+    ecs.teleport(i, 10, 10)
+    ecs.set_rotation_immediate(i, 1536)
+    ecs.set_target_rot(i, 1536)
+    ecs.update_client(2)
+    (ecs, i)
+}
+
+test "player mutation kinds spawn despawn" {
+    provide { host.Cache.Record, host.Log.Record, host.Clock.Record } {
+    let players = game.ecs.PlayerEcs.new(4)
+    let index: i32 = players.allocate_player(9)
+    players.deallocate_player(9)
+    let changes: Vec<game.ecs.ActorMutation> = players.drain_mutations()
+    assert changes.len() == 2u64
+    assert changes[0u64].kind == .Spawn
+    assert changes[0u64].index == index
+    assert changes[1u64].kind == .Despawn
+    }
+}
+
+test "walking player is drawn between cycles" {
+    provide { host.Cache.Record, host.Log.Record, host.Clock.Record } {
+        let (ecs, i) = standing_player_ecs()
+        ecs.set_server_pos(i, tile_centre(11), tile_centre(10), 1.0, .Some(1536))
+        ecs.update_client(3)
+        let now: i32 = ecs.get_x(i)
+        ecs.update_client(1)
+        let next: i32 = ecs.get_x(i)
+        assert next - now == 4
+        ecs.set_render_fraction(0.0)
+        assert ecs.get_x(i) == now
+        ecs.set_render_fraction(0.5)
+        assert ecs.get_x(i) == now + 2
+        assert ecs.get_y(i) == tile_centre(10)
+        ecs.set_render_fraction(1.0)
+        assert ecs.get_x(i) == next
+        // The path drawn over frames is the cycle path: never ahead of it, never off it.
+        let fractions: Vec<f64> = [0.0, 0.25, 0.5, 0.75, 0.99]
+        let cycle: i32 = 0
+        while cycle < 40 {
+            let before: i32 = ecs.get_x(i)
+            ecs.update_client(1)
+            let after: i32 = ecs.get_x(i)
+            for fraction in fractions.view_of() {
+                ecs.set_render_fraction(fraction)
+                let drawn: i32 = ecs.get_x(i)
+                assert drawn >= before && drawn <= after
+            }
+            ecs.set_render_fraction(1.0)
+            cycle += 1
+        }
+        // Arrived: one cycle later the drawn position rests, at any fraction.
+        assert ecs.get_x(i) == tile_centre(11)
+        ecs.set_render_fraction(0.0)
+        assert ecs.get_x(i) == tile_centre(11)
+        ecs.set_render_fraction(1.0)
+    }
+}
+
+test "teleport is not glided" {
+    provide { host.Cache.Record, host.Log.Record, host.Clock.Record } {
+        let (ecs, i) = standing_player_ecs()
+        ecs.teleport(i, 40, 40)
+        ecs.set_render_fraction(0.3)
+        assert ecs.get_x(i) == tile_centre(40)
+        ecs.set_render_fraction(1.0)
+        ecs.update_client(1)
+        ecs.set_render_fraction(0.3)
+        assert ecs.get_x(i) == tile_centre(40)
+        assert ecs.get_y(i) == tile_centre(40)
+        ecs.set_render_fraction(1.0)
+    }
+}
+
+test "player overhead chat counts down and clears" {
+    provide { host.Cache.Record, host.Log.Record, host.Clock.Record } {
+        let ecs = game.ecs.PlayerEcs.new()
+        let i: i32 = ecs.allocate_player(5)
+        ecs.set_overhead_chat(i, game.ecs.OverheadChatOpts { text: "hi", color: .Some(3), duration: .Some(2) })
+        match ecs.get_overhead_chat(i) {
+            .Some(chat) => {
+                assert chat.text == "hi"
+                assert chat.color == 3
+                assert chat.remaining == 2
+                assert chat.duration == 2
+            },
+            .None => assert false,
+        }
+        ecs.update_client(1)
+        match ecs.get_overhead_chat(i) {
+            .Some(chat) => assert chat.remaining == 1,
+            .None => assert false,
+        }
+        ecs.update_client(1)
+        assert ecs.get_overhead_chat(i).is_none()
+    }
+}
+
+test "anim set merges defaults and replaces on request" {
+    provide { host.Cache.Record, host.Log.Record, host.Clock.Record } {
+    let ecs = game.ecs.PlayerEcs.new()
+    let i: i32 = ecs.allocate_player(2)
+    ecs.set_default_anim_set(game.ecs.PlayerAnimSet { idle: .Some(10), walk: .Some(20) })
+    ecs.set_anim_set(i, .Some(game.ecs.PlayerAnimSet { walk: .Some(21) }), true)
+    assert ecs.get_anim_seq(i, .Idle) == 10
+    assert ecs.get_anim_seq(i, .Walk) == 21
+    ecs.set_anim_set(i, .Some(game.ecs.PlayerAnimSet { walk: .Some(22) }), false)
+    assert ecs.get_anim_seq(i, .Idle) == -1
+    assert ecs.get_anim_seq(i, .Walk) == 22
+    assert ecs.get_anim_seq(i, .Run) == -1
+    assert ecs.get_anim_seq(-1, .Idle) == -1
+    }
+}
+
+test "server queue trims and clears queued steps only" {
+    provide { host.Cache.Record, host.Log.Record, host.Clock.Record } {
+        let ecs = game.ecs.PlayerEcs.new()
+        let i: i32 = ecs.allocate_player(3)
+        ecs.teleport(i, 100, 100)
+        assert ecs.set_server_pos(i, tile_centre(100), tile_centre(101), 1.0, .None)
+        assert ecs.set_server_pos(i, tile_centre(100), tile_centre(102), 1.0, .None)
+        assert ecs.set_server_pos(i, tile_centre(100), tile_centre(103), 1.0, .None)
+        assert ecs.get_server_path_length_like(i) == 3
+        assert ecs.trim_queued_steps_after(i, tile_centre(100), tile_centre(102))
+        assert ecs.get_server_path_length_like(i) == 2
+        assert !ecs.trim_queued_steps_after(i, tile_centre(99), tile_centre(99))
+        ecs.update_client(1)
+        // First step promoted (active + one queued); clearing queued steps keep the active segment.
+        assert ecs.get_server_path_length_like(i) == 2
+        ecs.clear_queued_steps(i)
+        assert ecs.get_server_path_length_like(i) == 1
+        assert ecs.is_moving(i)
+        ecs.clear_server_queue(i)
+        assert ecs.get_server_path_length_like(i) == 0
+    }
+}
+
+test "rotation steps toward target by rotation speed" {
+    provide { host.Cache.Record, host.Log.Record, host.Clock.Record } {
+        let ecs = game.ecs.PlayerEcs.new()
+        let i: i32 = ecs.allocate_player(4)
+        ecs.set_rotation_immediate(i, 0)
+        ecs.set_target_rot(i, 1536)
+        ecs.set_rotation_speed(i, 32)
+        ecs.update_client(1)
+        assert ecs.get_rotation(i) == 2016
+        assert ecs.get_rotation_counter(i) == 1
+    }
+}

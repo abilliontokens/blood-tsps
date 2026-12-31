@@ -10,12 +10,14 @@ import { BlobStore } from "./jobs";
 import { WorkerPool } from "./worker-pool";
 import { storageImports } from "./storage";
 import { AudioHost } from "./audio";
+import { WakeLockHost } from "./wake";
+import { timerImports } from "./timer";
 import { domImports } from "./dom";
 import { ManifestHost } from "./manifest";
 import { miscImports } from "./misc";
 import { buildConfigJson } from "./config";
 import { formatTrap, showTrapScreen } from "./trap";
-import { empty, type Handle, type HostBridge } from "./bridge";
+import { empty, versionedUrl, type Handle, type HostBridge } from "./bridge";
 
 interface MainExports {
     memory: WebAssembly.Memory;
@@ -29,7 +31,8 @@ interface MainExports {
     tsps_resize: (handle: Handle, w: number, h: number, dpr: number) => void;
     tsps_visibility: (handle: Handle, hidden: number) => void;
     tsps_pointer: (handle: Handle, kind: number, id: number, type: number, x: number, y: number, button: number, buttons: number, mods: number) => void;
-    tsps_wheel: (handle: Handle, dx: number, dy: number, mods: number) => void;
+    tsps_wheel: (handle: Handle, x: number, y: number, dx: number, dy: number, deltaMode: number, wheelDeltaY: number, mods: number) => void;
+    tsps_snapshot: (handle: Handle, out: number, outLen: number) => number;
     tsps_key: (handle: Handle, kind: number, codePtr: number, codeLen: number, textPtr: number, textLen: number, mods: number, repeat: number) => void;
     tsps_text_input: (handle: Handle, ptr: number, len: number) => void;
     tsps_focus: (handle: Handle, on: number) => void;
@@ -42,6 +45,19 @@ interface MainExports {
     tsps_job_done: (handle: Handle, job: number, ok: number, blobId: number, ptr: number, len: number) => void;
     tsps_audio_ended: (handle: Handle, voice: number) => void;
     tsps_audio_state: (handle: Handle, state: number) => void;
+    tsps_composition: (handle: Handle, ptr: number, len: number) => void;
+    tsps_composition_end: (handle: Handle) => void;
+    tsps_wake_lock_settled: (handle: Handle, serial: number, ok: number, visible: number) => void;
+    tsps_wake_lock_released: (handle: Handle, visible: number) => void;
+    tsps_wake_visibility: (handle: Handle, visible: number) => void;
+    tsps_page_hide: (handle: Handle, persisted: number) => void;
+    tsps_wake_page_hide: (handle: Handle) => void;
+    tsps_before_unload: (handle: Handle) => void;
+    tsps_fullscreen_changed: (handle: Handle, active: number) => void;
+    tsps_first_gesture: (handle: Handle) => void;
+    tsps_page_show: (handle: Handle, visible: number) => void;
+    tsps_gesture: (handle: Handle, visible: number) => void;
+    tsps_timer_fired: (handle: Handle, kind: number, id: number) => void;
 }
 
 const encoder = new TextEncoder();
@@ -93,6 +109,21 @@ async function boot(): Promise<void> {
         cacheReady: (index, archive) => guarded(() => ex.tsps_cache_ready(handle, index, archive)),
         audioEnded: (voice) => guarded(() => ex.tsps_audio_ended(handle, voice)),
         audioState: (state) => guarded(() => ex.tsps_audio_state(handle, state)),
+        wakeLockSettled: (serial, ok, visible) =>
+            guarded(() => ex.tsps_wake_lock_settled(handle, serial, ok ? 1 : 0, visible ? 1 : 0)),
+        wakeLockReleased: (visible) => guarded(() => ex.tsps_wake_lock_released(handle, visible ? 1 : 0)),
+        wakeVisibility: (visible) => guarded(() => ex.tsps_wake_visibility(handle, visible ? 1 : 0)),
+        wakePageHide: () => guarded(() => ex.tsps_wake_page_hide(handle)),
+        pageHide: (persisted) => guarded(() => ex.tsps_page_hide(handle, persisted ? 1 : 0)),
+        beforeUnload: () => guarded(() => ex.tsps_before_unload(handle)),
+        fullscreenChanged: (active) => guarded(() => ex.tsps_fullscreen_changed(handle, active ? 1 : 0)),
+        firstGesture: () => guarded(() => ex.tsps_first_gesture(handle)),
+        wakePageShow: (visible) => guarded(() => ex.tsps_page_show(handle, visible ? 1 : 0)),
+        wakeGesture: (visible) => guarded(() => ex.tsps_gesture(handle, visible ? 1 : 0)),
+        composition: (data) =>
+            guarded(() => sendBytes(ex, data, (ptr, len) => ex.tsps_composition(handle, ptr, len))),
+        compositionEnd: () => guarded(() => ex.tsps_composition_end(handle)),
+        timerFired: (kind, id) => guarded(() => ex.tsps_timer_fired(handle, kind, id)),
     };
 
     const env = { memory: () => ex.memory.buffer };
@@ -101,10 +132,10 @@ async function boot(): Promise<void> {
     const cacheHost = await createCacheHost(env, (index, archive) => {
         bridge.cacheReady(index, archive);
         const snapshot = cacheHost.snapshot();
-        if (snapshot) poolRef.pool?.pushCacheAll(snapshot);
+        if (snapshot) poolRef.pool?.pushCacheAll(snapshot, index, archive);
     });
     const pool = new WorkerPool({
-        url: new URL("./worker.js", import.meta.url).href,
+        url: versionedUrl("worker.js"),
         blobs,
         onDone: (job, ok, blobId, header) =>
             guarded(() => sendBytes(ex, header, (ptr, len) => ex.tsps_job_done(handle, job, ok ? 1 : 0, blobId, ptr, len))),
@@ -113,15 +144,32 @@ async function boot(): Promise<void> {
     });
     poolRef.pool = pool;
     const audioHost = new AudioHost(bridge);
+    const wakeHost = new WakeLockHost(bridge);
     const manifestHost = new ManifestHost();
     await manifestHost.ready();
     const canvasElements = new Map<number, HTMLCanvasElement>();
 
+    const gl = glImports({
+        canvases: { scene, ui },
+        memory: env.memory,
+        blob: (id) => blobs.get(id),
+        imageSource: (id) => {
+            const canvas = canvasElements.get(id);
+            if (!canvas) throw new Error(`gl: no canvas for id ${id}`);
+            return canvas;
+        },
+    });
     const importMap = {
-        ...glImports({ canvases: { scene, ui }, memory: env.memory, blob: (id) => blobs.get(id) }),
+        ...gl,
         ...canvasImports({
             memory: env.memory,
+            hostCanvas: scene,
             onCreate: (id, canvas) => canvasElements.set(id, canvas),
+            uploadTexture: (canvasId, _canvas, textureId) => {
+                // TEXTURE_2D, RGBA, RGBA, UNSIGNED_BYTE.
+                gl.gl_bind_texture(0x0de1, textureId);
+                gl.gl_tex_image_2d_canvas(0x0de1, 0, 0x1908, 0x1908, 0x1401, canvasId);
+            },
         }),
         ...cacheHost.imports,
         ...netImports(env, bridge),
@@ -131,19 +179,21 @@ async function boot(): Promise<void> {
         ...storageImports(env),
         ...manifestHost.imports(env),
         ...audioHost.imports(env),
+        ...wakeHost.imports(env),
+        ...timerImports(bridge),
         ...domImports({ ...env, canvas: scene, canvasById: (id) => canvasElements.get(id) }),
         ...miscImports(env),
     };
 
-    const wasmBytes = await (await fetch(new URL("./main.wasm", import.meta.url).href)).arrayBuffer();
+    const wasmBytes = await (await fetch(versionedUrl("main.wasm"))).arrayBuffer();
     const { instance } = await WebAssembly.instantiate(wasmBytes, { env: importMap });
     ex = instance.exports as unknown as MainExports;
     ex.__wasm_call_ctors?.();
 
-    const assets = await fetch(new URL("./assets.pak", import.meta.url).href)
+    const assets = await fetch(versionedUrl("assets.pak"))
         .then((r) => (r.ok ? r.arrayBuffer() : new ArrayBuffer(0)))
         .catch(() => new ArrayBuffer(0));
-    const config = encoder.encode(buildConfigJson());
+    const config = encoder.encode(buildConfigJson(cacheHost.info));
 
     pool.start();
     {
@@ -166,6 +216,30 @@ async function boot(): Promise<void> {
     if (loading) loading.hidden = true;
     console.log(`[tsps] started handle=${handle}`);
 
+    // Session replay hook (tools/session): the tool's injected reader
+    // calls window.__tspsSessionSnapshot() and JSON-parses the result.
+    // Two-pass: start with a 1 MiB blood_alloc'd buffer; tsps_snapshot
+    // returns the needed byte length without writing when too small.
+    // Named const: the session tool reads this well-known window hook by name.
+    const snapshotHost: { __tspsSessionSnapshot?: () => string } = globalThis as unknown as { __tspsSessionSnapshot?: () => string };
+    snapshotHost.__tspsSessionSnapshot = () => {
+        let cap = 1024 * 1024;
+        for (;;) {
+            const ptr = ex.blood_alloc(cap, 16) >>> 0;
+            try {
+                const needed = ex.tsps_snapshot(handle, ptr, cap);
+                if (needed <= 0) return JSON.stringify({ ready: false });
+                if (needed > cap) {
+                    cap = needed;
+                    continue;
+                }
+                return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, needed));
+            } finally {
+                ex.blood_free(ptr, cap, 16);
+            }
+        }
+    };
+
     const fit = (): { w: number; h: number; dpr: number } => {
         const dpr = Math.min(2, globalThis.devicePixelRatio || 1);
         for (const canvas of [scene, ui]) {
@@ -181,12 +255,14 @@ async function boot(): Promise<void> {
     applyResize();
     globalThis.addEventListener("resize", applyResize);
 
+    // The client tick loop's 5 ms step timer (OsrsClient.startClientTickLoop):
+    // each slice accumulates elapsed time into due 20 ms client ticks.
     const tickLoop = (): void => {
         if (stopped) return;
         guarded(() => ex.tsps_tick(handle, performance.now()));
-        setTimeout(tickLoop, 20);
+        setTimeout(tickLoop, 5);
     };
-    setTimeout(tickLoop, 20);
+    setTimeout(tickLoop, 0);
     const frameLoop = (): void => {
         if (stopped) return;
         guarded(() => ex.tsps_frame(handle, performance.now()));
@@ -197,6 +273,19 @@ async function boot(): Promise<void> {
     document.addEventListener("visibilitychange", () => {
         guarded(() => ex.tsps_visibility(handle, document.hidden ? 1 : 0));
     });
+    wakeHost.install();
+    // Fullscreen lifecycle (OsrsClient.bindFullscreen): every change is
+    // reported, and the first pointer gesture after a reload with
+    // fullscreen saved on enters it (the Blood side no-ops unless the
+    // saved setting asked for it, and clears its arm after one gesture).
+    document.addEventListener("fullscreenchange", () => {
+        bridge.fullscreenChanged(document.fullscreenElement != null);
+    });
+    const onFirstGesture = (): void => {
+        window.removeEventListener("pointerdown", onFirstGesture, true);
+        bridge.firstGesture();
+    };
+    window.addEventListener("pointerdown", onFirstGesture, true);
 
     const sendPointer = (kind: number, id: number, type: number, x: number, y: number, button: number, buttons: number, mods: number) =>
         guarded(() => ex.tsps_pointer(handle, kind, id, type, x, y, button, buttons, mods));
@@ -219,7 +308,7 @@ async function boot(): Promise<void> {
         "wheel",
         (event) => {
             event.preventDefault();
-            guarded(() => ex.tsps_wheel(handle, event.deltaX, event.deltaY, modifierBits(event)));
+            guarded(() => ex.tsps_wheel(handle, event.offsetX, event.offsetY, event.deltaX, event.deltaY, event.deltaMode, (event as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY ?? 0, modifierBits(event)));
         },
         { passive: false },
     );
@@ -258,9 +347,9 @@ async function boot(): Promise<void> {
                 ),
             ),
         );
-        if (kind === 0 && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
-            guarded(() => sendBytes(ex, encoder.encode(event.key), (ptr, len) => ex.tsps_text_input(handle, ptr, len)));
-        }
+        // No tsps_text_input here: the key already carries the typed
+        // character. tsps_text_input is only the mobile keyboard's
+        // `input` event (whole field text), below.
     };
     scene.addEventListener("keydown", (event) => {
         if (PREVENT_KEYS[event.key]) event.preventDefault();
@@ -269,6 +358,29 @@ async function boot(): Promise<void> {
     scene.addEventListener("keyup", (event) => sendKey(event, 1));
     scene.addEventListener("focus", () => guarded(() => ex.tsps_focus(handle, 1)));
     scene.addEventListener("focusout", () => guarded(() => ex.tsps_focus(handle, 0)));
+
+    // The hidden mobile-keyboard input (#kb): `dom_show_keyboard` focuses and
+    // blurs it; its edits return through the same exports as scene keys.
+    const kb = document.getElementById("kb") as HTMLInputElement | null;
+    if (kb) {
+        kb.addEventListener("input", () => {
+            guarded(() =>
+                sendBytes(ex, encoder.encode(kb.value), (ptr, len) => ex.tsps_text_input(handle, ptr, len)),
+            );
+        });
+        kb.addEventListener("keydown", (event) => {
+            if (PREVENT_KEYS[event.key] || event.key === "Enter") event.preventDefault();
+            sendKey(event, 0);
+        });
+        kb.addEventListener("keyup", (event) => sendKey(event, 1));
+        for (const type of ["compositionstart", "compositionupdate"] as const) {
+            kb.addEventListener(type, (event) => {
+                bridge.composition(encoder.encode(event.data ?? ""));
+            });
+        }
+        kb.addEventListener("compositionend", () => bridge.compositionEnd());
+        kb.addEventListener("blur", () => guarded(() => ex.tsps_focus(handle, 0)));
+    }
 }
 
 boot().catch((error: unknown) => {

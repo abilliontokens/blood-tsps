@@ -1,0 +1,308 @@
+// game/scene/MinimapFloorStore.ts — the minimap floors of the loaded map
+// squares, as built by the map workers. The TS arrays are replaced, never
+// edited, so the raster can tell what changed by identity; here floors
+// are values and the version counter carries the change signal instead.
+// Squares drawn longest ago are dropped first (insertion order, refreshed
+// on get). `get` clones the floor's arrays out (the TS handed back
+// references): the raster reads them once per redraw.
+namespace game.scene
+
+/// What the minimap draws for one plane of a map square. The version
+/// stamps change exactly when the matching array is replaced (the
+/// original's array-identity comparisons in the minimap raster).
+pub struct MinimapFloor {
+    pub terrain: Vec<u32> = []
+    pub walls: Vec<u8> = []
+    pub sprites: Vec<i16> = [],
+    pub terrain_version: i32 = 0,
+    pub walls_version: i32 = 0,
+    pub sprites_version: i32 = 0,
+}
+
+struct Square {
+    terrain: Vec<Option<Vec<u32>>> = []
+    terrain_versions: Vec<i32> = []
+    placements: Vec<Option<rs.map.MinimapPlacements>> = []
+    walls_versions: Vec<i32> = []
+    sprites_versions: Vec<i32> = [],
+}
+
+/// The minimap floors of the loaded squares, LRU-bounded.
+pub struct MinimapFloorStore {
+    priv squares: std.OrderedMap<i32, Square> = std.OrderedMap.new()
+    /// Goes up whenever a floor changes, so the minimap redraws at once.
+    pub version: i32 = 0
+    priv limit: i32 = 0,
+    priv stamp_counter: i32 = 0,
+}
+
+/// A fresh per-array stamp: never reused while the store lives, so a
+/// changed stamp means the array was replaced. Zero is never issued (it
+/// is the never-installed default).
+fn next_stamp(mut s: MinimapFloorStore) -> i32 {
+    if s.stamp_counter >= 2147483647 {
+        s.stamp_counter = 1
+    } else {
+        s.stamp_counter += 1
+    }
+    s.stamp_counter
+}
+
+pub fn MinimapFloorStore.new(limit: i32) -> MinimapFloorStore {
+    MinimapFloorStore { limit: limit }
+}
+
+/// One square's floor at a plane, refreshing its LRU position; None when
+/// the square or that plane was never built.
+pub fn MinimapFloorStore.get(mut s: MinimapFloorStore, map_x: i32, map_y: i32, level: i32) -> Option<MinimapFloor> {
+    let id = rs.map.get_map_square_id(map_x, map_y)
+    let square = match s.squares.get_cloned(id) {
+        .Some(sq) => sq,
+        .None => return .None,
+    }
+    let li = level.to_u64()
+    if li >= square.terrain.len() || li >= square.placements.len() {
+        return .None
+    }
+    let terrain = match square.terrain[li].clone() {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let placements = match square.placements[li].clone() {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let terrain_version: i32 = if li < square.terrain_versions.len() { square.terrain_versions[li] } else { 0 }
+    let walls_version: i32 = if li < square.walls_versions.len() { square.walls_versions[li] } else { 0 }
+    let sprites_version: i32 = if li < square.sprites_versions.len() { square.sprites_versions[li] } else { 0 }
+    s.squares.remove(id)
+    s.squares.insert(id, square)
+    .Some(MinimapFloor { terrain: terrain, walls: placements.walls, sprites: placements.sprites, terrain_version: terrain_version, walls_version: walls_version, sprites_version: sprites_version })
+}
+
+/// One blob section decoded as little-endian u32s; None when the blob
+/// read fails or the section length is not a multiple of four (the old
+/// `section_u32s` error path skipped the floor).
+fn blob_u32s(blob_id: i32, s: render.loader.Section) -> Option<Vec<u32>> needs { host.Jobs } {
+    match try render.loader.read_blob_section(blob_id, s) {
+        .Ok(bytes) => {
+            if (bytes.len() & 3u64) != 0 { return .None }
+            let out: Vec<u32> = []
+            let i: u64 = 0
+            while i + 4 <= bytes.len() {
+                out.push(std.bytes.load_u32_le(bytes.view_of(), i))
+                i += 4
+            }
+            .Some(out)
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// One blob section decoded as little-endian i16s; None as above.
+fn blob_i16s(blob_id: i32, s: render.loader.Section) -> Option<Vec<i16>> needs { host.Jobs } {
+    match try render.loader.read_blob_section(blob_id, s) {
+        .Ok(bytes) => {
+            if (bytes.len() & 1u64) != 0 { return .None }
+            let out: Vec<i16> = []
+            let i: u64 = 0
+            while i + 2 <= bytes.len() {
+                out.push(std.bytes.load_u16_le(bytes.view_of(), i).to_i16())
+                i += 2
+            }
+            .Some(out)
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// One blob section's raw bytes; None when the blob read fails.
+fn blob_bytes(blob_id: i32, s: render.loader.Section) -> Option<Vec<u8>> needs { host.Jobs } {
+    match try render.loader.read_blob_section(blob_id, s) {
+        .Ok(bytes) => .Some(bytes),
+        .Err(_) => .None,
+    }
+}
+
+/// Takes the floors of a finished build. A door or loc build has no
+/// terrain and only replaces the walls and sprites. A floor built on
+/// demand comes from the square's first build, so it must not undo the
+/// doors and trees that changed since (`keep_placements`).
+pub fn MinimapFloorStore.install(mut s: MinimapFloorStore, data: view render.loader.SdMapData, keep_placements: bool) needs { host.Jobs } {
+    let has_terrain = false
+    for t in data.minimap_terrain.view_of() {
+        if t.is_some() {
+            has_terrain = true
+        }
+    }
+    let has_placements = false
+    for p in data.minimap_placements.view_of() {
+        if p.is_some() {
+            has_placements = true
+        }
+    }
+    if !has_terrain && !has_placements {
+        return
+    }
+    s.version += 1
+    let id = rs.map.get_map_square_id(data.map_x, data.map_y)
+    let existing = match s.squares.remove(id) {
+        .Some(sq) => sq,
+        .None => Square {},
+    }
+    let square = existing
+    let level: u64 = 0
+    while level < data.minimap_terrain.len() {
+        match data.minimap_terrain[level].clone() {
+            .Some(t) => {
+                match blob_u32s(data.blob_id, t) {
+                    .Some(terrain) => {
+                        while square.terrain.len() <= level {
+                            square.terrain.push(.None)
+                        }
+                        while square.terrain_versions.len() <= level {
+                            square.terrain_versions.push(0)
+                        }
+                        square.terrain[level] = .Some(terrain)
+                        square.terrain_versions[level] = next_stamp(mut s)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        level += 1
+    }
+    let level2: u64 = 0
+    while level2 < data.minimap_placements.len() {
+        match data.minimap_placements[level2].clone() {
+            .Some(p) => {
+                while square.placements.len() <= level2 {
+                    square.placements.push(.None)
+                }
+                while square.walls_versions.len() <= level2 {
+                    square.walls_versions.push(0)
+                }
+                while square.sprites_versions.len() <= level2 {
+                    square.sprites_versions.push(0)
+                }
+                let keep_existing = keep_placements && square.placements[level2].is_some()
+                if !keep_existing {
+                    match blob_i16s(data.blob_id, p.sprites) {
+                        .Some(sprites) => {
+                            let walls: Vec<u8> = match blob_bytes(data.blob_id, p.walls) {
+                                .Some(b) => b,
+                                .None => [],
+                            }
+                            square.placements[level2] = .Some(rs.map.MinimapPlacements { walls: walls, sprites: sprites })
+                            square.walls_versions[level2] = next_stamp(mut s)
+                            square.sprites_versions[level2] = next_stamp(mut s)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        level2 += 1
+    }
+    s.squares.insert(id, square)
+    while s.squares.len() > s.limit.to_u64() && s.limit >= 0 {
+        match s.squares.key_view_at(0) {
+            .Some(k) => {
+                let first = k
+                s.squares.remove(first)
+            }
+            .None => break,
+        }
+    }
+}
+
+/// Install one worker minimap result (already-decoded terrain and
+/// placements) into the store, replacing the square's floors.
+pub fn MinimapFloorStore.install_minimap_data(mut s: MinimapFloorStore, data: game.worker.MinimapData) {
+    let has_terrain = false
+    for t in data.terrain.view_of() {
+        if t.is_some() {
+            has_terrain = true
+        }
+    }
+    let has_placements = false
+    for p in data.placements.view_of() {
+        if p.is_some() {
+            has_placements = true
+        }
+    }
+    if !has_terrain && !has_placements {
+        return
+    }
+    s.version += 1
+    let id = rs.map.get_map_square_id(data.map_x, data.map_y)
+    let existing = match s.squares.remove(id) {
+        .Some(sq) => sq,
+        .None => Square {},
+    }
+    let square = existing
+    let level: u64 = 0
+    while level < data.terrain.len() {
+        match data.terrain[level].clone() {
+            .Some(t) => {
+                let terrain: Vec<u32> = []
+                for v in t.view_of() {
+                    terrain.push(v.to_u32())
+                }
+                while square.terrain.len() <= level {
+                    square.terrain.push(.None)
+                }
+                while square.terrain_versions.len() <= level {
+                    square.terrain_versions.push(0)
+                }
+                square.terrain[level] = .Some(terrain)
+                square.terrain_versions[level] = next_stamp(mut s)
+            }
+            .None => {}
+        }
+        level += 1
+    }
+    let level2: u64 = 0
+    while level2 < data.placements.len() {
+        match data.placements[level2].clone() {
+            .Some(p) => {
+                while square.placements.len() <= level2 {
+                    square.placements.push(.None)
+                }
+                while square.walls_versions.len() <= level2 {
+                    square.walls_versions.push(0)
+                }
+                while square.sprites_versions.len() <= level2 {
+                    square.sprites_versions.push(0)
+                }
+                square.placements[level2] = .Some(move p)
+                square.walls_versions[level2] = next_stamp(mut s)
+                square.sprites_versions[level2] = next_stamp(mut s)
+            }
+            .None => {}
+        }
+        level2 += 1
+    }
+    s.squares.insert(id, square)
+    while s.squares.len() > s.limit.to_u64() && s.limit >= 0 {
+        match s.squares.key_view_at(0) {
+            .Some(k) => {
+                let first = k
+                let _ = s.squares.remove(first)
+            }
+            .None => break,
+        }
+    }
+}
+
+pub fn MinimapFloorStore.remove(mut s: MinimapFloorStore, map_x: i32, map_y: i32) {
+    s.version += 1
+    let _ = s.squares.remove(rs.map.get_map_square_id(map_x, map_y))
+}
+
+pub fn MinimapFloorStore.clear(mut s: MinimapFloorStore) {
+    s.version += 1
+    s.squares.clear()
+}

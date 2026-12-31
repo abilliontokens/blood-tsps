@@ -1,0 +1,583 @@
+// Port of render/render/locs.ts: loc change / add-change handling against
+// the renderer's loc override, spawn and pending-reload state.
+
+namespace render
+
+/// Which geometry a pending loc update rebuilds (TS "loc"|"door"|"full").
+@derive(Copy, Eq, Show)
+pub enum LocGeometryGroup {
+    Loc,
+    Door,
+    Full,
+}
+
+/// A tile position (TS `{x, y}` options of onLocChange).
+pub struct LocChangeTile {
+    pub x: i32
+    pub y: i32
+}
+
+/// TS onLocChange opts.
+pub struct LocChangeOpts {
+    pub old_tile: Option<LocChangeTile> = .None
+    pub new_tile: Option<LocChangeTile> = .None
+    pub old_rotation: Option<i32> = .None
+    pub new_rotation: Option<i32> = .None
+    pub new_shape: Option<i32> = .None
+}
+
+/// Adapter from the renderer's loc_overrides map to render.loc's
+/// OverrideStore (LocSlotOverride view). Used by reconcile/suppress via a
+/// clone-and-put-back wrapper because the trait passes the store by value.
+pub struct LocOverrideStore {
+    pub map: std.Map<str, render.LocOverride>
+}
+
+impl render.loc.OverrideStore for LocOverrideStore {
+    fn get(s: LocOverrideStore, key: str) -> Option<render.loc.LocSlotOverride> {
+        match s.map.get_cloned(key) {
+            .Some(entry) => {
+                let match_type: Option<i32> = match entry.match_type {
+                    .Some(mt) => .Some(mt.value()),
+                    .None => .None,
+                }
+                .Some(render.loc.LocSlotOverride { new_id: .Some(entry.new_id), match_type, match_rotation: entry.match_rotation })
+            },
+            .None => .None,
+        }
+    }
+
+    fn set(mut s: LocOverrideStore, key: str, value: render.loc.LocSlotOverride) {
+        let match_type: Option<rs.config.loctype.LocModelType> = match value.match_type {
+            .Some(mt) => rs.config.loctype.LocModelType.from_value(mt),
+            .None => .None,
+        }
+        s.map.insert(key.clone(), render.LocOverride {
+            new_id: value.new_id ?? rs.scene.LOC_OVERRIDE_REMOVED,
+            match_rotation: value.match_rotation,
+            match_type,
+        })
+    }
+}
+
+fn clear_overrides_at_tile(mut r: render.WebGLOsrsRenderer, tile_x: i32, tile_y: i32, level: i32) {
+    let key_prefix = "${tile_x},${tile_y},${level},"
+    for key in r.loc_overrides.keys() {
+        if key.starts_with(key_prefix.clone()) {
+            r.loc_overrides.remove(key)
+        }
+    }
+}
+
+fn highlight_loc_matches(target: render.InteractHighlightTarget, old_x: i32, old_y: i32, new_tile: Option<LocChangeTile>, level: i32) -> bool {
+    let is_loc: bool = match target {
+        .Loc(_) => true,
+        _ => false,
+    }
+    if !is_loc {
+        return false
+    }
+    let .Loc(loc_target) = target else { return false }
+    if loc_target.plane != level {
+        return false
+    }
+    if loc_target.tile_x == old_x && loc_target.tile_y == old_y {
+        return true
+    }
+    match new_tile {
+        .Some(tile) => tile.x == loc_target.tile_x && tile.y == loc_target.tile_y,
+        .None => false,
+    }
+}
+
+/// `render.loc.is_door_loc` through the App's factory loc-type loader:
+/// the shown variant's id comes from `transform_id`, loaded via the
+/// factory (the TS passed the plain loader; the factory wraps it).
+fn is_door_loc_for_app(loc_type: rs.config.loctype.LocType, var_manager: Option<rs.config.vartype.VarManager>, mut app: game.App) -> bool needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    if loc_type.transforms.is_some() {
+        match var_manager {
+            .Some(vars) => {
+                match loc_type.transform_id(vars) {
+                    .Some(variant_id) => return render.loc.is_door_loc_type(app.loc_type_loader.load_cloned(variant_id)?),
+                    .None => return false,
+                }
+            }
+            .None => {}
+        }
+    }
+    render.loc.is_door_loc_type(loc_type)
+}
+
+/// TS onLocChange. The TS try/catch warn is dropped: cache failures
+/// propagate as CacheError to the packet handler instead.
+pub fn WebGLOsrsRenderer.on_loc_change(mut r: render.WebGLOsrsRenderer, mut app: game.App, old_id: i32, new_id: i32, tile_x: i32, tile_y: i32, level: i32, opts: LocChangeOpts) needs { host.Log, host.Cache, host.Clock, host.Timer, host.Jobs, host.Dom, gl.Gl } fails { rs.cache.CacheError } {
+    host.Log.line("[WebGLRenderer] Loc change: ${old_id} -> ${new_id} at (${tile_x}, ${tile_y}, ${level})")
+
+    let old_tile: LocChangeTile = match opts.old_tile.clone() {
+        .Some(t) => t,
+        .None => LocChangeTile { x: tile_x, y: tile_y },
+    }
+    let new_tile = opts.new_tile.clone()
+    let old_loc_type: Option<rs.config.loctype.LocType> = if old_id > 0 && app.loc_type_loader.contains(old_id) {
+        .Some(app.loc_type_loader.load_cloned(old_id)?)
+    } else {
+        .None
+    }
+    let new_loc_type: Option<rs.config.loctype.LocType> = if new_id > 0 && app.loc_type_loader.contains(new_id) {
+        .Some(app.loc_type_loader.load_cloned(new_id)?)
+    } else {
+        .None
+    }
+    let has_unknown_loc_type: bool = (old_id > 0 && old_loc_type.is_none()) || (new_id > 0 && new_loc_type.is_none())
+    let old_is_door: bool = match old_loc_type.clone() {
+        .Some(lt) => {
+            let dup_opt: Option<rs.config.vartype.VarManager> = .Some(app.var_manager.duplicate())
+            let door_result = try is_door_loc_for_app(lt, dup_opt, mut app)
+            match move dup_opt {
+                .Some(vm) => rs.config.vartype.VarManager.release(move vm),
+                .None => {}
+            }
+            match door_result {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        },
+        .None => false,
+    }
+    let new_is_door: bool = match new_loc_type.clone() {
+        .Some(lt) => {
+            let dup_opt: Option<rs.config.vartype.VarManager> = .Some(app.var_manager.duplicate())
+            let door_result = try is_door_loc_for_app(lt, dup_opt, mut app)
+            match move dup_opt {
+                .Some(vm) => rs.config.vartype.VarManager.release(move vm),
+                .None => {}
+            }
+            match door_result {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        },
+        .None => false,
+    }
+    // Keeping doors and ordinary locs in separate GPU groups lets us
+    // match the game's partial loc-update behaviour. A change that
+    // crosses those groups retains the conservative full rebuild.
+    let is_door_only_update: bool = !has_unknown_loc_type && (old_id <= 0 || old_is_door) && (new_id <= 0 || new_is_door) && (old_is_door || new_is_door)
+    let is_loc_only_update: bool = !has_unknown_loc_type && !old_is_door && !new_is_door
+
+    let active_target = r.interact_highlight_active_target.clone()
+    match active_target {
+        .Some(target) => {
+            if highlight_loc_matches(target, old_tile.x, old_tile.y, new_tile.clone(), level) {
+                r.clear_interact_highlight_active_target()
+            }
+        },
+        .None => {},
+    }
+    let hover_target = r.interact_highlight_hover_target.clone()
+    match hover_target {
+        .Some(target) => {
+            if highlight_loc_matches(target, old_tile.x, old_tile.y, new_tile.clone(), level) {
+                r.clear_interact_highlight_hover_target()
+            }
+        },
+        .None => {},
+    }
+    let override_rotation: Option<i32> = match opts.new_rotation {
+        .Some(v) => .Some(v & 3),
+        .None => .None,
+    }
+
+    let spawn_key = "${old_tile.x},${old_tile.y},${level}"
+    let existing_spawn = r.loc_spawns.get_cloned(spawn_key.clone())
+    // Use locSpawns for: locs spawned on empty ground (oldId===0) or ongoing lifecycle of a spawned loc
+    let is_spawned_loc: bool = old_id == 0 || match existing_spawn.clone() {
+        .Some(spawn) => spawn.id == old_id,
+        .None => false,
+    }
+
+    clear_overrides_at_tile(mut r, old_tile.x, old_tile.y, level)
+    match new_tile.clone() {
+        .Some(tile) => clear_overrides_at_tile(mut r, tile.x, tile.y, level),
+        .None => {},
+    }
+
+    if is_spawned_loc {
+        // Manage via locSpawns
+        if new_id == 0 {
+            r.loc_spawns.remove(spawn_key)
+        } else {
+            // Use the shape from the server (matches loc_add_change_v2 OSRS packet),
+            // or inherit from the existing spawn, or default to NORMAL (10).
+            let spawn_type: i32 = match opts.new_shape {
+                .Some(shape) => shape,
+                .None => match existing_spawn {
+                    .Some(spawn) => spawn.type_,
+                    .None => rs.config.loctype.LocModelType.Normal.value(),
+                },
+            }
+            r.loc_spawns.insert(spawn_key, render.LocSpawn {
+                id: new_id,
+                type_: spawn_type,
+                rotation: override_rotation ?? 0,
+            })
+        }
+    } else {
+        // Regular map loc override
+        let override_key = "${old_tile.x},${old_tile.y},${level},${old_id}"
+        let moved: bool = match new_tile.clone() {
+            .Some(tile) => tile.x != old_tile.x || tile.y != old_tile.y,
+            .None => false,
+        }
+        let move_to_x: Option<i32> = match new_tile.clone() {
+            .Some(tile) => if moved { .Some(tile.x) } else { .None },
+            .None => .None,
+        }
+        let move_to_y: Option<i32> = match new_tile.clone() {
+            .Some(tile) => if moved { .Some(tile.y) } else { .None },
+            .None => .None,
+        }
+        r.loc_overrides.insert(override_key, render.LocOverride {
+            new_id: rs.scene.loc_override_id_from_change(new_id),
+            new_rotation: override_rotation,
+            move_to_x,
+            move_to_y,
+        })
+    }
+
+    // Moving locs can cross map-square boundaries (e.g., edge gates).
+    // Reload both affected map squares so moved geometry can appear on the new side.
+    let new_x: i32 = match new_tile.clone() {
+        .Some(tile) => tile.x,
+        .None => old_tile.x,
+    }
+    let new_y: i32 = match new_tile.clone() {
+        .Some(tile) => tile.y,
+        .None => old_tile.y,
+    }
+    let old_map_x = js.sar(old_tile.x, 6)
+    let old_map_y = js.sar(old_tile.y, 6)
+    let new_map_x = js.sar(new_x, 6)
+    let new_map_y = js.sar(new_y, 6)
+    let map_pairs: Vec<(i32, i32)> = if old_map_x == new_map_x && old_map_y == new_map_y {
+        [(old_map_x, old_map_y)]
+    } else {
+        [(old_map_x, old_map_y), (new_map_x, new_map_y)]
+    }
+
+    let map_summary: str = ""
+    let pair_index: u64 = 0
+    while pair_index < map_pairs.len() {
+        let mx = map_pairs[pair_index].0
+        let my = map_pairs[pair_index].1
+        let map_id = rs.map.get_map_square_id(mx, my)
+        if is_door_only_update && !r.pending_loc_updates.contains(map_id) && !r.pending_loc_geometry_updates.contains(map_id) {
+            r.pending_door_loc_updates.insert(map_id)
+        } else if is_loc_only_update && !r.pending_loc_updates.contains(map_id) && !r.pending_door_loc_updates.contains(map_id) {
+            r.pending_loc_geometry_updates.insert(map_id)
+        } else {
+            r.pending_loc_updates.insert(map_id)
+            r.pending_loc_geometry_updates.remove(map_id)
+            r.pending_door_loc_updates.remove(map_id)
+        }
+        r.schedule_loc_reload(mut app, mx, my)
+        if !map_summary.is_empty() {
+            map_summary = "${map_summary}, "
+        }
+        map_summary = "${map_summary}(${mx}, ${my})"
+        pair_index += 1
+    }
+    host.Log.line("Refreshing map square(s) ${map_summary} via loc geometry refresh")
+}
+
+/// TS getExtraLocsForMap.
+pub fn WebGLOsrsRenderer.get_extra_locs_for_map(r: render.WebGLOsrsRenderer, map_x: i32, map_y: i32) -> Vec<render.loader.SdMapExtraLoc> {
+    let locs: Vec<render.loader.SdMapExtraLoc> = []
+    if r.added_locs.is_empty() {
+        return locs
+    }
+    let min_x = map_x * 64
+    let min_y = map_y * 64
+    let max_x = min_x + 64
+    let max_y = min_y + 64
+    for loc in r.added_locs.values() {
+        if loc.x >= min_x && loc.x < max_x && loc.y >= min_y && loc.y < max_y {
+            locs.push(render.loader.SdMapExtraLoc {
+                id: loc.loc_id,
+                x: loc.x,
+                y: loc.y,
+                level: loc.level,
+                shape: loc.shape,
+                rotation: loc.rotation,
+            })
+        }
+    }
+    locs
+}
+
+/// TS syncLocAnimationSmoothing. With the plugin object settings dropped
+/// the smoothed-steps value is always -1 (the no-plugin branch), so this
+/// records -1 once and never rebuilds.
+pub fn WebGLOsrsRenderer.sync_loc_animation_smoothing(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Timer, host.Log, host.Jobs, host.Dom, host.Clock, gl.Gl } {
+    let smooth: i32 = -1
+    match r.smooth_loc_animations {
+        .Some(current) => {
+            if current == smooth {
+                return
+            }
+        },
+        .None => {},
+    }
+    let first: bool = r.smooth_loc_animations.is_none()
+    r.smooth_loc_animations = .Some(smooth)
+    if first {
+        return
+    }
+    if r.instance_active {
+        r.schedule_instance_loc_rebuild()
+        return
+    }
+    for map_id in r.map_manager.map_squares.keys() {
+        r.schedule_loc_geometry_update(mut app, js.sar(map_id, 8), map_id & 255, .Loc)
+    }
+}
+
+/// TS scheduleLocGeometryUpdate.
+pub fn WebGLOsrsRenderer.schedule_loc_geometry_update(mut r: render.WebGLOsrsRenderer, mut app: game.App, map_x: i32, map_y: i32, group: render.LocGeometryGroup) needs { host.Timer, host.Log, host.Jobs, host.Dom, host.Clock, gl.Gl } {
+    let map_id = rs.map.get_map_square_id(map_x, map_y)
+    let is_door: bool = match group {
+        .Door => true,
+        _ => false,
+    }
+    let is_loc: bool = match group {
+        .Loc => true,
+        _ => false,
+    }
+    if is_door && !r.pending_loc_updates.contains(map_id) && !r.pending_loc_geometry_updates.contains(map_id) {
+        r.pending_door_loc_updates.insert(map_id)
+    } else if is_loc && !r.pending_loc_updates.contains(map_id) && !r.pending_door_loc_updates.contains(map_id) {
+        r.pending_loc_geometry_updates.insert(map_id)
+    } else {
+        r.pending_loc_updates.insert(map_id)
+        r.pending_loc_geometry_updates.remove(map_id)
+        r.pending_door_loc_updates.remove(map_id)
+    }
+    r.schedule_loc_reload(mut app, map_x, map_y)
+}
+
+/// TS addChangeSlotIds.
+fn add_change_slot_ids(mut r: render.WebGLOsrsRenderer, mut app: game.App, tile_x: i32, tile_y: i32, level: i32, shape: i32, rotation: i32) -> Vec<i32> {
+    let all_tiles = r.get_loc_ids_at_tile_all_levels(mut app, tile_x, tile_y)
+    let ids: Vec<i32> = []
+    let type_rots: Vec<i32> = []
+    for loc in all_tiles.view_of() {
+        if loc.level == level {
+            ids.push(loc.id)
+            type_rots.push(loc.type_rot ?? 0)
+        }
+    }
+    render.loc.matching_loc_slot_ids(ids.view_of(), type_rots.view_of(), shape, rotation)
+}
+
+/// TS reconcileAdded. `added` is a clone of the map entry; the caller
+/// writes it back (replaced_ids updated in place here).
+fn reconcile_added(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut added: render.AddedLoc, tile_x: i32, tile_y: i32, level: i32, shape: i32, rotation: i32) -> bool {
+    if r.instance_active {
+        let store = LocOverrideStore { map: r.loc_overrides.clone() }
+        let slot = render.loc.shape_slot_override(store.clone(), tile_x, tile_y, level, shape)
+        let suppressed: bool = match slot {
+            .Some(entry) => entry.new_id == .Some(rs.scene.LOC_OVERRIDE_REMOVED),
+            .None => false,
+        }
+        if suppressed {
+            return false
+        }
+        render.loc.suppress_shape_slot_at(mut store, tile_x, tile_y, level, shape, .None)
+        r.loc_overrides = store.map
+        return true
+    }
+    let changed: bool = false
+    let recorded: std.Set<i32> = std.Set.new()
+    match added.replaced_ids.clone() {
+        .Some(ids) => {
+            for id in ids.view_of() {
+                recorded.insert(id)
+            }
+        },
+        .None => {},
+    }
+    for id in recorded.items() {
+        let key = "${tile_x},${tile_y},${level},${id}"
+        let entry = r.loc_overrides.get_cloned(key)
+        let already_removed: bool = match entry {
+            .Some(o) => o.new_id == rs.scene.LOC_OVERRIDE_REMOVED,
+            .None => false,
+        }
+        if already_removed {
+            continue
+        }
+        r.loc_overrides.insert(key, render.LocOverride { new_id: rs.scene.LOC_OVERRIDE_REMOVED })
+        changed = true
+    }
+    // The built index also holds the dynamic object itself; only other ids are cache locs.
+    for id in add_change_slot_ids(mut r, mut app, tile_x, tile_y, level, shape, rotation).view_of() {
+        if id == added.loc_id || recorded.contains(id) {
+            continue
+        }
+        // An explicit server deletion must survive removal of the replacement.
+        let key = "${tile_x},${tile_y},${level},${id}"
+        let entry = r.loc_overrides.get_cloned(key.clone())
+        let already_removed: bool = match entry {
+            .Some(o) => o.new_id == rs.scene.LOC_OVERRIDE_REMOVED,
+            .None => false,
+        }
+        if already_removed {
+            continue
+        }
+        r.loc_overrides.insert(key, render.LocOverride { new_id: rs.scene.LOC_OVERRIDE_REMOVED })
+        recorded.insert(id)
+        changed = true
+    }
+    if changed {
+        added.replaced_ids = .Some(recorded.items())
+    }
+    changed
+}
+
+/// TS onLocAddChange.
+pub fn WebGLOsrsRenderer.on_loc_add_change(mut r: render.WebGLOsrsRenderer, mut app: game.App, loc_id: i32, tile_x: i32, tile_y: i32, level: i32, shape: i32, rotation: i32) needs { host.Log, host.Cache, host.Clock, host.Timer, host.Jobs, host.Dom, gl.Gl } fails { rs.cache.CacheError } {
+    let key = "${tile_x},${tile_y},${level},${shape}"
+    let existing = r.added_locs.get_cloned(key.clone())
+
+    // A replay of an object this square already placed keeps the replacements its first
+    // add recorded. The per-tile index describes the *built* scene, where the dynamic
+    // object is now what sits in the slot (the cache locs it replaced are gone), so
+    // deriving them again would overwrite the restore record and leak the original cache
+    // suppression on deletion.
+    let is_replay: bool = match existing.clone() {
+        .Some(e) => e.loc_id == loc_id && e.x == tile_x && e.y == tile_y && e.level == level && e.shape == shape && e.rotation == rotation,
+        .None => false,
+    }
+    if is_replay {
+        let .Some(existing_loc) = existing.clone() else { return }
+        let changed = reconcile_added(mut r, mut app, mut existing_loc, tile_x, tile_y, level, shape, rotation)
+        if changed {
+            r.added_locs.insert(key, existing_loc)
+            r.loc_add_change_rebuild(mut app, loc_id, tile_x, tile_y)?
+        }
+        return
+    }
+
+    // An instance's template hotspot is never removed by the server (building furniture
+    // only sends the new object), so there it is replaced by shape, at whatever rotation
+    // the hotspot was placed. In the main world the server removes what it replaces, so
+    // only the exact (shape, rotation) slot goes: the GE's paving is NORMAL locs of
+    // another rotation, and matching by shape alone erased a floor tile per fire
+    // (issue #1748).
+    let derived: Vec<i32> = if r.instance_active {
+        []
+    } else {
+        let slot_ids = add_change_slot_ids(mut r, mut app, tile_x, tile_y, level, shape, rotation)
+        let fresh: Vec<i32> = []
+        for id in slot_ids.view_of() {
+            let entry_key = "${tile_x},${tile_y},${level},${id}"
+            let removed: bool = match r.loc_overrides.get_cloned(entry_key) {
+                .Some(o) => o.new_id == rs.scene.LOC_OVERRIDE_REMOVED,
+                .None => false,
+            }
+            if !removed {
+                fresh.push(id)
+            }
+        }
+        fresh
+    }
+    // A different object taking over the same slot inherits what its predecessor replaced.
+    let replaced: std.Set<i32> = std.Set.new()
+    match existing.clone() {
+        .Some(e) => {
+            match e.replaced_ids.clone() {
+                .Some(ids) => {
+                    for id in ids.view_of() {
+                        replaced.insert(id)
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    for id in derived.view_of() {
+        replaced.insert(id)
+    }
+    let replaced_list = replaced.items()
+    r.added_locs.insert(key.clone(), render.AddedLoc {
+        loc_id,
+        x: tile_x,
+        y: tile_y,
+        level,
+        shape,
+        rotation,
+        replaced_ids: .Some(replaced_list.clone()),
+    })
+
+    if r.instance_active {
+        let store = LocOverrideStore { map: r.loc_overrides.clone() }
+        render.loc.suppress_shape_slot_at(mut store, tile_x, tile_y, level, shape, .None)
+        r.loc_overrides = store.map
+    } else {
+        for id in replaced_list.view_of() {
+            r.loc_overrides.insert("${tile_x},${tile_y},${level},${id}", render.LocOverride { new_id: rs.scene.LOC_OVERRIDE_REMOVED })
+        }
+    }
+
+    r.loc_add_change_rebuild(mut app, loc_id, tile_x, tile_y)?
+    host.Log.line("[WebGLRenderer] Loc add: ${loc_id} at (${tile_x}, ${tile_y}, ${level}) shape=${shape} -> map (${tile_x / 64}, ${tile_y / 64})")
+}
+
+/// The rebuild() closure of TS onLocAddChange.
+pub fn WebGLOsrsRenderer.loc_add_change_rebuild(mut r: render.WebGLOsrsRenderer, mut app: game.App, loc_id: i32, tile_x: i32, tile_y: i32) needs { host.Cache, host.Clock, host.Timer, host.Jobs, host.Log, host.Dom, gl.Gl } fails { rs.cache.CacheError } {
+    let map_x = js.sar(tile_x, 6)
+    let map_y = js.sar(tile_y, 6)
+    // Locs on a boat deck belong to that boat's scene, which is rebuilt as a whole.
+    // Deck locs usually arrive after the scene itself.
+    let deck_view = app.world_view_manager.find_world_view_at(tile_x, tile_y)
+    let on_deck: bool = match deck_view.clone() {
+        .Some(view) => r.world_entity_overlays.contains(view.id),
+        .None => false,
+    }
+    match deck_view {
+        .Some(view) => {
+            if on_deck {
+                r.schedule_world_entity_loc_rebuild(view.id)
+                return
+            }
+        },
+        .None => {},
+    }
+    let group: render.LocGeometryGroup = if loc_id > 0 && app.loc_type_loader.contains(loc_id) {
+        let loc_type = app.loc_type_loader.load_cloned(loc_id)?
+        let dup_opt: Option<rs.config.vartype.VarManager> = .Some(app.var_manager.duplicate())
+        let door_result = try is_door_loc_for_app(loc_type, dup_opt, mut app)
+        match move dup_opt {
+            .Some(vm) => rs.config.vartype.VarManager.release(move vm),
+            .None => {}
+        }
+        let is_door = match door_result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        if is_door {
+            .Door
+        } else {
+            .Loc
+        }
+    } else {
+        .Loc
+    }
+    // An instance builds the new loc from extraLocs.
+    if r.instance_active {
+        r.schedule_instance_loc_update(mut app, group)
+    } else {
+        r.schedule_loc_geometry_update(mut app, map_x, map_y, group)
+    }
+}

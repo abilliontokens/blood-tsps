@@ -4,7 +4,8 @@
 import { groupPayloadSize, storeFromSnapshot, type CacheSnapshot } from "./cache";
 import { miscImports } from "./misc";
 import { formatTrap } from "./trap";
-import { bytes } from "./bridge";
+import { bytes, versionedUrl } from "./bridge";
+import { loadSquareStore, squareStoreImports } from "./square-store";
 import type { SparseMemoryStore } from "./rs/cache/store/SparseMemoryStore";
 
 interface WorkerScope {
@@ -20,12 +21,16 @@ interface WorkerExports {
     blood_alloc: (len: number, align: number) => number;
     blood_free: (ptr: number, len: number, align: number) => void;
     __wasm_call_ctors?: () => void;
-    tsps_worker_job: (job: number, kind: number, ptr: number, len: number) => void;
+    tsps_worker_init: () => bigint;
+    tsps_worker_job: (handle: bigint, job: number, kind: number, ptr: number, len: number) => void;
+    tsps_cache_ready: (handle: bigint, index: number, archive: number) => void;
 }
 
 let wasm: WorkerExports | null = null;
+let workerHandle: bigint = 0n;
 let store: SparseMemoryStore | undefined;
 let loading: Promise<void> | null = null;
+let pendingReady: { index: number; archive: number } | null = null;
 let tail: Promise<void> = Promise.resolve();
 
 const env = { memory: () => wasm!.memory.buffer };
@@ -34,11 +39,26 @@ function cacheRequest(index: number, archive: number): void {
     scope.postMessage({ type: "cache-request", index, archive });
 }
 
+/** Reports an arrived cache group to Blood, which reruns a job stashed on it. */
+function noteCacheReady(index: number, archive: number): void {
+    if (wasm && workerHandle !== 0n) {
+        try {
+            wasm.tsps_cache_ready(workerHandle, index, archive);
+        } catch (error) {
+            scope.postMessage({ type: "trap", job: 0, message: formatTrap(wasm, error).message });
+            scope.close();
+        }
+        return;
+    }
+    // No instance yet: flush after instantiation in `ensureWasm`.
+    pendingReady = { index, archive };
+}
+
 async function ensureWasm(): Promise<void> {
     if (wasm) return;
     loading ??= (async () => {
-        const url = new URL("./worker.wasm", import.meta.url).href;
-        const bytes = await (await fetch(url)).arrayBuffer();
+        await loadSquareStore();
+        const wasmBytes = await (await fetch(versionedUrl("worker.wasm"))).arrayBuffer();
         const imports = {
             cache_size: (index: number, archive: number): number => {
                 if (!store) return -1;
@@ -55,7 +75,9 @@ async function ensureWasm(): Promise<void> {
                 }
             },
             cache_request: (index: number, archive: number) => cacheRequest(index, archive),
+            cache_start_sparse_prefetch: () => {},
             ...miscImports(env),
+            ...squareStoreImports(env),
             worker_reply: (job: number, ok: number, headerPtr: number, headerLen: number, sectionsPtr: number, sectionsLen: number) => {
                 const header = new Uint8Array(env.memory(), headerPtr >>> 0, headerLen >>> 0).slice();
                 const sections = new Uint8Array(env.memory(), sectionsPtr >>> 0, sectionsLen >>> 0).slice();
@@ -65,9 +87,15 @@ async function ensureWasm(): Promise<void> {
                 );
             },
         };
-        const { instance } = await WebAssembly.instantiate(bytes, { env: imports });
+        const { instance } = await WebAssembly.instantiate(wasmBytes, { env: imports });
         wasm = instance.exports as unknown as WorkerExports;
         wasm.__wasm_call_ctors?.();
+        workerHandle = wasm.tsps_worker_init();
+        if (pendingReady) {
+            const { index, archive } = pendingReady;
+            pendingReady = null;
+            noteCacheReady(index, archive);
+        }
     })();
     await loading;
 }
@@ -85,7 +113,7 @@ async function runJob(job: number, kind: number, payload: ArrayBuffer): Promise<
     const ptr = wasm!.blood_alloc(size, 16) >>> 0;
     new Uint8Array(wasm!.memory.buffer, ptr, data.length).set(data);
     try {
-        wasm!.tsps_worker_job(job, kind, ptr, data.length);
+        wasm!.tsps_worker_job(workerHandle, job, kind, ptr, data.length);
     } catch (error) {
         scope.postMessage({ type: "trap", job, message: formatTrap(wasm!, error).message });
         scope.close();
@@ -95,10 +123,21 @@ async function runJob(job: number, kind: number, payload: ArrayBuffer): Promise<
 }
 
 scope.onmessage = (event: MessageEvent) => {
-    const data = event.data as { type?: string; snapshot?: CacheSnapshot; job?: number; kind?: number; payload?: ArrayBuffer };
+    const data = event.data as {
+        type?: string;
+        snapshot?: CacheSnapshot;
+        readyIndex?: number;
+        readyArchive?: number;
+        job?: number;
+        kind?: number;
+        payload?: ArrayBuffer;
+    };
     if (!data || typeof data !== "object") return;
     if (data.type === "cache" && data.snapshot) {
         store = storeFromSnapshot(data.snapshot);
+        if (typeof data.readyIndex === "number" && typeof data.readyArchive === "number") {
+            noteCacheReady(data.readyIndex, data.readyArchive);
+        }
         return;
     }
     if (data.type === "job" && typeof data.job === "number") {

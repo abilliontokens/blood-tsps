@@ -1,0 +1,501 @@
+namespace rs.config.loctype
+
+/// Contour-ground placement for a loc model (`ContourGroundInfo` in the
+/// original; height grids travel separately as borrowed views).
+pub struct ContourGroundInfo {
+    pub ground_type: i32,
+    pub param: i32,
+    pub entity_x: i32,
+    pub entity_y: i32,
+    pub entity_z: i32
+}
+
+/// `Model | ModelData` return of `LocModelLoader.getModel`: lit models, or
+/// the raw data when normals are merged.
+pub enum LocModel {
+    Lit(rs.model.Model),
+    Raw(rs.model.ModelData)
+}
+
+/// Builds loc models from model data (Stage 2: needs `rs.model`).
+pub struct LocModelLoader {
+    pub loc_type_loader: LocTypeLoader,
+    pub model_loader: rs.model.ModelLoader,
+    pub texture_loader: rs.texture.TextureLoader,
+    pub seq_type_loader: rs.config.seqtype.ArchiveSeqTypeLoader,
+    pub seq_frame_loader: rs.model.seq.SeqFrameLoader,
+    pub skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader>,
+    pub math_tables: rs.MathTables,
+    priv model_data_cache: std.OrderedMap<i32, rs.model.ModelData>,
+    priv entity_cache: std.OrderedMap<i32, LocModel>,
+    priv model_cache: std.OrderedMap<i32, rs.model.Model>,
+    priv merge_scratch: Vec<Option<rs.model.ModelData>>
+}
+
+/// A copy of this loader for a second owner: sub-loaders cloned or
+/// duplicated, the texture loader deep-cloned, caches cloned.
+pub fn LocModelLoader.duplicate(l: LocModelLoader) -> LocModelLoader {
+    LocModelLoader {
+        loc_type_loader: l.loc_type_loader.clone(),
+        model_loader: l.model_loader.clone(),
+        texture_loader: clone_texture_loader(l.texture_loader),
+        seq_type_loader: l.seq_type_loader.clone(),
+        seq_frame_loader: rs.model.seq.SeqFrameLoader.duplicate(l.seq_frame_loader),
+        skeletal_seq_loader: rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(l.skeletal_seq_loader),
+        math_tables: l.math_tables.clone(),
+        model_data_cache: l.model_data_cache.clone(),
+        entity_cache: l.entity_cache.clone(),
+        model_cache: l.model_cache.clone(),
+        merge_scratch: l.merge_scratch.clone(),
+    }
+}
+
+fn clone_texture_loader(loader: rs.texture.TextureLoader) -> rs.texture.TextureLoader {
+    match loader {
+        .Sprite(s) => .Sprite(rs.texture.SpriteTextureLoader.new(s.sprite_index.clone(), s.texture_ids.clone(), s.definitions.clone())),
+        .Gear(g) => .Gear(Box.new(custom.items.GearTextureLoader.new(clone_texture_loader(g.view().base), g.view().gear.share()))),
+    }
+}
+
+pub fn LocModelLoader.new(loc_type_loader: LocTypeLoader, model_loader: rs.model.ModelLoader, texture_loader: rs.texture.TextureLoader, seq_type_loader: rs.config.seqtype.ArchiveSeqTypeLoader, move seq_frame_loader: rs.model.seq.SeqFrameLoader, skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader>, math_tables: rs.MathTables) -> LocModelLoader {
+    LocModelLoader {
+        loc_type_loader: loc_type_loader.clone(),
+        model_loader: model_loader.clone(),
+        texture_loader: clone_texture_loader(texture_loader),
+        seq_type_loader: seq_type_loader.clone(),
+        seq_frame_loader,
+        skeletal_seq_loader: rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(skeletal_seq_loader),
+        math_tables: math_tables.clone(),
+        model_data_cache: std.OrderedMap.new(),
+        entity_cache: std.OrderedMap.new(),
+        model_cache: std.OrderedMap.new(),
+        merge_scratch: [.None, .None, .None, .None]
+    }
+}
+
+pub fn LocModelLoader.get_model_data(mut l: LocModelLoader, id: i32, mirrored: bool) -> Option<rs.model.ModelData> needs { host.Cache } fails { rs.cache.CacheError } {
+    let key: i32 = id
+    if mirrored {
+        key += 65536
+    }
+    match l.model_data_cache.get_cloned(key) {
+        .Some(v) => .Some(v),
+        .None => {
+            match l.model_loader.get_model(id)? {
+                .Some(model) => {
+                    let model = model
+                    if mirrored {
+                        model.mirror()
+                    }
+                    l.model_data_cache.insert(key, model.clone())
+                    .Some(model)
+                },
+                .None => .None,
+            }
+        },
+    }
+}
+
+pub fn LocModelLoader.get_loc_model_data(mut l: LocModelLoader, loc_type: LocType, model_type: LocModelType, rotation: i32) -> Option<rs.model.ModelData> needs { host.Cache } fails { rs.cache.CacheError } {
+    let model: Option<rs.model.ModelData> = .None
+    let missing_model: bool = false
+    let is_mirrored: bool = loc_type.is_rotated || (model_type == LocModelType.WallCorner && rotation > 3)
+    match loc_type.types.clone() {
+        .None => {
+            if model_type != LocModelType.Normal {
+                return .None
+            }
+            let models = match loc_type.models.clone() {
+                .Some(m) => m,
+                .None => return .None,
+            }
+            if models.len() == 0 {
+                return .None
+            }
+            let first = models[0u64].clone()
+            let model_count = first.len().to_i32()
+            let i: i32 = 0
+            while i < model_count {
+                let model_id = first[i.to_u64()]
+                match l.get_model_data(model_id, is_mirrored)? {
+                    .Some(m) => {
+                        model = .Some(m.clone())
+                        if model_count > 1 {
+                            l.merge_scratch[i.to_u64()] = .Some(m)
+                        }
+                    },
+                    .None => {
+                        missing_model = true
+                    },
+                }
+                i += 1
+            }
+            if missing_model { return .None }
+            if model_count > 1 {
+                model = .Some(rs.model.ModelData.merge(l.merge_scratch.view_of(), model_count, []))
+            }
+        },
+        .Some(types) => {
+            let index: i32 = -1
+            let i: i32 = 0
+            while i < types.len().to_i32() {
+                if types[i.to_u64()] == model_type.value() {
+                    index = i
+                    break
+                }
+                i += 1
+            }
+            if index == -1 {
+                return .None
+            }
+            let models = match loc_type.models.clone() {
+                .Some(m) => m,
+                .None => return .None,
+            }
+            if index.to_u64() >= models.len() {
+                return .None
+            }
+            let model_ids = models[index.to_u64()].clone()
+            let model_count = model_ids.len().to_i32()
+            let j: i32 = 0
+            while j < model_count {
+                let model_id = model_ids[j.to_u64()]
+                match l.get_model_data(model_id, is_mirrored)? {
+                    .Some(m) => {
+                        model = .Some(m.clone())
+                        if model_count > 1 {
+                            l.merge_scratch[j.to_u64()] = .Some(m)
+                        }
+                    },
+                    .None => {
+                        missing_model = true
+                    },
+                }
+                j += 1
+            }
+            if missing_model { return .None }
+            if model_count > 1 {
+                model = .Some(rs.model.ModelData.merge(l.merge_scratch.view_of(), model_count, []))
+            }
+        },
+    }
+    let base = match model {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let has_resize: bool = loc_type.model_size_x != 128 || loc_type.model_size_height != 128 || loc_type.model_size_y != 128
+    let has_offset: bool = loc_type.offset_x != 0 || loc_type.offset_height != 0 || loc_type.offset_y != 0
+    let copy = rs.model.ModelData.copy_from(base, true, rotation == 0 && !has_resize && !has_offset, loc_type.recolor_from.is_none(), false)
+    if model_type == LocModelType.WallDecorationInside && rotation > 3 {
+        copy.rotate(l.math_tables, 256)
+        copy.translate(45, 0, -45)
+    }
+    copy.hd_uv_orientation = (rotation & 3) * 512 + (if model_type == LocModelType.WallDecorationInside && rotation > 3 { 256 } else { 0 })
+    let rot = rotation & 3
+    if rot == 1 {
+        copy.rotate90()
+    } else if rot == 2 {
+        copy.rotate180()
+    } else if rot == 3 {
+        copy.rotate270()
+    }
+    match loc_type.recolor_from.clone() {
+        .Some(from) => {
+            let retexture: bool = loc_type.cache_info.game == rs.cache.GameType.Runescape && loc_type.cache_info.revision <= 464
+            let to = loc_type.recolor_to.clone()
+            let i: u64 = 0
+            while i < from.len() {
+                let target: i32 = match to.clone() {
+                    .Some(list) => if i < list.len() { list[i] } else { 0 },
+                    .None => 0,
+                }
+                copy.recolor(from[i], target)
+                if retexture {
+                    copy.retexture(from[i], target)
+                }
+                i += 1
+            }
+        },
+        .None => {},
+    }
+    match loc_type.retexture_from.clone() {
+        .Some(from) => {
+            let to = loc_type.retexture_to.clone()
+            let i: u64 = 0
+            while i < from.len() {
+                let target: i32 = match to.clone() {
+                    .Some(list) => if i < list.len() { list[i] } else { 0 },
+                    .None => 0,
+                }
+                copy.retexture(from[i], target)
+                i += 1
+            }
+        },
+        .None => {},
+    }
+    if has_resize {
+        copy.resize(loc_type.model_size_x, loc_type.model_size_height, loc_type.model_size_y)
+    }
+    if has_offset {
+        copy.translate(loc_type.offset_x, loc_type.offset_height, loc_type.offset_y)
+    }
+    .Some(copy)
+}
+
+fn loc_model_key(loc_type: LocType, model_type: LocModelType, rotation: i32) -> i32 {
+    if loc_type.types.is_some() {
+        rotation + (model_type.value() << 3) + (loc_type.id << 10)
+    } else {
+        rotation + (loc_type.id << 10)
+    }
+}
+
+pub fn LocModelLoader.get_model(mut l: LocModelLoader, loc_type: LocType, model_type: LocModelType, rotation: i32) -> Option<LocModel> needs { host.Cache } fails { rs.cache.CacheError, rs.io.DataError } {
+    let key = loc_model_key(loc_type, model_type, rotation)
+    let model: LocModel = match l.entity_cache.get_cloned(key) {
+        .Some(v) => v,
+        .None => {
+            let model_data = match l.get_loc_model_data(loc_type, model_type, rotation)? {
+                .Some(m) => m,
+                .None => return .None,
+            }
+            let is_diagonal: bool = model_type == LocModelType.Normal && rotation > 3
+            if is_diagonal {
+                model_data.rotate(l.math_tables, 256)
+                model_data.hd_uv_orientation += 256
+            }
+            let built: LocModel = if !loc_type.merge_normals {
+                .Lit(model_data.light(l.texture_loader, loc_type.ambient + 64, loc_type.contrast + 768, -50, -10, -50)?)
+            } else {
+                let ambient: i32 = 64
+                let contrast: i32 = 768
+                let ignore_loc_lighting: bool = loc_type.cache_info.game == rs.cache.GameType.Runescape && loc_type.cache_info.revision <= 445
+                if !ignore_loc_lighting {
+                    ambient += loc_type.ambient
+                    contrast += loc_type.contrast
+                }
+                model_data.ambient = ambient
+                model_data.contrast = contrast
+                model_data.calculate_vertex_normals()
+                .Raw(model_data)
+            }
+            l.entity_cache.insert(key, built.clone())
+            built
+        },
+    }
+    if loc_type.merge_normals {
+        match model.clone() {
+            .Raw(data) => {
+                model = .Raw(data.copied())
+            },
+            .Lit(m) => {
+                model = .Lit(m)
+            },
+        }
+    }
+    .Some(model)
+}
+
+pub fn LocModelLoader.get_model_contoured(mut l: LocModelLoader, loc_type: LocType, model_type: LocModelType, rotation: i32, contour: ContourGroundInfo, height_map: [Vec<i32>], height_map_above: Option<[Vec<i32>]>) -> Option<LocModel> needs { host.Cache } fails { rs.cache.CacheError, rs.io.DataError } {
+    let model = match l.get_model(loc_type, model_type, rotation)? {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    if loc_type.contour_ground_type != 0 {
+        match model.clone() {
+            .Lit(m) => {
+                model = .Lit(m.contour_ground(contour.ground_type, contour.param, height_map, height_map_above, contour.entity_x, contour.entity_y, contour.entity_z))
+            },
+            .Raw(data) => {
+                model = .Raw(data.contour_ground(contour.ground_type, contour.param, height_map, height_map_above, contour.entity_x, contour.entity_y, contour.entity_z))
+            },
+        }
+    }
+    .Some(model)
+}
+
+pub fn LocModelLoader.get_model_animated(mut l: LocModelLoader, loc_type: LocType, model_type: LocModelType, rotation: i32, seq_id: i32, frame: i32, frame_cycle: i32, interpolate: bool) -> Option<rs.model.Model> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let key = loc_model_key(loc_type, model_type, rotation)
+    let model: rs.model.Model = match l.model_cache.get_cloned(key) {
+        .Some(v) => v,
+        .None => {
+            let model_data = match l.get_loc_model_data(loc_type, model_type, rotation)? {
+                .Some(m) => m,
+                .None => return .None,
+            }
+            let built = model_data.light(l.texture_loader, loc_type.ambient + 64, loc_type.contrast + 768, -50, -10, -50)?
+            // ModelData.light() aliases vertex buffers. Detach before caching so later
+            // rotate/animate calls cannot mutate ModelLoader-shared scenery data.
+            let built = rs.model.Model.copy_animated(built, true, true)
+            l.model_cache.insert(key, built.clone())
+            built
+        },
+    }
+    if seq_id != -1 && frame != -1 {
+        let seq_type = l.seq_type_loader.load_cloned(seq_id)?
+        model = l.transform_model(model, seq_type, frame, rotation, frame_cycle, interpolate)?
+    }
+    let is_diagonal: bool = model_type == LocModelType.Normal && rotation > 3
+    if is_diagonal {
+        // rotate() mutates vertex buffers in place. Hover highlights call this every
+        // frame, so never apply the diagonal offset to the cached base model (the
+        // cache clone above is owned, so rotating it cannot touch the entry).
+        model.rotate(l.math_tables, 256)
+        model.hd_uv_orientation += 256
+    }
+    .Some(model)
+}
+
+pub fn LocModelLoader.get_model_animated_contoured(mut l: LocModelLoader, loc_type: LocType, model_type: LocModelType, rotation: i32, seq_id: i32, frame: i32, contour: ContourGroundInfo, height_map: [Vec<i32>], height_map_above: Option<[Vec<i32>]>, frame_cycle: i32, interpolate: bool) -> Option<rs.model.Model> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let model = match l.get_model_animated(loc_type, model_type, rotation, seq_id, frame, frame_cycle, interpolate)? {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    if loc_type.contour_ground_type != 0 {
+        model = model.contour_ground(contour.ground_type, contour.param, height_map, height_map_above, contour.entity_x, contour.entity_y, contour.entity_z)
+    }
+    .Some(model)
+}
+
+pub fn LocModelLoader.load_skeletal(mut l: LocModelLoader, id: i32) -> Option<view rs.model.skeletal.SkeletalSeq> from { l } needs { host.Cache } fails { rs.cache.CacheError } {
+    match move l.skeletal_seq_loader {
+        .Some(loader) => {
+            let loader = loader
+            match try loader.load(id) {
+                .Ok(_) => {
+                    l.skeletal_seq_loader = .Some(move loader)
+                    match l.skeletal_seq_loader {
+                        .Some(l2) => match l2 {
+                            .Index(i2) => i2.seqs.get_view(id),
+                        },
+                        .None => .None,
+                    }
+                }
+                .Err(e) => {
+                    l.skeletal_seq_loader = .Some(move loader)
+                    fail e
+                }
+            }
+        },
+        .None => {
+            l.skeletal_seq_loader = .None
+            .None
+        },
+    }
+}
+
+/// Consumes the loader: releases its texture, frame and skeletal
+/// sub-loaders; the caches drop.
+pub fn LocModelLoader.release(move l: LocModelLoader) {
+    rs.texture.TextureLoader.release(move l.texture_loader)
+    rs.model.seq.SeqFrameLoader.release(move l.seq_frame_loader)
+    match move l.skeletal_seq_loader {
+        .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+        .None => {}
+    }
+}
+
+/// `frameCycle` > 0 blends that many client cycles of the way toward the
+/// next keyframe (Animation Smoothing).
+pub fn LocModelLoader.transform_model(mut l: LocModelLoader, model: rs.model.Model, seq_type: rs.config.seqtype.SeqType, frame: i32, rotation: i32, frame_cycle: i32, interpolate: bool) -> rs.model.Model needs { host.Cache } fails { rs.cache.CacheError } {
+    if seq_type.is_skeletal_seq() {
+        let skeletal = match l.load_skeletal(seq_type.skeletal_id)? {
+            .Some(s) => s,
+            .None => return rs.model.Model.copy_animated(model, true, true),
+        }
+        let out = rs.model.Model.copy_animated(model, !skeletal.has_alpha_transform, true)
+        let rot = rotation & 3
+        if rot == 1 {
+            out.rotate270()
+        } else if rot == 2 {
+            out.rotate180()
+        } else if rot == 3 {
+            out.rotate90()
+        }
+        let duration_raw = seq_type.get_skeletal_duration()
+        let duration: i32 = if duration_raw < 1 { 1 } else { duration_raw }
+        let local_frame: i32 = (if frame < 0 { 0 } else { frame }) % duration
+        out.animate_skeletal(skeletal, local_frame)
+        rot = rotation & 3
+        if rot == 1 {
+            out.rotate90()
+        } else if rot == 2 {
+            out.rotate180()
+        } else if rot == 3 {
+            out.rotate270()
+        }
+        return out
+    }
+    let frame_ids: Vec<i32> = seq_type.frame_ids.clone()
+    if frame_ids.len() == 0 {
+        return model.clone()
+    }
+    let frame_index: u64 = frame.to_u64()
+    if frame_index >= frame_ids.len() {
+        return model.clone()
+    }
+    let seq_frame = l.seq_frame_loader.load(frame_ids[frame_index])?
+    let next_index = rs.model.seq.next_sequence_frame(seq_type.clone(), frame, rs.model.seq.SequencePlayback.Object)
+    let next_frame: Option<rs.model.seq.SeqFrame> = match (seq_frame.clone(), next_index) {
+        (.Some(_), .Some(idx)) => {
+            if frame_cycle > 0 && idx.to_u64() < frame_ids.len() {
+                l.seq_frame_loader.load(frame_ids[idx.to_u64()])?
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    let length: i32 = match next_frame.clone() {
+        .Some(_) => seq_type.get_frame_length(frame),
+        .None => 0,
+    }
+    let blend: f64 = if next_frame.is_some() && length > 0 {
+        let b = frame_cycle.to_f64() / length.to_f64()
+        if b < 1.0 { b } else { 1.0 }
+    } else {
+        0.0
+    }
+    let out = model.clone()
+    match seq_frame {
+        .Some(frame_data) => {
+            let skip_alpha: bool = !frame_data.has_alpha_transform && !(blend > 0.0 && match next_frame.clone() {
+                .Some(n) => n.has_alpha_transform,
+                .None => false,
+            })
+            let skip_color: bool = !frame_data.has_color_transform && !(blend > 0.0 && match next_frame.clone() {
+                .Some(n) => n.has_color_transform,
+                .None => false,
+            })
+            out = rs.model.Model.copy_animated(out, skip_alpha, skip_color)
+            let rot = rotation & 3
+            if rot == 1 {
+                out.rotate270()
+            } else if rot == 2 {
+                out.rotate180()
+            } else if rot == 3 {
+                out.rotate90()
+            }
+            if interpolate || (blend > 0.0 && next_frame.is_some()) {
+                out.animate_interpolated(frame_data, next_frame.clone(), blend, seq_type.op14)
+            } else {
+                out.animate(frame_data, .None, seq_type.op14)
+            }
+            if rot == 1 {
+                out.rotate90()
+            } else if rot == 2 {
+                out.rotate180()
+            } else if rot == 3 {
+                out.rotate270()
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn LocModelLoader.clear_cache(mut l: LocModelLoader) {
+    l.model_data_cache.clear()
+    l.entity_cache.clear()
+    l.model_cache.clear()
+}

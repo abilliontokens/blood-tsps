@@ -1,0 +1,420 @@
+// Port of render/render/draw.ts: packing per-actor render data (NPCs,
+// players, projectiles, world graphics) into the shared actor data buffer.
+// Methods on render.WebGLOsrsRenderer (TS `host.`); `host.osrsClient.*`
+// becomes `app.*`. The cosmetic-NPC plugin loop is dropped with plugins.
+// `map` is `mut` because the original writes the map's data-texture offsets.
+namespace render
+
+/// TS shouldDrawNpcUnbatched.
+pub fn WebGLOsrsRenderer.should_draw_npc_unbatched(mut r: render.WebGLOsrsRenderer, mut app: game.App, ecs_id: i32) -> bool {
+    if r.is_npc_smoothed(mut app, ecs_id) {
+        return true
+    }
+    if !r.unified_actor_data {
+        return false
+    }
+    if !render.npc.uses_npc_priority_pass(app.npc_ecs.get_npc_type_id(ecs_id)) {
+        return false
+    }
+    if app.npc_ecs.get_world_view_id(ecs_id) >= 0 {
+        return false
+    }
+    match move r.dynamic_npc_anim_loader {
+        .Some(loader) => {
+            let ready = loader.is_ready()
+            r.dynamic_npc_anim_loader = .Some(loader)
+            ready
+        }
+        .None => {
+            r.dynamic_npc_anim_loader = .None
+            false
+        }
+    }
+}
+
+/// Grow `r.actor_render_data` to hold `required` entries the NPC way:
+/// capacity doubles to a multiple of 16 entries (TS `ceil(required*2/16)*16*8` u16s).
+priv fn grow_actor_render_data(mut r: render.WebGLOsrsRenderer, required: i32) {
+    if r.actor_render_data.len().to_i32() / 8 >= required {
+        return
+    }
+    let new_cap: i32 = (((required * 2) + 15) / 16) * 16 * 8
+    let new_data: Vec<u16> = Vec.filled(new_cap.to_u64(), 0u16)
+    let i: u64 = 0
+    while i < r.actor_render_data.len() {
+        new_data[i] = r.actor_render_data[i]
+        i += 1
+    }
+    r.actor_render_data = move new_data
+}
+
+/// One NPC's 8 u16s at `offset` (the batched and unbatched paths share this).
+priv fn pack_npc_actor_data(mut r: render.WebGLOsrsRenderer, mut app: game.App, map: render.WebGLMapSquare, ecs_id: i32, offset: i32, npc_x: i32, npc_y: i32) needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let map_tile_span: i32 = map.get_local_tile_span()
+    let hi_x: i32 = if map_tile_span - 1 > 0 { map_tile_span - 1 } else { 0 }
+    let local_tile_x: i32 = common.utils.clamp(js.sar(npc_x, 7).to_f64(), 0.0, hi_x.to_f64()).to_i32()
+    let local_tile_y: i32 = common.utils.clamp(js.sar(npc_y, 7).to_f64(), 0.0, hi_x.to_f64()).to_i32()
+    let render_plane: i32 = game.scene.resolve_height_sample_plane_for_local(map.clone(), app.npc_ecs.get_level(ecs_id), local_tile_x, local_tile_y)
+    // Texel 0: position, plane|rotation, interactionId.
+    r.actor_render_data[(offset + 0).to_u64()] = (npc_x & 65535).to_u16()
+    r.actor_render_data[(offset + 1).to_u64()] = (npc_y & 65535).to_u16()
+    r.actor_render_data[(offset + 2).to_u64()] = ((render_plane | (app.npc_ecs.get_rotation(ecs_id) << 2)) & 65535).to_u16()
+    r.actor_render_data[(offset + 3).to_u64()] = (app.npc_ecs.get_server_id(ecs_id) & 65535).to_u16()
+    // Texel 1: per-actor HSL override.
+    let npc_override = app.npc_ecs.get_color_override(ecs_id)
+    let client_cycle: i32 = network.server_connection.timing.get_client_cycle(mut app)
+    if npc_override.amount != 0 && client_cycle >= npc_override.start_cycle && client_cycle < npc_override.end_cycle {
+        r.actor_render_data[(offset + 4).to_u64()] = (((npc_override.hue & 127) | ((npc_override.sat & 127) << 7)) & 65535).to_u16()
+        r.actor_render_data[(offset + 5).to_u64()] = (((npc_override.lum & 127) | ((npc_override.amount & 255) << 7)) & 65535).to_u16()
+    } else {
+        r.actor_render_data[(offset + 4).to_u64()] = 0u16
+        r.actor_render_data[(offset + 5).to_u64()] = 0u16
+    }
+    let water_bit: i32 = game.scene.npc_water_fade_bit(.Some(app.npc_ecs.get_npc_type_id(ecs_id)))
+    let w5: i32 = r.actor_render_data[(offset + 5).to_u64()].to_i32() | water_bit
+    r.actor_render_data[(offset + 5).to_u64()] = (w5 & 65535).to_u16()
+    game.scene.pack_flattened_npc(app.world_view_manager.flattened_npcs.contains(ecs_id), mut app.npc_type_loader, app.npc_ecs.get_npc_type_id(ecs_id), mut r.actor_render_data, offset)?
+    // Its fade (OSRS npc transparency): 0 opaque to 255 invisible.
+    let fade: i32 = game.scene.pack_fade_and_footprint(app.npc_ecs.get_transparency(ecs_id, client_cycle), game.scene.npc_footprint(app.npc_ecs, mut app.npc_type_loader, ecs_id))
+    r.actor_render_data[(offset + 6).to_u64()] = (fade & 65535).to_u16()
+    let seq_ids = r.resolve_npc_movement_sequence_ids(mut app, ecs_id)
+    let seq_lookup = game.PreloadedSeqLookup.for_app(mut app, [app.npc_ecs.get_seq_id(ecs_id), seq_ids.movement_seq_id, seq_ids.idle_seq_id])
+    let lift: i32 = game.scene.pack_actor_lift(game.scene.npc_height_offset(app.npc_ecs, mut app.seq_height_cache, mut seq_lookup, ecs_id, { () -> (i32, i32) => (seq_ids.movement_seq_id, seq_ids.idle_seq_id) }))
+    r.actor_render_data[(offset + 7).to_u64()] = (lift & 65535).to_u16()
+}
+
+/// TS addNpcRenderData.
+pub fn WebGLOsrsRenderer.add_npc_render_data(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut map: render.WebGLMapSquare) needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    if map.draw_call_npc.is_none() || map.npc_entity_ids.is_empty() {
+        return
+    }
+    // Always use slot 0 for double-buffered actor data.
+    let sample_idx: u64 = 0
+    if !r.unified_actor_data {
+        return
+    }
+    let ids = map.npc_entity_ids.clone()
+    let overlay_view = app.world_view_manager.get_world_view_by_overlay_map_id(map.id)
+    let render_base_tile_x: i32 = map.get_render_base_tile_x()
+    let render_base_tile_y: i32 = map.get_render_base_tile_y()
+    let npc_count: i32 = ids.len().to_i32()
+    if npc_count == 0 {
+        if sample_idx < map.npc_data_texture_offsets.len() {
+            map.npc_data_texture_offsets[sample_idx] = -1
+        }
+        return
+    }
+    let base_offset: i32 = r.actor_render_count
+    let required: i32 = base_offset + npc_count
+    grow_actor_render_data(mut r, required)
+    while map.npc_data_texture_offsets.len() <= sample_idx {
+        map.npc_data_texture_offsets.push(-1)
+    }
+    map.npc_data_texture_offsets[sample_idx] = base_offset
+
+    let i: i32 = 0
+    while i < npc_count {
+        let id: i32 = ids[i.to_u64()]
+        let offset: i32 = (base_offset + i) * 8
+        if !r.should_render_npc_from_map(mut app, map.clone(), id) || r.should_draw_npc_unbatched(mut app, id) {
+            let k: i32 = 0
+            while k < 8 {
+                r.actor_render_data[(offset + k).to_u64()] = 0u16
+                k += 1
+            }
+            i += 1
+            continue
+        }
+        let npc_world_view_id: i32 = app.npc_ecs.get_world_view_id(id)
+        let npc_x: i32 = 0
+        let npc_y: i32 = 0
+        match overlay_view.clone() {
+            .Some(view) => {
+                if npc_world_view_id == view.id {
+                    npc_x = app.npc_ecs.get_world_x(id) - render_base_tile_x * 128
+                    npc_y = app.npc_ecs.get_world_y(id) - render_base_tile_y * 128
+                } else {
+                    // NPC geometry ownership can lag one map refresh behind ECS ownership while an NPC
+                    // crosses a 64x64 map-square boundary. Convert from world space back into the
+                    // currently drawn map so the existing draw batch remains stable until refresh.
+                    // Relative to where the map is drawn: its corner for a normal map, the scene
+                    // base for an instance (whose NPCs can stand west or south of its corner).
+                    npc_x = render.npc_local_for_map(app.npc_ecs.get_world_x(id), render_base_tile_x)
+                    npc_y = render.npc_local_for_map(app.npc_ecs.get_world_y(id), render_base_tile_y)
+                }
+            }
+            .None => {
+                npc_x = render.npc_local_for_map(app.npc_ecs.get_world_x(id), render_base_tile_x)
+                npc_y = render.npc_local_for_map(app.npc_ecs.get_world_y(id), render_base_tile_y)
+            }
+        }
+        pack_npc_actor_data(mut r, mut app, map.clone(), id, offset, npc_x, npc_y)?
+        i += 1
+    }
+    r.actor_render_count = required
+}
+
+/// TS addUnbatchedNpcRenderData.
+pub fn WebGLOsrsRenderer.add_unbatched_npc_render_data(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    r.unbatched_npc_render_entries.clear()
+    if !r.unified_actor_data || !r.load_npcs {
+        return
+    }
+    let batched_ids: std.Set<i32> = std.Set.new()
+    let batched_ids = batched_ids
+    let mi: u64 = 0
+    while mi < r.map_manager.visible_maps.len() {
+        let map = r.map_manager.visible_maps[mi].clone()
+        if map.draw_call_npc.is_some() {
+            for id in map.npc_entity_ids.view_of() {
+                if r.should_render_npc_from_map(mut app, map.clone(), id) && !r.should_draw_npc_unbatched(mut app, id) {
+                    batched_ids.insert(id)
+                }
+            }
+        }
+        mi += 1
+    }
+    for id_raw in app.npc_ecs.get_server_linked_ecs_ids().view_of() {
+        let ecs_id: i32 = id_raw
+        if batched_ids.contains(ecs_id) || app.npc_ecs.get_world_view_id(ecs_id) >= 0 {
+            continue
+        }
+        if r.get_effective_npc_type(mut app, app.npc_ecs.get_npc_type_id(ecs_id)).is_none() {
+            continue
+        }
+        let owner_map_x: i32 = app.npc_ecs.get_map_x(ecs_id)
+        let owner_map_y: i32 = app.npc_ecs.get_map_y(ecs_id)
+        let owner_map: Option<render.WebGLMapSquare> = .None
+        let mi2: u64 = 0
+        while mi2 < r.map_manager.visible_maps.len() {
+            let candidate = r.map_manager.visible_maps[mi2].clone()
+            if candidate.map_x == owner_map_x && candidate.map_y == owner_map_y {
+                owner_map = .Some(candidate)
+                break
+            }
+            mi2 += 1
+        }
+        let map = match owner_map.clone() {
+            .Some(m) => m,
+            .None => continue,
+        }
+        if !r.should_render_npc_from_map(mut app, map.clone(), ecs_id) {
+            continue
+        }
+        let data_offset: i32 = r.actor_render_count
+        let required: i32 = data_offset + 1
+        grow_actor_render_data(mut r, required)
+        let offset: i32 = data_offset * 8
+        let npc_x: i32 = render.npc_local_for_map(app.npc_ecs.get_world_x(ecs_id), map.get_render_base_tile_x())
+        let npc_y: i32 = render.npc_local_for_map(app.npc_ecs.get_world_y(ecs_id), map.get_render_base_tile_y())
+        pack_npc_actor_data(mut r, mut app, map.clone(), ecs_id, offset, npc_x, npc_y)?
+        r.actor_render_count = required
+        r.unbatched_npc_render_entries.push(UnbatchedNpcRenderEntry {
+            map,
+            ecs_id,
+            data_offset,
+        })
+    }
+    // The cosmetic-NPC plugin loop is dropped with plugins.
+}
+
+/// TS addPlayerRenderData.
+pub fn WebGLOsrsRenderer.add_player_render_data(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut map: render.WebGLMapSquare) needs { host.Cache, host.Log, host.Clock, host.Storage, host.Dom } {
+    let pr: render.player.PlayerRenderer = std.mem.replace(mut r.player_renderer, render.player.PlayerRenderer.new())
+    pr.add_player_render_data(mut app, mut r, mut map)
+    let dummy: render.player.PlayerRenderer = std.mem.replace(mut r.player_renderer, pr)
+    render.player.PlayerRenderer.release(move dummy)
+}
+
+/// TS addProjectileRenderData.
+pub fn WebGLOsrsRenderer.add_projectile_render_data(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut map: render.WebGLMapSquare) needs { host.Clock } {
+    let mgr = match r.projectile_manager.clone() {
+        .Some(m) => m,
+        .None => return,
+    }
+    let projectiles = mgr.get_projectiles_for_map(mut app, r, map.map_x, map.map_y)
+    let proj_count: i32 = projectiles.len().to_i32()
+    // (The render-queue debug counter is kept as in the original.)
+    let key: str = "${map.map_x},${map.map_y}"
+    let prev_count: i32 = match r.projectile_render_debug_counts.get_cloned_str(key.clone()) {
+        .Some(c) => c,
+        .None => 0,
+    }
+    if prev_count != proj_count {
+        r.projectile_render_debug_counts.insert(key, proj_count)
+    }
+    if proj_count == 0 {
+        match map.projectile_data_texture_offsets.clone() {
+            .Some(offsets) => {
+                if !offsets.is_empty() {
+                    let offsets = offsets
+                    offsets[0] = -1
+                    map.projectile_data_texture_offsets = .Some(move offsets)
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+    // Store the starting offset for this map's projectiles.
+    let base_offset: i32 = r.actor_render_count
+    let required: i32 = base_offset + proj_count
+    // Ensure buffer capacity (8 uint16s per entry = 2 texels - shared with NPCs/Players).
+    if required * 8 > r.actor_render_data.len().to_i32() {
+        let old_len: i32 = r.actor_render_data.len().to_i32()
+        let new_cap: i32 = if required * 8 > old_len * 2 { required * 8 } else { old_len * 2 }
+        let new_data: Vec<u16> = Vec.filled(new_cap.to_u64(), 0u16)
+        let i: u64 = 0
+        while i < r.actor_render_data.len() {
+            new_data[i] = r.actor_render_data[i]
+            i += 1
+        }
+        r.actor_render_data = move new_data
+    }
+    // Store base offset for rendering.
+    match map.projectile_data_texture_offsets.clone() {
+        .Some(_) => {}
+        .None => {
+            let fresh: Vec<i32> = []
+            fresh.push(-1)
+            fresh.push(-1)
+            map.projectile_data_texture_offsets = .Some(move fresh)
+        }
+    }
+    match move map.projectile_data_texture_offsets.clone() {
+        .Some(offsets) => {
+            let offsets = offsets
+            offsets[0] = base_offset
+            map.projectile_data_texture_offsets = .Some(move offsets)
+        }
+        .None => {}
+    }
+    // Write projectile data, relative to where the map is drawn (its corner for a world
+    // square, the scene base for an instance).
+    let map_world_x: i32 = map.get_render_base_tile_x() * 128
+    let map_world_y: i32 = map.get_render_base_tile_y() * 128
+    let span0: i32 = map.get_local_tile_span()
+    let map_tile_span: i32 = if span0 > 1 { span0 } else { 1 }
+    let i: i32 = 0
+    while i < proj_count {
+        let proj = projectiles[i.to_u64()].clone()
+        let offset: i32 = (base_offset + i) * 8
+        let pos = proj.get_position()
+        // Convert from 128-unit coordinates to sub-tile coordinates (relative to map).
+        let relative_xf: f64 = pos.x - map_world_x.to_f64()
+        let relative_yf: f64 = pos.y - map_world_y.to_f64()
+        let base_relative_x: i32 = relative_xf.floor().to_i32()
+        let base_relative_y: i32 = relative_yf.floor().to_i32()
+        let local_tile_x: i32 = common.utils.clamp(js.sar(base_relative_x, 7).to_f64(), 0.0, (map_tile_span - 1).to_f64()).to_i32()
+        let local_tile_y: i32 = common.utils.clamp(js.sar(base_relative_y, 7).to_f64(), 0.0, (map_tile_span - 1).to_f64()).to_i32()
+        let render_plane: i32 = game.scene.resolve_height_sample_plane_for_local(map.clone(), proj.plane, local_tile_x, local_tile_y)
+        // Get rotation (yaw, pitch, and roll in OSRS units 0-2047).
+        let rotation = proj.get_rotation()
+        let yaw_osrs: i32 = rotation.yaw & 2047
+        let pitch_osrs: i32 = rotation.pitch & 2047
+        let roll_osrs: i32 = rotation.roll & 2047
+        // Pack angles: pitch gets 7 bits (original precision), roll gets 3 bits, projectileId gets 9 bits.
+        let pitch_shifted: i32 = js.sar(pitch_osrs, 4) & 127
+        let pitch_hi: i32 = js.sar(pitch_shifted, 4) & 7
+        let pitch_lo: i32 = pitch_shifted & 15
+        let roll_shifted: i32 = js.sar(roll_osrs, 8) & 7
+        let plane: i32 = render_plane & 3
+        // Texel 0: position, rotation, projectile ID.
+        r.actor_render_data[(offset + 0).to_u64()] = (base_relative_x & 65535).to_u16()
+        r.actor_render_data[(offset + 1).to_u64()] = (base_relative_y & 65535).to_u16()
+        r.actor_render_data[(offset + 2).to_u64()] = (((plane | (yaw_osrs << 2) | (pitch_hi << 13))) & 65535).to_u16()
+        r.actor_render_data[(offset + 3).to_u64()] = ((((proj.projectile_id & 511) | (pitch_lo << 9) | (roll_shifted << 13))) & 65535).to_u16()
+        // Texel 1: unused for projectiles.
+        r.actor_render_data[(offset + 4).to_u64()] = 0u16
+        r.actor_render_data[(offset + 5).to_u64()] = 0u16
+        r.actor_render_data[(offset + 6).to_u64()] = 0u16
+        r.actor_render_data[(offset + 7).to_u64()] = 0u16
+        i += 1
+    }
+    r.actor_render_count = required
+}
+
+/// TS addWorldGfxRenderData.
+pub fn WebGLOsrsRenderer.add_world_gfx_render_data(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut map: render.WebGLMapSquare) needs { host.Clock } {
+    let mgr = match r.gfx_manager.clone() {
+        .Some(m) => m,
+        .None => return,
+    }
+    // A world entity's overlay map (a boat deck) draws the graphics on its own tiles, placed
+    // from where it's drawn, as its NPCs are.
+    let now_cycle: i32 = network.server_connection.timing.get_client_cycle(mut app)
+    let overlay_view = app.world_view_manager.get_world_view_by_overlay_map_id(map.id)
+    let instances: Vec<render.gfx.GfxInstance> = match overlay_view.clone() {
+        .Some(view) => {
+            if app.world_view_manager.is_flattened(view.id) {
+                []
+            } else {
+                mgr.list_world_instances_in_view(view, now_cycle)
+            }
+        }
+        .None => mgr.list_world_instances_for_drawn_map(map.clone(), now_cycle),
+    }
+    // Always use slot 0 for double-buffered actor data.
+    let sample_idx: u64 = 0
+    if instances.is_empty() {
+        if sample_idx < map.world_gfx_data_texture_offsets.len() {
+            map.world_gfx_data_texture_offsets[sample_idx] = -1
+        }
+        return
+    }
+    let base_offset: i32 = r.actor_render_count
+    let required: i32 = base_offset + instances.len().to_i32()
+    grow_actor_render_data(mut r, required)
+    while map.world_gfx_data_texture_offsets.len() <= sample_idx {
+        map.world_gfx_data_texture_offsets.push(-1)
+    }
+    map.world_gfx_data_texture_offsets[sample_idx] = base_offset
+    // Relative to where the map is drawn (an instance scene's base), matching u_mapPos.
+    let map_base_x: i32 = map.get_render_base_tile_x()
+    let map_base_y: i32 = map.get_render_base_tile_y()
+    let span0: i32 = map.get_local_tile_span()
+    let span: i32 = if span0 != 0 { span0 } else { 64 }
+    let max_local: i32 = if span - 1 > 0 { span - 1 } else { 0 }
+    let i: i32 = 0
+    while i < instances.len().to_i32() {
+        let inst = instances[i.to_u64()].clone()
+        match inst.world.clone() {
+            .Some(world) => {
+                let world_x: i32 = world.tile_x * 128 + 64
+                let world_y: i32 = world.tile_y * 128 + 64
+                let local_x: i32 = world_x - map_base_x * 128
+                let local_y: i32 = world_y - map_base_y * 128
+                let local_tile_x: i32 = common.utils.clamp((world.tile_x - map_base_x).to_f64(), 0.0, max_local.to_f64()).to_i32()
+                let local_tile_y: i32 = common.utils.clamp((world.tile_y - map_base_y).to_f64(), 0.0, max_local.to_f64()).to_i32()
+                let render_plane: i32 = game.scene.resolve_height_sample_plane_for_local(map.clone(), world.level, local_tile_x, local_tile_y)
+                let offset: i32 = (base_offset + i) * 8
+                r.actor_render_data[(offset + 0).to_u64()] = (local_x & 65535).to_u16()
+                r.actor_render_data[(offset + 1).to_u64()] = (local_y & 65535).to_u16()
+                r.actor_render_data[(offset + 2).to_u64()] = (render_plane & 65535).to_u16()
+                r.actor_render_data[(offset + 3).to_u64()] = 0u16
+                // Texel 1: HSL override (zeroed - world GFX have no actor override).
+                r.actor_render_data[(offset + 4).to_u64()] = 0u16
+                r.actor_render_data[(offset + 5).to_u64()] = 0u16
+                r.actor_render_data[(offset + 6).to_u64()] = 0u16
+                r.actor_render_data[(offset + 7).to_u64()] = 0u16
+                match move r.gfx_manager.clone() {
+                    .Some(live) => {
+                        let live = live
+                        live.set_world_binding(inst.id, .Some(map.id), .Some(i))
+                        r.gfx_manager = .Some(move live)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    r.actor_render_count = required
+}
+
+/// TS npcLocalForMap: an actor's position within a drawn map, in 1/128 tiles
+/// from where the map is drawn.
+pub fn npc_local_for_map(world: i32, render_base_tile: i32) -> i32 {
+    world - render_base_tile * 128
+}

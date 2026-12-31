@@ -1,0 +1,340 @@
+namespace game.cs2
+
+/// LRU-ish client script cache and on-demand loader from the DAT2
+/// clientScript index.
+///
+/// The original's async `loadWithRetry` / `getRawBytesWithRetry` (timed
+/// retries on missing groups) become request-and-retry-pending here:
+/// `request_script` asks the page for a missing group and records the
+/// script as pending; the game.App calls `retry_pending` when the page reports
+/// the group arrived. RuneLite's patched scripts and the RuneLite
+/// sort/zoom callback injections are dropped with the plugins (they only
+/// added plugin callbacks); the native spell-quest bypass and the
+/// minimap zoom toggle fix still patch scripts on load, as before.
+pub const CACHE_CAPACITY: i32 = 1024
+
+pub const CHAT_INPUT_SCRIPT_ID: i32 = 73
+
+pub struct ClientScriptLoader {
+    cache: std.OrderedMap<i32, rs.cs2.Script>,
+    overrides: std.Map<i32, rs.cs2.Script>,
+    archived: std.Map<i32, Vec<u8>>,
+    profile: rs.cache.CacheDecodeProfile,
+    definition_archives: custom.archives.ArchivedDefinitionStore,
+    archive_key: str,
+    pending_retries: Vec<i32>
+}
+
+/// Consumes the loader: releases the definition-archives store handle;
+/// the script caches drop.
+pub fn ClientScriptLoader.release(move l: ClientScriptLoader) {
+    custom.archives.ArchivedDefinitionStore.release(move l.definition_archives)
+}
+
+pub fn ClientScriptLoader.new() -> ClientScriptLoader {
+    ClientScriptLoader.new_with_store(custom.archives.ArchivedDefinitionStore.new())
+}
+
+/// The loader the game.App uses: it holds a shared handle on the game.App's
+/// definition-archives store (pass `app.definition_archives.share()`), so
+/// bundle changes invalidate the parsed-script cache without the loader
+/// needing the whole game.App.
+pub fn ClientScriptLoader.new_with_store(move store: custom.archives.ArchivedDefinitionStore) -> ClientScriptLoader {
+    let key: str = store.get_definition_archive_key()
+    ClientScriptLoader {
+        cache: std.OrderedMap.new(),
+        overrides: std.Map.new(),
+        archived: std.Map.new(),
+        profile: rs.cache.CacheDecodeProfile.default(),
+        definition_archives: move store,
+        archive_key: key,
+        pending_retries: [],
+    }
+}
+
+/// The decode profile for parsing archived bundle scripts on the pure
+/// path (the game.App sets it from its cache system at startup).
+pub fn ClientScriptLoader.set_profile(mut l: ClientScriptLoader, profile: rs.cache.CacheDecodeProfile) {
+    l.profile = profile.clone()
+}
+
+pub fn ClientScriptLoader.clear(mut l: ClientScriptLoader) {
+    l.cache.clear()
+    l.overrides.clear()
+}
+
+/// Record a script a server bundle carries in place of the cache's (or
+/// beside it). The game.App syncs these from the custom archives store when
+/// bundles change.
+pub fn ClientScriptLoader.set_archived_script(mut l: ClientScriptLoader, script_id: i32, bytes: [u8]) {
+    l.archived.insert(script_id, bytes.to_vec())
+}
+
+pub fn ClientScriptLoader.set_override(mut l: ClientScriptLoader, script: rs.cs2.Script) -> bool {
+    if script.id < 0 { return false }
+    let id: i32 = script.id
+    l.overrides.insert(id, script.clone())
+    true
+}
+
+pub fn ClientScriptLoader.remove_override(mut l: ClientScriptLoader, script_id: i32) {
+    match l.overrides.remove(script_id) {
+        _ => {},
+    }
+}
+
+/// Bundles that came or went may carry any script, so what was parsed
+/// before them is dropped.
+fn follow_archives(mut l: ClientScriptLoader) {
+    let key: str = l.definition_archives.get_definition_archive_key()
+    if key == l.archive_key {
+        return
+    }
+    l.archive_key = key
+    l.cache.clear()
+}
+
+fn raw_bytes_for(mut l: ClientScriptLoader, cache: rs.cache.CacheSystem, script_id: i32) -> Option<Vec<u8>> needs { host.Cache } {
+    match l.archived.get_cloned(script_id) {
+        .Some(b) => return .Some(b),
+        .None => {},
+    }
+    let idx = match cache.get_index(rs.cache.IDX_DAT2_CLIENT_SCRIPT) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if !idx.archive_exists(script_id) {
+        return .None
+    }
+    let no_key: Vec<i32> = []
+    match try idx.get_file_bytes(script_id, 0, no_key.view_of()) {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            host.Cache.request(rs.cache.IDX_DAT2_CLIENT_SCRIPT, script_id)
+            .None
+        },
+    }
+}
+
+/// The original script bytes for a script, when they are already here.
+/// (The timed retry loop of `getRawBytesWithRetry` is the page's job:
+/// a missing group is requested and the caller retries on `cache_ready`.)
+pub fn ClientScriptLoader.get_raw_bytes(mut l: ClientScriptLoader, cache: rs.cache.CacheSystem, script_id: i32) -> Option<Vec<u8>> needs { host.Cache } {
+    raw_bytes_for(mut l, cache, script_id)
+}
+
+fn patch_and_cache(mut l: ClientScriptLoader, mut script: rs.cs2.Script) -> (rs.cs2.Script, bool, bool) {
+    if script.id == CHAT_INPUT_SCRIPT_ID {
+        let bank_check: i64 = -1
+        let i: u64 = 0
+        while i < script.string_operands.len() {
+            match script.string_operands[i].clone() {
+                .Some(s) => {
+                    if s == "::bank" && bank_check < 0 {
+                        bank_check = i.to_i64()
+                    }
+                },
+                .None => {},
+            }
+            i += 1
+        }
+        if bank_check >= 0 {
+            let at: u64 = bank_check.to_u64() + 4
+            if at < script.instructions.len() && script.instructions[at] == rs.cs2.opcodes.IF_ICMPEQ {
+                // Skip the cache's bank easter egg so DOCHEAT reaches the server command.
+                script.int_operands[at] = 0
+            }
+        }
+    }
+    rs.cs2.apply_spell_quest_bypass(mut script)
+    // The scroll-wheel zoom callbacks (script 39): without this patch the
+    // pinch scaler's scrollWheelZoomIncrement callback never fires. The
+    // log-on-failure half of apply_zoom_callbacks needs host.Log, which the
+    // cached-load path does not have, so load() reports this flag instead.
+    let zoom_fixed: bool = if script.id == rs.cs2.SCROLL_WHEEL_ZOOM_SCRIPT {
+        rs.cs2.add_zoom_callbacks(mut script)
+    } else {
+        false
+    }
+    let minimap_fixed: bool = rs.cs2.apply_minimap_zoom_toggle_fix(mut script)
+    match l.cache.remove(script.id) {
+        _ => {},
+    }
+    l.cache.insert(script.id, script.clone())
+    if l.cache.len() > CACHE_CAPACITY.to_u64() {
+        let oldest: Option<i32> = .None
+        for (key, _) in l.cache.entries() {
+            if oldest.is_none() {
+                oldest = .Some(key.clone())
+                break
+            }
+        }
+        match oldest {
+            .Some(k) => {
+                match l.cache.remove(k) {
+                    _ => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    let patched: rs.cs2.Script = script.clone()
+    (patched, minimap_fixed, zoom_fixed)
+}
+
+/// Load a script by id, or None when it is not (yet) available. Missing
+/// groups are requested from the page; the caller retries later.
+pub fn ClientScriptLoader.load(mut l: ClientScriptLoader, cache: rs.cache.CacheSystem, mut app: game.App, script_id: i32) -> Option<rs.cs2.Script> needs { host.Cache, host.Log } {
+    match l.overrides.get_cloned(script_id) {
+        .Some(s) => return .Some(s),
+        .None => {},
+    }
+    follow_archives(mut l)
+    match l.cache.get_cloned(script_id) {
+        .Some(cached) => {
+            match l.cache.remove(script_id) {
+                .Some(c) => l.cache.insert(script_id, move c),
+                .None => {},
+            }
+            return .Some(content.apply_quest_progress(mut app, move cached))
+        },
+        .None => {},
+    }
+    let data: Vec<u8> = match raw_bytes_for(mut l, cache, script_id) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let parsed: rs.cs2.Script = match try rs.cs2.parse_script_from_bytes(script_id, data.view_of(), cache.decode_profile.clone()) {
+        .Ok(s) => s,
+        .Err(_) => {
+            host.Log.line("[rs.cs2.Cs2Vm] Failed to load script ${script_id}")
+            return .None
+        },
+    }
+    let ready: rs.cs2.Script = parsed
+    let (patched, minimap_fixed, zoom_fixed): (rs.cs2.Script, bool, bool) = patch_and_cache(mut l, mut ready)
+    if script_id == rs.cs2.SCROLL_WHEEL_ZOOM_SCRIPT && !zoom_fixed {
+        host.Log.line("[cs2] script ${script_id}: no scroll-wheel zoom step to patch")
+    }
+    if script_id == rs.cs2.MINIMAP_ZOOM_TOGGLE_SCRIPT && !minimap_fixed {
+        host.Log.line("[cs2] script ${script_id}: no minimap zoom toggle to fix")
+    }
+    .Some(content.apply_quest_progress(mut app, move patched))
+}
+
+/// Load a script using only what is already here (overrides, the parsed
+/// cache, archived bundle bytes): no cache service calls, so the VM loop
+/// and stored handlers can call it. A script whose group has not arrived
+/// is None, as in the original's synchronous load.
+pub fn ClientScriptLoader.load_cached(mut l: ClientScriptLoader, mut app: game.App, script_id: i32) -> Option<rs.cs2.Script> {
+    match load_cached_inner(mut l, script_id) {
+        .Some(s) => .Some(content.apply_quest_progress(mut app, move s)),
+        .None => .None,
+    }
+}
+
+fn load_cached_inner(mut l: ClientScriptLoader, script_id: i32) -> Option<rs.cs2.Script> {
+    match l.overrides.get_cloned(script_id) {
+        .Some(s) => return .Some(s),
+        .None => {},
+    }
+    follow_archives(mut l)
+    match l.cache.get_cloned(script_id) {
+        .Some(cached) => {
+            match l.cache.remove(script_id) {
+                .Some(c) => l.cache.insert(script_id, move c),
+                .None => {},
+            }
+            return .Some(cached)
+        },
+        .None => {},
+    }
+    let data: Vec<u8> = match l.archived.get_cloned(script_id) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let parsed: rs.cs2.Script = match try rs.cs2.parse_script_from_bytes(script_id, data.view_of(), l.profile.clone()) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let ready: rs.cs2.Script = parsed
+    let (patched, _fixed, _zoom_fixed): (rs.cs2.Script, bool, bool) = patch_and_cache(mut l, mut ready)
+    .Some(patched)
+}
+
+/// Pure loader-only existence check + load (no game.App borrow, no services):
+/// for callers that hold the loader mutably (world-map event lookup).
+/// Never requests a missing group.
+pub fn ClientScriptLoader.load_if_exists_cached(mut l: ClientScriptLoader, script_id: i32) -> Option<rs.cs2.Script> {
+    if l.overrides.contains(script_id) || l.archived.contains(script_id) || l.cache.contains(script_id) {
+        return load_cached_inner(mut l, script_id)
+    }
+    .None
+}
+
+/// Load a script only when it exists (override, bundle, or cache archive);
+/// never requests a missing group.
+pub fn ClientScriptLoader.load_if_exists(mut l: ClientScriptLoader, cache: rs.cache.CacheSystem, mut app: game.App, script_id: i32) -> Option<rs.cs2.Script> needs { host.Cache, host.Log } {
+    if l.overrides.contains(script_id) {
+        return l.load(cache, mut app, script_id)
+    }
+    if l.archived.contains(script_id) {
+        return l.load(cache, mut app, script_id)
+    }
+    match cache.get_index(rs.cache.IDX_DAT2_CLIENT_SCRIPT) {
+        .Some(idx) => {
+            if !idx.archive_exists(script_id) {
+                return .None
+            }
+        },
+        .None => return .None,
+    }
+    l.load(cache, mut app, script_id)
+}
+
+fn pending_contains(l: ClientScriptLoader, script_id: i32) -> bool {
+    let i: u64 = 0
+    while i < l.pending_retries.len() {
+        if l.pending_retries[i] == script_id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Load, or record the script as pending a retry when its group arrives
+/// (the original's `loadWithRetry`, without the timed waits). A script
+/// already pending stays pending once.
+pub fn ClientScriptLoader.request_script(mut l: ClientScriptLoader, cache: rs.cache.CacheSystem, mut app: game.App, script_id: i32) -> Option<rs.cs2.Script> needs { host.Cache, host.Log } {
+    match l.load(cache, mut app, script_id) {
+        .Some(s) => .Some(s),
+        .None => {
+            if !pending_contains(l, script_id) {
+                l.pending_retries.push(script_id)
+            }
+            .None
+        },
+    }
+}
+
+/// Retry every pending script (call when the page reports a group
+/// arrived); returns those that loaded now.
+pub fn ClientScriptLoader.retry_pending(mut l: ClientScriptLoader, cache: rs.cache.CacheSystem, mut app: game.App) -> Vec<rs.cs2.Script> needs { host.Cache, host.Log } {
+    let pending: Vec<i32> = l.pending_retries.clone()
+    l.pending_retries.clear()
+    let out: Vec<rs.cs2.Script> = []
+    let i: u64 = 0
+    while i < pending.len() {
+        match l.load(cache, mut app, pending[i]) {
+            .Some(s) => out.push(s),
+            .None => {
+                if !pending_contains(l, pending[i]) {
+                    l.pending_retries.push(pending[i])
+                }
+            },
+        }
+        i += 1
+    }
+    out
+}

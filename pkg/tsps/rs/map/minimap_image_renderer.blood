@@ -1,0 +1,488 @@
+namespace rs.map
+
+/// What stands on a minimap floor (`MinimapPlacements`). Coordinates are
+/// tiles from the map square's south-west corner.
+pub struct MinimapPlacements {
+    /// Four bytes per wall: x, y, shape (LocModelType) and flags (bits 0-1
+    /// rotation, 4 interactive, 8 on the plane above, shown through this one).
+    pub walls: Vec<u8>,
+    /// Six values per map-scene sprite: sprite, x, y, the loc's width and
+    /// height, and drawing order within the tile.
+    pub sprites: Vec<i16>
+}
+
+/// Renders minimap floors from a built scene (`MinimapImageRenderer`):
+/// the ground colours, the walls/sprites placements, and the flat 4px/tile
+/// picture for the world map and map editor.
+pub struct MinimapImageRenderer {
+    pub loc_type_loader: rs.cache.loader.FactoryLocTypeLoader,
+    pub map_scenes: Vec<Option<rs.sprite.IndexedSprite>>
+}
+
+/// A copy of this renderer for a second owner.
+pub fn MinimapImageRenderer.duplicate(r: MinimapImageRenderer) -> MinimapImageRenderer {
+    MinimapImageRenderer {
+        loc_type_loader: rs.cache.loader.FactoryLocTypeLoader.duplicate(r.loc_type_loader),
+        map_scenes: r.map_scenes.clone(),
+    }
+}
+
+pub fn MinimapImageRenderer.new(move loc_type_loader: rs.cache.loader.FactoryLocTypeLoader, move map_scenes: Vec<Option<rs.sprite.IndexedSprite>>) -> MinimapImageRenderer {
+    MinimapImageRenderer { loc_type_loader, map_scenes }
+}
+
+/// Consumes the renderer: releases the loc type loader; the sprite
+/// scenes drop.
+pub fn MinimapImageRenderer.release(move r: MinimapImageRenderer) {
+    rs.cache.loader.FactoryLocTypeLoader.release(move r.loc_type_loader)
+}
+
+/// 0xRRGGBB to 0xBBGGRR, so the bytes are in RGBA order.
+fn swap_red_blue_mm(rgb: i32) -> u32 {
+    (((rgb & 255) << 16) | (rgb & 65280) | ((rgb >> 16) & 255)).to_u32()
+}
+
+fn mm_tile_at(scene: rs.scene.Scene, level: i32, x: i32, y: i32) -> Option<rs.scene.SceneTile> {
+    if level < 0 || x < 0 || y < 0 {
+        return .None
+    }
+    if level.to_u64() >= scene.tiles.len() {
+        return .None
+    }
+    if x.to_u64() >= scene.tiles[level.to_u64()].len() {
+        return .None
+    }
+    if y.to_u64() >= scene.tiles[level.to_u64()][x.to_u64()].len() {
+        return .None
+    }
+    scene.tiles[level.to_u64()][x.to_u64()][y.to_u64()].clone()
+}
+
+fn mm_render_flag(scene: rs.scene.Scene, level: i32, x: i32, y: i32) -> i32 {
+    if level < 0 || x < 0 || y < 0 {
+        return 0
+    }
+    if level.to_u64() >= scene.tile_render_flags.len() {
+        return 0
+    }
+    if x.to_u64() >= scene.tile_render_flags[level.to_u64()].len() {
+        return 0
+    }
+    if y.to_u64() >= scene.tile_render_flags[level.to_u64()][x.to_u64()].len() {
+        return 0
+    }
+    scene.tile_render_flags[level.to_u64()][x.to_u64()][y.to_u64()].to_i32()
+}
+
+fn put_mm_pixel(mut pixels: [i32], index: i32, value: i32) {
+    if index >= 0 && index.to_u64() < pixels.len() {
+        pixels[index.to_u64()] = value
+    }
+}
+
+fn mm_add_model(model: Option<rs.scene.SceneTileModel>, index: i32, mut tiles: [u32], mut extra: Vec<u32>) {
+    let .Some(model) = model else { return }
+    let solid = model.shape <= 1
+    let base_rgb = if model.shape == 1 { model.overlay_rgb } else { model.underlay_rgb }
+    let base = swap_red_blue_mm(base_rgb)
+    let packed: u32 = if solid { base } else { ((model.shape * 4 + model.rotation).to_u32() << 24u32) | base }
+    if packed == 0u32 {
+        return
+    }
+    // The client keeps black apart from "no colour" on a shaped tile's overlay.
+    let overlay: u32 = if solid { 0u32 } else { swap_red_blue_mm(std.num.max(1, model.overlay_rgb)) | 0xff000000u32 }
+    let at = (index * 2).to_u64()
+    if at + 1u64 >= tiles.len() {
+        return
+    }
+    if tiles[at] != 0u32 {
+        extra.push(index.to_u32())
+        extra.push(packed)
+        extra.push(overlay)
+    } else {
+        tiles[at] = packed
+        tiles[at + 1u64] = overlay
+    }
+}
+
+/// The ground colours the minimap is drawn from, without the scene's border.
+/// Two values per tile, x first from the south-west: (shape * 4 + rotation)
+/// << 24 | base colour, then the overlay colour of a shaped tile. A tile
+/// that shows several surfaces keeps the others at the end, in drawing
+/// order, as [tile index, base, overlay].
+pub fn MinimapImageRenderer.render_terrain(r: MinimapImageRenderer, scene: rs.scene.Scene, level: i32, border: i32) -> Vec<u32> {
+    let _ = r
+    let size_x = scene.size_x - border * 2
+    let size_y = scene.size_y - border * 2
+    let tiles: Vec<u32> = Vec.filled((size_x * size_y * 2).to_u64(), 0u32)
+    let extra: Vec<u32> = []
+    let y: i32 = 0
+    while y < size_y {
+        let x: i32 = 0
+        while x < size_x {
+            let scene_x = x + border
+            let scene_y = y + border
+            let index = y * size_x + x
+            if (mm_render_flag(scene, level, scene_x, scene_y) & 24) == 0 {
+                let tile = mm_tile_at(scene, level, scene_x, scene_y)
+                match tile.clone() {
+                    .Some(t) => {
+                        let deck_colour: i32 = match t.tile_model.clone() {
+                            .Some(m) => if m.shape == 1 { m.overlay_rgb } else { m.underlay_rgb },
+                            .None => 0,
+                        }
+                        // A bridge deck without a colour of its own shows the ground under it.
+                        match t.linked_below.clone() {
+                            .Some(b) => {
+                                if deck_colour == 0 {
+                                    mm_add_model(b.get().tile_model.clone(), index, mut tiles.view_of_mut(), mut extra)
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                let own_model: Option<rs.scene.SceneTileModel> = match tile {
+                    .Some(t) => t.tile_model.clone(),
+                    .None => .None,
+                }
+                mm_add_model(own_model, index, mut tiles.view_of_mut(), mut extra)
+            }
+            if level < 3 && (mm_render_flag(scene, level + 1, scene_x, scene_y) & 8) != 0 {
+                let upper_model: Option<rs.scene.SceneTileModel> = match mm_tile_at(scene, level + 1, scene_x, scene_y) {
+                    .Some(t) => t.tile_model.clone(),
+                    .None => .None,
+                }
+                mm_add_model(upper_model, index, mut tiles.view_of_mut(), mut extra)
+            }
+            x += 1
+        }
+        y += 1
+    }
+    for v in extra.view_of() {
+        tiles.push(v)
+    }
+    tiles
+}
+
+pub fn MinimapImageRenderer.collect_add(mut r: MinimapImageRenderer, scene: rs.scene.Scene, level: i32, border: i32, plane: i32, scene_x: i32, scene_y: i32, tag: i64, order: i32, mut walls: Vec<u8>, mut sprites: Vec<i16>) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    if tag == 0 {
+        return ()
+    }
+    let x = scene_x - border
+    let y = scene_y - border
+    let slot = order + (if plane == level { 0 } else { 3 })
+    let loc_type = r.loc_type_loader.load_cloned(rs.scene.entity.get_id_from_tag(tag))?
+    if loc_type.map_scene_id != -1 {
+        sprites.push(loc_type.map_scene_id.to_i16())
+        sprites.push(x.to_i16())
+        sprites.push(y.to_i16())
+        sprites.push(loc_type.size_x.to_i16())
+        sprites.push(loc_type.size_y.to_i16())
+        sprites.push(slot.to_i16())
+        return ()
+    }
+    // A wall never leaves its tile, so the square it stands in is enough.
+    let inside = x >= 0 && y >= 0 && scene_x < scene.size_x - border && scene_y < scene.size_y - border
+    if !inside || order == 2 {
+        return ()
+    }
+    let flags = scene.get_loc_flags(plane, scene_x, scene_y, tag)
+    let shape = flags & 31
+    let drawn: bool = if order == 1 {
+        shape == rs.config.loctype.LocModelType.WallDiagonal.value()
+    } else {
+        shape == rs.config.loctype.LocModelType.Wall.value() || shape == rs.config.loctype.LocModelType.WallCorner.value() || shape == rs.config.loctype.LocModelType.WallRectCorner.value()
+    }
+    if !drawn {
+        return ()
+    }
+    walls.push((x & 255).to_u8())
+    walls.push((y & 255).to_u8())
+    walls.push((shape & 255).to_u8())
+    let wall_flags: i32 = ((flags >> 6) & 3) | (if rs.scene.entity.is_entity_interactive(tag) { 4 } else { 0 }) | (if plane == level { 0 } else { 8 })
+    walls.push((wall_flags & 255).to_u8())
+}
+
+pub fn MinimapImageRenderer.collect_tile(mut r: MinimapImageRenderer, scene: rs.scene.Scene, level: i32, border: i32, plane: i32, scene_x: i32, scene_y: i32, mut walls: Vec<u8>, mut sprites: Vec<i16>) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    r.collect_add(scene, level, border, plane, scene_x, scene_y, scene.get_wall_tag(plane, scene_x, scene_y), 0, mut walls, mut sprites)?
+    r.collect_add(scene, level, border, plane, scene_x, scene_y, scene.get_loc_tag(plane, scene_x, scene_y), 1, mut walls, mut sprites)?
+    r.collect_add(scene, level, border, plane, scene_x, scene_y, scene.get_floor_decoration_tag(plane, scene_x, scene_y), 2, mut walls, mut sprites)?
+}
+
+/// The walls and map-scene sprites of a floor. Needs no loc models.
+pub fn MinimapImageRenderer.collect_placements(mut r: MinimapImageRenderer, scene: rs.scene.Scene, level: i32, border: i32) -> MinimapPlacements needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let walls: Vec<u8> = []
+    let sprites: Vec<i16> = []
+    let x: i32 = 0
+    while x < scene.size_x {
+        let y: i32 = 0
+        while y < scene.size_y {
+            if (mm_render_flag(scene, level, x, y) & 24) == 0 {
+                r.collect_tile(scene, level, border, level, x, y, mut walls, mut sprites)?
+            }
+            if level < 3 && (mm_render_flag(scene, level + 1, x, y) & 8) != 0 {
+                r.collect_tile(scene, level, border, level + 1, x, y, mut walls, mut sprites)?
+            }
+            y += 1
+        }
+        x += 1
+    }
+    MinimapPlacements { walls, sprites }
+}
+
+/// The floor as one picture at 4 pixels per tile, for the world map and the
+/// map editor.
+pub fn MinimapImageRenderer.render_minimap(mut r: MinimapImageRenderer, scene: rs.scene.Scene, level: i32) -> Vec<i32> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let width = scene.size_x * 4
+    let height = scene.size_y * 4
+    let sprite_pixels = rs.sprite.SpritePixels.from_dimensions(width, height)
+    sprite_pixels.pixels = Vec.filled((width * height).to_u64(), 1)
+    let tile_y: i32 = 0
+    while tile_y < scene.size_y {
+        let offset = (scene.size_y - 1 - tile_y) * width * 4
+        let tile_x: i32 = 0
+        while tile_x < scene.size_x {
+            if (mm_render_flag(scene, level, tile_x, tile_y) & 24) == 0 {
+                r.draw_tile(scene, mut sprite_pixels.pixels.view_of_mut(), offset, width, level, tile_x, tile_y)
+            }
+            if level < 3 && (mm_render_flag(scene, level + 1, tile_x, tile_y) & 8) != 0 {
+                r.draw_tile(scene, mut sprite_pixels.pixels.view_of_mut(), offset, width, level + 1, tile_x, tile_y)
+            }
+            offset += 4
+            tile_x += 1
+        }
+        tile_y += 1
+    }
+    let wall_rgb: i32 = 0xeeeeee
+    let wall_interactive_rgb: i32 = 0xee0000
+    let raster = rs.graphics.Rasterizer2D.new()
+    sprite_pixels.set_raster(mut raster)
+    let lx: i32 = 0
+    while lx < scene.size_x {
+        let ly: i32 = 0
+        while ly < scene.size_y {
+            if (mm_render_flag(scene, level, lx, ly) & 24) == 0 {
+                r.draw_loc(scene, mut sprite_pixels.pixels.view_of_mut(), width, level, lx, ly, wall_rgb, wall_interactive_rgb, raster)?
+            }
+            if level < 3 && (mm_render_flag(scene, level + 1, lx, ly) & 8) != 0 {
+                r.draw_loc(scene, mut sprite_pixels.pixels.view_of_mut(), width, level + 1, lx, ly, wall_rgb, wall_interactive_rgb, raster)?
+            }
+            ly += 1
+        }
+        lx += 1
+    }
+    sprite_pixels.pixels.clone()
+}
+
+fn tile_shape_at(shape: i32, index: i32) -> i32 {
+    let row: [i32; 16] = match shape {
+        0 => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        1 => [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        2 => [1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1],
+        3 => [1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+        4 => [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+        5 => [0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        6 => [1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1],
+        7 => [1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0],
+        8 => [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0],
+        9 => [1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 1, 1],
+        10 => [1, 1, 1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+        11 => [0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1],
+        _ => [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1],
+    }
+    row[index.to_u64()]
+}
+
+fn tile_rotation_at(rotation: i32, index: i32) -> i32 {
+    let row: [i32; 16] = match rotation {
+        0 => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        1 => [12, 8, 4, 0, 13, 9, 5, 1, 14, 10, 6, 2, 15, 11, 7, 3],
+        2 => [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+        _ => [3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12],
+    }
+    row[index.to_u64()]
+}
+
+pub fn MinimapImageRenderer.draw_tile(r: MinimapImageRenderer, scene: rs.scene.Scene, mut pixels: [i32], offset_in: i32, width: i32, level: i32, tile_x: i32, tile_y: i32) {
+    let _ = r
+    let tile = match mm_tile_at(scene, level, tile_x, tile_y) {
+        .Some(t) => t,
+        .None => return,
+    }
+    let model = match tile.tile_model {
+        .Some(m) => m,
+        .None => return,
+    }
+    if model.shape < 0 || model.shape > 12 || model.rotation < 0 || model.rotation > 3 {
+        return
+    }
+    let underlay_rgb = model.underlay_rgb
+    let overlay_rgb = model.overlay_rgb
+    let offset = offset_in
+    let index: i32 = 0
+    if underlay_rgb != 0 {
+        let i: i32 = 0
+        while i < 4 {
+            let rgb0 = if tile_shape_at(model.shape, tile_rotation_at(model.rotation, index)) == 0 { underlay_rgb } else { overlay_rgb }
+            index += 1
+            let rgb1 = if tile_shape_at(model.shape, tile_rotation_at(model.rotation, index)) == 0 { underlay_rgb } else { overlay_rgb }
+            index += 1
+            let rgb2 = if tile_shape_at(model.shape, tile_rotation_at(model.rotation, index)) == 0 { underlay_rgb } else { overlay_rgb }
+            index += 1
+            let rgb3 = if tile_shape_at(model.shape, tile_rotation_at(model.rotation, index)) == 0 { underlay_rgb } else { overlay_rgb }
+            index += 1
+            put_mm_pixel(mut pixels, offset, rgb0)
+            put_mm_pixel(mut pixels, offset + 1, rgb1)
+            put_mm_pixel(mut pixels, offset + 2, rgb2)
+            put_mm_pixel(mut pixels, offset + 3, rgb3)
+            offset += width
+            i += 1
+        }
+    } else {
+        let i: i32 = 0
+        while i < 4 {
+            if tile_shape_at(model.shape, tile_rotation_at(model.rotation, index)) != 0 {
+                put_mm_pixel(mut pixels, offset, overlay_rgb)
+            }
+            index += 1
+            if tile_shape_at(model.shape, tile_rotation_at(model.rotation, index)) != 0 {
+                put_mm_pixel(mut pixels, offset + 1, overlay_rgb)
+            }
+            index += 1
+            if tile_shape_at(model.shape, tile_rotation_at(model.rotation, index)) != 0 {
+                put_mm_pixel(mut pixels, offset + 2, overlay_rgb)
+            }
+            index += 1
+            if tile_shape_at(model.shape, tile_rotation_at(model.rotation, index)) != 0 {
+                put_mm_pixel(mut pixels, offset + 3, overlay_rgb)
+            }
+            index += 1
+            offset += width
+            i += 1
+        }
+    }
+}
+
+pub fn MinimapImageRenderer.draw_map_scene_sprite(mut r: MinimapImageRenderer, scene: rs.scene.Scene, mut pixels: [i32], loc_type: rs.config.loctype.LocType, tile_x: i32, tile_y: i32, raster: rs.graphics.Rasterizer2D) {
+    if loc_type.map_scene_id == -1 {
+        return
+    }
+    match r.map_scenes.get_cloned(loc_type.map_scene_id.to_u64()) {
+        .Some(.Some(map_scene)) => {
+            let x = (loc_type.size_x * 4 - map_scene.sub_width) / 2
+            let y = (loc_type.size_y * 4 - map_scene.sub_height) / 2
+            map_scene.draw_at(tile_x * 4 + x, y + (scene.size_y - tile_y - loc_type.size_y) * 4, raster, mut pixels)
+        },
+        .Some(.None) => {},
+        .None => {},
+    }
+}
+
+pub fn MinimapImageRenderer.draw_loc(mut r: MinimapImageRenderer, scene: rs.scene.Scene, mut pixels: [i32], width: i32, level: i32, tile_x: i32, tile_y: i32, wall_rgb: i32, wall_interactive_rgb: i32, raster: rs.graphics.Rasterizer2D) -> () needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let wall_tag = scene.get_wall_tag(level, tile_x, tile_y)
+    if wall_tag != 0 {
+        let loc_flags = scene.get_loc_flags(level, tile_x, tile_y, wall_tag)
+        let rotation = (loc_flags >> 6) & 3
+        let kind = loc_flags & 31
+        let loc_id = rs.scene.entity.get_id_from_tag(wall_tag)
+        let loc_type = r.loc_type_loader.load_cloned(loc_id)?
+        if loc_type.map_scene_id != -1 {
+            r.draw_map_scene_sprite(scene, mut pixels, loc_type, tile_x, tile_y, raster)
+        } else {
+            let rgb = if rs.scene.entity.is_entity_interactive(wall_tag) { wall_interactive_rgb } else { wall_rgb }
+            let offset = tile_x * 4 + (scene.size_y - 1 - tile_y) * width * 4
+            if kind == rs.config.loctype.LocModelType.Wall.value() || kind == rs.config.loctype.LocModelType.WallCorner.value() {
+                if rotation == 0 {
+                    put_mm_pixel(mut pixels, offset, rgb)
+                    put_mm_pixel(mut pixels, offset + width, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 2, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 3, rgb)
+                } else if rotation == 1 {
+                    put_mm_pixel(mut pixels, offset, rgb)
+                    put_mm_pixel(mut pixels, offset + 1, rgb)
+                    put_mm_pixel(mut pixels, offset + 2, rgb)
+                    put_mm_pixel(mut pixels, offset + 3, rgb)
+                } else if rotation == 2 {
+                    put_mm_pixel(mut pixels, offset + 3, rgb)
+                    put_mm_pixel(mut pixels, offset + width + 3, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 2 + 3, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 3 + 3, rgb)
+                } else if rotation == 3 {
+                    put_mm_pixel(mut pixels, offset + width * 3, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 3 + 1, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 3 + 2, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 3 + 3, rgb)
+                }
+            }
+            if kind == rs.config.loctype.LocModelType.WallRectCorner.value() {
+                if rotation == 0 {
+                    put_mm_pixel(mut pixels, offset, rgb)
+                } else if rotation == 1 {
+                    put_mm_pixel(mut pixels, offset + 3, rgb)
+                } else if rotation == 2 {
+                    put_mm_pixel(mut pixels, offset + width * 3 + 3, rgb)
+                } else if rotation == 3 {
+                    put_mm_pixel(mut pixels, offset + width * 3, rgb)
+                }
+            }
+            if kind == rs.config.loctype.LocModelType.WallCorner.value() {
+                if rotation == 3 {
+                    put_mm_pixel(mut pixels, offset, rgb)
+                    put_mm_pixel(mut pixels, offset + width, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 2, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 3, rgb)
+                } else if rotation == 0 {
+                    put_mm_pixel(mut pixels, offset, rgb)
+                    put_mm_pixel(mut pixels, offset + 1, rgb)
+                    put_mm_pixel(mut pixels, offset + 2, rgb)
+                    put_mm_pixel(mut pixels, offset + 3, rgb)
+                } else if rotation == 1 {
+                    put_mm_pixel(mut pixels, offset + 3, rgb)
+                    put_mm_pixel(mut pixels, offset + width + 3, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 2 + 3, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 3 + 3, rgb)
+                } else if rotation == 2 {
+                    put_mm_pixel(mut pixels, offset + width * 3, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 3 + 1, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 3 + 2, rgb)
+                    put_mm_pixel(mut pixels, offset + width * 3 + 3, rgb)
+                }
+            }
+        }
+    }
+    let loc_tag = scene.get_loc_tag(level, tile_x, tile_y)
+    if loc_tag != 0 {
+        let loc_flags = scene.get_loc_flags(level, tile_x, tile_y, loc_tag)
+        let rotation = (loc_flags >> 6) & 3
+        let kind = loc_flags & 31
+        let loc_id = rs.scene.entity.get_id_from_tag(loc_tag)
+        let loc_type = r.loc_type_loader.load_cloned(loc_id)?
+        if loc_type.map_scene_id != -1 {
+            r.draw_map_scene_sprite(scene, mut pixels, loc_type, tile_x, tile_y, raster)
+        } else if kind == rs.config.loctype.LocModelType.WallDiagonal.value() {
+            let rgb = if rs.scene.entity.is_entity_interactive(loc_tag) { wall_interactive_rgb } else { wall_rgb }
+            let offset = tile_x * 4 + (scene.size_y - 1 - tile_y) * width * 4
+            if rotation != 0 && rotation != 2 {
+                put_mm_pixel(mut pixels, offset, rgb)
+                put_mm_pixel(mut pixels, offset + width + 1, rgb)
+                put_mm_pixel(mut pixels, offset + width * 2 + 2, rgb)
+                put_mm_pixel(mut pixels, offset + width * 3 + 3, rgb)
+            } else {
+                put_mm_pixel(mut pixels, offset + width * 3, rgb)
+                put_mm_pixel(mut pixels, offset + width * 2 + 1, rgb)
+                put_mm_pixel(mut pixels, offset + width + 2, rgb)
+                put_mm_pixel(mut pixels, offset + 3, rgb)
+            }
+        }
+    }
+    let floor_decoration_tag = scene.get_floor_decoration_tag(level, tile_x, tile_y)
+    if floor_decoration_tag != 0 {
+        let loc_id = rs.scene.entity.get_id_from_tag(floor_decoration_tag)
+        let loc_type = r.loc_type_loader.load_cloned(loc_id)?
+        if loc_type.map_scene_id != -1 {
+            r.draw_map_scene_sprite(scene, mut pixels, loc_type, tile_x, tile_y, raster)
+        }
+    }
+}

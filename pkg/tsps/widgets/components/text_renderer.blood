@@ -1,0 +1,1387 @@
+// TextRenderer.ts: OSRS markup parsing, text wrapping, and bitmap-font
+// GL drawing for widgets.
+//
+// Blood adaptations: the FontLoader callback becomes a fonts map view
+// (id -> BitmapFont); the InlineImageResolver callback becomes an
+// inline-images map view (imgId -> InlineImage, canvas is a host canvas
+// id); the module quad buffer and inline-canvas id map live in
+// TextDrawContext, held by the renderer; the highlight RegExp becomes a
+// literal-substring HighlightSpec (std has no regex engine).
+//
+// Assumed peer APIs (call by naming rules): rs.font.BitmapFont.measure /
+// fields advances/ascent/max_ascent/max_descent/kerning; rs.font.
+// resolve_text_templates(text); ui.text.get_bitmap_font_atlas /
+// write_glyph_quad; widgets.gl.GlRenderer draw_rect / draw_texture /
+// draw_texture_quads / create_texture_from_canvas / blends_texel_steps,
+// Texture. Colors pass as f32 arrays, counts as i32.
+namespace widgets.components
+
+/// Parsed text segment with styling (`TextSegment`).
+pub struct TextSegment {
+    pub text: str,
+    pub color: i32,
+    pub shadow: i32,
+    pub underline: i32,
+    pub strikethrough: i32,
+    pub img_id: Option<i32> = .None
+}
+
+/// Styles in force while parsing markup (`MarkupState`): -1 shadow =
+/// default black in TS terms (segment shadow -1), -2 = no shadow.
+pub struct MarkupState {
+    pub color: i32,
+    pub shadow: i32,
+    pub underline: i32,
+    pub strikethrough: i32
+}
+
+fn new_markup_state(default_color: i32) -> MarkupState {
+    MarkupState { color: default_color, shadow: -1, underline: -1, strikethrough: -1 }
+}
+
+/// Extra width per space of a justified line, in 256ths of a pixel, and
+/// the fraction carried (`LineJustification`).
+@derive(Copy, Eq, Show)
+pub struct LineJustification {
+    pub space: i32,
+    pub remainder: i32
+}
+
+/// Baseline of the first line and line distance for spread text.
+pub struct SpreadLines {
+    pub first_baseline: i32,
+    pub line_height: i32
+}
+
+/// An inline `<img=N>` image: host canvas id plus logical size.
+@derive(Copy, Eq, Show)
+pub struct InlineImage {
+    pub canvas_id: u32,
+    pub width: i32,
+    pub height: i32
+}
+
+/// Literal-substring search highlight for draw_rich_text_gl (TS RegExp).
+pub struct HighlightSpec {
+    pub needle: str,
+    pub color: i32
+}
+
+/// Reused glyph-quad scratch (TS module-level _glyphQuadBuffer).
+pub struct GlyphQuadBuffer {
+    pub data: Vec<f32>,
+    pub quad_count: i32
+}
+
+pub fn GlyphQuadBuffer.new() -> GlyphQuadBuffer {
+    GlyphQuadBuffer { data: Vec.filled(16 * 128, 0.0f32), quad_count: 0 }
+}
+
+/// Canvas-id -> texture-key-id map for inline images (TS WeakMap).
+pub struct InlineTextureIds {
+    pub next_id: i32 = 1,
+    pub ids: std.Map<u32, i32> = std.Map.new()
+}
+
+/// Scratch state the widget renderer holds across text draws.
+pub struct TextDrawContext {
+    pub quads: GlyphQuadBuffer,
+    pub inline_textures: InlineTextureIds,
+    pub font_atlas_cache: ui.text.FontAtlasCache
+}
+
+pub fn TextDrawContext.new() -> TextDrawContext {
+    TextDrawContext {
+        quads: GlyphQuadBuffer.new(),
+        inline_textures: InlineTextureIds { next_id: 1, ids: std.Map.new() },
+        font_atlas_cache: ui.text.FontAtlasCache { atlases: std.Map.new(), next_font_id: 1 },
+    }
+}
+
+// ---------- markup parsing ----------
+
+fn find_byte(text: str, from: u64, target: u8) -> Option<u64> {
+    let len = std.text.len(text)
+    let i = from
+    while i < len {
+        if text.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn slice_str(text: str, start: u64, end: u64) -> str {
+    text[start..end].clone()
+}
+
+/// JS `parseInt(s, 16)`: leading whitespace/sign/0x, hex prefix.
+fn parse_hex_prefix(s: str) -> Option<i32> {
+    let len = std.text.len(s)
+    let i: u64 = 0
+    while i < len && is_js_space(s.byte(i)) {
+        i += 1
+    }
+    let neg = false
+    if i < len && s.byte(i) == 45u8 {
+        neg = true
+        i += 1
+    } else if i < len && s.byte(i) == 43u8 {
+        i += 1
+    }
+    if i + 1 < len && s.byte(i) == 48u8 && (s.byte(i + 1) == 120u8 || s.byte(i + 1) == 88u8) {
+        i += 2
+    }
+    let value: f64 = 0.0
+    let any = false
+    while i < len {
+        let b = s.byte(i)
+        let digit: i32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_i32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_i32()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_i32()
+        } else {
+            break
+        }
+        value = value * 16.0 + digit.to_f64()
+        any = true
+        i += 1
+    }
+    if !any {
+        return .None
+    }
+    if neg {
+        value = 0.0 - value
+    }
+    .Some(js.to_int32(value))
+}
+
+/// JS `parseInt(s, 10)`: leading whitespace/sign, decimal prefix.
+fn parse_dec_prefix(s: str) -> Option<i32> {
+    let len = std.text.len(s)
+    let i: u64 = 0
+    while i < len && is_js_space(s.byte(i)) {
+        i += 1
+    }
+    let neg = false
+    if i < len && s.byte(i) == 45u8 {
+        neg = true
+        i += 1
+    } else if i < len && s.byte(i) == 43u8 {
+        i += 1
+    }
+    let value: f64 = 0.0
+    let any = false
+    while i < len {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        value = value * 10.0 + (b - 48u8).to_f64()
+        any = true
+        i += 1
+    }
+    if !any {
+        return .None
+    }
+    if neg {
+        value = 0.0 - value
+    }
+    .Some(js.to_int32(value))
+}
+
+fn is_js_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+/// Parse OSRS text markup tags like `<col=808080>text</col>`, continuing
+/// from `state` and leaving it as the text ends it.
+pub fn parse_osrs_markup_with_state(text: str, default_color: i32, mut state: MarkupState, mut templates: rs.font.TextTemplateState) -> Vec<TextSegment> {
+    let text = rs.font.resolve_text_templates(mut templates, text)
+    let segments: Vec<TextSegment> = []
+    let cur_color = state.color
+    let cur_shadow = state.shadow
+    let cur_underline = state.underline
+    let cur_strike = state.strikethrough
+    let len = std.text.len(text)
+    let i: u64 = 0
+    while i < len {
+        if text.byte(i) == 60u8 {
+            let tag_end = match find_byte(text, i, 62u8) {
+                .Some(e) => e,
+                // An unclosed "<" hides everything after it (issue 6808).
+                .None => break,
+            }
+            // A tag starts at the last "<" before its ">".
+            match find_byte(text, i + 1, 60u8) {
+                .Some(next_open) => {
+                    if next_open < tag_end {
+                        i = next_open
+                        continue
+                    }
+                },
+                .None => {},
+            }
+            let tag = std.text.lower(slice_str(text, i + 1, tag_end))
+            if tag.starts_with("col=") || tag.starts_with("color=") {
+                let prefix_len: u64 = if tag.starts_with("color=") { 6 } else { 4 }
+                let color_str = slice_str(tag, prefix_len, std.text.len(tag))
+                if color_str.starts_with("#") {
+                    color_str = slice_str(color_str, 1, std.text.len(color_str))
+                }
+                match parse_hex_prefix(color_str) {
+                    .Some(c) => {
+                        cur_color = c
+                    },
+                    .None => {},
+                }
+                i = tag_end + 1
+                continue
+            }
+            if tag == "/col" || tag == "/color" {
+                cur_color = default_color
+                i = tag_end + 1
+                continue
+            }
+            if tag == "gt" || tag == "lt" || tag == "at" {
+                let lit = if tag == "gt" { ">" } else if tag == "lt" { "<" } else { "@" }
+                segments.push(TextSegment {
+                    text: lit.clone(),
+                    color: cur_color,
+                    shadow: cur_shadow,
+                    underline: cur_underline,
+                    strikethrough: cur_strike,
+                })
+                i = tag_end + 1
+                continue
+            }
+            if tag == "br" || tag == "br/" {
+                segments.push(TextSegment {
+                    text: "\n".clone(),
+                    color: cur_color,
+                    shadow: cur_shadow,
+                    underline: cur_underline,
+                    strikethrough: cur_strike,
+                })
+                i = tag_end + 1
+                continue
+            }
+            if tag.starts_with("shad=") {
+                match parse_hex_prefix(slice_str(tag, 5, std.text.len(tag))) {
+                    .Some(c) => {
+                        cur_shadow = c
+                    },
+                    .None => {},
+                }
+                i = tag_end + 1
+                continue
+            }
+            if tag == "shad" {
+                cur_shadow = 0
+                i = tag_end + 1
+                continue
+            }
+            if tag == "/shad" {
+                cur_shadow = -2
+                i = tag_end + 1
+                continue
+            }
+            if tag.starts_with("u=") {
+                match parse_hex_prefix(slice_str(tag, 2, std.text.len(tag))) {
+                    .Some(c) => {
+                        cur_underline = c
+                    },
+                    .None => {
+                        cur_underline = cur_color
+                    },
+                }
+                i = tag_end + 1
+                continue
+            }
+            if tag == "u" {
+                cur_underline = 0
+                i = tag_end + 1
+                continue
+            }
+            if tag == "/u" {
+                cur_underline = -1
+                i = tag_end + 1
+                continue
+            }
+            if tag.starts_with("str=") {
+                match parse_hex_prefix(slice_str(tag, 4, std.text.len(tag))) {
+                    .Some(c) => {
+                        cur_strike = c
+                    },
+                    .None => {},
+                }
+                i = tag_end + 1
+                continue
+            }
+            if tag == "str" {
+                cur_strike = 0x800000
+                i = tag_end + 1
+                continue
+            }
+            if tag == "/str" {
+                cur_strike = -1
+                i = tag_end + 1
+                continue
+            }
+            if tag.starts_with("img=") {
+                match parse_dec_prefix(slice_str(tag, 4, std.text.len(tag))) {
+                    .Some(img_id) => {
+                        if img_id >= 0 {
+                            segments.push(TextSegment {
+                                text: "".clone(),
+                                color: cur_color,
+                                shadow: cur_shadow,
+                                underline: cur_underline,
+                                strikethrough: cur_strike,
+                                img_id: .Some(img_id),
+                            })
+                        }
+                    },
+                    .None => {},
+                }
+                i = tag_end + 1
+                continue
+            }
+            // Unknown tag: the "<" shows as text.
+            segments.push(TextSegment {
+                text: "<".clone(),
+                color: cur_color,
+                shadow: cur_shadow,
+                underline: cur_underline,
+                strikethrough: cur_strike,
+            })
+            i += 1
+            continue
+        }
+        let start = i
+        while i < len && text.byte(i) != 60u8 {
+            i += 1
+        }
+        if i > start {
+            segments.push(TextSegment {
+                text: slice_str(text, start, i),
+                color: cur_color,
+                shadow: cur_shadow,
+                underline: cur_underline,
+                strikethrough: cur_strike,
+            })
+        }
+    }
+    state.color = cur_color
+    state.shadow = cur_shadow
+    state.underline = cur_underline
+    state.strikethrough = cur_strike
+    segments
+}
+
+/// Parse markup with fresh default styles.
+pub fn parse_osrs_markup(text: str, default_color: i32, mut templates: rs.font.TextTemplateState) -> Vec<TextSegment> {
+    let state = new_markup_state(default_color)
+    parse_osrs_markup_with_state(text, default_color, mut state, mut templates)
+}
+
+/// Lines of wrapped text parsed as drawn: styles set once and carried
+/// across lines until closed.
+pub fn parse_wrapped_osrs_markup(lines: Vec<str>, default_color: i32, mut templates: rs.font.TextTemplateState) -> Vec<Vec<TextSegment>> {
+    let state = new_markup_state(default_color)
+    let out: Vec<Vec<TextSegment>> = []
+    for line in lines.view_of() {
+        out.push(parse_osrs_markup_with_state(line, default_color, mut state, mut templates))
+    }
+    out
+}
+
+/// Whether text needs the markup parser: any "<" does.
+pub fn has_osrs_markup(text: str) -> bool {
+    std.text.contains(text, "<")
+}
+
+// ---------- measuring / wrapping ----------
+
+fn measure_segments_width(font: rs.font.BitmapFont, segments: Vec<TextSegment>, inline_images: view std.Map<i32, InlineImage>) -> i32 {
+    let width: i32 = 0
+    for seg in segments.view_of() {
+        if seg.text == "\n" {
+            continue
+        }
+        match seg.img_id {
+            .Some(img_id) => {
+                match inline_images.get_cloned(img_id) {
+                    .Some(icon) => {
+                        if icon.width > 0 {
+                            width = width + icon.width
+                        }
+                    },
+                    .None => {},
+                }
+                continue
+            },
+            .None => {},
+        }
+        width = width + rs.font.BitmapFont.measure_plain(font, seg.text)
+    }
+    width
+}
+
+fn measure_text(font: rs.font.BitmapFont, use_markup: bool, color: i32, inline_images: view std.Map<i32, InlineImage>, mut templates: rs.font.TextTemplateState, s: str) -> i32 {
+    if !use_markup {
+        return rs.font.BitmapFont.measure_plain(font, s)
+    }
+    measure_segments_width(font, parse_osrs_markup(s, color, mut templates), inline_images)
+}
+
+/// How much each space of a justified line grows, in 256ths of a pixel:
+/// the spare width shared over the line's spaces (outside tags). 0 when
+/// the line has no space or already fills the width.
+pub fn line_justification_space(line: str, width: i32, text_width: i32) -> i32 {
+    let spaces: i32 = 0
+    let in_tag = false
+    let len = std.text.len(line)
+    let i: u64 = 0
+    while i < len {
+        let b = line.byte(i)
+        if b == 60u8 {
+            in_tag = true
+        } else if b == 62u8 {
+            in_tag = false
+        } else if !in_tag && b == 32u8 {
+            spaces += 1
+        }
+        i += 1
+    }
+    if spaces == 0 {
+        return 0
+    }
+    let v = ((width.to_i64() - text_width.to_i64()) * 256) / spaces.to_i64()
+    if v > 0 { v.to_i32() } else { 0 }
+}
+
+/// Baseline of the first line and distance between lines for text spread
+/// over its box (y alignment 3); one line alone is centred.
+pub fn spread_lines_vertically(height: i32, line_count: i32, line_height: i32, max_ascent: i32, max_descent: i32) -> SpreadLines {
+    let spare = height - max_ascent - max_descent - line_height * (line_count - 1)
+    if line_count <= 1 {
+        return SpreadLines { first_baseline: max_ascent + spare / 2, line_height }
+    }
+    let padding = spare / (line_count + 1)
+    if padding < 0 {
+        padding = 0
+    }
+    SpreadLines { first_baseline: padding + max_ascent, line_height: line_height + padding }
+}
+
+/// Pieces of a word a line may break between: after each "-" outside a tag.
+fn split_after_hyphens(word: str) -> Vec<str> {
+    if !std.text.contains(word, "-") {
+        return [word.clone()]
+    }
+    let pieces: Vec<str> = []
+    let len = std.text.len(word)
+    let start: u64 = 0
+    let in_tag = false
+    let i: u64 = 0
+    while i + 1 < len {
+        let b = word.byte(i)
+        if b == 60u8 {
+            in_tag = true
+        } else if b == 62u8 {
+            in_tag = false
+        } else if b == 45u8 && !in_tag {
+            pieces.push(slice_str(word, start, i + 1))
+            start = i + 1
+        }
+        i += 1
+    }
+    pieces.push(slice_str(word, start, len))
+    pieces
+}
+
+fn is_break_space(b: u8) -> bool {
+    // JS \s minus NBSP (160, multibyte in UTF-8, never an ASCII byte here).
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+fn split_words(p: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let len = std.text.len(p)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if is_break_space(p.byte(i)) {
+            words.push(slice_str(p, start, i))
+            while i < len && is_break_space(p.byte(i)) {
+                i += 1
+            }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    words.push(slice_str(p, start, len))
+    words
+}
+
+fn is_all_space(p: str) -> bool {
+    let len = std.text.len(p)
+    let i: u64 = 0
+    while i < len {
+        if !is_break_space(p.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// `<br>` variants (`<br\s*\/?\s*>`, case-insensitive) replaced by "\n".
+fn replace_br_tags(text: str) -> str {
+    let parts: Vec<str> = []
+    let len = std.text.len(text)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if text.byte(i) == 60u8 {
+            let j = i + 1
+            if j + 1 < len
+                && (text.byte(j) == 98u8 || text.byte(j) == 66u8)
+                && (text.byte(j + 1) == 114u8 || text.byte(j + 1) == 82u8) {
+                j += 2
+                while j < len && is_js_space(text.byte(j)) {
+                    j += 1
+                }
+                if j < len && text.byte(j) == 47u8 {
+                    j += 1
+                    while j < len && is_js_space(text.byte(j)) {
+                        j += 1
+                    }
+                }
+                if j < len && text.byte(j) == 62u8 {
+                    parts.push(slice_str(text, start, i))
+                    parts.push("\n".clone())
+                    i = j + 1
+                    start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    parts.push(slice_str(text, start, len))
+    std.text.join(parts, "")
+}
+
+/// Wrap text to `max_w`, measuring with the given font/markup context
+/// (the TS measure callback). Long words are kept whole and overflow;
+/// a line may break at a space (dropped) or after a "-" (kept).
+pub fn wrap_text_to_width(
+    text: str,
+    max_w: i32,
+    font: rs.font.BitmapFont,
+    use_markup: bool,
+    color: i32,
+    inline_images: view std.Map<i32, InlineImage>,
+    mut templates: rs.font.TextTemplateState,
+) -> Vec<str> {
+    let normalized = replace_br_tags(rs.font.resolve_text_templates(mut templates, text))
+    let paragraphs = std.text.split(normalized, "\n")
+    let out: Vec<str> = []
+    for para in paragraphs.view_of() {
+        if is_all_space(para) {
+            out.push("".clone())
+            continue
+        }
+        let cur = "".clone()
+        for word in split_words(para) {
+            if word.is_empty() {
+                continue
+            }
+            let pieces = split_after_hyphens(word)
+            let j: u64 = 0
+            while j < pieces.len() {
+                let piece = pieces[j].clone()
+                if cur.is_empty() {
+                    // Single words that don't fit are NOT broken.
+                    cur = piece.clone()
+                } else {
+                    let candidate = if j == 0 { "${cur} ${piece}" } else { "${cur}${piece}" }
+                    if measure_text(font, use_markup, color, inline_images, mut templates, candidate) <= max_w {
+                        cur = candidate
+                    } else {
+                        out.push(cur.clone())
+                        cur = piece.clone()
+                    }
+                }
+                j += 1
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur)
+        }
+    }
+    out
+}
+
+/// Split on explicit `<br>`/newline breaks (templates resolved).
+pub fn split_explicit_line_breaks(text: str, mut templates: rs.font.TextTemplateState) -> Vec<str> {
+    std.text.split(replace_br_tags(rs.font.resolve_text_templates(mut templates, text)), "\n")
+}
+
+/// Whether a text box auto-wraps: only when it cannot fit even ascent +
+/// descent + one line height twice over... (TS rule, kept verbatim).
+pub fn should_auto_wrap_text(widget_height: i32, line_height: i32, max_ascent: i32, max_descent: i32) -> bool {
+    let resolved = if line_height > 1 { line_height } else { 1 }
+    let ascent = if max_ascent > 0 { max_ascent } else { 0 }
+    let descent = if max_descent > 0 { max_descent } else { 0 }
+    let height = if widget_height > 0 { widget_height } else { 0 }
+    !(height < resolved + ascent + descent && height < resolved * 2)
+}
+
+/// The alpha a text component draws at: 255 minus its transparency.
+pub fn widget_text_alpha(w: widgets.WidgetNode) -> f64 {
+    let raw = w.transparency ?? w.opacity ?? 0
+    (255 - (raw & 255)).to_f64() / 255.0
+}
+
+// ---------- GL drawing ----------
+
+fn to_rgb01(c: i32) -> [f64; 3] {
+    [
+        (js.ushr(c, 16) & 0xff).to_f64() / 255.0,
+        (js.ushr(c, 8) & 0xff).to_f64() / 255.0,
+        (c & 0xff).to_f64() / 255.0,
+    ]
+}
+
+/// JS Math.round (half toward +infinity), as i32.
+fn js_round(x: f64) -> i32 {
+    (x + 0.5).floor().to_i32()
+}
+
+fn safe_scale(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 { v } else { 1.0 }
+}
+
+fn scale_range(origin: i32, start: i32, end: i32, scale: f64) -> (i32, i32) {
+    let scaled_start = origin + js_round(start.to_f64() * scale)
+    let scaled_end = origin + js_round(end.to_f64() * scale)
+    if end > start && scaled_end <= scaled_start {
+        scaled_end = scaled_start + 1
+    }
+    (scaled_start, scaled_end)
+}
+
+fn ensure_quad_capacity(mut q: GlyphQuadBuffer, add_quads: i32) {
+    let required = q.quad_count + add_quads
+    let current = (q.data.len() / 16).to_i32()
+    if required <= current {
+        return
+    }
+    let next = if current > 1 { current } else { 1 }
+    while next < required {
+        next = next * 2
+    }
+    let data: Vec<f32> = Vec.filled((next * 16).to_u64(), 0.0f32)
+    let copy_count = (q.quad_count * 16).to_u64()
+    let i: u64 = 0
+    while i < copy_count {
+        data[i] = q.data[i]
+        i += 1
+    }
+    q.data = move data
+}
+
+fn get_inline_canvas_texture(mut glr: widgets.gl.GlRenderer, mut ctx: TextDrawContext, canvas_id: u32) -> widgets.gl.Texture needs { gl.Gl, host.Canvas2d } {
+    let id = match ctx.inline_textures.ids.get_cloned(canvas_id) {
+        .Some(id) => id,
+        .None => {
+            let id = ctx.inline_textures.next_id
+            ctx.inline_textures.next_id += 1
+            ctx.inline_textures.ids.insert(canvas_id, id)
+            id
+        },
+    }
+    widgets.gl.GlRenderer.create_texture_from_canvas(mut glr, "txticon:$id", canvas_id)
+}
+
+fn draw_scaled_rect(
+    mut glr: widgets.gl.GlRenderer,
+    origin_x: i32,
+    origin_y: i32,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    color: i32,
+    alpha: f64,
+    scale_x: f64,
+    scale_y: f64,
+) needs { gl.Gl } {
+    if width <= 0 || height <= 0 {
+        return
+    }
+    let (x0, x1) = scale_range(origin_x, left, left + width, scale_x)
+    let (y0, y1) = scale_range(origin_y, top, top + height, scale_y)
+    if x1 <= x0 || y1 <= y0 {
+        return
+    }
+    let rgb = to_rgb01(color)
+    widgets.gl.GlRenderer.draw_rect(mut glr, x0.to_f64(), y0.to_f64(), (x1 - x0).to_f64(), (y1 - y0).to_f64(), [rgb[0], rgb[1], rgb[2], alpha])
+}
+
+/// Draw one run of bitmap glyphs; returns the extra justified width.
+/// `justify` is taken by value and mutated locally (the TS shadow run's
+/// copy semantics match).
+fn draw_bitmap_run_gl(
+    mut glr: widgets.gl.GlRenderer,
+    mut ctx: TextDrawContext,
+    font: rs.font.BitmapFont,
+    text: str,
+    logical_x: i32,
+    baseline_y: i32,
+    color: i32,
+    alpha: f64,
+    origin_x: i32,
+    origin_y: i32,
+    scale_x: f64,
+    scale_y: f64,
+    justify: Option<LineJustification>,
+    font_id: i32,
+) -> i32 needs { gl.Gl, host.Canvas2d } {
+    if text.is_empty() {
+        return 0
+    }
+    let atlas = ui.text.get_bitmap_font_atlas(mut ctx.font_atlas_cache, mut glr, font, font_id)
+    ctx.quads.quad_count = 0
+    let pen_x = logical_x
+    let prev: i32 = -1
+    let justified: i32 = 0
+    let justify_state = match justify {
+        .Some(j) => j,
+        .None => LineJustification { space: 0, remainder: 0 },
+    }
+    let has_justify = justify.is_some()
+    for cp in text.chars() {
+        let ch: i32 = (cp & 0xff).to_i32()
+        if ch == 160 {
+            ch = 32
+        }
+        match font.kerning {
+            .Some(kerns) => {
+                if prev != -1 {
+                    let idx = ((prev << 8) + ch).to_u64()
+                    if idx < kerns.len() {
+                        pen_x += kerns[idx].to_i32()
+                    }
+                }
+            },
+            .None => {},
+        }
+        // A justified line widens each space by a share of the spare width.
+        if has_justify && ch == 32 && justify_state.space > 0 {
+            justify_state.remainder += justify_state.space
+            let extra = justify_state.remainder >> 8
+            justify_state.remainder &= 255
+            pen_x += extra
+            justified += extra
+        }
+        let adv: i32 = 0
+        match atlas.glyphs.get_view(ch.to_u64()) {
+            .Some(glyph) => {
+                adv = glyph.adv
+                if glyph.drawable {
+                    let left = pen_x + glyph.lb
+                    let top = baseline_y - atlas.ascent + glyph.tb
+                    ensure_quad_capacity(mut ctx.quads, 1)
+                    let offset = ctx.quads.quad_count * 16
+                    if ui.text.write_glyph_quad(
+                        mut ctx.quads.data,
+                        offset,
+                        glyph,
+                        origin_x.to_f64(),
+                        origin_y.to_f64(),
+                        left.to_f64(),
+                        top.to_f64(),
+                        scale_x,
+                        scale_y,
+                        widgets.gl.GlRenderer.blends_texel_steps(glr),
+                    ) {
+                        ctx.quads.quad_count += 1
+                    }
+                }
+            },
+            .None => {
+                match font.advances.get_view(ch.to_u64()) {
+                    .Some(a) => {
+                        adv = a
+                    },
+                    .None => {},
+                }
+            },
+        }
+        pen_x += adv
+        prev = ch
+    }
+    if ctx.quads.quad_count > 0 {
+        let rgb = to_rgb01(color)
+        widgets.gl.GlRenderer.draw_texture_quads(
+            mut glr,
+            atlas.texture,
+            ctx.quads.data.view_of(),
+            ctx.quads.quad_count,
+            1.0,
+            [rgb[0], rgb[1], rgb[2]],
+            alpha,
+        )
+    }
+    justified
+}
+
+fn draw_bitmap_segments_gl(
+    mut glr: widgets.gl.GlRenderer,
+    mut ctx: TextDrawContext,
+    font: rs.font.BitmapFont,
+    segments: Vec<TextSegment>,
+    logical_x: i32,
+    baseline_y: i32,
+    shadow: bool,
+    alpha: f64,
+    origin_x: i32,
+    origin_y: i32,
+    scale_x: f64,
+    scale_y: f64,
+    font_ascent: i32,
+    inline_images: view std.Map<i32, InlineImage>,
+    justify: Option<LineJustification>,
+    font_id: i32,
+) needs { gl.Gl, host.Canvas2d } {
+    let cx = logical_x
+    for seg in segments.view_of() {
+        if seg.text == "\n" {
+            continue
+        }
+        match seg.img_id {
+            .Some(img_id) => {
+                match inline_images.get_cloned(img_id) {
+                    .Some(icon) => {
+                        let icon_w = if icon.width > 0 { icon.width } else { 0 }
+                        let icon_h = if icon.height > 0 { icon.height } else { 0 }
+                        if icon_w > 0 && icon_h > 0 {
+                            let tex = get_inline_canvas_texture(mut glr, mut ctx, icon.canvas_id)
+                            let (x0, x1) = scale_range(origin_x, cx, cx + icon_w, scale_x)
+                            let (y0, y1) = scale_range(origin_y, baseline_y - icon_h, baseline_y, scale_y)
+                            if x1 > x0 && y1 > y0 {
+                                widgets.gl.GlRenderer.draw_texture(
+                                    mut glr,
+                                    tex,
+                                    x0.to_f64(),
+                                    y0.to_f64(),
+                                    (x1 - x0).to_f64(),
+                                    (y1 - y0).to_f64(),
+                                    1.0,
+                                    1.0,
+                                    0.0,
+                                    [0.0, 0.0, 0.0],
+                                    false,
+                                    false,
+                                    alpha,
+                                    0.0,
+                                    0.0,
+                                )
+                            }
+                        }
+                        cx += icon_w
+                    },
+                    .None => {},
+                }
+                continue
+            },
+            .None => {},
+        }
+        let seg_width = rs.font.BitmapFont.measure_plain(font, seg.text)
+        let should_shadow = shadow || seg.shadow >= 0
+        let shadow_color = if seg.shadow >= 0 { seg.shadow } else { 0 }
+        if should_shadow && seg.shadow != -2 {
+            // The shadow takes the same spacing as the text over it.
+            let _ = draw_bitmap_run_gl(
+                mut glr,
+                mut ctx,
+                font,
+                seg.text,
+                cx + 1,
+                baseline_y + 1,
+                shadow_color,
+                alpha,
+                origin_x,
+                origin_y,
+                scale_x,
+                scale_y,
+                justify,
+                font_id,
+            )
+        }
+        seg_width += draw_bitmap_run_gl(
+            mut glr,
+            mut ctx,
+            font,
+            seg.text,
+            cx,
+            baseline_y,
+            seg.color,
+            alpha,
+            origin_x,
+            origin_y,
+            scale_x,
+            scale_y,
+            justify,
+            font_id,
+        )
+        if seg.underline >= 0 {
+            draw_scaled_rect(
+                mut glr,
+                origin_x,
+                origin_y,
+                cx,
+                baseline_y + 2,
+                seg_width,
+                1,
+                seg.underline,
+                alpha,
+                scale_x,
+                scale_y,
+            )
+        }
+        if seg.strikethrough >= 0 {
+            let strike_y = baseline_y - ((font_ascent.to_f64() * 0.3).floor().to_i32())
+            draw_scaled_rect(
+                mut glr,
+                origin_x,
+                origin_y,
+                cx,
+                strike_y,
+                seg_width,
+                1,
+                seg.strikethrough,
+                alpha,
+                scale_x,
+                scale_y,
+            )
+        }
+        cx += seg_width
+    }
+}
+
+fn lookup_font(fonts: view std.Map<i32, rs.font.BitmapFont>, font_id: i32) -> Option<view rs.font.BitmapFont> {
+    fonts.get_view(font_id)
+}
+
+/// Draw single-line text. TS returns no bounds here (always undefined).
+pub fn draw_text_gl(
+    mut glr: widgets.gl.GlRenderer,
+    mut ctx: TextDrawContext,
+    fonts: view std.Map<i32, rs.font.BitmapFont>,
+    inline_images: view std.Map<i32, InlineImage>,
+    text: str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    font_id: i32,
+    color: i32,
+    x_align: i32,
+    y_align: i32,
+    shadow: bool,
+    alpha: f64,
+    render_scale_x: f64,
+    render_scale_y: f64,
+    mut templates: rs.font.TextTemplateState,
+) -> Option<widgets.TextBounds> needs { gl.Gl, host.Canvas2d } {
+    let text = rs.font.resolve_text_templates(mut templates, text)
+    if text.is_empty() || w <= 0 || h <= 0 {
+        return .None
+    }
+    let .Some(font) = lookup_font(fonts, font_id) else { return .None }
+    let scale_x = safe_scale(render_scale_x)
+    let scale_y = safe_scale(render_scale_y)
+    let logical_w = if js_round(w.to_f64() / scale_x) > 1 { js_round(w.to_f64() / scale_x) } else { 1 }
+    let logical_h = if js_round(h.to_f64() / scale_y) > 1 { js_round(h.to_f64() / scale_y) } else { 1 }
+    let use_markup = has_osrs_markup(text)
+    let segments = if use_markup {
+        parse_osrs_markup(text, color, mut templates)
+    } else {
+        let one: Vec<TextSegment> = []
+        one.push(TextSegment { text: text.clone(), color, shadow: -1, underline: -1, strikethrough: -1 })
+        one
+    }
+    let total_width = measure_segments_width(font, segments, inline_images)
+    // Alignment can overflow the box; nothing clips here (TS parity).
+    let tx_raw: i32 = 0
+    if x_align == 1 {
+        tx_raw = (logical_w - total_width) / 2
+    } else if x_align == 2 {
+        tx_raw = logical_w - total_width
+    }
+    let ascent = if font.max_ascent != 0 { font.max_ascent } else { font.ascent }
+    let descent = font.max_descent
+    let baseline_y = ascent
+    if y_align == 1 {
+        baseline_y = ascent + ((logical_h - ascent - descent) / 2)
+    } else if y_align == 2 {
+        baseline_y = logical_h - descent
+    }
+    draw_bitmap_segments_gl(
+        mut glr,
+        mut ctx,
+        font,
+        segments,
+        tx_raw,
+        baseline_y,
+        shadow,
+        alpha,
+        x,
+        y,
+        scale_x,
+        scale_y,
+        ascent,
+        inline_images,
+        .None,
+        font_id,
+    )
+    .None
+}
+
+/// Draw wrapped multi-line text; returns the bounds it covered.
+pub fn draw_wrapped_text_gl(
+    mut glr: widgets.gl.GlRenderer,
+    mut ctx: TextDrawContext,
+    fonts: view std.Map<i32, rs.font.BitmapFont>,
+    inline_images: view std.Map<i32, InlineImage>,
+    text: str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    font_id: i32,
+    color: i32,
+    line_height: i32,
+    shadow: bool,
+    y_align: i32,
+    x_align: i32,
+    render_scale_x: f64,
+    render_scale_y: f64,
+    alpha: f64,
+    mut templates: rs.font.TextTemplateState,
+) -> Option<widgets.TextBounds> needs { gl.Gl, host.Canvas2d } {
+    let text = rs.font.resolve_text_templates(mut templates, text)
+    if text.is_empty() || w <= 0 || h <= 0 {
+        return .None
+    }
+    let .Some(font) = lookup_font(fonts, font_id) else { return .None }
+    let scale_x = safe_scale(render_scale_x)
+    let scale_y = safe_scale(render_scale_y)
+    let logical_w = if js_round(w.to_f64() / scale_x) > 1 { js_round(w.to_f64() / scale_x) } else { 1 }
+    let logical_h = if js_round(h.to_f64() / scale_y) > 1 { js_round(h.to_f64() / scale_y) } else { 1 }
+    let use_markup = has_osrs_markup(text)
+    let resolved_line_height = line_height
+    if resolved_line_height == 0 {
+        resolved_line_height = font.line_height
+    }
+    if resolved_line_height == 0 {
+        resolved_line_height = font.ascent
+    }
+    if resolved_line_height == 0 {
+        resolved_line_height = 12
+    }
+    if resolved_line_height < 1 {
+        resolved_line_height = 1
+    }
+    let max_ascent = font.max_ascent
+    let max_descent = font.max_descent
+    let auto_wrap = should_auto_wrap_text(logical_h, resolved_line_height, max_ascent, max_descent)
+    // Short text widgets disable automatic wrapping (explicit breaks only).
+    let paragraphs = split_explicit_line_breaks(text, mut templates)
+    let wrapped: Vec<Vec<str>> = []
+    for para in paragraphs.view_of() {
+        if auto_wrap {
+            wrapped.push(wrap_text_to_width(para, if logical_w > 1 { logical_w } else { 1 }, font, use_markup, color, inline_images, mut templates))
+        } else {
+            wrapped.push([para.clone()])
+        }
+    }
+    let lines: Vec<str> = []
+    for para_lines in wrapped.view_of() {
+        for line in para_lines.view_of() {
+            lines.push(line.clone())
+        }
+    }
+    // Automatic wraps carry styles; explicit breaks reset them.
+    let wrapped_segments: Vec<Vec<TextSegment>> = if use_markup {
+        let out: Vec<Vec<TextSegment>> = []
+        for para_lines in wrapped.view_of() {
+            let parsed = parse_wrapped_osrs_markup(para_lines.clone(), color, mut templates)
+            let j: u64 = 0
+            while j < parsed.len() {
+                let removed: Option<Vec<TextSegment>> = try { .Some(parsed.remove(j)?) } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match removed {
+                    .Some(segs) => out.push(move segs),
+                    .None => { j += 1 },
+                }
+            }
+        }
+        out
+    } else {
+        []
+    }
+    let line_widths: Vec<i32> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if use_markup {
+            let segs = wrapped_segments[i].clone()
+            let width: i32 = 0
+            for seg in segs.view_of() {
+                if seg.text == "\n" {
+                    continue
+                }
+                match seg.img_id {
+                    .Some(img_id) => {
+                        match inline_images.get_cloned(img_id) {
+                            .Some(icon) => {
+                                if icon.width > 0 {
+                                    width += icon.width
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {
+                        width += rs.font.BitmapFont.measure_plain(font, seg.text)
+                    },
+                }
+            }
+            line_widths.push(width)
+        } else {
+            line_widths.push(rs.font.BitmapFont.measure_plain(font, lines[i]))
+        }
+        i += 1
+    }
+    let line_offsets: Vec<i32> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let tw = line_widths[i]
+        let tx_raw: i32 = 0
+        if x_align == 1 {
+            tx_raw = (logical_w - tw) / 2
+        } else if x_align == 2 {
+            tx_raw = logical_w - tw
+        }
+        line_offsets.push(tx_raw)
+        i += 1
+    }
+    let ascent = if font.max_ascent != 0 { font.max_ascent } else { font.ascent }
+    let descent = font.max_descent
+    let base_y0 = ascent
+    let line_step = resolved_line_height
+    if y_align == 1 {
+        let space = logical_h - ascent - descent - resolved_line_height * (lines.len().to_i32() - 1)
+        base_y0 = ascent + (space / 2)
+    } else if y_align == 2 {
+        base_y0 = logical_h - descent - resolved_line_height * (lines.len().to_i32() - 1)
+    } else if y_align == 3 {
+        let spread = spread_lines_vertically(logical_h, lines.len().to_i32(), resolved_line_height, ascent, descent)
+        base_y0 = spread.first_baseline
+        line_step = spread.line_height
+    }
+    let i: u64 = 0
+    while i < lines.len() {
+        let by = base_y0 + i.to_i32() * line_step
+        let tx = line_offsets[i]
+        // Justified (x==3): every line but the last stretches to full width.
+        let justify: Option<LineJustification> = .None
+        if x_align == 3 && i + 1 < lines.len() {
+            let space = line_justification_space(lines[i], logical_w, line_widths[i])
+            if space > 0 {
+                justify = .Some(LineJustification { space, remainder: 0 })
+            }
+        }
+        let segments = if use_markup {
+            wrapped_segments[i].clone()
+        } else {
+            let one: Vec<TextSegment> = []
+            one.push(TextSegment { text: lines[i].clone(), color, shadow: -1, underline: -1, strikethrough: -1 })
+            one
+        }
+        draw_bitmap_segments_gl(
+            mut glr,
+            mut ctx,
+            font,
+            segments,
+            tx,
+            by,
+            shadow,
+            alpha,
+            x,
+            y,
+            scale_x,
+            scale_y,
+            ascent,
+            inline_images,
+            justify,
+            font_id,
+        )
+        i += 1
+    }
+    let left: i32 = 0
+    let right: i32 = 0
+    let i: u64 = 0
+    let first = true
+    while i < lines.len() {
+        let lo = line_offsets[i]
+        let hi = lo + line_widths[i]
+        if first {
+            left = lo
+            right = hi
+            first = false
+        } else {
+            if lo < left { left = lo }
+            if hi > right { right = hi }
+        }
+        i += 1
+    }
+    let top = base_y0 - ascent
+    let bottom = base_y0 + line_step * (lines.len().to_i32() - 1) + descent
+    let width_span = right - left
+    let height_span = bottom - top
+    .Some(widgets.TextBounds {
+        x: x + (left.to_f64() * scale_x).to_i32(),
+        y: y + (top.to_f64() * scale_y).to_i32(),
+        width: ((if width_span > 0 { width_span } else { 0 }).to_f64() * scale_x).to_i32(),
+        height: ((if height_span > 0 { height_span } else { 0 }).to_f64() * scale_y).to_i32(),
+    })
+}
+
+/// Draw rich single-line text with an optional literal-highlight span.
+pub fn draw_rich_text_gl(
+    mut glr: widgets.gl.GlRenderer,
+    mut ctx: TextDrawContext,
+    fonts: view std.Map<i32, rs.font.BitmapFont>,
+    text: str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    font_id: i32,
+    default_color: i32,
+    x_align: i32,
+    y_align: i32,
+    shadow: bool,
+    highlight: Option<HighlightSpec>,
+    render_scale_x: f64,
+    render_scale_y: f64,
+    mut templates: rs.font.TextTemplateState,
+) needs { gl.Gl, host.Canvas2d } {
+    let text = rs.font.resolve_text_templates(mut templates, text)
+    let .Some(font) = lookup_font(fonts, font_id) else { return }
+    let scale_x = safe_scale(render_scale_x)
+    let scale_y = safe_scale(render_scale_y)
+    let logical_w = if js_round(w.to_f64() / scale_x) > 1 { js_round(w.to_f64() / scale_x) } else { 1 }
+    let logical_h = if js_round(h.to_f64() / scale_y) > 1 { js_round(h.to_f64() / scale_y) } else { 1 }
+    // (text, color) parts: literal occurrences of the highlight needle.
+    let parts: Vec<(str, i32)> = []
+    match highlight {
+        .Some(spec) => {
+            if spec.needle.is_empty() {
+                parts.push((text.clone(), default_color))
+            } else {
+                let rest = text
+                loop {
+                    match std.text.find_sub_in(rest, 0, std.text.len(rest), spec.needle) {
+                        .None => {
+                            if !rest.is_empty() {
+                                parts.push((rest.clone(), default_color))
+                            }
+                            break
+                        },
+                        .Some(at) => {
+                            if at > 0 {
+                                parts.push((slice_str(rest, 0, at), default_color))
+                            }
+                            let needle_len = std.text.len(spec.needle)
+                            parts.push((slice_str(rest, at, at + needle_len), spec.color))
+                            rest = slice_str(rest, at + needle_len, std.text.len(rest))
+                            if rest.is_empty() {
+                                break
+                            }
+                        },
+                    }
+                }
+            }
+        },
+        .None => {
+            parts.push((text.clone(), default_color))
+        },
+    }
+    let ascent = if font.max_ascent != 0 { font.max_ascent } else { font.ascent }
+    let descent = font.max_descent
+    let by = ascent
+    if y_align == 1 {
+        by = ascent + ((logical_h - ascent - descent) / 2)
+    } else if y_align == 2 {
+        by = logical_h - descent
+    }
+    let total_width: i32 = 0
+    for (part_text, _) in parts.view_of() {
+        total_width += rs.font.BitmapFont.measure_plain(font, part_text.clone())
+    }
+    let cx: i32 = 0
+    if x_align == 1 {
+        cx = (logical_w - total_width) / 2
+    } else if x_align == 2 {
+        cx = logical_w - total_width
+    }
+    for (part_text, part_color) in parts.view_of() {
+        if shadow {
+            let _ = draw_bitmap_run_gl(
+                mut glr,
+                mut ctx,
+                font,
+                part_text.clone(),
+                cx + 1,
+                by + 1,
+                0,
+                1.0,
+                x,
+                y,
+                scale_x,
+                scale_y,
+                .None,
+                font_id,
+            )
+        }
+        let _ = draw_bitmap_run_gl(
+            mut glr,
+            mut ctx,
+            font,
+            part_text.clone(),
+            cx,
+            by,
+            part_color,
+            1.0,
+            x,
+            y,
+            scale_x,
+            scale_y,
+            .None,
+            font_id,
+        )
+        cx += rs.font.BitmapFont.measure_plain(font, part_text.clone())
+    }
+}

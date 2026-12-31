@@ -1,0 +1,811 @@
+// Port of ui/devoverlay/OverlayManager.ts. Overlays are stored as
+// OverlaysD's AnyOverlay enum (Blood has no trait objects); each pair carries
+// whether the manager clips it to the scene viewport. The module-level
+// profiler singleton becomes a `mut profiler` parameter on update/draw, and
+// the per-overlay timing table a field.
+namespace ui.devoverlay
+
+const OVERLAY_LOG_INTERVAL_MS: f64 = 1000.0
+
+/// The overlay's class name for the timing breakdown (the original's
+/// `ov.constructor.name`).
+fn overlay_name(ov: AnyOverlay) -> str {
+    match ov {
+        .GroundItem(_) => "GroundItem",
+        .Login(_) => "Login",
+        .Path(_) => "Path",
+        .TutorialHint(_) => "TutorialHint",
+        .Widgets(_) => "Widgets",
+        .HealthBar(_) => "HealthBar",
+        .ObjectId(_) => "ObjectId",
+        .TileText(_) => "TileText",
+        .InteractHighlight(_) => "InteractHighlight",
+        .LoadingMessage(_) => "LoadingMessage",
+        .LootNotification(_) => "LootNotification",
+        .OverheadText(_) => "OverheadText",
+        .TileMarker(_) => "TileMarker",
+        .Hitsplat(_) => "Hitsplat",
+        .ObjectBounds(_) => "ObjectBounds",
+        .OverheadPrayer(_) => "OverheadPrayer",
+        .Walkable(_) => "Walkable",
+    }
+}
+
+/// The dev overlay manager: init/update/draw/dispose fans out to every
+/// registered overlay, scissor-clipping viewport-clipped ones in draw.
+pub struct OverlayManager {
+    /// (overlay, clip_to_viewport) in registration order.
+    pub overlays: Vec<(AnyOverlay, bool)> = [],
+    /// Disposed overlays, retained until a deep-release path for the
+    /// widgets host chain exists; update/draw never iterate this list.
+    priv retired: Vec<(AnyOverlay, bool)> = [],
+    priv timings: std.OrderedMap<str, f64> = std.OrderedMap.new(),
+    priv last_log_ms: f64 = 0.0,
+    priv initialized: bool = false,
+    /// Set by dispose: update/draw become no-ops. The overlay list is
+    /// retained (its elements' linear fields have no release path yet);
+    /// init/add clear the flag when the manager is reused.
+    priv disposed: bool = false,
+    priv clip: ClipRect = ClipRect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+/// An empty manager.
+pub fn OverlayManager.new() -> OverlayManager {
+    OverlayManager {}
+}
+
+/// Consumes the manager: releases every registered overlay; the timings
+/// and clip state drop.
+pub fn OverlayManager.release(move m: OverlayManager) {
+    let OverlayManager { overlays, retired, timings, last_log_ms, initialized, disposed, clip } = move m
+    overlays.drain_with(|move pair| {
+        let (overlay, clip) = pair
+        AnyOverlay.release(move overlay)
+        let _ = move clip
+    })
+    retired.drain_with(|move pair| {
+        let (overlay, clip) = pair
+        AnyOverlay.release(move overlay)
+        let _ = move clip
+    })
+    let _ = move timings
+    let _ = move clip
+    let _ = last_log_ms
+    let _ = initialized
+    let _ = disposed
+}
+
+/// Register an overlay; `clip_to_viewport` false keeps it unclipped (login
+/// and loading overlays draw over the whole canvas).
+pub fn OverlayManager.add(mut m: OverlayManager, move overlay: AnyOverlay, clip_to_viewport: bool) {
+    m.disposed = false
+    m.overlays.push((overlay, clip_to_viewport))
+}
+
+fn draw_overlays(mut m: OverlayManager, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, viewport: Option<render.render.viewport_rect.SceneViewportRect>) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Random, host.Log, host.Storage, host.Http, host.Net, host.Jobs, host.Audio, host.Timer, host.Images } {
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        let clip_to_viewport: bool = m.overlays[i].1
+        let use_clip: bool = m.initialized && clip_to_viewport && viewport.is_some()
+        if use_clip {
+            let vp: render.render.viewport_rect.SceneViewportRect = match viewport.clone() {
+                .Some(v) => v,
+                .None => render.render.viewport_rect.SceneViewportRect { x: 0, y: 0, width: 0, height: 0 },
+            }
+            m.clip = ClipRect {
+                x: vp.x,
+                y: app.height - vp.y - vp.height,
+                w: vp.width,
+                h: vp.height,
+            }
+            let clip: ClipRect = m.clip.clone()
+            // Overlays get the clip rather than reading it back:
+            // getParameter(SCISSOR_BOX) stalls on the GPU each call.
+            app.enable(gl.SCISSOR_TEST)
+            app.scissor(clip.x, clip.y, clip.w, clip.h)
+            m.overlays[i].0.draw(mut app, mut game_app, mut renderer, phase, .Some(clip))
+            app.disable(gl.SCISSOR_TEST)
+        } else {
+            m.overlays[i].0.draw(mut app, mut game_app, mut renderer, phase, .None)
+        }
+        i += 1
+    }
+}
+
+/// Initialize every overlay with the app and scene uniforms.
+pub fn OverlayManager.init(mut m: OverlayManager, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d, host.Log, host.Clock } {
+    m.disposed = false
+    m.initialized = true
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        m.overlays[i].0.init(mut app, scene_uniforms.clone())
+        i += 1
+    }
+}
+
+/// Refresh every overlay's stored palette snapshot (a brightness change
+/// rebuilds the one palette; stored copies must not go stale).
+pub fn OverlayManager.reseed_palettes(mut m: OverlayManager, palette: rs.util.Palette) {
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        m.overlays[i].0.reseed_palette(palette.clone())
+        i += 1
+    }
+}
+
+/// Fan the update out to every overlay, timing the whole pass when the
+/// profiler is on.
+pub fn OverlayManager.update(mut m: OverlayManager, mut profiler: render.PerformanceProfiler, move args: OverlayUpdateArgs) needs { host.Clock } {
+    if m.disposed {
+        args.release_stacks()
+        return
+    }
+    if !profiler.enabled {
+        let i: u64 = 0
+        while i < m.overlays.len() {
+            let dup = args.duplicate()
+            m.overlays[i].0.update(dup)
+            dup.release_stacks()
+            i += 1
+        }
+        args.release_stacks()
+        return
+    }
+    let start = host.Clock.now_ms()
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        let dup = args.duplicate()
+        m.overlays[i].0.update(dup)
+        dup.release_stacks()
+        i += 1
+    }
+    profiler.record_gauge("overlayUpdateMs", host.Clock.now_ms() - start)
+    args.release_stacks()
+}
+
+/// Draw every overlay for `phase`, scissor-clipping viewport-clipped ones to
+/// `viewport`. Per-overlay timings accumulate while the profiler is on and
+/// are logged once a second when it is verbose.
+pub fn OverlayManager.draw(mut m: OverlayManager, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, mut profiler: render.PerformanceProfiler, phase: RenderPhase, viewport: Option<render.render.viewport_rect.SceneViewportRect>) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Log, host.Random, host.Storage, host.Http, host.Net, host.Jobs, host.Audio, host.Timer, host.Images } {
+    if m.disposed { return }
+    if !profiler.enabled {
+        draw_overlays(mut m, mut app, mut game_app, mut renderer, phase, viewport)
+        return
+    }
+
+    // Profile each overlay.
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        let name = overlay_name(m.overlays[i].0)
+        let start = host.Clock.now_ms()
+        let clip_to_viewport: bool = m.overlays[i].1
+        let use_clip: bool = m.initialized && clip_to_viewport && viewport.is_some()
+        if use_clip {
+            let vp: render.render.viewport_rect.SceneViewportRect = match viewport.clone() {
+                .Some(v) => v,
+                .None => render.render.viewport_rect.SceneViewportRect { x: 0, y: 0, width: 0, height: 0 },
+            }
+            m.clip = ClipRect {
+                x: vp.x,
+                y: app.height - vp.y - vp.height,
+                w: vp.width,
+                h: vp.height,
+            }
+            let clip: ClipRect = m.clip.clone()
+            app.enable(gl.SCISSOR_TEST)
+            app.scissor(clip.x, clip.y, clip.w, clip.h)
+            m.overlays[i].0.draw(mut app, mut game_app, mut renderer, phase, .Some(clip))
+            app.disable(gl.SCISSOR_TEST)
+        } else {
+            m.overlays[i].0.draw(mut app, mut game_app, mut renderer, phase, .None)
+        }
+        let elapsed = host.Clock.now_ms() - start
+        let accumulated: f64 = match m.timings.get_view(name.clone()) {
+            .Some(v) => v.clone(),
+            .None => 0.0,
+        }
+        m.timings.insert(name.clone(), accumulated + elapsed)
+        i += 1
+    }
+
+    // Log the breakdown every second.
+    let now = host.Clock.now_ms()
+    if now - m.last_log_ms > OVERLAY_LOG_INTERVAL_MS {
+        m.last_log_ms = now
+        if profiler.verbose && !m.timings.is_empty() {
+            // Entries over 0.1 ms, slowest first (insertion sort, as the
+            // manager's lists are short).
+            let sorted: Vec<(str, f64)> = []
+            for (name, ms) in m.timings.entries().view_of() {
+                if ms > 0.1 {
+                    sorted.push((name.clone(), ms))
+                }
+            }
+            let n = sorted.len()
+            let a: u64 = 1
+            while a < n {
+                let b: u64 = a
+                while b > 0u64 && sorted[b].1 > sorted[b - 1u64].1 {
+                    let tmp: (str, f64) = sorted[b].clone()
+                    sorted[b] = sorted[b - 1u64].clone()
+                    sorted[b - 1u64] = tmp
+                    b -= 1u64
+                }
+                a += 1
+            }
+            let total: f64 = 0.0
+            for (_name, ms) in sorted.view_of() {
+                total += ms
+            }
+            let breakdown: str = ""
+            let first: bool = true
+            for (name, ms) in sorted.view_of() {
+                if !first {
+                    breakdown = "$breakdown | "
+                }
+                let pct = js.to_fixed((ms / total) * 100.0, 0)
+                breakdown = "${breakdown}$name: ${js.to_fixed(ms, 1)}ms ($pct%)"
+                first = false
+            }
+            let total_text = js.to_fixed(total, 1)
+            host.Log.line("[PERF] Overlay breakdown (${total_text}ms total): $breakdown")
+        }
+        m.timings.clear()
+    }
+}
+
+/// Whether an overlay of the given kind is registered (reads only).
+pub fn OverlayManager.has_login(m: OverlayManager) -> bool {
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        match m.overlays[i].0 {
+            .Login(_) => return true,
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn OverlayManager.has_loading(m: OverlayManager) -> bool {
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        match m.overlays[i].0 {
+            .LoadingMessage(_) => return true,
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn OverlayManager.has_tile_marker(m: OverlayManager) -> bool {
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        match m.overlays[i].0 {
+            .TileMarker(_) => return true,
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+/// The widgets overlay's GL canvas id (0 = none), read in place.
+pub fn OverlayManager.widgets_gl_canvas(m: OverlayManager) -> u32 {
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        match m.overlays[i].0 {
+            .Widgets(inner) => return inner.view().get_gl_canvas(),
+            _ => {}
+        }
+        i += 1
+    }
+    0
+}
+
+/// The hitsplat definition for `id` (multihit successor resolved against
+/// the app's vars), read in place.
+pub fn OverlayManager.hitsplat_definition(m: OverlayManager, id: Option<i32>, mut game_app: game.App) -> Option<rs.config.hitsplat.HitSplatType> {
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        match m.overlays[i].0 {
+            .Hitsplat(inner) => return inner.view().get_definition(id, mut game_app),
+            _ => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The health bar definition for `id`, read in place.
+pub fn OverlayManager.health_bar_definition(m: OverlayManager, id: Option<i32>) -> Option<rs.config.healthbar.HealthBarDefinition> {
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        match m.overlays[i].0 {
+            .HealthBar(inner) => return inner.view().get_definition(id),
+            _ => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Push the UI scale onto every in-world overlay that renders in buffer
+/// pixel space (health bars additionally take their visual-scale factor).
+pub fn OverlayManager.set_overlay_scales(mut m: OverlayManager, overhead_text: f64, hitsplat: f64, prayer: f64, tutorial: f64, health: f64, ground: f64) {
+    if m.disposed { return }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .OverheadText(inner) => {
+                        let v = inner.into_inner()
+                        let v = v
+                        v.scale = overhead_text
+                        m.overlays.push((.OverheadText(Box.new(move v)), clip))
+                    }
+                    .Hitsplat(inner) => {
+                        let v = inner.into_inner()
+                        let v = v
+                        v.scale = hitsplat
+                        m.overlays.push((.Hitsplat(Box.new(move v)), clip))
+                    }
+                    .OverheadPrayer(inner) => {
+                        let v = inner.into_inner()
+                        let v = v
+                        v.scale = prayer
+                        m.overlays.push((.OverheadPrayer(Box.new(move v)), clip))
+                    }
+                    .TutorialHint(inner) => {
+                        let v = inner.into_inner()
+                        let v = v
+                        v.scale = tutorial
+                        m.overlays.push((.TutorialHint(Box.new(move v)), clip))
+                    }
+                    .HealthBar(inner) => {
+                        let v = inner.into_inner()
+                        let v = v
+                        v.scale = health
+                        m.overlays.push((.HealthBar(Box.new(move v)), clip))
+                    }
+                    .GroundItem(inner) => {
+                        let v = inner.into_inner()
+                        let v = v
+                        v.scale = ground
+                        m.overlays.push((.GroundItem(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+}
+
+/// Keep the object-id and walkable dev overlays synced with the client
+/// options (radius/enabled), in place.
+pub fn OverlayManager.sync_object_id_walkable(mut m: OverlayManager, object_radius: i32, object_enabled: bool, walkable_radius: i32, walkable_enabled: bool) {
+    if m.disposed { return }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .ObjectId(inner) => {
+                        let v = inner.into_inner()
+                        let v = v
+                        v.radius = object_radius
+                        v.enabled = object_enabled
+                        m.overlays.push((.ObjectId(Box.new(move v)), clip))
+                    }
+                    .Walkable(inner) => {
+                        let v = inner.into_inner()
+                        let v = v
+                        v.radius = walkable_radius
+                        v.enabled = walkable_enabled
+                        m.overlays.push((.Walkable(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+}
+
+/// Blank the widgets overlay (login/loading branches), in place.
+pub fn OverlayManager.widgets_clear_and_hide(mut m: OverlayManager) needs { gl.Gl, host.Canvas2d } {
+    if m.disposed { return }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .Widgets(inner) => {
+                        let v = inner.into_inner()
+                        WidgetsOverlay.clear_and_hide(mut v)
+                        m.overlays.push((.Widgets(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+}
+
+/// Rebuild type-dependent widget models, in place.
+pub fn OverlayManager.widgets_invalidate_definition_caches(mut m: OverlayManager, mut app: game.App) needs { gl.Gl } {
+    if m.disposed { return }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .Widgets(inner) => {
+                        let v = inner.into_inner()
+                        WidgetsOverlay.invalidate_definition_caches(mut v, mut app)
+                        m.overlays.push((.Widgets(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+}
+
+/// Route an HTTP completion to the widgets overlay; true when claimed.
+pub fn OverlayManager.widgets_url_http_done(mut m: OverlayManager, req: i32, status: i32, body: [u8]) -> bool needs { host.Images } {
+    if m.disposed { return false }
+    let claimed: bool = false
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .Widgets(inner) => {
+                        let v = inner.into_inner()
+                        claimed = WidgetsOverlay.url_http_done(mut v, req, status, body)
+                        m.overlays.push((.Widgets(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+    claimed
+}
+
+/// Route an image completion to the widgets overlay; true when claimed.
+pub fn OverlayManager.widgets_url_image_done(mut m: OverlayManager, req: i32, width: i32, height: i32, rgba: [u8]) -> bool needs { gl.Gl, host.Canvas2d } {
+    if m.disposed { return false }
+    let claimed: bool = false
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .Widgets(inner) => {
+                        let v = inner.into_inner()
+                        claimed = WidgetsOverlay.url_image_done(mut v, req, width, height, rgba)
+                        m.overlays.push((.Widgets(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+    claimed
+}
+
+/// Draw the pre-menu widget overlays (the click cross), in place.
+pub fn OverlayManager.widgets_draw_before_menu(mut m: OverlayManager) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock } {
+    if m.disposed { return }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .Widgets(inner) => {
+                        let v = inner.into_inner()
+                        WidgetsOverlay.draw_widget_overlays_before_menu(mut v)
+                        m.overlays.push((.Widgets(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+}
+
+/// Set the login overlay's game state, in place.
+pub fn OverlayManager.login_set_game_state(mut m: OverlayManager, state: game.login.GameState) {
+    if m.disposed { return }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .Login(inner) => {
+                        let v = inner.into_inner()
+                        LoginOverlay.set_game_state(mut v, state)
+                        m.overlays.push((.Login(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+}
+
+/// Update the login overlay only (the post-present pass in the original
+/// still updates it after the manager fan-out), in place.
+pub fn OverlayManager.login_update(mut m: OverlayManager, move args: OverlayUpdateArgs) {
+    if m.disposed {
+        args.release_stacks()
+        return
+    }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .Login(inner) => {
+                        let v = inner.into_inner()
+                        Overlay.update(mut v, args)
+                        m.overlays.push((.Login(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+    args.release_stacks()
+}
+
+/// Update and draw the login overlay (the login branch, which skips the
+/// manager fan-out), in place.
+pub fn OverlayManager.login_update_and_draw(mut m: OverlayManager, move args: OverlayUpdateArgs, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Random, host.Log, host.Storage, host.Http, host.Net, host.Jobs, host.Audio, host.Timer, host.Images } {
+    if m.disposed {
+        args.release_stacks()
+        return
+    }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .Login(inner) => {
+                        let v = inner.into_inner()
+                        Overlay.update(mut v, args)
+                        LoginOverlay.draw(mut v, mut app, mut game_app, mut renderer, phase, .None)
+                        m.overlays.push((.Login(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+    args.release_stacks()
+}
+
+/// Set the loading overlay's progress percent, in place.
+pub fn OverlayManager.loading_set_loading_percent(mut m: OverlayManager, percent: f64) {
+    if m.disposed { return }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .LoadingMessage(inner) => {
+                        let v = inner.into_inner()
+                        LoadingMessageOverlay.set_loading_percent(mut v, percent)
+                        m.overlays.push((.LoadingMessage(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+}
+
+/// Supply whether the scene around the player is still building, in place.
+pub fn OverlayManager.loading_set_scene_loading(mut m: OverlayManager, loading: bool) {
+    if m.disposed { return }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .LoadingMessage(inner) => {
+                        let v = inner.into_inner()
+                        LoadingMessageOverlay.set_scene_loading(mut v, loading)
+                        m.overlays.push((.LoadingMessage(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+}
+
+/// Update and draw the loading overlay, in place.
+pub fn OverlayManager.loading_update_and_draw(mut m: OverlayManager, move args: OverlayUpdateArgs, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Random, host.Log, host.Storage, host.Http, host.Net, host.Jobs, host.Audio, host.Timer, host.Images } {
+    if m.disposed {
+        args.release_stacks()
+        return
+    }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .LoadingMessage(inner) => {
+                        let v = inner.into_inner()
+                        LoadingMessageOverlay.update(mut v, args)
+                        LoadingMessageOverlay.draw(mut v, mut app, mut game_app, mut renderer, phase, .None)
+                        m.overlays.push((.LoadingMessage(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+    args.release_stacks()
+}
+
+/// Push the tile-marker colours onto the overlay, in place.
+pub fn OverlayManager.tile_marker_sync_config(mut m: OverlayManager, destination_color: i32, current_color: i32) {
+    if m.disposed { return }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .TileMarker(inner) => {
+                        let v = inner.into_inner()
+                        TileMarkerOverlay.set_destination_color(mut v, destination_color)
+                        TileMarkerOverlay.set_current_tile_color(mut v, current_color)
+                        m.overlays.push((.TileMarker(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+}
+
+/// Update and draw the tile-marker overlay only (the reduced-work scene
+/// pass), in place.
+pub fn OverlayManager.tile_marker_update_and_draw(mut m: OverlayManager, move args: OverlayUpdateArgs, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Random, host.Log, host.Storage, host.Http, host.Net, host.Jobs, host.Audio, host.Timer, host.Images } {
+    if m.disposed {
+        args.release_stacks()
+        return
+    }
+    let items: Vec<(AnyOverlay, bool)> = []
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() { .Some(item) => items.push(move item), .None => {} }
+    }
+    while !items.is_empty() {
+        match items.try_pop() {
+            .Some(item) => {
+                let (ov, clip) = item
+                match move ov {
+                    .TileMarker(inner) => {
+                        let v = inner.into_inner()
+                        TileMarkerOverlay.update(mut v, args)
+                        TileMarkerOverlay.draw(mut v, mut app, mut game_app, mut renderer, phase, .None)
+                        m.overlays.push((.TileMarker(Box.new(move v)), clip))
+                    }
+                    ov2 => { m.overlays.push((ov2, clip)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for retired_item in move items { m.retired.push(move retired_item) }
+    args.release_stacks()
+}
+
+/// Dispose every overlay and unregister them all.
+pub fn OverlayManager.dispose(mut m: OverlayManager, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d, host.Log, host.Clock } {
+    let i: u64 = 0
+    while i < m.overlays.len() {
+        m.overlays[i].0.dispose(mut app)
+        i += 1
+    }
+    // Unregister every overlay into the retired list (consuming them
+    // needs a release path for the widgets host chain's linear
+    // registries); update/draw no-op until init/add revive the manager.
+    while !m.overlays.is_empty() {
+        match m.overlays.try_pop() {
+            .Some(item) => { m.retired.push(move item) }
+            .None => {}
+        }
+    }
+    m.initialized = false
+    m.disposed = true
+}

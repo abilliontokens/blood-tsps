@@ -1,0 +1,633 @@
+// Dynamic (per-frame CPU-built) player geometry (TS
+// PlayerRenderer.dynamicUpdateBuffersFor and the ensurePlayerGpuCapacity
+// pair): builds packed opaque/alpha actor geometry through SceneBuffer,
+// uploads it into the renderer's growing player buffers, and keeps the
+// bounded per-frame geometry cache.
+namespace render.player
+
+/// Which uploads a dynamic buffer build performs (the original's
+/// `uploadTarget`).
+@derive(Copy, Eq, Show)
+pub enum PlayerUploadTarget {
+    Both,
+    OpaqueOnly,
+    AlphaOnly,
+    CacheOnly
+}
+
+/// Index counts built by one dynamic update.
+pub struct DynCounts {
+    pub count_opaque: i32,
+    pub count_alpha: i32
+}
+
+fn next_pow2(v: i32) -> i32 {
+    let n: i32 = 1
+    let target: i32 = if v < 1 { 1 } else { v }
+    while n < target {
+        n = js.shl(n, 1)
+    }
+    n
+}
+
+fn reset_player_scene_buf(mut sb: render.buffer.SceneBuffer) {
+    sb.vertex_buf.offset = 0
+    sb.vertex_buf.vertex_indices.clear()
+    sb.indices.set_length(0)
+    sb.used_texture_ids.clear()
+}
+
+fn fill_index_scratch(src: render.buffer.IndexBuffer, move scratch: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
+    let len: i32 = src.length()
+    let out: Vec<i32> = []
+    if len > 0 {
+        if scratch.len().to_i32() < len {
+            let capacity: i32 = len
+            let doubled: i32 = scratch.len().to_i32() * 2
+            if doubled > capacity { capacity = doubled }
+            if capacity < 256 { capacity = 256 }
+            let grown: Vec<i32> = Vec.filled(capacity.to_u64(), 0i32)
+            let i: u64 = 0
+            while i < scratch.len() {
+                grown[i] = scratch[i]
+                i += 1
+            }
+            scratch = move grown
+        }
+        let view: [i32] = src.view(0, len)
+        let j: u64 = 0
+        while j < view.len() {
+            scratch[j] = view[j]
+            out.push(view[j])
+            j += 1
+        }
+    }
+    (scratch, out)
+}
+
+fn recreate_player_draw_call(mut r: render.WebGLOsrsRenderer, alpha: bool) {
+    let program: Option<picogl.Program> = if alpha {
+        r.player_program.clone()
+    } else {
+        match r.player_program_opaque.clone() {
+            .Some(prog) => .Some(prog),
+            .None => r.player_program.clone()
+        }
+    }
+    let prog: picogl.Program = match program {
+        .Some(pr) => pr,
+        .None => return
+    }
+    let vao: Option<picogl.VertexArray> = if alpha {
+        r.player_vertex_array_alpha.clone()
+    } else {
+        r.player_vertex_array.clone()
+    }
+    let va: picogl.VertexArray = match vao {
+        .Some(v) => v,
+        .None => return
+    }
+    let dc: picogl.DrawCall = r.app.create_draw_call(prog.clone(), va, true)
+    match r.scene_uniform_buffer.clone() {
+        .Some(sb) => dc.uniform_block(prog.clone(), "SceneUniforms", sb),
+        .None => {}
+    }
+    dc.uniform_f32("u_timeLoaded", -1.0)
+    dc.uniform_bool("u_usePlayerSlotAttribute", false)
+    match r.texture_array.clone() {
+        .Some(tex) => dc.texture(prog.clone(), "u_textures", tex),
+        .None => {}
+    }
+    match r.texture_materials.clone() {
+        .Some(tex) => dc.texture(prog.clone(), "u_textureMaterials", tex),
+        .None => {}
+    }
+    match r.player_pose_texture.clone() {
+        .Some(tex) => dc.texture(prog, "u_poseTexture", tex),
+        .None => {}
+    }
+    if alpha {
+        r.player_draw_call_alpha = .Some(dc)
+    } else {
+        r.player_draw_call = .Some(dc)
+    }
+}
+
+// Ensure the opaque player buffers/VAO have enough capacity, growing them
+// (next power of two) and rebinding when they do not.
+pub fn PlayerRenderer.ensure_player_gpu_capacity(mut p: PlayerRenderer, mut r: render.WebGLOsrsRenderer, vertex_data: [u8], index_data: [i32]) needs { gl.Gl } {
+    let vao: picogl.VertexArray = match r.player_vertex_array.clone() {
+        .Some(v) => v,
+        .None => return
+    }
+    let vb_cap: i32 = match move r.player_interleaved_buffer.clone() {
+        .Some(b) => b.byte_length,
+        .None => 0
+    }
+    let ib_cap: i32 = match move r.player_index_buffer.clone() {
+        .Some(b) => b.byte_length / 4,
+        .None => 0
+    }
+    let vertex_bytes: i32 = vertex_data.len().to_i32()
+    let index_count: i32 = index_data.len().to_i32()
+    let need_grow_vb: bool = vertex_bytes > vb_cap
+    let need_grow_ib: bool = index_count > ib_cap
+    let stride_bytes: i32 = render.buffer.ACTOR_VERTEX_STRIDE
+
+    if need_grow_vb {
+        let old_buf: Option<picogl.VertexBuffer> = r.player_interleaved_buffer.clone()
+        let required_bytes: i32 = if stride_bytes > vertex_bytes { stride_bytes } else { vertex_bytes }
+        let pow2_bytes: i32 = next_pow2(required_bytes)
+        let cap_bytes: i32 = ((pow2_bytes + stride_bytes - 1) / stride_bytes) * stride_bytes
+        let new_buf: picogl.VertexBuffer = r.app.create_interleaved_buffer(stride_bytes, .Count(cap_bytes), gl.STATIC_DRAW)
+        // Rebind packed vertex attributes to the new buffer.
+        vao.vertex_attribute_buffer(mut r.app.state, 0, new_buf.clone(), picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(4), stride: stride_bytes, integer: .Some(true) })
+        vao.vertex_attribute_buffer(mut r.app.state, 3, new_buf.clone(), picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(1), stride: stride_bytes, offset: 16, integer: .Some(true) })
+        vao.vertex_attribute_buffer(mut r.app.state, 4, new_buf.clone(), picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(1), stride: stride_bytes, offset: render.buffer.ACTOR_AUTHORED_MATERIAL_OFFSET, integer: .Some(true) })
+        r.player_vertex_array = .Some(vao.clone())
+        r.player_interleaved_buffer = .Some(new_buf.clone())
+        match move old_buf {
+            .Some(ob) => {
+let ob = ob
+ob.delete()
+},
+            .None => {}
+        }
+        p.interleaved_buffer = .Some(new_buf)
+        p.last_uploaded_opaque_geom_key = .None
+        // Recreate opaque draw call to ensure it references updated VAO (defensive).
+        // Keep alpha draw call bound to the dedicated alpha VAO; see ensure_player_gpu_capacity_alpha.
+        recreate_player_draw_call(mut r, false)
+        p.draw_call = r.player_draw_call.clone()
+    }
+
+    if need_grow_ib {
+        let old_buf: Option<picogl.VertexBuffer> = r.player_index_buffer.clone()
+        let new_elems: i32 = next_pow2(index_count)
+        let new_buf: picogl.VertexBuffer = r.app.create_index_buffer(gl.UNSIGNED_INT, .I32(Vec.filled(new_elems.to_u64(), 0i32)), gl.STATIC_DRAW)
+        vao.index_buffer(mut r.app.state, new_buf.clone())
+        r.player_vertex_array = .Some(vao.clone())
+        r.player_index_buffer = .Some(new_buf.clone())
+        match move old_buf {
+            .Some(ob) => {
+let ob = ob
+ob.delete()
+},
+            .None => {}
+        }
+        p.index_buffer = .Some(new_buf)
+        p.last_uploaded_opaque_geom_key = .None
+        // Recreate opaque draw call to ensure it references updated VAO (defensive).
+        recreate_player_draw_call(mut r, false)
+        p.draw_call = r.player_draw_call.clone()
+    }
+}
+
+// Ensure alpha buffers/VAO/drawcall have enough capacity when we render
+// dynamic player geometry via the transparent pass (rare; e.g., fishing skillcape emote).
+pub fn PlayerRenderer.ensure_player_gpu_capacity_alpha(mut p: PlayerRenderer, mut r: render.WebGLOsrsRenderer, vertex_data: [u8], index_data: [i32]) needs { gl.Gl } {
+    let vao: picogl.VertexArray = match r.player_vertex_array_alpha.clone() {
+        .Some(v) => v,
+        .None => return
+    }
+    let vb_cap: i32 = match move r.player_interleaved_buffer_alpha.clone() {
+        .Some(b) => b.byte_length,
+        .None => 0
+    }
+    let ib_cap: i32 = match move r.player_index_buffer_alpha.clone() {
+        .Some(b) => b.byte_length / 4,
+        .None => 0
+    }
+    let vertex_bytes: i32 = vertex_data.len().to_i32()
+    let index_count: i32 = index_data.len().to_i32()
+    let need_grow_vb: bool = vertex_bytes > vb_cap
+    let need_grow_ib: bool = index_count > ib_cap
+    let stride_bytes: i32 = render.buffer.ACTOR_VERTEX_STRIDE
+
+    if need_grow_vb {
+        let old_buf: Option<picogl.VertexBuffer> = r.player_interleaved_buffer_alpha.clone()
+        let required_bytes: i32 = if stride_bytes > vertex_bytes { stride_bytes } else { vertex_bytes }
+        let pow2_bytes: i32 = next_pow2(required_bytes)
+        let cap_bytes: i32 = ((pow2_bytes + stride_bytes - 1) / stride_bytes) * stride_bytes
+        let new_buf: picogl.VertexBuffer = r.app.create_interleaved_buffer(stride_bytes, .Count(cap_bytes), gl.STATIC_DRAW)
+        vao.vertex_attribute_buffer(mut r.app.state, 0, new_buf.clone(), picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(4), stride: stride_bytes, integer: .Some(true) })
+        vao.vertex_attribute_buffer(mut r.app.state, 3, new_buf.clone(), picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(1), stride: stride_bytes, offset: 16, integer: .Some(true) })
+        vao.vertex_attribute_buffer(mut r.app.state, 4, new_buf.clone(), picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(1), stride: stride_bytes, offset: render.buffer.ACTOR_AUTHORED_MATERIAL_OFFSET, integer: .Some(true) })
+        r.player_vertex_array_alpha = .Some(vao.clone())
+        r.player_interleaved_buffer_alpha = .Some(new_buf.clone())
+        match move old_buf {
+            .Some(ob) => {
+let ob = ob
+ob.delete()
+},
+            .None => {}
+        }
+        p.last_uploaded_alpha_geom_key = .None
+        recreate_player_draw_call(mut r, true)
+        p.draw_call_alpha = r.player_draw_call_alpha.clone()
+    }
+
+    if need_grow_ib {
+        let old_buf: Option<picogl.VertexBuffer> = r.player_index_buffer_alpha.clone()
+        let new_elems: i32 = next_pow2(index_count)
+        let new_buf: picogl.VertexBuffer = r.app.create_index_buffer(gl.UNSIGNED_INT, .I32(Vec.filled(new_elems.to_u64(), 0i32)), gl.STATIC_DRAW)
+        vao.index_buffer(mut r.app.state, new_buf.clone())
+        r.player_vertex_array_alpha = .Some(vao.clone())
+        r.player_index_buffer_alpha = .Some(new_buf.clone())
+        match move old_buf {
+            .Some(ob) => {
+let ob = ob
+ob.delete()
+},
+            .None => {}
+        }
+        p.last_uploaded_alpha_geom_key = .None
+        recreate_player_draw_call(mut r, true)
+        p.draw_call_alpha = r.player_draw_call_alpha.clone()
+    }
+}
+
+pub fn PlayerRenderer.dynamic_update_buffers_for(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer, base_model: rs.model.Model, base_model_key: str, base_center_x: i32, base_center_z: i32, seq_id: i32, frame_idx: i32, cache_key: Option<str>, pid: i32 = 0, mode_hint: Option<render.PlayerAnimMode> = .None, overlay_seq_id: Option<i32> = .None, overlay_frame_idx: Option<i32> = .None, upload_target: PlayerUploadTarget = .Both, interpolation: Option<rs.model.seq.ActorInterpolation> = .None) -> DynCounts needs { gl.Gl, host.Cache, host.Clock, host.Log } fails { rs.cache.CacheError } {
+    if r.player_interleaved_buffer.is_none() || r.player_index_buffer.is_none() {
+        return DynCounts { count_opaque: 0, count_alpha: 0 }
+    }
+    let controlled: bool = p.is_controlled_pid(app, pid)
+    // The batch key includes frame interpolation and vertex precision for all passes.
+    let upload_opaque: bool = upload_target == .Both || upload_target == .OpaqueOnly
+    let upload_alpha: bool = upload_target == .Both || upload_target == .AlphaOnly
+    let opaque_upload_key: Option<str> = match cache_key.clone() {
+        .Some(k) => if upload_opaque { .Some("opaque:${k}") } else { .None },
+        .None => .None
+    }
+    let alpha_upload_key: Option<str> = match cache_key.clone() {
+        .Some(k) => if upload_alpha { .Some("alpha:${k}") } else { .None },
+        .None => .None
+    }
+    // Hit cache
+    match cache_key.clone() {
+        .Some(key) => {
+            match p.geom_cache.get_cloned(key.clone()) {
+                .Some(c) => {
+                    // Keep cache access LRU-ordered (Map preserves insertion order).
+                    p.geom_cache.remove(key.clone())
+                    p.geom_cache.insert(key.clone(), c.clone())
+                    app.player_ecs.set_animated_height(pid, c.logical_height)
+                    let cached_opaque_count: i32 = c.inds.len().to_i32()
+                    let cached_alpha_count: i32 = c.inds_a.len().to_i32()
+                    if upload_opaque {
+                        p.ensure_player_gpu_capacity(mut r, c.verts.view_of(), c.inds.view_of())
+                        if p.last_uploaded_opaque_geom_key != opaque_upload_key {
+                            match move r.player_interleaved_buffer.clone() {
+                                .Some(buf) => {
+let buf = buf
+                                    buf.data(mut r.app.state, 0, .U8(c.verts.clone()))
+                                    r.player_interleaved_buffer = .Some(buf)
+                                }
+                                .None => {}
+                            }
+                            match move r.player_index_buffer.clone() {
+                                .Some(buf) => {
+let buf = buf
+                                    buf.data(mut r.app.state, 0, .I32(c.inds.clone()))
+                                    r.player_index_buffer = .Some(buf)
+                                }
+                                .None => {}
+                            }
+                            p.last_uploaded_opaque_geom_key = opaque_upload_key.clone()
+                        }
+                    }
+                    // Update ECS with new counts
+                    match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+                        .Some(ecs_idx) => {
+                            app.player_ecs.set_model_indices_count(ecs_idx, cached_opaque_count)
+                            app.player_ecs.set_model_indices_count_alpha(ecs_idx, cached_alpha_count)
+                            p.dynamic_indices_count = cached_opaque_count
+                            p.dynamic_indices_count_alpha = cached_alpha_count
+                        }
+                        .None => {}
+                    }
+                    if upload_alpha {
+                        p.ensure_player_gpu_capacity_alpha(mut r, c.verts_a.view_of(), c.inds_a.view_of())
+                        if p.last_uploaded_alpha_geom_key != alpha_upload_key {
+                            match move r.player_interleaved_buffer_alpha.clone() {
+                                .Some(buf) => {
+let buf = buf
+                                    buf.data(mut r.app.state, 0, .U8(c.verts_a.clone()))
+                                    r.player_interleaved_buffer_alpha = .Some(buf)
+                                }
+                                .None => {}
+                            }
+                            match move r.player_index_buffer_alpha.clone() {
+                                .Some(buf) => {
+let buf = buf
+                                    buf.data(mut r.app.state, 0, .I32(c.inds_a.clone()))
+                                    r.player_index_buffer_alpha = .Some(buf)
+                                }
+                                .None => {}
+                            }
+                            p.last_uploaded_alpha_geom_key = alpha_upload_key.clone()
+                        }
+                    }
+                    return DynCounts { count_opaque: cached_opaque_count, count_alpha: cached_alpha_count }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    // Do not shallow-copy face alpha: sequences (frame-based or skeletal) can mutate faceAlphas via ALPHA transforms.
+    // Sharing would leak those mutations back into the cached base model and cause visual artifacts (e.g., "blur"/ghosting).
+    let model: rs.model.Model = rs.model.Model.copy_animated(base_model.clone(), false, true, p.remove_vertex_snapping() == .Some(true))
+    let animation_applied: bool = false
+    {
+        let seq_type: rs.config.seqtype.SeqType = app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, seq_id)?
+        let overlay_id: i32 = match overlay_seq_id.clone() {
+            .Some(v) => v,
+            .None => -1
+        }
+        let overlay_frame: i32 = match overlay_frame_idx.clone() {
+            .Some(v) => v,
+            .None => -1
+        }
+        let overlay_type: Option<rs.config.seqtype.SeqType> = if overlay_id >= 0 && overlay_frame >= 0 {
+            .Some(app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, overlay_id)?)
+        } else {
+            .None
+        }
+        animation_applied = apply_sequence_transformations_to_model(mut p, mut model, .Some(seq_type.clone()), seq_id, frame_idx, overlay_type, overlay_id, overlay_frame, mut app, interpolation.clone())?
+    }
+    model.calculate_bounds()
+    let dx: i32 = base_center_x - model.x_mid
+    let dz: i32 = base_center_z - model.z_mid
+    if (dx | dz) != 0 {
+        model.translate(dx, 0, dz)
+    }
+    model.calculate_bounds_cylinder()
+    app.player_ecs.set_animated_height(pid, model.height)
+    let texture_loader: rs.texture.TextureLoader = custom.items.clone_texture_loader(app.texture_loader)
+    let texture_id_index_map: std.Map<i32, i32> = r.texture_id_index_map.clone()
+
+    // Local-player perf: cache stable face metadata per base model, then rebuild buckets per frame.
+    let faces_opaque: Vec<render.buffer.ModelFace> = []
+    let faces_alpha: Vec<render.buffer.ModelFace> = []
+    if controlled {
+        let meta: BaseFaceMeta = match p.base_model_face_meta_cache.get_cloned(base_model_key.clone()) {
+            .Some(existing) => existing,
+            .None => {
+                // Build stable face metadata without per-frame alpha (alpha can be animated).
+                let built: BaseFaceMeta = build_base_face_meta(base_model.clone())
+                p.base_model_face_meta_cache.insert(base_model_key.clone(), built.clone())
+                built
+            }
+        }
+        let face_transparencies: Option<Vec<i32>> = model.face_alphas.clone()
+        for face0 in meta.faces.view_of() {
+            let face: render.buffer.ModelFace = face0.clone()
+            let idx: i32 = face.index
+            if idx < 0 { continue }
+            // Be conservative: if a color transform changes skip markers, honor current model state.
+            let current_skip: i32 = if idx.to_u64() < model.face_colors3.len() { model.face_colors3[idx.to_u64()] } else { 0 }
+            if current_skip == -2 { continue }
+
+            let a_val: i32 = 255
+            match face_transparencies.clone() {
+                .Some(alphas) => {
+                    if face.texture_id == -1 && idx.to_u64() < alphas.len() {
+                        a_val = 255 - (alphas[idx.to_u64()] & 255)
+                    }
+                }
+                .None => {}
+            }
+            if a_val == 0 { continue }
+            face.alpha = a_val
+
+            if render.buffer.is_model_face_transparent(texture_loader, face.clone()) {
+                faces_alpha.push(face.clone())
+            } else {
+                faces_opaque.push(face.clone())
+            }
+        }
+        p.local_faces_opaque = faces_opaque.clone()
+        p.local_faces_alpha = faces_alpha.clone()
+    } else {
+        // Non-local players: keep the simpler path (keeps cached geometry correctness).
+        let all_faces: Vec<render.buffer.ModelFace> = render.buffer.get_model_faces(model.clone())
+        for face in all_faces.view_of() {
+            if render.buffer.is_model_face_transparent(texture_loader, face.clone()) {
+                faces_alpha.push(face.clone())
+            } else {
+                faces_opaque.push(face.clone())
+            }
+        }
+    }
+
+    // Build opaque geometry. For local player, reuse SceneBuffer + typed index arrays.
+    let actor_normals: render.buffer.ActorNormalData = render.buffer.build_actor_normal_data(model.clone(), base_model.clone(), p.preserve_vanilla_normals())
+    let vertices: Vec<u8> = []
+    let indices: Vec<i32> = []
+    if controlled {
+        let scene_buf: render.buffer.SceneBuffer = match move p.local_scene_buf {
+            .Some(sb) => sb,
+            .None => render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(texture_loader), texture_id_index_map.clone(), 0, true, false)
+        }
+        reset_player_scene_buf(mut scene_buf)
+        if !faces_opaque.is_empty() {
+            scene_buf.add_model(model.clone(), faces_opaque.view_of(), .None, true, .Some(actor_normals.clone()), false, -1, render.buffer.MODEL_KIND_LOC, .None, .None)
+        }
+        vertices = scene_buf.vertex_buf.byte_array()
+        let scratch_result: (Vec<i32>, Vec<i32>) = fill_index_scratch(scene_buf.indices.clone(), move p.local_index_scratch.clone())
+        p.local_index_scratch = scratch_result.0.clone()
+        indices = scratch_result.1.clone()
+        p.local_scene_buf = .Some(scene_buf)
+    } else {
+        let scene_buf: render.buffer.SceneBuffer = render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(texture_loader), texture_id_index_map.clone(), model.vertices_count + 16, true, false)
+        if !faces_opaque.is_empty() {
+            scene_buf.add_model(model.clone(), faces_opaque.view_of(), .None, true, .Some(actor_normals.clone()), false, -1, render.buffer.MODEL_KIND_LOC, .None, .None)
+        }
+        vertices = scene_buf.vertex_buf.byte_array()
+        indices = scene_buf.indices.to_array()
+        render.buffer.SceneBuffer.release(move scene_buf)
+    }
+
+    // Ensure GPU buffers have enough capacity. Recreate and rebind VAO if needed.
+    if upload_opaque {
+        p.ensure_player_gpu_capacity(mut r, vertices.view_of(), indices.view_of())
+        if !vertices.is_empty() {
+            match move r.player_interleaved_buffer.clone() {
+                .Some(buf) => {
+let buf = buf
+                    buf.data(mut r.app.state, 0, .U8(vertices.clone()))
+                    r.player_interleaved_buffer = .Some(buf)
+                }
+                .None => {}
+            }
+        }
+        if !indices.is_empty() {
+            match move r.player_index_buffer.clone() {
+                .Some(buf) => {
+let buf = buf
+                    buf.data(mut r.app.state, 0, .I32(indices.clone()))
+                    r.player_index_buffer = .Some(buf)
+                }
+                .None => {}
+            }
+        }
+        p.last_uploaded_opaque_geom_key = opaque_upload_key.clone()
+    }
+    r.player_draw_ranges = .Some([render.new_draw_range(0, indices.len().to_i32(), 1)])
+    r.player_draw_ranges_alpha = .Some([render.new_draw_range(0, 0, 1)])
+    // Snapshot opaque geometry before local scratch buffers are potentially reused
+    // for alpha geometry generation later in this function.
+    let cache_opaque_verts: Vec<u8> = match cache_key.clone() {
+        .Some(_) => vertices.clone(),
+        .None => []
+    }
+    let cache_opaque_inds: Vec<i32> = match cache_key.clone() {
+        .Some(_) => indices.clone(),
+        .None => []
+    }
+    // Update ECS with new counts (opaque now, alpha updated after potential alpha build)
+    match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(ecs_idx) => {
+            let idx_count: i32 = if indices.len().to_i32() < 0 { 0 } else { indices.len().to_i32() }
+            app.player_ecs.set_model_indices_count(ecs_idx, idx_count)
+            p.dynamic_indices_count = idx_count
+            // Alpha count will be set below if we actually built alpha geometry
+        }
+        .None => {}
+    }
+
+    // Transparent faces (alpha): build whenever present so wearable details
+    // (e.g., wing fins on Primordial/Pegasian boots) render in the player alpha pass.
+    let vertices_alpha: Vec<u8> = []
+    let indices_alpha: Vec<i32> = []
+    if !faces_alpha.is_empty() {
+        if controlled {
+            let scene_buf: render.buffer.SceneBuffer = match move p.local_scene_buf {
+                .Some(sb) => sb,
+                .None => render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(texture_loader), texture_id_index_map.clone(), 0, true, false)
+            }
+            reset_player_scene_buf(mut scene_buf)
+            scene_buf.add_model(model.clone(), faces_alpha.view_of(), .None, true, .Some(actor_normals.clone()), false, -1, render.buffer.MODEL_KIND_LOC, .None, .None)
+            vertices_alpha = scene_buf.vertex_buf.byte_array()
+            let scratch_result: (Vec<i32>, Vec<i32>) = fill_index_scratch(scene_buf.indices.clone(), move p.local_index_scratch_alpha.clone())
+            p.local_index_scratch_alpha = scratch_result.0.clone()
+            indices_alpha = scratch_result.1.clone()
+            p.local_scene_buf = .Some(scene_buf)
+        } else {
+            let scene_buf_a: render.buffer.SceneBuffer = render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(texture_loader), texture_id_index_map.clone(), model.vertices_count + 16, true, false)
+            scene_buf_a.add_model(model.clone(), faces_alpha.view_of(), .None, true, .Some(actor_normals.clone()), false, -1, render.buffer.MODEL_KIND_LOC, .None, .None)
+            vertices_alpha = scene_buf_a.vertex_buf.byte_array()
+            indices_alpha = scene_buf_a.indices.to_array()
+            render.buffer.SceneBuffer.release(move scene_buf_a)
+        }
+        if upload_alpha {
+            p.ensure_player_gpu_capacity_alpha(mut r, vertices_alpha.view_of(), indices_alpha.view_of())
+            match move r.player_interleaved_buffer_alpha.clone() {
+                .Some(buf) => {
+let buf = buf
+                    buf.data(mut r.app.state, 0, .U8(vertices_alpha.clone()))
+                    r.player_interleaved_buffer_alpha = .Some(buf)
+                }
+                .None => {}
+            }
+            match move r.player_index_buffer_alpha.clone() {
+                .Some(buf) => {
+let buf = buf
+                    buf.data(mut r.app.state, 0, .I32(indices_alpha.clone()))
+                    r.player_index_buffer_alpha = .Some(buf)
+                }
+                .None => {}
+            }
+            p.last_uploaded_alpha_geom_key = alpha_upload_key.clone()
+        }
+        // Update ECS and local counters for alpha counts
+        match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+            .Some(ecs_idx) => {
+                app.player_ecs.set_model_indices_count_alpha(ecs_idx, indices_alpha.len().to_i32())
+            }
+            .None => {}
+        }
+        p.dynamic_indices_count_alpha = indices_alpha.len().to_i32()
+    } else {
+        if upload_alpha {
+            if p.last_uploaded_alpha_geom_key != alpha_upload_key {
+                match move r.player_interleaved_buffer_alpha.clone() {
+                    .Some(buf) => {
+let buf = buf
+                        buf.data(mut r.app.state, 0, .U8(vertices_alpha.clone()))
+                        r.player_interleaved_buffer_alpha = .Some(buf)
+                    }
+                    .None => {}
+                }
+                match move r.player_index_buffer_alpha.clone() {
+                    .Some(buf) => {
+let buf = buf
+                        buf.data(mut r.app.state, 0, .I32(indices_alpha.clone()))
+                        r.player_index_buffer_alpha = .Some(buf)
+                    }
+                    .None => {}
+                }
+                p.last_uploaded_alpha_geom_key = alpha_upload_key.clone()
+            }
+        }
+        p.dynamic_indices_count_alpha = 0
+    }
+
+    let result: DynCounts = DynCounts { count_opaque: indices.len().to_i32(), count_alpha: indices_alpha.len().to_i32() }
+    match cache_key.clone() {
+        .Some(key) => {
+            if animation_applied || seq_id < 0 {
+                let cache_alpha_verts: Vec<u8> = vertices_alpha.clone()
+                let cache_alpha_inds: Vec<i32> = indices_alpha.clone()
+                p.geom_cache.insert(key.clone(), CachedPlayerGeom {
+                    logical_height: model.height,
+                    verts: cache_opaque_verts.clone(),
+                    inds: cache_opaque_inds.clone(),
+                    verts_a: cache_alpha_verts,
+                    inds_a: cache_alpha_inds
+                })
+                while p.geom_cache.len() > 384u64 {
+                    match try p.geom_cache.key_at(0u64) {
+                        .Ok(oldest) => {
+                            p.geom_cache.remove(oldest)
+                        }
+                        .Err(_) => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    rs.texture.TextureLoader.release(move texture_loader)
+    result
+}
+
+fn build_base_face_meta(base_model: rs.model.Model) -> BaseFaceMeta {
+    let faces: Vec<render.buffer.ModelFace> = []
+    let priorities: Option<Vec<i32>> = base_model.face_render_priorities.clone()
+    let layers: Option<Vec<i32>> = base_model.face_render_layers.clone()
+    let textures: Option<Vec<i32>> = base_model.face_textures.clone()
+    let index: i32 = 0
+    while index < base_model.face_count {
+        let idx: u64 = index.to_u64()
+        let hsl_c: i32 = if idx < base_model.face_colors3.len() { base_model.face_colors3[idx] } else { 0 }
+        if hsl_c != -2 {
+            let texture_id: i32 = match textures.clone() {
+                .Some(t) => if idx < t.len() { t[idx] } else { -1 },
+                .None => -1
+            }
+            let priority: i32 = match priorities.clone() {
+                .Some(pr) => if idx < pr.len() { pr[idx] } else { 0 },
+                .None => 0
+            }
+            let render_layer: Option<i32> = match layers.clone() {
+                .Some(l) => if idx < l.len() { .Some(l[idx]) } else { .None },
+                .None => .None
+            }
+            faces.push(render.buffer.ModelFace { index, alpha: 255, priority, render_layer, texture_id })
+        }
+        index += 1
+    }
+    BaseFaceMeta { faces }
+}

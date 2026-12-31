@@ -1,0 +1,182 @@
+// The world's own sprites: built-in `data/sprites` images from id 30000 and cache-editor uploads
+// from id 2000000. The first time a component shows one, the client fetches `/api/sprites/<id>`
+// and draws it as a sprite override. Fetches are `host.Http` requests completed through
+// `sprite_fetched`; a failed id is asked for again after RETRY_MS. State lives on game.App.
+namespace custom.sprites
+
+/// Server-sprite ids start here (matching `LocalTile.SERVER_MAP_ICON_SPRITE_START`).
+pub const SERVER_SPRITE_START: i32 = 30000
+
+/// HTTP request ids this store owns on the shared `tsps_http_done` channel
+/// (the content API counts from 1, packs from 6000000, forum from 7000000).
+pub const SPRITE_FETCH_REQ_BASE: i32 = 5000000
+
+const RETRY_MS: f64 = 10000.0
+const FETCH_TIMEOUT_MS: i32 = 30000
+// Ids in this range are never asked for (they are not world sprites).
+const EDITOR_RANGE_START: i32 = 2500000
+const EDITOR_RANGE_END: i32 = 2599999
+
+/// One in-flight sprite fetch: which sprite, and the world generation it started in.
+@derive(Copy, Eq, Show)
+priv struct SpriteRequest {
+    pub sprite_id: i32
+    pub generation: i32
+}
+
+/// The world's sprite-fetch state (held on `game.App` as `server_sprites`).
+pub struct ServerSprites {
+    priv requested: std.Set<i32> = std.Set.new()
+    priv loaded: std.Set<i32> = std.Set.new()
+    priv retry_after: std.Map<i32, f64> = std.Map.new()
+    priv pending: std.Map<i32, SpriteRequest> = std.Map.new()
+    priv connection: i32 = -1
+    priv generation: i32 = 0
+    priv next_req: i32 = SPRITE_FETCH_REQ_BASE
+}
+
+pub fn ServerSprites.new() -> ServerSprites {
+    ServerSprites {}
+}
+
+/// Remove the previous world's images before any widget can reuse its sprite overrides.
+pub fn ServerSprites.reset(mut s: ServerSprites, mut overrides: widgets.gl.SpriteOverrides) {
+    s.generation += 1
+    s.connection = -1
+    s.requested.clear()
+    s.retry_after.clear()
+    s.pending.clear()
+    for id in s.loaded.items() {
+        overrides.remove_sprite_override(id)
+    }
+    s.loaded.clear()
+}
+
+pub fn ServerSprites.roll_connection(mut s: ServerSprites, mut overrides: widgets.gl.SpriteOverrides, conn: i32) {
+    if conn == s.connection {
+        return
+    }
+    // Another world may have other sprites under the same ids.
+    s.reset(mut overrides)
+    s.connection = conn
+}
+
+/// Installs a sprite the page already has (`data:image/png;base64,...` follows in the url).
+pub fn ServerSprites.install_plugin_sprite(mut s: ServerSprites, mut overrides: widgets.gl.SpriteOverrides, conn: i32, id: i32, png: str) needs { host.Images } {
+    s.roll_connection(mut overrides, conn)
+    s.requested.insert(id)
+    s.loaded.insert(id)
+    overrides.add_sprite_override(id, "data:image/png;base64,${png}")
+}
+
+/// Fetches sprite `id` from the connected world once, if it is in the world's range.
+/// `conn` is the current connection's id; a change rolls to the new world first.
+pub fn ServerSprites.request_server_sprite(mut s: ServerSprites, mut overrides: widgets.gl.SpriteOverrides, conn: i32, id: i32) needs { host.Http, host.Clock } {
+    if id < SERVER_SPRITE_START {
+        return
+    }
+    s.roll_connection(mut overrides, conn)
+    if s.requested.contains(id) {
+        // A failed id becomes fetchable again once its retry time has passed.
+        match s.retry_after.get_cloned(id) {
+            .Some(at) => {
+                if host.Clock.now_ms() >= at {
+                    s.requested.remove(id)
+                    s.retry_after.remove(id)
+                } else {
+                    return
+                }
+            },
+            .None => return,
+        }
+    }
+    if id >= EDITOR_RANGE_START && id <= EDITOR_RANGE_END {
+        return
+    }
+    s.requested.insert(id)
+    let req: i32 = s.next_req
+    s.next_req += 1
+    s.pending.insert(req, SpriteRequest { sprite_id: id, generation: s.generation })
+    host.Http.get(req, "/api/sprites/${id}", FETCH_TIMEOUT_MS)
+}
+
+/// Whether `req` is an in-flight sprite fetch (the drain's claim check).
+pub fn ServerSprites.has_pending(s: ServerSprites, req: i32) -> bool {
+    s.pending.get_view(req).is_some()
+}
+
+/// Fetches sprite `id` over the live socket's content channel instead of
+/// HTTP (`request_server_sprite` above): over WebRTC there is no HTTP
+/// origin for `/api/sprites/<id>`, so the fetch rides
+/// `host.Net.fetch_content` on `content_conn` (the live game connection)
+/// and lands through `sprite_fetched` like any other completion. The
+/// de-dupe/retry bookkeeping is the same.
+pub fn ServerSprites.request_server_sprite_webrtc(mut s: ServerSprites, mut overrides: widgets.gl.SpriteOverrides, conn: i32, id: i32, content_conn: i32) needs { host.Net, host.Clock } {
+    if id < SERVER_SPRITE_START {
+        return
+    }
+    s.roll_connection(mut overrides, conn)
+    if s.requested.contains(id) {
+        match s.retry_after.get_cloned(id) {
+            .Some(at) => {
+                if host.Clock.now_ms() >= at {
+                    s.requested.remove(id)
+                    s.retry_after.remove(id)
+                } else {
+                    return
+                }
+            },
+            .None => return,
+        }
+    }
+    if id >= EDITOR_RANGE_START && id <= EDITOR_RANGE_END {
+        return
+    }
+    s.requested.insert(id)
+    let req: i32 = s.next_req
+    s.next_req += 1
+    s.pending.insert(req, SpriteRequest { sprite_id: id, generation: s.generation })
+    host.Net.fetch_content(content_conn, req, "/api/sprites/${id}")
+}
+
+/// One sprite-fetch completion, reported: true when `req` was one of
+/// this store's fetches (the completion drain's routing signal).
+pub fn ServerSprites.complete_sprite_fetch(mut s: ServerSprites, mut overrides: widgets.gl.SpriteOverrides, req: i32, status: i32, body: [u8]) -> bool needs { host.Images, host.Log, host.Clock } {
+    if !s.pending.contains(req) {
+        return false
+    }
+    s.sprite_fetched(mut overrides, req, status, body)
+    true
+}
+
+/// Completion of a sprite fetch (`tsps_http_done`). A reply from an older world, or one
+/// without a `png` string, draws nothing; a failure warns once and retries after RETRY_MS.
+pub fn ServerSprites.sprite_fetched(mut s: ServerSprites, mut overrides: widgets.gl.SpriteOverrides, req: i32, status: i32, body: [u8]) needs { host.Images, host.Log, host.Clock } {
+    let .Some(started) = s.pending.remove(req) else {
+        return
+    }
+    if started.generation != s.generation {
+        return
+    }
+    let png: Option<str> = if status >= 200 && status < 300 {
+        match try std.json.Value.parse_bytes(body) {
+            .Ok(v) => match v.get_view("png") {
+                .Some(field) => field.as_str(),
+                .None => .None,
+            },
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    match png {
+        .Some(png) => {
+            s.loaded.insert(started.sprite_id)
+            overrides.add_sprite_override(started.sprite_id, "data:image/png;base64,${png}")
+        },
+        .None => {
+            host.Log.line("[sprites] couldn't load sprite ${started.sprite_id} from the world")
+            s.retry_after.insert(started.sprite_id, host.Clock.now_ms() + RETRY_MS)
+        },
+    }
+}

@@ -1,0 +1,426 @@
+// game/sailing/HeadingIndicator.ts — the helm's heading indicator: while
+// clicks steer (the heading interaction mode), a white arrow around the
+// boat points at the heading a click under the mouse would set, and a
+// click leaves a yellow arrow at the heading it set for a moment. The
+// two show independently. The models are the cache's graphics defaults
+// pair. One instance lives in `game.App.heading_indicator`.
+//
+// Divergences forced by the port (behaviour identical): the boat is
+// passed as scalars (its WorldEntity position) rather than the entity
+// object; the raised-deck branch is dropped with the plugin system
+// (content.Hooks.raised_deck always answers none, so `always` is false
+// and sizes/surface height always come from the view/sample); the
+// __headingDebug console logging is dropped (debug_state/deck_state keep
+// the data it printed); model/sea-pick/height lookups are function
+// parameters the caller supplies per frame.
+namespace game.sailing
+
+const FINE_UNITS_PER_TILE: f64 = 128.0
+/// Helm headings are 16 steps of 128 angle units.
+const HEADING_STEP: i32 = 128
+/// How long the yellow arrow stays where a heading was set (live shows it
+/// for "a few ticks" after the click; two ticks until a capture or video
+/// says otherwise).
+pub const HEADING_FLASH_MS: f64 = 1200.0
+/// Lifts the arrows off the water so the sea surface doesn't hide them.
+const SURFACE_LIFT_TILES: f64 = 0.02
+
+/// Triangles of one colour, in world tile units: x, height (negative is
+/// up), y per vertex.
+@derive(Eq)
+pub struct OverlayTriangleBatch {
+    pub rgba: [f64; 4]
+    pub positions: Vec<f64> = [],
+}
+
+/// One colour's triangles of an arrow model, in model space (x, y, z per
+/// vertex, three vertices per triangle).
+pub struct ArrowPart {
+    pub rgba: [f64; 4]
+    pub vertices: Vec<i32> = [],
+}
+
+/// Flattens a heading indicator model into one list of triangles per face
+/// colour. OSRS face alpha is transparency: 0 is opaque. Colour comes
+/// from the palette's HSL table (0 outside it). Out-of-range face data
+/// (corrupt cache) reads vertex 0, where JS read undefined.
+pub fn arrow_parts(model: view rs.model.ModelData, palette: rs.util.Palette) -> Vec<ArrowPart> {
+    let by_colour: std.OrderedMap<i64, ArrowPart> = std.OrderedMap.new()
+    let alphas: Vec<i32> = match model.face_alphas.clone() {
+        .Some(a) => a,
+        .None => [],
+    }
+    let face: i32 = 0
+    while face < model.face_count {
+        let fi = face.to_u64()
+        let hsl = if fi < model.face_colors.len() { model.face_colors[fi] & 0xffff } else { 0 }
+        let rgb = palette.rgb_at(hsl)
+        let alpha_byte = if fi < alphas.len() { alphas[fi] & 0xff } else { 0 }
+        let opacity = 1.0 - alpha_byte.to_f64() / 255.0
+        let key = rgb.to_i64() * 256 + alpha_byte.to_i64()
+        let part = match by_colour.get_cloned(key) {
+            .Some(p) => p,
+            .None => ArrowPart {
+                rgba: [
+                    ((rgb >> 16) & 0xff).to_f64() / 255.0,
+                    ((rgb >> 8) & 0xff).to_f64() / 255.0,
+                    (rgb & 0xff).to_f64() / 255.0,
+                    opacity,
+                ],
+            },
+        }
+        let indices: [i32; 3] = [
+            vertex_at(model.indices1.view_of(), fi),
+            vertex_at(model.indices2.view_of(), fi),
+            vertex_at(model.indices3.view_of(), fi),
+        ]
+        let v: u64 = 0
+        while v < 3 {
+            let idx = indices[v].to_u64()
+            part.vertices.push(vertex_at(model.vertices_x.view_of(), idx))
+            part.vertices.push(vertex_at(model.vertices_y.view_of(), idx))
+            part.vertices.push(vertex_at(model.vertices_z.view_of(), idx))
+            v += 1
+        }
+        by_colour.insert(key, part)
+        face += 1
+    }
+    by_colour.values()
+}
+
+fn vertex_at(values: [i32], index: u64) -> i32 {
+    if index < values.len() { values[index] } else { 0 }
+}
+
+/// Places an arrow model around the boat, pointing outward along `angle`
+/// (0 south, 512 west, 1024 north, 1536 east). The model's tip is at its
+/// lowest z, so model z runs back toward the boat and model x runs
+/// sideways. Centre is in fine units (1/128 tile); surface_height is in
+/// tiles, negative up.
+pub fn place_arrow(mut out: Vec<OverlayTriangleBatch>, parts: [ArrowPart], centre_x: f64, centre_y: f64, radius: f64, angle: i32, surface_height: f64) {
+    let theta = (angle & 2047).to_f64() * std.f64.PI / 1024.0
+    let dir_x = -std.f64.sin(theta)
+    let dir_y = -std.f64.cos(theta)
+    let part_index: u64 = 0
+    while part_index < parts.len() {
+        let part = parts[part_index].clone()
+        let positions: Vec<f64> = []
+        let i: u64 = 0
+        while i < part.vertices.len() {
+            let side = part.vertices[i].to_f64()
+            let height = part.vertices[i + 1].to_f64()
+            let along = radius - part.vertices[i + 2].to_f64()
+            let x = centre_x + dir_x * along + dir_y * side
+            let y = centre_y + dir_y * along - dir_x * side
+            positions.push(x / FINE_UNITS_PER_TILE)
+            positions.push(surface_height + height / FINE_UNITS_PER_TILE - SURFACE_LIFT_TILES)
+            positions.push(y / FINE_UNITS_PER_TILE)
+            i += 3
+        }
+        out.push(OverlayTriangleBatch { rgba: part.rgba, positions: positions })
+        part_index += 1
+    }
+}
+
+/// Whether a world point (fine units) lies on a boat's own footprint (its
+/// world entity's zones).
+pub fn is_over_boat(boat_x: i32, boat_z: i32, orientation: i32, size_x: i32, size_z: i32, x: f64, y: f64) -> bool {
+    let theta = orientation.to_f64() * std.f64.PI / 1024.0
+    let dx = x - boat_x.to_f64()
+    let dy = y - boat_z.to_f64()
+    let local_x = dx * std.f64.cos(theta) - dy * std.f64.sin(theta)
+    let local_y = dy * std.f64.cos(theta) + dx * std.f64.sin(theta)
+    local_x.abs() <= size_x.to_f64() * 64.0 && local_y.abs() <= size_z.to_f64() * 64.0
+}
+
+/// A boat's placed position: fine-unit x/z and RS orientation.
+@derive(Copy, Eq, Show)
+pub struct BoatPosition {
+    pub x: i32 = 0
+    pub z: i32 = 0
+    pub orientation: i32 = 0
+    pub has_position: bool = false,
+}
+
+/// One frame's indicator inputs (the TS HeadingIndicatorFrame, with the
+/// boat flattened to scalars; see the file header).
+pub struct HeadingIndicatorFrame {
+    pub now: f64 = 0.0
+    /// Shows the white arrow in every mode, not only at a helm.
+    pub always: bool = false
+    /// The boat the local player stands on, with its footprint in tiles.
+    pub boat: BoatPosition = BoatPosition {}
+    pub boat_index: i32 = -1
+    pub size_x: i32 = 0
+    pub size_z: i32 = 0
+    /// Water height at the boat, in tile units (as the overlays sample it).
+    pub surface_height: f64 = 0.0
+    /// Where the mouse meets the sea, in world fine units, when over the view.
+    pub mouse_sea_point: Option<(f64, f64)> = .None,
+}
+
+/// A heading the player set by clicking, and when.
+@derive(Copy, Eq, Show)
+pub struct HeadingFlash {
+    pub heading: i32 = 0
+    pub at: f64 = 0.0,
+}
+
+/// The helm heading indicator's state.
+pub struct HeadingIndicator {
+    priv models: [i32; 2] = [-1, -1]
+    priv parts: std.Map<i32, Vec<ArrowPart>> = std.Map.new()
+    priv flash: Option<HeadingFlash> = .None
+    /// How loading the models from the graphics defaults went.
+    pub load_status: str = "not started",
+}
+
+pub fn HeadingIndicator.new() -> HeadingIndicator {
+    HeadingIndicator {}
+}
+
+pub fn HeadingIndicator.set_models(mut h: HeadingIndicator, models: [i32; 2]) {
+    h.models = models
+    h.parts.clear()
+}
+
+/// A click set a heading (0-15); the yellow arrow shows it.
+pub fn HeadingIndicator.on_heading_set(mut h: HeadingIndicator, heading: i32, now: f64) {
+    h.flash = .Some(HeadingFlash { heading: heading & 15, at: now })
+}
+
+/// The heading set within the last `within_ms`, for the minimap.
+pub fn HeadingIndicator.sent_heading(h: HeadingIndicator, now: f64, within_ms: f64) -> Option<i32> {
+    match h.flash {
+        .Some(f) => {
+            if now - f.at < within_ms { .Some(f.heading) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// This frame's arrows, or None when there are none.
+pub fn HeadingIndicator.build(mut h: HeadingIndicator, frame: HeadingIndicatorFrame, modes: game.InteractionModes, palette: rs.util.Palette, get_model: (i32) -> Option<rs.model.ModelData>) -> Option<Vec<OverlayTriangleBatch>> {
+    let out: Vec<OverlayTriangleBatch> = []
+    let radius = std.num.max(frame.size_x, frame.size_z).to_f64() * FINE_UNITS_PER_TILE / 2.0
+    let white_id = h.models[0]
+    let yellow_id = h.models[1]
+    match frame.mouse_sea_point.clone() {
+        .Some(mouse) => {
+            let over_boat = is_over_boat(frame.boat.x, frame.boat.z, frame.boat.orientation, frame.size_x, frame.size_z, mouse.0, mouse.1)
+            let world = if over_boat { frame.boat_index } else { game.INTERACTION_WORLD_ROOT }
+            let heading = game.sailing.heading_index_toward(frame.boat.x, frame.boat.z, mouse.0.to_i32(), mouse.1.to_i32())
+            match heading {
+                .Some(hd) => {
+                    if frame.always || modes.tile_mode(world) == game.TileInteractionMode.value(.Heading) {
+                        if h.parts_for(white_id, palette, get_model) {
+                            match h.parts.get_view(white_id) {
+                                .Some(parts) => place_arrow(mut out, parts.view_of(), frame.boat.x.to_f64(), frame.boat.z.to_f64(), radius, hd * HEADING_STEP, frame.surface_height),
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match h.flash {
+        .Some(f) => {
+            if frame.now - f.at > HEADING_FLASH_MS {
+                h.flash = .None
+            }
+        }
+        .None => {}
+    }
+    let flash_heading = match h.flash {
+        .Some(f) => f.heading,
+        .None => -1,
+    }
+    if flash_heading >= 0 && h.parts_for(yellow_id, palette, get_model) {
+        match h.parts.get_view(yellow_id) {
+            .Some(parts) => place_arrow(mut out, parts.view_of(), frame.boat.x.to_f64(), frame.boat.z.to_f64(), radius, flash_heading * HEADING_STEP, frame.surface_height),
+            .None => {}
+        }
+    }
+    if out.len() > 0 { .Some(out) } else { .None }
+}
+
+/// Loads (and caches) one arrow model's parts; whether they are available.
+pub fn HeadingIndicator.parts_for(mut h: HeadingIndicator, model_id: i32, palette: rs.util.Palette, get_model: (i32) -> Option<rs.model.ModelData>) -> bool {
+    if model_id < 0 {
+        return false
+    }
+    if h.parts.contains(model_id) {
+        return true
+    }
+    match get_model(model_id) {
+        .Some(model) => {
+            let parts = arrow_parts(model, palette)
+            h.parts.insert(model_id, parts)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// The indicator's debug snapshot (the TS debugState object).
+pub struct HeadingDebugState {
+    pub models: [i32; 2] = [-1, -1]
+    pub load_status: str = ""
+    pub loaded: Vec<bool> = []
+    pub flash_heading: Option<i32> = .None
+    pub flash_at: Option<f64> = .None,
+}
+
+pub fn HeadingIndicator.debug_state(h: HeadingIndicator, model_loaded: (i32) -> bool) -> HeadingDebugState {
+    let loaded: Vec<bool> = []
+    let id: u64 = 0
+    while id < 2 {
+        let model_id = h.models[id]
+        loaded.push(model_id >= 0 && model_loaded(model_id))
+        id += 1
+    }
+    let flash_heading: Option<i32> = match h.flash {
+        .Some(f) => std.Option.Some(f.heading),
+        .None => .None,
+    }
+    let flash_at: Option<f64> = match h.flash {
+        .Some(f) => .Some(f.at),
+        .None => .None,
+    }
+    HeadingDebugState {
+        models: h.models,
+        load_status: h.load_status.clone(),
+        loaded: loaded,
+        flash_heading: flash_heading,
+        flash_at: flash_at,
+    }
+}
+
+/// Where a boat deck's square is in the MapManager's pipeline (the TS
+/// deckState debug helper): presence flags only.
+@derive(Copy, Eq, Show)
+pub struct DeckDebugState {
+    pub has_map_manager: bool = false
+    pub overlay_record: Option<bool> = .None
+    pub square: bool = false
+    pub can_render: Option<bool> = .None
+    pub loading: bool = false
+    pub draw_list: bool = false
+    pub visible: bool = false,
+}
+
+/// A deck's debug state from the manager, its overlay record presence, and
+/// the stats frame count (None when no stats).
+pub fn deck_state(map_manager: game.MapManager, overlay_present: Option<bool>, stats_frame_count: Option<i32>, entity_index: i32) -> DeckDebugState {
+    let map_x = 200 + entity_index
+    let map_id = rs.map.get_map_square_id(map_x, map_x)
+    let square = map_manager.map_squares.get_cloned(map_id)
+    let can_render: Option<bool> = match square.clone() {
+        .Some(sq) => match stats_frame_count {
+            .Some(fc) => std.Option.Some(sq.can_render(fc)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let visible = false
+    for id in map_manager.visible_map_ids.view_of() {
+        if id == map_id {
+            visible = true
+        }
+    }
+    DeckDebugState {
+        has_map_manager: true,
+        overlay_record: overlay_present,
+        square: square.is_some(),
+        can_render: can_render,
+        loading: map_manager.loading_map_ids.contains(map_id),
+        draw_list: map_manager.world_entity_map_ids.contains(map_id),
+        visible: visible,
+    }
+}
+
+/// This frame's heading indicator triangles for a renderer, or None off a
+/// boat. The pieces the TS read off the client are parameters: the boat
+/// index/position and its view size (resolved from the ECS and world-view
+/// manager by the caller), the mouse point and menu/camera state, the
+/// exact-plane height sample, the sea pick, and the model loader.
+pub fn heading_indicator_triangles(mut indicator: HeadingIndicator, modes: game.InteractionModes, palette: rs.util.Palette, now: f64, boat_index: i32, boat: Option<BoatPosition>, view_size: Option<(i32, i32)>, mouse: Option<(f64, f64)>, menu_open: bool, camera_contains: bool, sample_height_at_exact_plane: (f64, f64, i32) -> f64, pick_sea_point_at: (i32, f64, f64) -> Option<(f64, f64)>, get_model: (i32) -> Option<rs.model.ModelData>) -> Option<Vec<OverlayTriangleBatch>> {
+    if boat_index < 0 {
+        return .None
+    }
+    let boat = match boat {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    if !boat.has_position {
+        return .None
+    }
+    let (size_x, size_z) = match view_size {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let mouse_sea_point: Option<(f64, f64)> = match mouse {
+        .Some(m) => {
+            if m.0 >= 0.0 && m.1 >= 0.0 && !menu_open && camera_contains {
+                pick_sea_point_at(boat_index, m.0, m.1)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    indicator.build(HeadingIndicatorFrame {
+        now: now,
+        boat: boat,
+        boat_index: boat_index,
+        size_x: size_x,
+        size_z: size_z,
+        surface_height: sample_height_at_exact_plane(boat.x.to_f64() / FINE_UNITS_PER_TILE, boat.z.to_f64() / FINE_UNITS_PER_TILE, 0),
+        mouse_sea_point: mouse_sea_point,
+    }, modes, palette, get_model)
+}
+
+/// The renderer-direct form of `heading_indicator_triangles`: the caller
+/// pass its renderer and app, and the height sample / sea pick go through
+/// them directly (no capturing closures).
+pub fn heading_indicator_triangles_with_renderer(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut indicator: HeadingIndicator, modes: game.InteractionModes, palette: rs.util.Palette, now: f64, boat_index: i32, boat: Option<BoatPosition>, view_size: Option<(i32, i32)>, mouse: Option<(f64, f64)>, menu_open: bool, camera_contains: bool, get_model: (i32) -> Option<rs.model.ModelData>) -> Option<Vec<OverlayTriangleBatch>> needs { host.Cache, host.Log, host.Clock } {
+    if boat_index < 0 {
+        return .None
+    }
+    let boat = match boat {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    if !boat.has_position {
+        return .None
+    }
+    let (size_x, size_z) = match view_size {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let mouse_sea_point: Option<(f64, f64)> = match mouse {
+        .Some(m) => {
+            if m.0 >= 0.0 && m.1 >= 0.0 && !menu_open && camera_contains {
+                match r.pick_sea_point(mut app, boat_index, m.0, m.1) {
+                    .Some(p) => .Some((p.x, p.y)),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    indicator.build(HeadingIndicatorFrame {
+        now: now,
+        boat: boat,
+        boat_index: boat_index,
+        size_x: size_x,
+        size_z: size_z,
+        surface_height: r.sample_height_at_exact_plane(mut app, boat.x.to_f64() / FINE_UNITS_PER_TILE, boat.z.to_f64() / FINE_UNITS_PER_TILE, 0),
+        mouse_sea_point: mouse_sea_point,
+    }, modes, palette, get_model)
+}

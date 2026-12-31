@@ -1,0 +1,1537 @@
+// widgets/menu/utils.ts: widget menu entries (ops, target verbs, pause
+// buttons, shift-click drop) and point hit-testing over the widget tree.
+//
+// Blood adaptations: widgets are uids in the widgets.WidgetManager's flat store;
+// traversal returns uids and writes abs positions back through
+// widget_mut/replace_widget clone-outs. The TS callbacks
+// (getWidgetFlags/getWidgetOpMask/getWidgetByUid/getStaticChildren/
+// getInterfaceParentRoots/isInputCaptureWidget) become manager methods
+// and explicit params: flags/masks resolve through the manager, mounts
+// are a container-uid -> root-uids map view, input capture is a uid list.
+// ClientState statics and the installed obj-type lookup closure become
+// MenuSelectionState, filled by the caller (obj_shift_click_index is
+// MenuEngine's getShiftClickActionIndex resolved from the ObjType).
+// Plugin menu transforms are dropped: transform_widget_menu_entries is
+// the shift-click drop only (the identity branch otherwise).
+namespace widgets.menu
+
+/// One menu entry (`SimpleMenuEntry`). `widget_uid` is the TS stacked-IF1
+/// entry's widget reference, as a uid (-1 = none).
+pub struct SimpleMenuEntry {
+    pub option: str,
+    pub option_text: Option<str> = .None,
+    pub target: Option<str> = .None,
+    /// 1-based widget op index; 0 for target-verb entries.
+    pub op_index: Option<i32> = .None,
+    /// 1-based submenu row index (TS opSubIndex); None for plain rows.
+    pub op_sub_index: Option<i32> = .None,
+    /// 57 (CC_OP) or 1007 (low priority).
+    pub opcode: Option<i32> = .None,
+    pub force_left_click: bool = false,
+    pub sub_options: Vec<str> = [],
+    pub swap_pinned: bool = false,
+    pub widget_uid: i32 = -1
+}
+
+/// The GL renderer's menu-open carrier (5.widgets-gl-a's shape; there is
+/// no MenuEntrySimple in the TS tree — TS has utils' SimpleMenuEntry above
+/// and rs.MenuEntry/OsrsMenuEntry). Fields gl-a fills at menu open:
+/// opcode (plain, 0 = none), target_id/map_x/map_y (world-click payload,
+/// 0 when absent), on_click (click-registry action), menu_state_index
+/// (-1 = unregistered). Convert at the boundary with from/to_simple_entry;
+/// stacking must happen on SimpleMenuEntry first (it carries widget_uid).
+pub struct MenuEntrySimple {
+    pub option: str,
+    pub target: Option<str> = .None,
+    pub option_text: Option<str> = .None,
+    pub opcode: i32 = 0,
+    pub target_id: i32 = 0,
+    pub map_x: i32 = 0,
+    pub map_y: i32 = 0,
+    pub on_click: widgets.gl.click_registry.ClickAction = .None,
+    pub menu_state_index: i32 = -1
+}
+
+/// SimpleMenuEntry -> MenuEntrySimple. Drops op_index, sub_options,
+/// force_left_click, swap_pinned and widget_uid (no carrier fields);
+/// opcode None becomes 0.
+pub fn MenuEntrySimple.from_simple_entry(entry: SimpleMenuEntry, on_click: widgets.gl.click_registry.ClickAction) -> MenuEntrySimple {
+    MenuEntrySimple {
+        option: entry.option.clone(),
+        target: entry.target.clone(),
+        option_text: entry.option_text.clone(),
+        opcode: entry.opcode ?? 0,
+        on_click: on_click.clone(),
+    }
+}
+
+/// MenuEntrySimple -> SimpleMenuEntry. Drops target_id, map_x/map_y,
+/// on_click and menu_state_index; opcode 0 becomes None.
+pub fn MenuEntrySimple.to_simple_entry(s: MenuEntrySimple) -> SimpleMenuEntry {
+    SimpleMenuEntry {
+        option: s.option.clone(),
+        option_text: s.option_text.clone(),
+        target: s.target.clone(),
+        opcode: if s.opcode != 0 { .Some(s.opcode) } else { .None },
+    }
+}
+
+/// Selection/shift-click facts from ClientState, per call.
+pub struct MenuSelectionState {
+    pub spell_selected: bool = false,
+    pub item_selected: i32 = 0,
+    pub spell_target_mask: i32 = 0,
+    pub spell_action_name: Option<str> = .None,
+    pub spell_name: str = "",
+    pub shift_click_drop: bool = false,
+    pub shift_pressed: bool = false,
+    /// getShiftClickActionIndex(obj) for the hovered item, -1 = none.
+    pub obj_shift_click_index: i32 = -1
+}
+
+/// Root render transform (fit-to-viewport scaling).
+pub struct RootRenderTransform {
+    pub scale_x: f64,
+    pub scale_y: f64,
+    pub offset_x: i32,
+    pub offset_y: i32
+}
+
+struct HitClip {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32
+}
+
+struct WidgetOp {
+    text: str,
+    index: i32
+}
+
+/// Widget ops with 0-based index above targetPriority use opcode 1007.
+const WIDGET_OP_NORMAL: i32 = 57
+const WIDGET_OP_LOW_PRIORITY: i32 = 1007
+const WIDGET_OP_TARGET: i32 = 25
+const DEFAULT_TARGET_PRIORITY: i32 = 4
+const ITEM_MENU_TARGET_RGB: i32 = 16748608
+const INVENTORY_GROUP_ID: i32 = 149
+
+/// Native component operation/target metadata takes priority over its label.
+pub fn has_native_widget_operation(op_index: Option<i32>, opcode: Option<i32>) -> bool {
+    match op_index {
+        .Some(i) => {
+            if i >= 0 {
+                return true
+            }
+        },
+        .None => {},
+    }
+    opcode == .Some(WIDGET_OP_NORMAL) || opcode == .Some(WIDGET_OP_LOW_PRIORITY) || opcode == .Some(WIDGET_OP_TARGET)
+}
+
+fn get_widget_target_priority(w: widgets.WidgetNode) -> i32 {
+    w.target_priority ?? DEFAULT_TARGET_PRIORITY
+}
+
+fn get_widget_sub_options(w: widgets.WidgetNode, action_index: i32) -> Option<Vec<str>> {
+    if action_index < 0 || action_index.to_u64() >= w.submenu_actions.len() {
+        return .None
+    }
+    let .Some(row) = w.submenu_actions[action_index.to_u64()].clone() else { return .None }
+    let out: Vec<str> = []
+    let any = false
+    for text in row.view_of() {
+        match text.clone() {
+            .Some(t) => {
+                if !t.is_empty() {
+                    any = true
+                }
+                out.push(t)
+            },
+            .None => out.push("".clone()),
+        }
+    }
+    if any { .Some(out) } else { .None }
+}
+
+/// An op's text with its tags, once templates are filled in.
+fn op_markup(action: Option<str>, mut templates: rs.font.TextTemplateState) -> Option<str> {
+    let .Some(a) = action else { return .None }
+    let text = std.text.trim(rs.font.resolve_text_templates(mut templates, a))
+    if std.text.contains(text, "<") {
+        .Some(text)
+    } else {
+        .None
+    }
+}
+
+fn build_widget_op_entry(w: widgets.WidgetNode, action_index: i32, option: str, target: Option<str>, mut templates: rs.font.TextTemplateState) -> SimpleMenuEntry {
+    let low_priority = action_index > get_widget_target_priority(w)
+    let entry = SimpleMenuEntry {
+        option: option.clone(),
+        target: target.clone(),
+        op_index: .Some(action_index + 1),
+        opcode: .Some(if low_priority { WIDGET_OP_LOW_PRIORITY } else { WIDGET_OP_NORMAL }),
+    }
+    // actions[action_index] may be a hole (None) — no markup then.
+    let action: Option<str> = if action_index >= 0 && action_index.to_u64() < w.actions.len() {
+        w.actions[action_index.to_u64()].clone()
+    } else {
+        .None
+    }
+    match op_markup(action, mut templates) {
+        .Some(markup) => {
+            entry.option_text = .Some(markup)
+        },
+        .None => {},
+    }
+    if !low_priority && w.force_left_click {
+        entry.force_left_click = true
+    }
+    match get_widget_sub_options(w, action_index) {
+        .Some(subs) => {
+            entry.sub_options = subs
+        },
+        .None => {},
+    }
+    entry
+}
+
+fn color_start_tag(rgb: i32) -> str {
+    let v = js.ushr(rgb, 0)
+    let digits: Vec<str> = []
+    if v == 0 {
+        digits.push("0".clone())
+    }
+    while v != 0 {
+        let d = (v & 15).to_u64()
+        digits.push("0123456789abcdef"[d..d + 1].clone())
+        v = js.ushr(v, 4)
+    }
+    let hex = "".clone()
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        hex = "${hex}${digits[i]}"
+    }
+    "<col=$hex>"
+}
+
+/// Widget strings as plain text: templates filled in, every tag removed.
+/// Empty, "*", and "null" (any case) read as absent.
+pub fn sanitize_text(s: Option<str>, mut templates: rs.font.TextTemplateState) -> Option<str> {
+    let .Some(raw) = s else { return .None }
+    let resolved = rs.font.resolve_text_templates(mut templates, raw)
+    // Remove <[^>]+> spans.
+    let cleaned = "".clone()
+    let len = std.text.len(resolved)
+    let i: u64 = 0
+    while i < len {
+        if resolved.byte(i) == 60u8 {
+            let j = i + 1
+            let closed = false
+            while j < len {
+                if resolved.byte(j) == 62u8 {
+                    closed = j > i + 1
+                    break
+                }
+                j += 1
+            }
+            if closed {
+                i = j + 1
+                continue
+            }
+        }
+        cleaned = "${cleaned}${resolved[i..i + 1]}"
+        i += 1
+    }
+    let t = std.text.trim(cleaned)
+    if t.is_empty() || t == "*" || std.text.eq_ignore_ascii_case(t, "null") {
+        return .None
+    }
+    .Some(t)
+}
+
+fn sanitize_text_preserve_markup(s: Option<str>, mut templates: rs.font.TextTemplateState) -> Option<str> {
+    let .Some(raw) = s else { return .None }
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    match sanitize_text(.Some(trimmed.clone()), mut templates) {
+        .Some(_) => .Some(trimmed),
+        .None => .None,
+    }
+}
+
+fn get_widget_transparency(w: widgets.WidgetNode) -> i32 {
+    let raw = w.transparency ?? w.opacity ?? 0
+    raw & 255
+}
+
+fn has_visible_sprite_content(w: widgets.WidgetNode) -> bool {
+    if get_widget_transparency(w) >= 255 {
+        return false
+    }
+    w.sprite_id >= 0 || w.sprite_id2 >= 0 || w.item_id >= 0
+}
+
+fn has_visible_model_content(w: widgets.WidgetNode) -> bool {
+    match w.model_id {
+        .Some(id) => {
+            if id >= 0 {
+                return true
+            }
+        },
+        .None => {},
+    }
+    w.item_id >= 0
+        || w.is_player_chathead
+        || w.is_npc_chathead
+        || w.content_type == 328
+        || (w.model_type ?? 0) == 7
+        || w.is_player_model
+}
+
+fn has_visible_inventory_content(w: widgets.WidgetNode) -> bool {
+    if w.item_id >= 0 {
+        return true
+    }
+    for id in w.item_ids.view_of() {
+        if id.clone() > 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Why this widget's surface blocks camera zoom, if it visibly covers a
+/// point (TS returns a reason string, None here when it does not).
+pub fn get_visible_widget_surface_reason(w: widgets.WidgetNode, mut templates: rs.font.TextTemplateState) -> Option<str> {
+    let widget_type = w.widget_type ?? 0
+    let content_type = w.content_type
+    if content_type == 1400 || content_type == 1401 {
+        return .Some("visible_widget:contentType$content_type")
+    }
+    let is_container = widget_type == 0 || widget_type == 11
+    let has_text = sanitize_text(w.text.clone(), mut templates).is_some()
+        || sanitize_text(w.text2.clone(), mut templates).is_some()
+        || sanitize_text(w.data_text.clone(), mut templates).is_some()
+    if is_container {
+        if w.no_click_through {
+            return .Some("visible_container_widget:noClickThrough")
+        }
+        if get_widget_transparency(w) < 255 && w.filled {
+            return .Some("visible_container_widget:filled")
+        }
+        if has_visible_sprite_content(w) {
+            return .Some("visible_container_widget:sprite")
+        }
+        return .None
+    }
+    match widget_type {
+        2 => {
+            if has_visible_inventory_content(w) {
+                return .Some("visible_non_container_widget:inventory")
+            }
+        },
+        3 => {
+            if get_widget_transparency(w) < 255 {
+                return .Some("visible_non_container_widget:rectangle")
+            }
+        },
+        4 | 8 => {
+            if has_text {
+                return .Some("visible_non_container_widget:text")
+            }
+        },
+        5 => {
+            if has_visible_sprite_content(w) {
+                return .Some("visible_non_container_widget:sprite")
+            }
+        },
+        6 => {
+            if has_visible_model_content(w) {
+                return .Some("visible_non_container_widget:model")
+            }
+        },
+        9 => {
+            if (w.raw_width ?? 0) != 0 || (w.raw_height ?? 0) != 0 {
+                return .Some("visible_non_container_widget:line")
+            }
+        },
+        _ => {
+            if has_text {
+                return .Some("visible_non_container_widget:type${widget_type}_text")
+            }
+            if has_visible_sprite_content(w) {
+                return .Some("visible_non_container_widget:type${widget_type}_sprite")
+            }
+            if has_visible_model_content(w) {
+                return .Some("visible_non_container_widget:type${widget_type}_model")
+            }
+            if has_visible_inventory_content(w) {
+                return .Some("visible_non_container_widget:type${widget_type}_inventory")
+            }
+        },
+    }
+    .None
+}
+
+/// Whether a widget's visible surface covers a screen point. A text
+/// widget only covers the text the renderer drew (its _textBounds).
+pub fn is_visible_widget_surface_at(w: widgets.WidgetNode, x: i32, y: i32, mut templates: rs.font.TextTemplateState) -> bool {
+    if get_visible_widget_surface_reason(w, mut templates).is_none() {
+        return false
+    }
+    let widget_type = w.widget_type ?? 0
+    if widget_type == 4 || widget_type == 8 {
+        return match w.text_bounds {
+            .Some(b) => x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height,
+            .None => false,
+        }
+    }
+    true
+}
+
+/// Best-effort plain-text target label: opBase, then dataText, name, text.
+pub fn get_widget_target_label(w: widgets.WidgetNode, mut templates: rs.font.TextTemplateState) -> str {
+    if w.dummy_root {
+        return "".clone()
+    }
+    match sanitize_text(w.op_base.clone(), mut templates) {
+        .Some(t) => return t,
+        .None => {},
+    }
+    match sanitize_text(w.data_text.clone(), mut templates) {
+        .Some(t) => return t,
+        .None => {},
+    }
+    match sanitize_text(w.name.clone(), mut templates) {
+        .Some(t) => return t,
+        .None => {},
+    }
+    match sanitize_text(w.text.clone(), mut templates) {
+        .Some(t) => return t,
+        .None => "".clone(),
+    }
+}
+
+/// Target label for menus: tags preserved; opBase (even empty) wins over
+/// dataText/name. The widget's own text is never the target.
+pub fn get_widget_target_label_for_menu(w: widgets.WidgetNode, mut templates: rs.font.TextTemplateState) -> str {
+    if w.dummy_root {
+        return "".clone()
+    }
+    if w.op_base.is_some() {
+        return sanitize_text_preserve_markup(w.op_base.clone(), mut templates) ?? "".clone()
+    }
+    match sanitize_text_preserve_markup(w.data_text.clone(), mut templates) {
+        .Some(t) => return t,
+        .None => {},
+    }
+    sanitize_text_preserve_markup(w.name.clone(), mut templates) ?? "".clone()
+}
+
+fn get_widget_target_verb(w: widgets.WidgetNode, target_mask: i32, mut templates: rs.font.TextTemplateState) -> Option<str> {
+    match sanitize_text(w.target_verb.clone(), mut templates) {
+        .Some(t) => return .Some(t),
+        .None => {},
+    }
+    if target_mask <= 0 {
+        return .None
+    }
+    sanitize_text(w.spell_action_name.clone(), mut templates)
+}
+
+/// Pause-button widgets ("Click here to continue") send RESUME_PAUSEBUTTON.
+/// `flags` is the effective flags value (manager override or w.flags).
+pub fn is_pause_button_widget(w: widgets.WidgetNode, flags: i32) -> bool {
+    let _ = w
+    widgets.is_pause_button(flags)
+}
+
+/// An item ("Use") or a spell is selected and waiting for its target.
+pub fn is_selection_active(sel: MenuSelectionState) -> bool {
+    sel.spell_selected || sel.item_selected == 1
+}
+
+const SELECTION_TARGETS_ITEM_MASK: i32 = 0x30
+
+/// While a spell is selected, an inventory item offers only the
+/// selection's entry ("Cast X -> Logs") and Cancel. None when no spell
+/// is selected or the widget is not a spell target.
+pub fn get_selection_target_entries(w: widgets.WidgetNode, sel: MenuSelectionState, mut templates: rs.font.TextTemplateState) -> Option<Vec<SimpleMenuEntry>> {
+    if !sel.spell_selected {
+        return .None
+    }
+    if w.item_id < 0 {
+        return .None
+    }
+    if (sel.spell_target_mask & SELECTION_TARGETS_ITEM_MASK) == 0 {
+        return .None
+    }
+    let plain_target = get_widget_target_label(w, mut templates)
+    if plain_target.is_empty() {
+        return .None
+    }
+    let action = sanitize_text(sel.spell_action_name.clone(), mut templates) ?? "Cast".clone()
+    let item_target = "${color_start_tag(ITEM_MENU_TARGET_RGB)}$plain_target"
+    let target = if sel.spell_name.is_empty() {
+        item_target
+    } else {
+        "${sel.spell_name} -> $item_target"
+    }
+    .Some([
+        SimpleMenuEntry { option: action, target: .Some(target), op_index: .Some(0) },
+        SimpleMenuEntry { option: "Cancel".clone() },
+    ])
+}
+
+/// A graphic child with no ops of its own uses the parent button's menu.
+fn widget_or_parent_ops(mut m: widgets.WidgetManager, w: widgets.WidgetNode, mut templates: rs.font.TextTemplateState) -> widgets.WidgetNode {
+    if w.file_id != -1 {
+        return w.clone()
+    }
+    let self_has_ops = any_action_text(w, mut templates)
+        || sanitize_text(w.target_verb.clone(), mut templates).is_some()
+        || w.has_any_handler(widgets.WidgetEventType.OnOp)
+    if self_has_ops || w.parent_uid < 0 {
+        return w.clone()
+    }
+    match m.widget_by_uid(w.parent_uid) {
+        .Some(parent) => {
+            let parent_has_ops = any_action_text(parent, mut templates)
+                || sanitize_text(parent.target_verb.clone(), mut templates).is_some()
+                || parent.has_any_handler(widgets.WidgetEventType.OnOp)
+            if parent_has_ops {
+                parent.to_owned()
+            } else {
+                w.clone()
+            }
+        },
+        .None => w.clone(),
+    }
+}
+
+fn any_action_text(w: widgets.WidgetNode, mut templates: rs.font.TextTemplateState) -> bool {
+    for action in w.actions.view_of() {
+        match action.clone() {
+            .Some(a) => {
+                if sanitize_text(.Some(a), mut templates).is_some() {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+/// Ops up to the target priority, then the verb, then low-priority ops.
+fn insert_target_verb(w: widgets.WidgetNode, ops: Vec<WidgetOp>, move verb: str) -> Vec<WidgetOp> {
+    let priority = get_widget_target_priority(w)
+    let out: Vec<WidgetOp> = []
+    let inserted = false
+    for op in ops.view_of() {
+        if !inserted && op.index > priority {
+            out.push(WidgetOp { text: verb.clone(), index: -1 })
+            inserted = true
+        }
+        out.push(op.clone())
+    }
+    if !inserted {
+        out.push(WidgetOp { text: verb, index: -1 })
+    }
+    out
+}
+
+/// A widget's menu entries as its ops define them (safe to cache).
+/// `flags`/`op_mask` are the effective values (manager overrides).
+pub fn derive_raw_menu_entries_for_widget(w: widgets.WidgetNode, only_basic: bool, flags: i32, op_mask: i32, mut templates: rs.font.TextTemplateState) -> Vec<SimpleMenuEntry> {
+    let entries: Vec<SimpleMenuEntry> = []
+    if only_basic {
+        entries.push(SimpleMenuEntry { option: "Cancel".clone() })
+        return entries
+    }
+    let target = get_widget_target_label_for_menu(w, mut templates)
+    let plain_target = get_widget_target_label(w, mut templates)
+    let target_mask = js.ushr(flags, 11) & 0x3f
+    let verb = get_widget_target_verb(w, target_mask, mut templates)
+    let has_on_op_handler = w.has_any_handler(widgets.WidgetEventType.OnOp)
+    let has_item = w.item_id >= 0
+    let item_target = if has_item && !plain_target.is_empty() {
+        "${color_start_tag(ITEM_MENU_TARGET_RGB)}$plain_target"
+    } else {
+        plain_target.clone()
+    }
+    if has_item {
+        let ops: Vec<WidgetOp> = []
+        let i: i32 = 0
+        while i.to_u64() < w.actions.len() {
+            let p = sanitize_text(w.actions[i.to_u64()].clone(), mut templates)
+            if widgets.should_show_menu_option(flags, i, has_on_op_handler, op_mask) {
+                match p {
+                    .Some(t) => ops.push(WidgetOp { text: t, index: i }),
+                    .None => {},
+                }
+            }
+            i += 1
+        }
+        match verb.clone() {
+            .Some(v) => {
+                let verb_lower = std.text.lower(v.clone())
+                let already = false
+                for op in ops.view_of() {
+                    if std.text.eq_ignore_ascii_case(op.text.clone(), verb_lower.clone()) {
+                        already = true
+                    }
+                }
+                if !already {
+                    ops = insert_target_verb(w, ops, move v)
+                }
+            },
+            .None => {},
+        }
+        for op in ops.view_of() {
+            if op.index >= 0 {
+                entries.push(build_widget_op_entry(w, op.index, op.text.clone(), .Some(item_target.clone()), mut templates))
+            } else {
+                entries.push(SimpleMenuEntry { option: op.text.clone(), target: .Some(item_target.clone()), op_index: .Some(0) })
+            }
+        }
+    } else if !w.actions.is_empty() {
+        let ops: Vec<WidgetOp> = []
+        let blank_op_slot = false
+        let i: i32 = 0
+        while i.to_u64() < w.actions.len() {
+            let p = sanitize_text(w.actions[i.to_u64()].clone(), mut templates)
+            if widgets.should_show_menu_option(flags, i, has_on_op_handler, op_mask) {
+                match p {
+                    .Some(t) => ops.push(WidgetOp { text: t, index: i }),
+                    .None => {
+                        if verb.is_some() {
+                            blank_op_slot = true
+                        }
+                    },
+                }
+            }
+            i += 1
+        }
+        match verb.clone() {
+            .Some(v) => {
+                if ops.is_empty() || target_mask > 0 || blank_op_slot {
+                    ops = insert_target_verb(w, ops, move v)
+                }
+            },
+            .None => {},
+        }
+        for op in ops.view_of() {
+            if op.index >= 0 {
+                entries.push(build_widget_op_entry(w, op.index, op.text.clone(), .Some(target.clone()), mut templates))
+            } else {
+                entries.push(SimpleMenuEntry { option: op.text.clone(), target: .Some(target.clone()), op_index: .Some(0) })
+            }
+        }
+    } else {
+        match verb {
+            .Some(v) => entries.push(SimpleMenuEntry { option: v, target: .Some(target.clone()), op_index: .Some(0) }),
+            .None => {},
+        }
+    }
+    // Pause buttons show "Continue" last-added, so it is the top entry.
+    if is_pause_button_widget(w, flags) {
+        let with_continue: Vec<SimpleMenuEntry> = []
+        with_continue.push(SimpleMenuEntry { option: "Continue".clone(), target: .Some("".clone()) })
+        for e in entries.view_of() {
+            with_continue.push(e.clone())
+        }
+        with_continue.push(SimpleMenuEntry { option: "Cancel".clone() })
+        return with_continue
+    }
+    entries.push(SimpleMenuEntry { option: "Cancel".clone() })
+    entries
+}
+
+/// OSRS shift-click drop: with the setting on and Shift held (and no
+/// selection active), the item's shift-click op becomes the top entry.
+fn apply_shift_click_drop(entries: Vec<SimpleMenuEntry>, sel: MenuSelectionState) -> Vec<SimpleMenuEntry> {
+    if !sel.shift_click_drop || !sel.shift_pressed {
+        return entries.clone()
+    }
+    if sel.spell_selected || sel.item_selected == 1 {
+        return entries.clone()
+    }
+    let index = sel.obj_shift_click_index
+    if index < 0 || index > 4 {
+        return entries.clone()
+    }
+    let widget_op: [i32; 5] = [2, 3, 4, 6, 7]
+    let want = widget_op[index.to_u64()]
+    let at: i32 = -1
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].op_index == .Some(want) {
+            at = i.to_i32()
+            break
+        }
+        i += 1
+    }
+    if at <= 0 {
+        return entries.clone()
+    }
+    let out: Vec<SimpleMenuEntry> = []
+    let top = entries[at.to_u64()].clone()
+    // asLeftClickEntry: a low-priority op (1007) becomes a normal op (57).
+    if top.opcode == .Some(WIDGET_OP_LOW_PRIORITY) {
+        top.opcode = .Some(WIDGET_OP_NORMAL)
+    }
+    out.push(top)
+    let j: u64 = 0
+    while j < entries.len() {
+        if j != at.to_u64() {
+            out.push(entries[j].clone())
+        }
+        j += 1
+    }
+    out
+}
+
+/// A worn slot (Worn Equipment tab, Equipment Stats) holds the ops; its
+/// visible child holds the item. Components 28 and 56 are Dizana's quiver.
+fn worn_menu_item_id(mut m: widgets.WidgetManager, w: widgets.WidgetNode, uid: i32) -> i32 {
+    let group = js.ushr(uid, 16)
+    let component = uid & 0xffff
+    let worn_slot = (group == runelite.api.gameval.WORNITEMS && ((component >= 15 && component <= 25) || component == 28))
+        || (group == runelite.api.gameval.EQUIPMENT && ((component >= 10 && component <= 20) || component == 56))
+    if !worn_slot {
+        return -1
+    }
+    for child_uid in w.children.clone() {
+        if child_uid < 0 {
+            continue
+        }
+        match m.widget_by_uid(child_uid) {
+            .Some(child) => {
+                if !child.hidden && !child.is_hidden && child.item_id > 0 {
+                    return child.item_id
+                }
+            },
+            .None => {},
+        }
+    }
+    -1
+}
+
+fn is_shop_sell_option(option: str) -> bool {
+    // /^sell(?:\s+\d+)?$/i on the trimmed option.
+    let t = std.text.lower(std.text.trim(option))
+    if !t.starts_with("sell") {
+        return false
+    }
+    let len = std.text.len(t)
+    let i: u64 = 4
+    if i >= len {
+        return true
+    }
+    // one whitespace run, then digits only
+    let saw_space = false
+    while i < len {
+        let b = t.byte(i)
+        if b == 32u8 || b == 9u8 {
+            saw_space = true
+            i += 1
+            continue
+        }
+        break
+    }
+    if !saw_space {
+        return false
+    }
+    let saw_digit = false
+    while i < len {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        saw_digit = true
+        i += 1
+    }
+    saw_digit
+}
+
+/// Inventory/shop item menus after the shift-click rule. Plugin menu
+/// transforms are dropped (identity branch); `menu` is kept for parity.
+pub fn transform_widget_menu_entries(
+    mut m: widgets.WidgetManager,
+    w: widgets.WidgetNode,
+    move entries: Vec<SimpleMenuEntry>,
+    menu: bool,
+    sel: MenuSelectionState,
+) -> Vec<SimpleMenuEntry> {
+    let _ = menu
+    let uid = w.uid
+    let item_id = if w.item_id >= 0 { w.item_id } else { worn_menu_item_id(mut m, w, uid) }
+    let group = js.ushr(uid, 16)
+    let inventory_item = item_id >= 0 && group == INVENTORY_GROUP_ID
+    let shop_sell_item = false
+    if item_id >= 0 && group == runelite.api.gameval.SHOPSIDE {
+        for e in entries.view_of() {
+            if is_shop_sell_option(e.option.clone()) {
+                shop_sell_item = true
+            }
+        }
+    }
+    if !inventory_item && !shop_sell_item {
+        return entries
+    }
+    if inventory_item {
+        return apply_shift_click_drop(entries, sel)
+    }
+    entries
+}
+
+/// A widget's menu entries in OSRS display order.
+pub fn derive_menu_entries_for_widget(
+    mut m: widgets.WidgetManager,
+    w: widgets.WidgetNode,
+    only_basic: bool,
+    sel: MenuSelectionState,
+    mut templates: rs.font.TextTemplateState,
+) -> Vec<SimpleMenuEntry> {
+    if !only_basic {
+        match get_selection_target_entries(w, sel, mut templates) {
+            .Some(entries) => return entries,
+            .None => {},
+        }
+        // While an item/spell is selected, a non-target offers only Cancel.
+        if is_selection_active(sel) {
+            return [SimpleMenuEntry { option: "Cancel".clone() }]
+        }
+    }
+    let owner = widget_or_parent_ops(mut m, w, mut templates)
+    let flags = m.get_widget_flags(owner)
+    let op_mask = m.get_widget_op_mask(owner)
+    let entries = derive_raw_menu_entries_for_widget(owner, only_basic, flags, op_mask, mut templates)
+    if only_basic {
+        return entries
+    }
+    transform_widget_menu_entries(mut m, owner, move entries, false, sel)
+}
+
+/// Whether a right-click menu contains anything worth opening.
+pub fn has_context_menu_option(entries: Vec<SimpleMenuEntry>) -> bool {
+    for e in entries.view_of() {
+        let option = std.text.lower(std.text.trim(e.option.clone()))
+        if !option.is_empty() && option != "cancel" {
+            return true
+        }
+    }
+    false
+}
+
+/// An IF1 button whose buttonText is its menu option (Ok, Select...).
+pub fn is_if1_menu_button(w: widgets.WidgetNode) -> bool {
+    let button_type = w.button_type
+    w.is_if3 == .Some(false) && (button_type == 1 || button_type == 4 || button_type == 5)
+}
+
+/// IF1 interfaces stack buttons on one spot (Tan 1/5/X/All): every IF1
+/// button under the mouse adds its options, topmost first, above Cancel.
+/// `hit_entries` maps hit uid -> its derived entries (the TS derive
+/// callback evaluated by the caller); entries gain the hit's widget_uid.
+pub fn with_stacked_if1_button_entries(
+    mut m: widgets.WidgetManager,
+    chosen: widgets.WidgetNode,
+    move entries: Vec<SimpleMenuEntry>,
+    hit_uids: Vec<i32>,
+    hit_entries: view std.Map<i32, Vec<SimpleMenuEntry>>,
+) -> Vec<SimpleMenuEntry> {
+    if !is_if1_menu_button(chosen) {
+        return entries
+    }
+    let group = js.ushr(chosen.uid, 16)
+    let seen: std.Set<i32> = std.Set.new()
+    seen.insert(chosen.uid)
+    let stacked: Vec<SimpleMenuEntry> = []
+    let i = hit_uids.len()
+    while i > 0 {
+        i -= 1
+        let hit_uid = hit_uids[i]
+        if seen.contains(hit_uid) || js.ushr(hit_uid, 16) != group {
+            continue
+        }
+        let is_button = match m.widget_by_uid(hit_uid) {
+            .Some(hw) => is_if1_menu_button(hw),
+            .None => false,
+        }
+        if !is_button {
+            continue
+        }
+        seen.insert(hit_uid)
+        match hit_entries.get_cloned(hit_uid) {
+            .Some(derived) => {
+                for entry in derived.view_of() {
+                    let option = std.text.lower(std.text.trim(entry.option.clone()))
+                    if !option.is_empty() && option != "cancel" && option != "examine" {
+                        let tagged = entry.clone()
+                        tagged.widget_uid = hit_uid
+                        stacked.push(tagged)
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if stacked.is_empty() {
+        return entries
+    }
+    let cancel_at = entries.len()
+    let j: u64 = 0
+    while j < entries.len() {
+        if std.text.eq_ignore_ascii_case(std.text.trim(entries[j].option.clone()), "cancel") {
+            cancel_at = j
+            break
+        }
+        j += 1
+    }
+    let out: Vec<SimpleMenuEntry> = []
+    let k: u64 = 0
+    while k < cancel_at {
+        out.push(entries[k].clone())
+        k += 1
+    }
+    for e in stacked.view_of() {
+        out.push(e.clone())
+    }
+    let k = cancel_at
+    while k < entries.len() {
+        out.push(entries[k].clone())
+        k += 1
+    }
+    out
+}
+
+/// Root render transform from the root widget's render scale/offset.
+pub fn get_root_render_transform(w: widgets.WidgetNode) -> RootRenderTransform {
+    let raw_x = match w.render_scale_x {
+        .Some(v) => v,
+        .None => w.render_scale ?? 1.0,
+    }
+    let raw_y = match w.render_scale_y {
+        .Some(v) => v,
+        .None => w.render_scale ?? 1.0,
+    }
+    RootRenderTransform {
+        scale_x: if raw_x.is_finite() && raw_x > 0.0 { raw_x } else { 1.0 },
+        scale_y: if raw_y.is_finite() && raw_y > 0.0 { raw_y } else { 1.0 },
+        offset_x: w.render_offset_x ?? 0,
+        offset_y: w.render_offset_y ?? 0,
+    }
+}
+
+fn js_round(x: f64) -> i32 {
+    (x + 0.5).floor().to_i32()
+}
+
+fn to_logical_point(px: i32, py: i32, t: RootRenderTransform) -> (i32, i32) {
+    (
+        ((px - t.offset_x).to_f64() / t.scale_x).floor().to_i32(),
+        ((py - t.offset_y).to_f64() / t.scale_y).floor().to_i32(),
+    )
+}
+
+fn apply_screen_transform_to_widget(mut w: widgets.WidgetNode, t: RootRenderTransform) {
+    match w.abs_x {
+        .Some(x) => {
+            w.abs_logical_x = .Some(x)
+            w.abs_x = .Some(js_round(x.to_f64() * t.scale_x) + t.offset_x)
+        },
+        .None => {},
+    }
+    match w.abs_y {
+        .Some(y) => {
+            w.abs_logical_y = .Some(y)
+            w.abs_y = .Some(js_round(y.to_f64() * t.scale_y) + t.offset_y)
+        },
+        .None => {},
+    }
+    let logical_x = w.abs_logical_x ?? 0
+    let logical_y = w.abs_logical_y ?? 0
+    match w.abs_x {
+        .Some(ax) => {
+            let end_x = js_round((logical_x + w.width).to_f64() * t.scale_x) + t.offset_x
+            let aw = end_x - ax
+            if aw < 1 { aw = 1 }
+            w.abs_width = .Some(aw)
+        },
+        .None => {},
+    }
+    match w.abs_y {
+        .Some(ay) => {
+            let end_y = js_round((logical_y + w.height).to_f64() * t.scale_y) + t.offset_y
+            let ah = end_y - ay
+            if ah < 1 { ah = 1 }
+            w.abs_height = .Some(ah)
+        },
+        .None => {},
+    }
+    w.abs_scale_x = .Some(t.scale_x)
+    w.abs_scale_y = .Some(t.scale_y)
+}
+
+fn apply_screen_transform_to_uid(mut m: widgets.WidgetManager, uid: i32, t: RootRenderTransform) {
+    let .Some(w) = m.widget_mut(uid) else { return }
+    apply_screen_transform_to_widget(mut w, t)
+    let _ = m.replace_widget(move w)
+}
+
+fn write_abs(mut m: widgets.WidgetManager, writes: Vec<(i32, i32, i32)>) {
+    for (uid, x, y) in writes.view_of() {
+        match m.widget_mut(uid.clone()) {
+            .Some(w) => {
+                w.abs_x = .Some(x.clone())
+                w.abs_y = .Some(y.clone())
+                m.replace_widget(move w)
+            },
+            .None => {},
+        }
+    }
+}
+
+fn is_self_visible(visible: view std.Map<i32, bool>, uid: i32, hidden: bool, if1_shown: bool) -> bool {
+    match visible.get_cloned(uid) {
+        .Some(false) => false,
+        _ => !hidden || if1_shown,
+    }
+}
+
+fn intersect_clip(clip: HitClip, x: i32, y: i32, w: i32, h: i32) -> HitClip {
+    HitClip {
+        x0: if clip.x0 > x { clip.x0 } else { x },
+        y0: if clip.y0 > y { clip.y0 } else { y },
+        x1: if clip.x1 < x + w { clip.x1 } else { x + w },
+        y1: if clip.y1 < y + h { clip.y1 } else { y + h },
+    }
+}
+
+fn full_clip() -> HitClip {
+    HitClip { x0: -2147483648, y0: -2147483648, x1: 2147483647, y1: 2147483647 }
+}
+
+struct NodeSnapshot {
+    visual_x: i32,
+    visual_y: i32,
+    width: i32,
+    height: i32,
+    widget_type: i32,
+    scroll_x: i32,
+    scroll_y: i32,
+    scroll_height: i32,
+    hidden: bool,
+    if1_shown: bool,
+    no_scroll_through: bool,
+    is_if3: Option<bool>,
+    render_separately: bool,
+    children: Vec<i32>,
+}
+
+/// Snapshot the fields traversal needs; the manager view must not outlive
+/// the recursive visits. `drag_visual` applies for hit tests (TS
+/// collect/findDrop), plain x/y for key-handler and scroll collection.
+fn snapshot_node(
+    mut m: widgets.WidgetManager,
+    uid: i32,
+    drag_visual: bool,
+) -> Option<NodeSnapshot> {
+    let .Some(w) = m.widget_by_uid(uid) else { return .None }
+    let x = if drag_visual && w.is_drag_active {
+        w.drag_visual_x ?? w.x
+    } else {
+        w.x
+    }
+    let y = if drag_visual && w.is_drag_active {
+        w.drag_visual_y ?? w.y
+    } else {
+        w.y
+    }
+    .Some(NodeSnapshot {
+        visual_x: x,
+        visual_y: y,
+        width: w.width,
+        height: w.height,
+        widget_type: w.widget_type ?? 0,
+        scroll_x: w.scroll_x,
+        scroll_y: w.scroll_y,
+        scroll_height: w.scroll_height,
+        hidden: w.hidden,
+        if1_shown: w.if1_shown,
+        no_scroll_through: w.no_scroll_through,
+        is_if3: w.is_if3,
+        render_separately: w.render_separately,
+        children: w.children.clone(),
+    })
+}
+
+fn in_rect(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32) -> bool {
+    px >= x && py >= y && px < x + w && py < y + h
+}
+
+fn in_clip(px: i32, py: i32, clip: HitClip) -> bool {
+    px >= clip.x0 && px < clip.x1 && py >= clip.y0 && py < clip.y1
+}
+
+fn mounted_roots(mounts: view std.Map<i32, Vec<i32>>, container_uid: i32) -> Vec<i32> {
+    match mounts.get_cloned(container_uid) {
+        .Some(roots) => roots,
+        .None => [],
+    }
+}
+
+fn is_render_separately(mut m: widgets.WidgetManager, uid: i32) -> bool {
+    match m.widget_by_uid(uid) {
+        .Some(w) => w.render_separately,
+        .None => false,
+    }
+}
+
+/// Collect widgets under a point, bottom to top (last is topmost), and
+/// store each hit's logical abs position. `mounts` maps a container uid
+/// to its InterfaceParent-mounted root uids (visited last, un-scrolled).
+pub fn collect_widgets_at_point(
+    mut m: widgets.WidgetManager,
+    root_uid: i32,
+    px: i32,
+    py: i32,
+    visible: view std.Map<i32, bool>,
+    mounts: view std.Map<i32, Vec<i32>>,
+) -> Vec<i32> {
+    let hits: Vec<i32> = []
+    let writes: Vec<(i32, i32, i32)> = []
+    visit_collect(mut m, root_uid, 0, 0, full_clip(), px, py, visible, mounts, mut hits, mut writes)
+    write_abs(mut m, writes)
+    hits
+}
+
+fn visit_collect(
+    mut m: widgets.WidgetManager,
+    uid: i32,
+    ox: i32,
+    oy: i32,
+    clip: HitClip,
+    px: i32,
+    py: i32,
+    visible: view std.Map<i32, bool>,
+    mounts: view std.Map<i32, Vec<i32>>,
+    mut hits: Vec<i32>,
+    mut writes: Vec<(i32, i32, i32)>,
+) {
+    let .Some(snap) = snapshot_node(mut m, uid, true) else { return }
+    if !is_self_visible(visible, uid, snap.hidden, snap.if1_shown) {
+        return
+    }
+    let x = ox + snap.visual_x
+    let y = oy + snap.visual_y
+    let width = if snap.width > 1 { snap.width } else { 1 }
+    let height = if snap.height > 1 { snap.height } else { 1 }
+    let is_container = snap.widget_type == 0 || snap.widget_type == 11
+    let child_clip = if is_container { intersect_clip(clip, x, y, width, height) } else { clip }
+    // Record self before children so children end up later (topmost).
+    if in_rect(px, py, x, y, width, height) && in_clip(px, py, clip) {
+        hits.push(uid)
+        writes.push((uid, x, y))
+    }
+    let can_traverse = if is_container {
+        in_rect(px, py, x, y, width, height) && in_clip(px, py, clip)
+    } else {
+        true
+    }
+    if !can_traverse {
+        return
+    }
+    let cx = x - snap.scroll_x
+    let cy = y - snap.scroll_y
+    for child_uid in m.get_static_children_by_parent_uid(uid) {
+        visit_collect(mut m, child_uid, cx, cy, child_clip, px, py, visible, mounts, mut hits, mut writes)
+    }
+    for child_uid in snap.children.clone() {
+        if child_uid >= 0 {
+            visit_collect(mut m, child_uid, cx, cy, child_clip, px, py, visible, mounts, mut hits, mut writes)
+        }
+    }
+    if snap.widget_type == 0 {
+        for mount_uid in mounted_roots(mounts, uid) {
+            if !is_render_separately(mut m, mount_uid) {
+                visit_collect(mut m, mount_uid, x, y, child_clip, px, py, visible, mounts, mut hits, mut writes)
+            }
+        }
+    }
+}
+
+/// Collect widgets across multiple roots in render order (bottom to
+/// top), converting each root's logical space to screen pixels via its
+/// render transform. A noClickThrough (IF3) or input-capturing hit
+/// blocks everything behind it. Returns hit uids in screen order.
+pub fn collect_widgets_at_point_across_roots(
+    mut m: widgets.WidgetManager,
+    roots: Vec<i32>,
+    px: i32,
+    py: i32,
+    visible: view std.Map<i32, bool>,
+    mounts: view std.Map<i32, Vec<i32>>,
+    capture_uids: Vec<i32>,
+) -> Vec<i32> {
+    let all_hits: Vec<i32> = []
+    let block_from: i32 = -1
+    for root_uid in roots.clone() {
+        let transform = {
+            let .Some(r) = m.widget_by_uid(root_uid) else { continue }
+            get_root_render_transform(r)
+        }
+        let (lx, ly) = to_logical_point(px, py, transform)
+        let hits = collect_widgets_at_point(mut m, root_uid, lx, ly, visible, mounts)
+        for uid in hits {
+            apply_screen_transform_to_uid(mut m, uid, transform)
+            all_hits.push(uid)
+            let blocks = capture_uids.contains(uid) || {
+                match m.widget_by_uid(uid) {
+                    .Some(w) => w.no_click_through && w.is_if3 != .Some(false),
+                    .None => false,
+                }
+            }
+            if blocks {
+                block_from = (all_hits.len() - 1).to_i32()
+            }
+        }
+    }
+    if block_from < 0 {
+        return all_hits
+    }
+    let out: Vec<i32> = []
+    let i = block_from.to_u64()
+    while i < all_hits.len() {
+        out.push(all_hits[i])
+        i += 1
+    }
+    out
+}
+
+/// Find the topmost drop target at a point (early exit), or -1. The
+/// found widget's abs position is stored in screen pixels.
+pub fn find_drop_target(
+    mut m: widgets.WidgetManager,
+    roots: Vec<i32>,
+    px: i32,
+    py: i32,
+    visible: view std.Map<i32, bool>,
+    exclude_uid: i32,
+    mounts: view std.Map<i32, Vec<i32>>,
+) -> i32 {
+    let found_uid: i32 = -1
+    let found_x: i32 = 0
+    let found_y: i32 = 0
+    let found_transform = RootRenderTransform { scale_x: 1.0, scale_y: 1.0, offset_x: 0, offset_y: 0 }
+    for root_uid in roots.clone() {
+        let transform = {
+            let .Some(r) = m.widget_by_uid(root_uid) else { continue }
+            get_root_render_transform(r)
+        }
+        let (lx, ly) = to_logical_point(px, py, transform)
+        let cand = DropCandidate { uid: -1, x: 0, y: 0 }
+        visit_drop(
+            mut m, root_uid, 0, 0, full_clip(), lx, ly, visible, exclude_uid, mounts, mut cand,
+        )
+        if cand.uid >= 0 {
+            found_uid = cand.uid
+            found_x = cand.x
+            found_y = cand.y
+            found_transform = transform
+        }
+    }
+    if found_uid < 0 {
+        return -1
+    }
+    {
+        let .Some(w) = m.widget_mut(found_uid) else { return found_uid }
+        w.abs_x = .Some(found_x)
+        w.abs_y = .Some(found_y)
+        apply_screen_transform_to_widget(mut w, found_transform)
+        m.replace_widget(move w)
+    }
+    found_uid
+}
+
+struct DropCandidate {
+    uid: i32,
+    x: i32,
+    y: i32
+}
+
+fn visit_drop(
+    mut m: widgets.WidgetManager,
+    uid: i32,
+    ox: i32,
+    oy: i32,
+    clip: HitClip,
+    px: i32,
+    py: i32,
+    visible: view std.Map<i32, bool>,
+    exclude_uid: i32,
+    mounts: view std.Map<i32, Vec<i32>>,
+    mut cand: DropCandidate,
+) -> Option<i32> {
+    if uid == exclude_uid {
+        return .None
+    }
+    let .Some(snap) = snapshot_node(mut m, uid, true) else { return .None }
+    if !is_self_visible(visible, uid, snap.hidden, snap.if1_shown) {
+        return .None
+    }
+    let x = ox + snap.visual_x
+    let y = oy + snap.visual_y
+    let width = if snap.width > 1 { snap.width } else { 1 }
+    let height = if snap.height > 1 { snap.height } else { 1 }
+    let is_container = snap.widget_type == 0 || snap.widget_type == 11
+    let child_clip = if is_container { intersect_clip(clip, x, y, width, height) } else { clip }
+    let gate = if is_container {
+        in_rect(px, py, x, y, width, height) && in_clip(px, py, clip)
+    } else {
+        true
+    }
+    let result: Option<i32> = .None
+    if gate {
+        let cx = x - snap.scroll_x
+        let cy = y - snap.scroll_y
+        for child_uid in m.get_static_children_by_parent_uid(uid) {
+            match visit_drop(mut m, child_uid, cx, cy, child_clip, px, py, visible, exclude_uid, mounts, mut cand) {
+                .Some(found) => {
+                    result = .Some(found)
+                },
+                .None => {},
+            }
+        }
+        for child_uid in snap.children.clone() {
+            if child_uid >= 0 {
+                match visit_drop(mut m, child_uid, cx, cy, child_clip, px, py, visible, exclude_uid, mounts, mut cand) {
+                    .Some(found) => {
+                        result = .Some(found)
+                    },
+                    .None => {},
+                }
+            }
+        }
+        if snap.widget_type == 0 {
+            for mount_uid in mounted_roots(mounts, uid) {
+                if !is_render_separately(mut m, mount_uid) {
+                    match visit_drop(mut m, mount_uid, x, y, child_clip, px, py, visible, exclude_uid, mounts, mut cand) {
+                        .Some(found) => {
+                            result = .Some(found)
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+    }
+    if result.is_some() {
+        return result
+    }
+    if in_rect(px, py, x, y, width, height) && in_clip(px, py, clip) {
+        // Capability re-read in a short-lived view (flags via manager).
+        let capable = {
+            let .Some(w) = m.widget_by_uid(uid) else { return .None }
+            let flags = m.get_widget_flags(w)
+            let has_target_handler = w.on_target_enter.is_some()
+                || w.on_target_leave.is_some()
+                || w.on_drag_complete.is_some()
+                || w.has_event_handler(widgets.WidgetEventType.OnTargetEnter)
+                || w.has_event_handler(widgets.WidgetEventType.OnTargetLeave)
+                || w.has_event_handler(widgets.WidgetEventType.OnDragComplete)
+            let is_draggable = w.is_draggable
+                || w.on_drag.is_some()
+                || w.has_event_handler(widgets.WidgetEventType.OnDrag)
+            let has_interaction = w.on_op.is_some()
+                || w.has_event_handler(widgets.WidgetEventType.OnOp)
+                || !w.actions.is_empty()
+            widgets.is_drop_target(flags) || has_target_handler || is_draggable || has_interaction
+        }
+        if capable {
+            cand.uid = uid
+            cand.x = x
+            cand.y = y
+            return .Some(uid)
+        }
+    }
+    .None
+}
+
+/// Whether a widget at a point should block scroll events from reaching
+/// widgets behind it (noScrollThrough on an IF3 widget).
+pub fn should_block_scroll_through(
+    mut m: widgets.WidgetManager,
+    root_uid: i32,
+    px: i32,
+    py: i32,
+    visible: view std.Map<i32, bool>,
+) -> bool {
+    visit_block_scroll(mut m, root_uid, 0, 0, full_clip(), px, py, visible)
+}
+
+fn visit_block_scroll(
+    mut m: widgets.WidgetManager,
+    uid: i32,
+    ox: i32,
+    oy: i32,
+    clip: HitClip,
+    px: i32,
+    py: i32,
+    visible: view std.Map<i32, bool>,
+) -> bool {
+    let .Some(snap) = snapshot_node(mut m, uid, false) else { return false }
+    if !is_self_visible(visible, uid, snap.hidden, snap.if1_shown) {
+        return false
+    }
+    let x = ox + snap.visual_x
+    let y = oy + snap.visual_y
+    let width = if snap.width > 1 { snap.width } else { 1 }
+    let height = if snap.height > 1 { snap.height } else { 1 }
+    // Only scroll containers push a clip for their children.
+    let child_clip = if snap.scroll_height > 0 {
+        intersect_clip(clip, x, y, width, height)
+    } else {
+        clip
+    }
+    // Children first (topmost first); only type 0 gates on its rect.
+    let gate = if snap.widget_type == 0 {
+        in_rect(px, py, x, y, width, height)
+    } else {
+        true
+    }
+    if gate {
+        let cx = x - snap.scroll_x
+        let cy = y - snap.scroll_y
+        for child_uid in m.get_static_children_by_parent_uid(uid) {
+            if visit_block_scroll(mut m, child_uid, cx, cy, child_clip, px, py, visible) {
+                return true
+            }
+        }
+        for child_uid in snap.children.clone() {
+            if child_uid >= 0 && visit_block_scroll(mut m, child_uid, cx, cy, child_clip, px, py, visible) {
+                return true
+            }
+        }
+    }
+    in_rect(px, py, x, y, width, height) && in_clip(px, py, clip) && snap.no_scroll_through && snap.is_if3 != .Some(false)
+}
+
+/// Collect ALL visible widgets with a handler of `kind` (default TS
+/// predicate is onKey in either system), storing logical abs positions.
+pub fn collect_widgets_with_key_handlers(
+    mut m: widgets.WidgetManager,
+    root_uid: i32,
+    visible: view std.Map<i32, bool>,
+    handler: widgets.WidgetEventType,
+) -> Vec<i32> {
+    let hits: Vec<i32> = []
+    let writes: Vec<(i32, i32, i32)> = []
+    visit_key_handlers(mut m, root_uid, 0, 0, visible, handler, mut hits, mut writes)
+    write_abs(mut m, writes)
+    hits
+}
+
+fn visit_key_handlers(
+    mut m: widgets.WidgetManager,
+    uid: i32,
+    ox: i32,
+    oy: i32,
+    visible: view std.Map<i32, bool>,
+    handler: widgets.WidgetEventType,
+    mut hits: Vec<i32>,
+    mut writes: Vec<(i32, i32, i32)>,
+) {
+    let .Some(snap) = snapshot_node(mut m, uid, false) else { return }
+    if !is_self_visible(visible, uid, snap.hidden, snap.if1_shown) {
+        return
+    }
+    let x = ox + snap.visual_x
+    let y = oy + snap.visual_y
+    let has_handler = match m.widget_by_uid(uid) {
+        .Some(w) => w.has_any_handler(handler),
+        .None => false,
+    }
+    if has_handler {
+        hits.push(uid)
+        writes.push((uid, x, y))
+    }
+    let cx = x - snap.scroll_x
+    let cy = y - snap.scroll_y
+    for child_uid in m.get_static_children_by_parent_uid(uid) {
+        visit_key_handlers(mut m, child_uid, cx, cy, visible, handler, mut hits, mut writes)
+    }
+    for child_uid in snap.children.clone() {
+        if child_uid >= 0 {
+            visit_key_handlers(mut m, child_uid, cx, cy, visible, handler, mut hits, mut writes)
+        }
+    }
+}
+
+/// Find the topmost widget in a hit stack (bottom -> top order) that
+/// should block world interactions behind it, or -1. `capture_uids` are
+/// input-capturing widgets (the TS isInputCaptureWidget probe).
+pub fn find_blocking_widget_in_hits(
+    mut m: widgets.WidgetManager,
+    hits: Vec<i32>,
+    capture_uids: Vec<i32>,
+    mut templates: rs.font.TextTemplateState,
+) -> i32 {
+    let i = hits.len()
+    while i > 0 {
+        i -= 1
+        let uid = hits[i]
+        if capture_uids.contains(uid) {
+            return uid
+        }
+        let blocks = {
+            let .Some(w) = m.widget_by_uid(uid) else { continue }
+            if w.no_click_through {
+                true
+            } else {
+                let flags = m.get_widget_flags(w)
+                let target_mask = js.ushr(flags, 11) & 0x3f
+                let has_spell = target_mask > 0 && {
+                    let chosen = match w.spell_action_name.clone() {
+                        .Some(s) => {
+                            if s.is_empty() { w.target_verb.clone() } else { std.Option.Some(s) }
+                        },
+                        .None => w.target_verb.clone(),
+                    }
+                    sanitize_text(chosen, mut templates).is_some()
+                }
+                let has_handlers = w.has_any_handler(widgets.WidgetEventType.OnClick)
+                    || w.has_any_handler(widgets.WidgetEventType.OnOp)
+                    || w.has_any_handler(widgets.WidgetEventType.OnHold)
+                    || w.has_any_handler(widgets.WidgetEventType.OnRelease)
+                    || w.has_any_handler(widgets.WidgetEventType.OnDrag)
+                let has_transmit_ops = (flags & 0x7fe) != 0 && (w.widget_type ?? 0) != 0
+                let is_draggable = w.is_draggable || w.has_any_handler(widgets.WidgetEventType.OnDrag)
+                any_action_text(w, mut templates)
+                    || has_handlers
+                    || w.has_original_on_click
+                    || w.has_original_on_op
+                    || w.has_original_on_hold
+                    || w.has_original_on_release
+                    || has_transmit_ops
+                    || has_spell
+                    || w.item_id >= 0
+                    || is_pause_button_widget(w, flags)
+                    || is_draggable
+                    || w.button_type > 0
+            }
+        }
+        if blocks {
+            return uid
+        }
+    }
+    -1
+}

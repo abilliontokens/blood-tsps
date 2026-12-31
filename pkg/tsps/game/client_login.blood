@@ -1,0 +1,497 @@
+namespace game
+
+// Login flow (game/OsrsClient.ts:6419-6924): preparing the login screen,
+// sending the login, game-state transitions, title music, login errors.
+
+const W_LOGIN_FLAG_REMEMBER: i32 = 1
+const W_LOGIN_FLAG_TOKEN: i32 = 2
+const W_LOGIN_FLAG_SESSION: i32 = 8
+const W_LOGIN_FLAG_RECONNECT: i32 = 16
+const W_VARC_CHATBOX_SELECTED_TAB: i32 = 1112
+
+pub fn App.prepare_login_screen(mut app: game.App) needs { host.Net, host.Http, host.Cache, host.Log, host.Clock, host.Storage, host.Dom } {
+    let webrtc: Option<network.server_connection.connection.WebRtcConnectionConfig> = if app.login_state.server_transport == game.login.renderer.ServerTransport.Webrtc
+        && app.login_state.server_signal_url.is_some()
+        && app.login_state.server_world_id.is_some() {
+        let ice_servers: Vec<network.server_connection.connection.IceServer> = []
+        for server in app.login_state.server_ice_servers.view_of() {
+            ice_servers.push(network.server_connection.connection.IceServer {
+                urls: server.urls.clone(),
+                username: server.username.clone(),
+                credential: server.credential.clone(),
+            })
+        }
+        .Some(network.server_connection.connection.WebRtcConnectionConfig {
+            signal_url: app.login_state.server_signal_url.clone() ?? "",
+            world_id: app.login_state.server_world_id.clone() ?? "",
+            ice_servers,
+        })
+    } else { .None }
+    let url: str = "${if app.login_state.server_secure { "wss" } else { "ws" }}://${app.login_state.server_address}"
+    network.server_connection.outgoing.connection_info.set_server_url(mut app, url, webrtc)
+    app.login_state.begin_refresh_server_name()
+    app.login_renderer.begin_refresh_client_background(mut app.plugin_assets, "/api/login-screen".clone())
+}
+
+/// The appearance answer landed (see on_login_background_ready's caller):
+/// only the deployment's own world may hide the list; a world chosen from
+/// it may not.
+pub fn App.on_login_background_ready(mut app: game.App, req: i32, status: i32, body: [u8]) needs { host.Images, host.Cache, host.Log, host.Clock, host.Http, host.Net, host.Storage, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    match app.login_renderer.complete_refresh_client_background(mut app.plugin_assets, req, status, body) {
+        .Some((_, requested)) => {
+            let hide_world_list: bool = requested && app.login_state.is_deployment_server()
+            if app.login_state.hide_world_list != hide_world_list {
+                app.login_state.hide_world_list = hide_world_list
+                if hide_world_list {
+                    app.login_state.server_list_open = false
+                    app.login_state.world_select_open = false
+                    app.login_state.server_switch_confirm = .None
+                    game.worldswitcher.WorldSwitcher.close(mut app)
+                }
+                app.update_world_list_buttons()
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn App.init(mut app: game.App) needs { host.Log, host.Cache, host.Clock } {
+    // Initialize default controlled player if not set by server
+    if app.controlled_player_server_id == -1 {
+        app.controlled_player_server_id = 0
+        let idx: i32 = app.player_ecs.allocate_player(app.controlled_player_server_id)
+        // Default local run mode on for smoother testing
+        app.player_ecs.set_running(idx, true)
+    }
+}
+
+/// Sends the login: the remembered token after Play, else the typed
+/// username and password. Waits for the world assets first when they are
+/// still downloading (the wait completes through the tick poll).
+pub fn App.send_login_request(mut app: game.App) needs { host.Net, host.Log, host.Clock, host.Storage, host.Dom, host.Jobs, host.Http } {
+    if app.client_action_tasks.login_after_assets {
+        return
+    }
+    match custom.assets_progress(app.plugin_assets) {
+        .Some(percent) => {
+            custom.retry_failed_asset_packs(mut app.plugin_assets)
+            app.login_state.asset_progress = .Some(percent.to_f64())
+            app.client_action_tasks.login_after_assets = true
+        }
+        .None => app.send_prepared_login(),
+    }
+}
+
+/// The assets wait finished (or failed), polled from the client tick step.
+pub fn App.poll_login_assets(mut app: game.App) needs { host.Net, host.Log, host.Clock, host.Storage, host.Cache, host.Audio, host.Dom, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    if !app.client_action_tasks.login_after_assets { return }
+    if custom.assets_failed(app.plugin_assets) {
+        app.client_action_tasks.login_assets_failed = true
+    }
+    match custom.assets_progress(app.plugin_assets) {
+        .Some(percent) => app.login_state.asset_progress = .Some(percent.to_f64()),
+        .None => app.login_state.asset_progress = .None,
+    }
+    if app.client_action_tasks.login_assets_failed {
+        app.client_action_tasks.login_after_assets = false
+        app.client_action_tasks.login_assets_failed = false
+        app.login_state.asset_progress = .None
+        if app.current_game_state() != game.login.GameState.Connecting { return }
+        app.update_game_state(game.login.GameState.LoginScreen)
+        app.login_state.set_response("", "Could not load world assets.", "Please try logging in again.", "")
+        return
+    }
+    if app.login_state.asset_progress.is_some() { return }
+    app.client_action_tasks.login_after_assets = false
+    if app.current_game_state() == game.login.GameState.Connecting {
+        app.send_prepared_login()
+    }
+}
+
+/// The character-list wait after an accepted login: when it elapses with
+/// no list (a character-select server that never sent one), send the held
+/// handshake (the TS wait's fallback closure). Leaving Connecting cancels
+/// the wait, as the TS plugin's game-state hook did.
+pub fn App.poll_character_list_handshake(mut app: game.App) needs { host.Net, host.Log, host.Clock } {
+    if app.current_game_state() != game.login.GameState.Connecting {
+        let _ = app.login_state.character_list_wait.cancel()
+        app.server_conn.pending_handshake_name = .None
+        return
+    }
+    let now_ms: f64 = host.Clock.now_ms()
+    if app.login_state.character_list_wait.poll(now_ms) {
+        let name = app.server_conn.pending_handshake_name.take()
+        network.server_connection.send_handshake(mut app, name)
+    }
+}
+pub fn App.send_prepared_login(mut app: game.App) needs { host.Net, host.Log, host.Clock, host.Storage, host.Dom, host.Jobs, host.Http } {
+    let revision: i32 = match app.loaded_cache {
+        .Some(cache) => cache.info.revision,
+        .None => 0,
+    }
+    let remembered: Option<game.preferences.RememberedLoginPreference> = if app.login_state.login_with_token {
+        match app.login_state.get_remembered_login() {
+            .Some(remembered_login) => std.Option.Some(remembered_login),
+            .None => std.Option.None,
+        }
+    } else { .None }
+    if remembered is .Some(remembered_login) {
+        network.server_connection.send_login(mut app, remembered_login.username.clone(), remembered_login.token.clone(), revision, W_LOGIN_FLAG_TOKEN)
+        return
+    }
+    app.login_state.login_with_token = false
+    app.login_state.save_persisted_login_state()
+    let flags: i32 = if app.login_state.remember_username { W_LOGIN_FLAG_REMEMBER } else { W_LOGIN_FLAG_SESSION }
+    network.server_connection.send_login(mut app, app.login_state.username.trim().clone(), app.login_state.password.clone(), revision, flags)
+}
+
+/// Enter on the login screen: Play for the remembered account, else Login on the form.
+pub fn App.submit_login_from_keyboard(mut app: game.App) needs { host.Net, host.Log, host.Clock, host.Storage, host.Dom, host.Cache, host.Http, host.Jobs, host.Audio, host.Timer, gl.Gl, host.Random } {
+    // The picker extension gets Enter first (TS: loginState.extension.submit()).
+    if app.login_state.picker_open {
+        let cmd = game.plugins.characters.CharactersPlugin.submit(mut app.login_state, app.current_game_state())
+        match cmd {
+            .Some(command) => network.server_connection.execute_character_command(mut app, move command),
+            .None => {}
+        }
+        return
+    }
+    if app.current_game_state() == game.login.GameState.Connecting { return }
+    if app.login_state.login_index == game.login.LoginIndex.WelcomeDisplayName {
+        if app.process_login_action(.Play) == .Some("connect".clone()) { app.send_login_request() }
+        return
+    }
+    if app.login_state.can_attempt_login() {
+        app.login_state.login_with_token = false
+        app.login_state.virtual_keyboard_visible = false
+        app.update_game_state(game.login.GameState.Connecting)
+        app.send_login_request()
+    } else {
+        app.login_state.show_credential_validation_error()
+        let _ = app.handle_login_key_input("Enter".clone(), "".clone())
+    }
+}
+
+/// Keeps the remembered-login token the server sent with an accepted
+/// login, or forgets this server's remembered account after a login
+/// without "Remember username". A password login replaces (and revokes)
+/// whatever this browser remembered before. A reconnect only renews its
+/// own entry: another tab may have remembered a different account since.
+/// The varps go first, for a reconnect too: the server only sends the
+/// ones that aren't 0, and it sends them after the handshake that
+/// follows this.
+pub fn App.on_login_accepted(mut app: game.App, login_token: Option<str>, display_name: Option<str>, login_flags: i32) needs { host.Net, host.Storage, host.Log, host.Clock } {
+    app.var_manager.reset_varps()
+    app.login_state.password = ""
+    let previous = app.login_state.get_remembered_login()
+    let token: Option<str> = match login_token {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    if (login_flags & W_LOGIN_FLAG_SESSION) != 0 { token = .None }
+    if (login_flags & W_LOGIN_FLAG_RECONNECT) != 0 {
+        let username = match display_name {
+            .Some(name) => name.clone(),
+            .None => app.login_state.username.trim().clone(),
+        }
+        match move token {
+            .Some(t) => {
+                let prev_username: Option<str> = match previous {
+                    .Some(prev) => .Some(prev.username.clone()),
+                    .None => .None,
+                }
+                if prev_username is .Some(prev_name) && prev_name.lower() == username.lower() {
+                    app.login_state.remember_login(username.clone(), t.clone())
+                }
+            },
+            .None => {}
+        }
+        return
+    }
+    if previous is .Some(prev) && !app.login_state.login_with_token {
+        network.server_connection.forget_remembered_login(mut app, prev.username.clone(), prev.token.clone())
+    }
+    match move token {
+        .Some(t) => {
+            let username = match display_name {
+                .Some(name) => name.clone(),
+                .None => app.login_state.username.trim().clone(),
+            }
+            app.login_state.remember_login(username.clone(), t.clone())
+        },
+        .None => {
+            if !app.login_state.login_with_token {
+                app.login_state.forget_remembered_login()
+            }
+        }
+    }
+    app.login_state.clear_legacy_remembered_password()
+}
+
+/// Update the game state and handle transitions.
+pub fn App.update_game_state(mut app: game.App, new_state: game.login.GameState) needs { host.Net, host.Log, host.Clock, host.Cache, host.Audio, host.Storage, host.Dom, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    let old_state = app.current_game_state()
+    if old_state == new_state { return }
+
+    if game.login.should_fade_out_login_music_for_transition(old_state, new_state) {
+        app.cancel_pending_login_music_start()
+        // Leaving the login/title flow clears title music via clearSongs(0, 100).
+        if app.music_system.take() is .Some(music) {
+            music.stop_music(0, 100)
+            app.music_system = .Some(move music)
+        }
+    }
+
+    if old_state == game.login.GameState.LoggedIn && new_state != game.login.GameState.LoadingGame {
+        // Reset world state when leaving logged-in state (partial - keep chat/vars for reconnect)
+        // Exception: LOADING_GAME transitions keep world intact
+        app.reset_world(false)
+    }
+
+    if new_state == game.login.GameState.LoginScreen {
+        app.login_state.show_remembered_login()
+        app.login_state.network_state = 0
+        // Reset loading tracker on return to login
+        app.loading_tracker.reset()
+        // Full reset when returning to login screen (clears chat, vars, transmit cycles)
+        app.reset_world(true)
+        // Flush buffered keystrokes so in-game typing does not leak into login fields
+        app.input_manager.flush_input()
+    }
+
+    if new_state == game.login.GameState.Connecting {
+        app.client_state.scene_position_ready = false
+        app.login_state.set_response("", "Connecting to server...", "", "")
+
+        // Set up loading requirements BEFORE server responds
+        // This prevents race condition where handshake arrives before onLoginSuccess
+        app.loading_tracker.set_requirements([
+            game.state.LoadingRequirement.HandshakeComplete,
+            game.state.LoadingRequirement.MapDataLoaded,
+        ])
+    }
+
+    // Do the state machine transition FIRST
+    // This ensures current_game_state() returns the new state when callbacks fire
+    app.state_machine.transition(new_state, true)
+
+    // Game-state subscribers fire with the transition (TS: the state
+    // machine posts GameStateChanged): the character picker's hook
+    // cancels its handshake wait outside Connecting and closes/purges
+    // the picker at the login screen and in game.
+    game.plugins.characters.CharactersPlugin.on_game_state_changed(mut app.login_state, new_state)
+
+    if new_state == game.login.GameState.LoginScreen {
+        if !app.login_state.title_music_disabled { app.schedule_login_music_start(100.0) }
+    }
+    // The LOADING_GAME completion continuation (to LOGGED_IN, then the
+    // sparse prefetch) is polled in the client tick step.
+}
+
+pub fn App.start_sparse_prefetch_when_scene_ready(mut app: game.App) {
+    app.client_action_tasks.sparse_prefetch_pending = true
+    app.client_action_tasks.sparse_prefetch_next_ms = 0.0
+}
+
+/// The scene-ready wait, polled from the client tick step (every 100 ms).
+pub fn App.poll_sparse_prefetch(mut app: game.App, now_ms: f64) needs { host.Cache } {
+    if !app.client_action_tasks.sparse_prefetch_pending { return }
+    if now_ms < app.client_action_tasks.sparse_prefetch_next_ms { return }
+    app.client_action_tasks.sparse_prefetch_next_ms = now_ms + 100.0
+    if app.current_game_state() != game.login.GameState.LoggedIn {
+        app.client_action_tasks.sparse_prefetch_pending = false
+        return
+    }
+    let ready: bool = match app.renderer {
+        .Some(renderer) => renderer.map_manager.is_scene_ready(renderer.stats.frame_count, app.client_state.in_instance),
+        .None => false,
+    }
+    if ready {
+        app.client_action_tasks.sparse_prefetch_pending = false
+        host.Cache.start_sparse_prefetch()
+    }
+}
+
+pub fn App.cancel_pending_login_music_start(mut app: game.App) {
+    app.login_music_start_timer = .None
+}
+
+pub fn App.schedule_login_music_start(mut app: game.App, delay_ms: f64) needs { host.Clock } {
+    app.cancel_pending_login_music_start()
+    let delay: f64 = if delay_ms > 0.0 { delay_ms } else { 0.0 }
+    app.login_music_start_timer = .Some(host.Clock.now_ms() + delay)
+}
+
+/// The scheduled title-music start, polled from the client tick step.
+pub fn App.poll_login_music(mut app: game.App, now_ms: f64) needs { host.Cache, host.Audio, host.Log } {
+    if app.login_music_start_timer is .Some(deadline) {
+        if now_ms < deadline { return }
+        app.login_music_start_timer = .None
+        if app.music_system.take() is .Some(music) {
+            let should: bool = game.login.should_start_scheduled_login_music(app.current_game_state(), app.login_state.title_music_disabled, music.playing_jingle())
+            if should {
+                music.play_login_music()
+            }
+            app.music_system = .Some(move music)
+        }
+    }
+}
+
+/// The loading tracker completed while LOADING_GAME: enter the world and
+/// start the sparse prefetch. Polled from the client tick step (the
+/// original's onComplete callback).
+pub fn App.poll_loading_complete(mut app: game.App) needs { host.Net, host.Log, host.Clock, host.Cache, host.Audio, host.Storage, host.Dom, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    if app.current_game_state() != game.login.GameState.LoadingGame { return }
+    if !app.loading_tracker.is_complete() { return }
+    app.update_game_state(game.login.GameState.LoggedIn)
+    app.start_sparse_prefetch_when_scene_ready()
+}
+
+/// Handle login error from server. Maps error codes to login indices.
+/// Matches OSRS HealthBar.getLoginError() messages.
+pub fn App.handle_login_error(mut app: game.App, error_code: i32) needs { host.Net, host.Log, host.Clock, host.Cache, host.Audio, host.Storage, host.Dom, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    host.Log.line("[OsrsClient] handleLoginError(${error_code})")
+    let used_token = app.login_state.login_with_token
+    app.login_state.login_with_token = false
+    let code = game.login.LoginErrorCode.from_value(error_code)
+    if used_token && code == .Some(.InvalidCredentials) {
+        // The remembered login expired or was signed out: ask for the password instead.
+        // Another tab may have remembered a different account since.
+        let username: str = app.login_state.username.trim().lower()
+        let forgotten: bool = match app.login_state.get_remembered_login() {
+            .Some(remembered) => remembered.username.lower() == username,
+            .None => false,
+        }
+        if forgotten {
+            app.login_state.forget_remembered_login()
+        }
+        app.login_state.prompt_credentials(true)
+        app.login_state.set_response("", "Your saved login has expired.", "Please enter your password.", "")
+        app.update_game_state(game.login.GameState.LoginScreen)
+        return
+    }
+    if code == .Some(.InvalidCredentials) && (network.server_connection.get_session_login_flags(app) & W_LOGIN_FLAG_RECONNECT) != 0 {
+        app.login_state.prompt_credentials(true)
+        app.login_state.set_response("", "Your session has ended.", "Please enter your password.", "")
+        app.update_game_state(game.login.GameState.LoginScreen)
+        return
+    }
+    match code {
+        .Some(.InvalidCredentials) => {
+            app.login_state.login_index = .InvalidCredentials
+            app.login_state.set_response("", "Incorrect username or password.", "", "")
+        },
+        .Some(.AlreadyLoggedIn) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "Your account is already logged in.", "Please try again in 60 seconds.", "")
+        },
+        .Some(.ClientOutdated) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "RuneScape has been updated!", "Please reload this page.", "")
+        },
+        .Some(.WorldFull) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "This world is full.", "Please use a different world.", "")
+        },
+        .Some(.LoginServerBusy) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "Unable to connect.", "Login server offline.", "")
+        },
+        .Some(.TooManyAttempts) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "Login limit exceeded.", "Too many connections from your address.", "")
+        },
+        .Some(.TooManyIncorrect) => {
+            // Live's first line for 16. Its other two send players to the Jagex Launcher, so
+            // these are live's second and third lines for 14, "The server is being updated."
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "Too many login attempts.", "Please wait a few minutes", "before trying again.")
+        },
+        .Some(.MembersWorld) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "You need a members account to login to this world.", "Please subscribe, or use a different world.", "")
+        },
+        .Some(.LoginFailed) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "Could not complete login.", "Please try using a different world.", "")
+        },
+        .Some(.ServerUpdateProgress) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "The server is being updated.", "Please wait 1 minute and try again.", "")
+        },
+        .Some(.NoReply) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "No reply from loginserver.", "Please wait 1 minute and try again.", "")
+        },
+        .Some(.ProfileError) => {
+            // Live's 24 is an error loading the profile. This server sends it for a character
+            // whose unsaved progress staff still have to restore (docs/player-saves.md).
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "Your character is being restored.", "Please contact staff.", "")
+        },
+        .Some(.UnexpectedResponse) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "Unexpected loginserver response.", "Please try using a different world.", "")
+        },
+        .Some(.AddressBlocked) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "This computer's address has been blocked", "as it was used to break our rules.", "")
+        },
+        .Some(.ServiceUnavailable) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "Service unavailable.", "", "")
+        },
+        .Some(.AuthenticatorRequired) => {
+            app.login_state.login_index = .Authenticator
+            app.login_state.set_response("", "Enter the 6-digit code generated by your", "authenticator app.", "")
+        },
+        .Some(.AuthenticatorWrong) => {
+            app.login_state.login_index = .Authenticator
+            app.login_state.set_response("", "The code you entered was incorrect.", "Please try again.", "")
+        },
+        .Some(.AccountDisabled) => {
+            app.login_state.login_index = .Banned
+            app.login_state.ban_type = 0
+        },
+        .Some(.AccountLocked) => {
+            app.login_state.login_index = .Banned
+            app.login_state.ban_type = 1
+        },
+        .Some(.DobRequired) => {
+            app.login_state.login_index = .DateOfBirth
+            app.login_state.set_response("", "Please enter your date of birth (DD/MM/YYYY)", "", "")
+        },
+        .Some(.UseLauncher) | .Some(.GeneralError) => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "Failed to login.", "Please try again.", "")
+        },
+        _ => {
+            app.login_state.login_index = .TryAgain
+            app.login_state.set_response("", "Unexpected server response.", "Please try using a different world.", "")
+        },
+    }
+    app.update_game_state(game.login.GameState.LoginScreen)
+}
+
+/// Whether we're on the login screen (not logged in). Includes LOADING
+/// since we show the loading bar on the title screen.
+pub fn App.is_on_login_screen(app: game.App) -> bool {
+    match app.current_game_state() {
+        .Loading | .LoginScreen | .Connecting | .SpecialLogin => true,
+        _ => false,
+    }
+}
+
+/// Whether we're logged in and playing. LOADING_GAME counts as logged in
+/// - the game world renders with loading message overlay.
+pub fn App.is_logged_in(app: game.App) -> bool {
+    match app.current_game_state() {
+        .LoadingGame | .LoggedIn | .Reconnecting | .PleaseWait => true,
+        _ => false,
+    }
+}
+
+/// Adds a client-side system message to the in-game chatbox.
+pub fn App.add_game_message(mut app: game.App, message: str) {
+    let _ = app.chat_history.add_named_message("game", message, app.now_ms, app.cycle_cntr())
+}

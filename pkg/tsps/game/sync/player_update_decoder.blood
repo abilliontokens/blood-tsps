@@ -1,0 +1,1004 @@
+// Player synchronisation decoder (`game/sync/PlayerUpdateDecoder.ts`),
+// mirroring the legacy Java client routines: local-player step/teleport
+// stream, active player list deltas, and new player spawns within the
+// viewport. Malformed packets fail with a data error, never a trap.
+namespace game.sync
+
+priv const SCENE_SIZE: i32 = 104
+
+fn to_signed_byte(value: i32) -> i32 {
+    if value > 127 { value - 256 } else { value }
+}
+
+fn to_sub_coord(tile: i32) -> i32 {
+    js.shl(tile, 7) + 64
+}
+
+fn clamp_traversal(value: Option<i32>) -> Option<i32> {
+    match value {
+        .Some(v) => {
+            if v < -1 || v > 2 { .None } else { .Some(v) }
+        }
+        .None => .None,
+    }
+}
+
+fn resolve_traversal_default(movement_type: i32) -> i32 {
+    match clamp_traversal(.Some(movement_type)) {
+        .Some(raw) => {
+            if raw < 0 { 1 } else { raw }
+        }
+        .None => 1,
+    }
+}
+
+fn direction_delta(dir: i32) -> MovementDelta {
+    let direction = match common.MovementDirection.from_value(dir & 7) {
+        .Some(d) => d,
+        .None => common.MovementDirection.SouthWest,
+    }
+    let delta = common.direction_to_delta(direction)
+    MovementDelta { dx: delta.dx, dy: delta.dy }
+}
+
+fn run_delta(code: i32) -> Option<MovementDelta> {
+    match common.run_direction_to_delta(code) {
+        .Some(delta) => .Some(MovementDelta { dx: delta.dx, dy: delta.dy }),
+        .None => .None,
+    }
+}
+
+/// The masked slot index for a player index.
+fn state_slot(ctx: PlayerSyncContext, index: i32) -> i32 {
+    ctx.clamped_index(index)
+}
+
+/// Whether a tile is outside the current 104x104 scene window. A tile in a
+/// world entity's own scene (a boat deck) is never outside.
+fn is_outside_scene(ctx: PlayerSyncContext, client_state: game.ClientState, tile_x: i32, tile_y: i32) -> bool {
+    if client_state.is_world_entity_tile(tile_x, tile_y) {
+        return false
+    }
+    let local_x = tile_x - ctx.base_x
+    let local_y = tile_y - ctx.base_y
+    local_x < 0 || local_x >= SCENE_SIZE || local_y < 0 || local_y >= SCENE_SIZE
+}
+
+/// Options for one player-sync decode (`PlayerUpdateDecodeOptions`).
+@derive(Copy, Eq, Show)
+pub struct PlayerUpdateDecodeOptions {
+    /// Packet payload size in bytes. Required to mirror the reference
+    /// bitstream guard; 0 means "the buffer length".
+    pub packet_size: i32,
+    /// Current server tick used for translating delay counters.
+    pub loop_cycle: i32,
+    /// Current client cycle (20ms) when the packet is decoded.
+    pub client_cycle: Option<i32> = .None,
+}
+
+/// Decodes player-sync packets into `PlayerSyncFrame`s.
+pub struct PlayerUpdateDecoder {
+    pub max_players: i32 = 2048,
+    /// The chat Huffman table, when loaded (see `PlayerSyncHuffmanProvider`).
+    pub huffman: Option<rs.chat.Huffman> = .None,
+}
+
+pub fn PlayerUpdateDecoder.new() -> PlayerUpdateDecoder {
+    PlayerUpdateDecoder {}
+}
+
+pub fn PlayerUpdateDecoder.with_max_players(max_players: i32) -> PlayerUpdateDecoder {
+    PlayerUpdateDecoder { max_players }
+}
+
+/// Decode one player-sync packet against the slot context.
+@overflow(wrap)
+pub fn PlayerUpdateDecoder.decode(mut d: PlayerUpdateDecoder, buffer: [u8], mut context: PlayerSyncContext, client_state: game.ClientState, options: PlayerUpdateDecodeOptions) -> PlayerSyncFrame fails { rs.io.DataError } {
+    let stream = BitStream.new(buffer)
+    let movements: Vec<PlayerMovementEvent> = []
+    let spawns: Vec<PlayerSpawnEvent> = []
+    let update_blocks: std.OrderedMap<i32, PlayerUpdateBlock> = std.OrderedMap.new()
+
+    context.begin_cycle()
+    context.ensure_initial_index_lists()
+
+    stream.init_bit_access()
+    read_update_players(mut stream, mut context, client_state, mut movements, mut spawns)?
+    stream.finish_bit_access()
+    context.end_update_players_cycle()
+
+    let client_cycle: i32 = match options.client_cycle {
+        .Some(cycle) => cycle,
+        .None => options.loop_cycle,
+    }
+    read_update_blocks(mut d, mut stream, mut context, client_state, mut update_blocks, mut movements, client_cycle)?
+
+    // Packet must be fully consumed.
+    let expected: i32 = if options.packet_size != 0 { options.packet_size } else { stream.length() }
+    if stream.byte_position() != expected {
+        fail .BadFormat
+    }
+
+    let removals: Vec<PlayerRemovalEvent> = []
+    for index in context.pending_removal_indices.view_of() {
+        removals.push(PlayerRemovalEvent { index })
+    }
+
+    PlayerSyncFrame {
+        base_x: context.base_x,
+        base_y: context.base_y,
+        local_index: context.local_index,
+        loop_cycle: options.loop_cycle,
+        client_cycle: .Some(client_cycle),
+        movements: move movements,
+        spawns: move spawns,
+        removals: move removals,
+        update_blocks: move update_blocks,
+    }
+}
+
+fn read_skip_count(mut stream: BitStream) -> i32 fails { rs.io.DataError } {
+    let kind = stream.read_bits(2)? & 0x3
+    if kind == 0 {
+        return 0
+    }
+    if kind == 1 {
+        return stream.read_bits(5)? & 0x1f
+    }
+    if kind == 2 {
+        return stream.read_bits(8)? & 0xff
+    }
+    stream.read_bits(11)? & 0x7ff
+}
+
+@overflow(wrap)
+fn read_update_players(mut stream: BitStream, mut context: PlayerSyncContext, client_state: game.ClientState, mut movements: Vec<PlayerMovementEvent>, mut spawns: Vec<PlayerSpawnEvent>) -> () fails { rs.io.DataError } {
+    let players = context.players_indices.clone()
+    let empty = context.empty_indices.clone()
+    let skip: i32 = 0
+
+    // Pass over the active players whose flag bit 0 matches `want_bit_0`.
+    process_players(mut stream, mut context, client_state, players.view_of(), 0, mut skip, mut movements, mut spawns)?
+    stream.finish_bit_access()
+    stream.init_bit_access()
+
+    process_players(mut stream, mut context, client_state, players.view_of(), 1, mut skip, mut movements, mut spawns)?
+    stream.finish_bit_access()
+    stream.init_bit_access()
+
+    process_empty(mut stream, mut context, client_state, empty.view_of(), 1, mut skip, mut spawns)?
+    stream.finish_bit_access()
+    stream.init_bit_access()
+
+    process_empty(mut stream, mut context, client_state, empty.view_of(), 0, mut skip, mut spawns)?
+}
+
+@overflow(wrap)
+fn process_players(mut stream: BitStream, mut context: PlayerSyncContext, client_state: game.ClientState, players: [i32], want_bit_0: i32, mut skip: i32, mut movements: Vec<PlayerMovementEvent>, mut spawns: Vec<PlayerSpawnEvent>) -> () fails { rs.io.DataError } {
+    for index in players {
+        let slot = state_slot(context, index)
+        if slot < 0 || slot.to_u64() >= context.flags.len() {
+            continue
+        }
+        if (context.flags[slot.to_u64()].to_i32() & 1) != want_bit_0 {
+            continue
+        }
+        if skip > 0 {
+            skip -= 1
+            context.flags[slot.to_u64()] = (context.flags[slot.to_u64()] | 2) & 0xff
+            continue
+        }
+        let has_update = stream.read_bits(1)?
+        if has_update == 0 {
+            skip = read_skip_count(mut stream)?
+            context.flags[slot.to_u64()] = (context.flags[slot.to_u64()] | 2) & 0xff
+        } else {
+            read_player_update(mut stream, mut context, client_state, index, mut movements, mut spawns)?
+        }
+    }
+    if skip != 0 {
+        fail .BadFormat
+    }
+    skip = 0
+}
+
+@overflow(wrap)
+fn process_empty(mut stream: BitStream, mut context: PlayerSyncContext, client_state: game.ClientState, empty: [i32], want_bit_0: i32, mut skip: i32, mut spawns: Vec<PlayerSpawnEvent>) -> () fails { rs.io.DataError } {
+    for index in empty {
+        let slot = state_slot(context, index)
+        if slot < 0 || slot.to_u64() >= context.flags.len() {
+            continue
+        }
+        if (context.flags[slot.to_u64()].to_i32() & 1) != want_bit_0 {
+            continue
+        }
+        if skip > 0 {
+            skip -= 1
+            context.flags[slot.to_u64()] = (context.flags[slot.to_u64()] | 2) & 0xff
+            continue
+        }
+        let has_update = stream.read_bits(1)?
+        if has_update == 0 {
+            skip = read_skip_count(mut stream)?
+            context.flags[slot.to_u64()] = (context.flags[slot.to_u64()] | 2) & 0xff
+        } else {
+            let spawned = read_external_player_update(mut stream, mut context, index, mut spawns)?
+            // Only set bit2 when the external update spawned the player.
+            if spawned {
+                context.flags[slot.to_u64()] = (context.flags[slot.to_u64()] | 2) & 0xff
+            }
+        }
+    }
+    if skip != 0 {
+        fail .BadFormat
+    }
+    skip = 0
+}
+
+@overflow(wrap)
+fn read_player_update(mut stream: BitStream, mut context: PlayerSyncContext, client_state: game.ClientState, index: i32, mut movements: Vec<PlayerMovementEvent>, mut spawns: Vec<PlayerSpawnEvent>) -> () fails { rs.io.DataError } {
+    let needs_update = stream.read_bits(1)? == 1
+    if needs_update {
+        context.mark_for_update(index)
+    }
+
+    let move_type = stream.read_bits(2)? & 0x3
+    let slot = state_slot(context, index)
+    let slot_ok = slot >= 0 && slot.to_u64() < context.states.len()
+    if !slot_ok {
+        fail .BadFormat
+    }
+    let su = slot.to_u64()
+    if !context.states[su].active {
+        context.states[su].active = true
+    }
+    let is_local = context.local_index == index
+    // The main scene's edges only apply off a world entity.
+    let local_out_of_bounds = is_local && !client_state.is_world_entity_tile(context.states[su].tile_x, context.states[su].tile_y) && ((context.states[su].tile_x - context.base_x < 12 || context.states[su].tile_x - context.base_x >= 92 || context.states[su].tile_y - context.base_y < 12 || context.states[su].tile_y - context.base_y >= 92))
+
+    if move_type == 0 {
+        if needs_update {
+            context.states[su].pending_move = .None
+            return
+        }
+        if is_local {
+            // Local player cannot be removed.
+            return
+        }
+        // Active player removal: store region/orientation/target for respawn.
+        let plane = context.states[su].level & 0x3
+        let region_x = js.ushr(context.states[su].tile_x, 13) & 0xff
+        let region_y = js.ushr(context.states[su].tile_y, 13) & 0xff
+        context.states[su].region_packed = .Some(js.shl(plane, 28) | js.shl(region_x, 14) | region_y)
+        context.states[su].cached_orientation = .Some(context.states[su].orientation & 2047)
+        context.states[su].target_index = .Some(match context.states[su].target_index {
+            .Some(v) => v,
+            .None => -1,
+        })
+
+        context.deactivate(index)
+
+        let has_external_update = stream.read_bits(1)? == 1
+        if has_external_update {
+            let _ = read_external_player_update(mut stream, mut context, index, mut spawns)?
+        }
+        return
+    }
+
+    if move_type == 1 {
+        let dir = stream.read_bits(3)? & 0x7
+        let delta = direction_delta(dir)
+        let target_x = context.states[su].tile_x + delta.dx
+        let target_y = context.states[su].tile_y + delta.dy
+        if needs_update && !local_out_of_bounds {
+            context.states[su].pending_move = .Some(PendingMove {
+                tile_x: target_x,
+                tile_y: target_y,
+                directions: [dir],
+                moved_two_tiles: false,
+            })
+        } else {
+            // movementType (-1/0/1/2): -1 means "use default" and must not
+            // leak into per-step traversal.
+            let traversal = resolve_traversal_default(context.states[su].movement_type)
+            let running = traversal == 2
+            apply_step(mut context, client_state, index, dir, running, traversal, mut movements)
+        }
+        return
+    }
+
+    if move_type == 2 {
+        let code = stream.read_bits(4)? & 0xf
+        let delta = match run_delta(code) {
+            .Some(delta) => delta,
+            .None => return,
+        }
+        let target_x = context.states[su].tile_x + delta.dx
+        let target_y = context.states[su].tile_y + delta.dy
+        let traversal = resolve_traversal_default(context.states[su].movement_type)
+        if needs_update && !local_out_of_bounds {
+            context.states[su].pending_move = .Some(PendingMove {
+                tile_x: target_x,
+                tile_y: target_y,
+                directions: [],
+                moved_two_tiles: true,
+            })
+        } else {
+            apply_multi_step_delta(mut context, client_state, index, target_x, target_y, [], traversal, mut movements)
+        }
+        return
+    }
+
+    // moveType === 3: relative/absolute displacement.
+    let absolute = stream.read_bits(1)? == 1
+    let from_level = context.states[su].level
+    let mut_target_x = context.states[su].tile_x
+    let mut_target_y = context.states[su].tile_y
+    let mut_target_plane = context.states[su].level
+    if !absolute {
+        let packed = stream.read_bits(12)? & 0xfff
+        let plane_delta = js.ushr(packed, 10) & 0x3
+        let mut_dx = js.ushr(packed, 5) & 0x1f
+        let mut_dy = packed & 0x1f
+        if mut_dx > 15 {
+            mut_dx -= 32
+        }
+        if mut_dy > 15 {
+            mut_dy -= 32
+        }
+        mut_target_x = mut_target_x + mut_dx
+        mut_target_y = mut_target_y + mut_dy
+        mut_target_plane = (mut_target_plane + plane_delta) & 0x3
+    } else {
+        let packed = stream.read_bits(30)?
+        let plane_delta = js.ushr(packed, 28) & 0x3
+        let dx = js.ushr(packed, 14) & 0x3fff
+        let dy = packed & 0x3fff
+        mut_target_x = (mut_target_x + dx) & 0x3fff
+        mut_target_y = (mut_target_y + dy) & 0x3fff
+        mut_target_plane = (mut_target_plane + plane_delta) & 0x3
+    }
+
+    context.states[su].level = mut_target_plane
+
+    if local_out_of_bounds {
+        context.states[su].tile_x = mut_target_x
+        context.states[su].tile_y = mut_target_y
+        context.states[su].running = false
+        context.states[su].has_known_position = true
+        movements.push(PlayerMovementEvent {
+            index,
+            mode: .Teleport,
+            tile: PlayerTile { x: mut_target_x, y: mut_target_y, level: mut_target_plane },
+            sub_x: .Some(to_sub_coord(mut_target_x)),
+            sub_y: .Some(to_sub_coord(mut_target_y)),
+            snap: true,
+        })
+    } else if needs_update {
+        context.states[su].pending_move = .Some(PendingMove {
+            tile_x: mut_target_x,
+            tile_y: mut_target_y,
+            directions: [],
+            moved_two_tiles: false,
+            teleport: true,
+            from_level: .Some(from_level),
+        })
+    } else {
+        let traversal = resolve_traversal_default(context.states[su].movement_type)
+        apply_multi_step_delta(mut context, client_state, index, mut_target_x, mut_target_y, [], traversal, mut movements)
+    }
+}
+
+/// Reads one external (spawn/move-in) player update. Returns true when the
+/// player spawned.
+@overflow(wrap)
+fn read_external_player_update(mut stream: BitStream, mut context: PlayerSyncContext, index: i32, mut spawns: Vec<PlayerSpawnEvent>) -> bool fails { rs.io.DataError } {
+    let update_type = stream.read_bits(2)? & 0x3
+    let slot = state_slot(context, index)
+    if slot < 0 || slot.to_u64() >= context.states.len() {
+        fail .BadFormat
+    }
+    let su = slot.to_u64()
+    let packed0: i32 = match context.states[su].region_packed {
+        .Some(packed) => packed,
+        .None => 0,
+    }
+    let plane0 = js.ushr(packed0, 28) & 0x3
+    let region_x0 = js.ushr(packed0, 14) & 0xff
+    let region_y0 = packed0 & 0xff
+
+    if update_type == 0 {
+        let recurse = stream.read_bits(1)? == 1
+        if recurse {
+            let _ = read_external_player_update(mut stream, mut context, index, mut spawns)?
+        }
+        let packed: i32 = match context.states[su].region_packed {
+            .Some(p) => p,
+            .None => 0,
+        }
+        let plane = js.ushr(packed, 28) & 0x3
+        let region_x = js.ushr(packed, 14) & 0xff
+        let region_y = packed & 0xff
+        let coord_x = stream.read_bits(13)? & 0x1fff
+        let coord_y = stream.read_bits(13)? & 0x1fff
+        let has_world_view = stream.read_bits(1)? == 1
+        let world_view_id: i32 = -1
+        if has_world_view {
+            world_view_id = stream.read_bits(16)? & 0xffff
+            if world_view_id == 0 {
+                world_view_id = -1
+            }
+        }
+        let needs_update = stream.read_bits(1)? == 1
+
+        let world_x = js.shl(region_x, 13) | coord_x
+        let world_y = js.shl(region_y, 13) | coord_y
+
+        context.states[su].active = true
+        context.states[su].tile_x = world_x
+        context.states[su].tile_y = world_y
+        context.states[su].level = plane
+        context.states[su].running = false
+        context.states[su].has_known_position = true
+        context.states[su].pending_move = .None
+        match context.states[su].cached_orientation {
+            .Some(cached) => context.states[su].orientation = cached & 2047,
+            .None => {}
+        }
+
+        if needs_update {
+            context.mark_for_update(index)
+        }
+
+        spawns.push(PlayerSpawnEvent {
+            index,
+            tile: PlayerTile { x: world_x, y: world_y, level: plane },
+            preserve_queue: false,
+            needs_appearance: true,
+            world_view_id: .Some(world_view_id),
+        })
+        return true
+    }
+
+    if update_type == 1 {
+        let plane_delta = stream.read_bits(2)? & 0x3
+        let plane = (plane0 + plane_delta) & 0x3
+        context.states[su].region_packed = .Some(js.shl(plane, 28) | (packed0 & 0x0fffffff))
+        return false
+    }
+
+    if update_type == 2 {
+        let packed = stream.read_bits(5)? & 0x1f
+        let plane_delta = js.ushr(packed, 3) & 0x3
+        let dir = packed & 0x7
+        let region_x = region_x0
+        let region_y = region_y0
+        if dir == 0 {
+            region_x = (region_x - 1) & 0xff
+            region_y = (region_y - 1) & 0xff
+        } else if dir == 1 {
+            region_y = (region_y - 1) & 0xff
+        } else if dir == 2 {
+            region_x = (region_x + 1) & 0xff
+            region_y = (region_y - 1) & 0xff
+        } else if dir == 3 {
+            region_x = (region_x - 1) & 0xff
+        } else if dir == 4 {
+            region_x = (region_x + 1) & 0xff
+        } else if dir == 5 {
+            region_x = (region_x - 1) & 0xff
+            region_y = (region_y + 1) & 0xff
+        } else if dir == 6 {
+            region_y = (region_y + 1) & 0xff
+        } else if dir == 7 {
+            region_x = (region_x + 1) & 0xff
+            region_y = (region_y + 1) & 0xff
+        }
+        let plane = (plane0 + plane_delta) & 0x3
+        context.states[su].region_packed = .Some(js.shl(plane, 28) | js.shl(region_x, 14) | region_y)
+        return false
+    }
+
+    // update_type === 3
+    let packed = stream.read_bits(18)? & 0x3ffff
+    let plane_delta = js.ushr(packed, 16) & 0x3
+    let dx = js.ushr(packed, 8) & 0xff
+    let dy = packed & 0xff
+    let plane = (plane0 + plane_delta) & 0x3
+    let region_x = (region_x0 + dx) & 0xff
+    let region_y = (region_y0 + dy) & 0xff
+    context.states[su].region_packed = .Some(js.shl(plane, 28) | js.shl(region_x, 14) | region_y)
+    false
+}
+
+@overflow(wrap)
+fn apply_step(mut context: PlayerSyncContext, client_state: game.ClientState, index: i32, network_dir: i32, running: bool, traversal: i32, mut movements: Vec<PlayerMovementEvent>) {
+    let delta = direction_delta(network_dir)
+    let slot = state_slot(context, index)
+    if slot < 0 || slot.to_u64() >= context.states.len() {
+        return
+    }
+    let su = slot.to_u64()
+    context.states[su].tile_x = context.states[su].tile_x + delta.dx
+    context.states[su].tile_y = context.states[su].tile_y + delta.dy
+    if is_outside_scene(context, client_state, context.states[su].tile_x, context.states[su].tile_y) {
+        // Out-of-scene steps reset the path to the new coordinate (a snap).
+        context.states[su].running = false
+        context.states[su].has_known_position = true
+        movements.push(PlayerMovementEvent {
+            index,
+            mode: .Teleport,
+            tile: PlayerTile { x: context.states[su].tile_x, y: context.states[su].tile_y, level: context.states[su].level },
+            sub_x: .Some(to_sub_coord(context.states[su].tile_x)),
+            sub_y: .Some(to_sub_coord(context.states[su].tile_y)),
+            snap: true,
+        })
+        return
+    }
+    context.states[su].running = running
+    context.states[su].has_known_position = true
+    movements.push(PlayerMovementEvent {
+        index,
+        mode: if running { .Run } else { .Walk },
+        tile: PlayerTile { x: context.states[su].tile_x, y: context.states[su].tile_y, level: context.states[su].level },
+        delta: .Some(delta),
+        running: .Some(running),
+        directions: .Some([network_dir & 7]),
+        traversals: .Some([traversal]),
+        sub_x: .Some(to_sub_coord(context.states[su].tile_x)),
+        sub_y: .Some(to_sub_coord(context.states[su].tile_y)),
+    })
+}
+
+@overflow(wrap)
+fn apply_multi_step_delta(mut context: PlayerSyncContext, client_state: game.ClientState, index: i32, target_x: i32, target_y: i32, directions: Vec<i32>, traversal: i32, mut movements: Vec<PlayerMovementEvent>) {
+    let slot = state_slot(context, index)
+    if slot < 0 || slot.to_u64() >= context.states.len() {
+        return
+    }
+    let su = slot.to_u64()
+    context.states[su].tile_x = target_x
+    context.states[su].tile_y = target_y
+    if is_outside_scene(context, client_state, context.states[su].tile_x, context.states[su].tile_y) {
+        // Out-of-scene movement updates reset path rather than removing.
+        context.states[su].running = false
+        context.states[su].has_known_position = true
+        movements.push(PlayerMovementEvent {
+            index,
+            mode: .Teleport,
+            tile: PlayerTile { x: context.states[su].tile_x, y: context.states[su].tile_y, level: context.states[su].level },
+            sub_x: .Some(to_sub_coord(context.states[su].tile_x)),
+            sub_y: .Some(to_sub_coord(context.states[su].tile_y)),
+            snap: true,
+        })
+        return
+    }
+    let run = traversal == 2
+    context.states[su].running = run
+    context.states[su].has_known_position = true
+    let dirs: Vec<i32> = []
+    for d in directions.view_of() {
+        dirs.push(d & 7)
+    }
+    let traversal_list: Vec<i32> = if dirs.is_empty() {
+        [traversal]
+    } else {
+        std.Vec.filled(dirs.len(), traversal)
+    }
+    movements.push(PlayerMovementEvent {
+        index,
+        mode: if run { .Run } else { .Walk },
+        tile: PlayerTile { x: context.states[su].tile_x, y: context.states[su].tile_y, level: context.states[su].level },
+        running: .Some(run),
+        directions: if dirs.is_empty() { .None } else { .Some(dirs) },
+        traversals: .Some(traversal_list),
+        sub_x: .Some(to_sub_coord(context.states[su].tile_x)),
+        sub_y: .Some(to_sub_coord(context.states[su].tile_y)),
+    })
+}
+
+@overflow(wrap)
+fn read_update_blocks(mut d: PlayerUpdateDecoder, mut stream: BitStream, mut context: PlayerSyncContext, client_state: game.ClientState, mut blocks: std.OrderedMap<i32, PlayerUpdateBlock>, mut movements: Vec<PlayerMovementEvent>, client_cycle: i32) -> () fails { rs.io.DataError } {
+    let pending = context.pending_update_indices.clone()
+    for index in pending.view_of() {
+        let slot = state_slot(context, index)
+        if slot < 0 || slot.to_u64() >= context.states.len() {
+            continue
+        }
+        let su = slot.to_u64()
+        if !context.states[su].active {
+            continue
+        }
+        let mask: i32 = stream.read_unsigned_byte()?
+        if (mask & 0x80) != 0 {
+            mask |= js.shl(stream.read_unsigned_byte()?, 8)
+        }
+        if (mask & 0x4000) != 0 {
+            mask |= js.shl(stream.read_unsigned_byte()?, 16)
+        }
+        let update = PlayerUpdateBlock {}
+
+        if (mask & PLAYER_UPDATE_MASK_FORCED_CHAT) != 0 {
+            update.forced_chat = .Some(stream.read_string_cp1252_null_terminated())
+        }
+        if (mask & PLAYER_UPDATE_MASK_FACE_DIRECTION) != 0 {
+            update.face_dir = .Some(stream.read_unsigned_short_le()? & 2047)
+        }
+        if (mask & PLAYER_UPDATE_MASK_FACE_ENTITY) != 0 {
+            let low = stream.read_unsigned_short_be()?
+            let high = stream.read_unsigned_byte()?
+            let packed = js.shl(high, 16) | low
+            let face_entity: i32 = if packed == 0xffffff { -1 } else { packed }
+            update.face_entity = .Some(face_entity)
+            context.states[su].target_index = .Some(face_entity)
+        }
+        if (mask & PLAYER_UPDATE_MASK_PUBLIC_CHAT) != 0 {
+            match read_chat(mut stream, d.huffman.clone())? {
+                .Some(chat) => update.chat = .Some(chat),
+                .None => {}
+            }
+        }
+        if (mask & PLAYER_UPDATE_MASK_ANIMATION) != 0 {
+            update.animation = .Some(read_animation(mut stream)?)
+        }
+        if (mask & PLAYER_UPDATE_MASK_EXTENDED_PUBLIC_CHAT) != 0 {
+            match read_extended_chat(mut stream, d.huffman.clone())? {
+                .Some(chat) => update.chat = .Some(chat),
+                .None => {}
+            }
+        }
+        if (mask & PLAYER_UPDATE_MASK_HITSPLATS) != 0 {
+            let (hits, health_bars) = read_hitsplats(mut stream, client_cycle)?
+            if !hits.is_empty() {
+                update.primary_hit = .Some(hits[0])
+                if hits.len() > 1 {
+                    update.secondary_hit = .Some(hits[1])
+                }
+                if hits.len() > 2 {
+                    update.tertiary_hit = .Some(hits[2])
+                }
+                if hits.len() > 3 {
+                    update.quaternary_hit = .Some(hits[3])
+                }
+                update.hitsplats = .Some(hits)
+            }
+            if !health_bars.is_empty() {
+                update.health_bars = .Some(health_bars)
+            }
+        }
+        if (mask & PLAYER_UPDATE_MASK_MOVEMENT_TYPE) != 0 {
+            // readByteNeg for movement type enum ordinal.
+            let movement_type = to_signed_byte(stream.read_unsigned_byte_c()?)
+            update.movement_type = .Some(movement_type)
+            match clamp_traversal(.Some(movement_type)) {
+                .Some(normalized) => context.states[su].movement_type = normalized,
+                .None => {}
+            }
+        }
+        if (mask & PLAYER_UPDATE_MASK_APPEARANCE) != 0 {
+            let length = stream.read_unsigned_byte_c()?
+            let bytes = stream.read_bytes(length)?
+            update.appearance = .Some(AppearanceUpdate { payload: bytes })
+        }
+        if (mask & PLAYER_UPDATE_MASK_ACTIONS) != 0 {
+            update.actions = .Some(read_actions(mut stream))
+        }
+        if (mask & PLAYER_UPDATE_MASK_FORCE_MOVEMENT) != 0 {
+            let fm = read_forced_movement(mut stream, client_cycle)?
+            let pending_snapshot: Option<PendingMove> = context.states[su].pending_move.clone()
+            let base_x: i32 = match pending_snapshot.clone() {
+                .Some(pending) => pending.tile_x,
+                .None => context.states[su].tile_x,
+            }
+            let base_y: i32 = match pending_snapshot.clone() {
+                .Some(pending) => pending.tile_y,
+                .None => context.states[su].tile_y,
+            }
+            fm.start_tile_x = .Some(base_x + fm.start_delta_x)
+            fm.start_tile_y = .Some(base_y + fm.start_delta_y)
+            fm.end_tile_x = .Some(base_x + fm.end_delta_x)
+            fm.end_tile_y = .Some(base_y + fm.end_delta_y)
+            // The forced move replaces the teleport; only a change of level
+            // has to land first (on the move's start).
+            let pending_from_level_differs = match pending_snapshot.clone() {
+                .Some(pending) => {
+                    let from: i32 = match pending.from_level {
+                        .Some(level) => level,
+                        .None => context.states[su].level,
+                    }
+                    pending.teleport && from != context.states[su].level
+                }
+                .None => false,
+            }
+            if pending_from_level_differs {
+                movements.push(PlayerMovementEvent {
+                    index,
+                    mode: .Teleport,
+                    tile: PlayerTile { x: base_x + fm.start_delta_x, y: base_y + fm.start_delta_y, level: context.states[su].level },
+                    sub_x: .Some(to_sub_coord(base_x + fm.start_delta_x)),
+                    sub_y: .Some(to_sub_coord(base_y + fm.start_delta_y)),
+                    snap: true,
+                })
+            }
+            let end_x = base_x + fm.end_delta_x
+            let end_y = base_y + fm.end_delta_y
+            update.forced_movement = .Some(fm)
+            context.states[su].tile_x = end_x
+            context.states[su].tile_y = end_y
+            context.states[su].running = false
+            context.states[su].has_known_position = true
+            context.states[su].pending_move = .None
+        }
+        if (mask & PLAYER_UPDATE_MASK_MOVEMENT_FLAG) != 0 {
+            // readByteSub
+            update.movement_flag = .Some(to_signed_byte(stream.read_unsigned_byte_s()?))
+        }
+        if (mask & PLAYER_UPDATE_MASK_SPOT_ANIMATION) != 0 {
+            let spots = read_spot_animations(mut stream, client_cycle)?
+            if !spots.is_empty() {
+                update.spot_animation = find_slot_zero_spot(spots.view_of())
+                update.spot_animations = .Some(spots)
+            }
+        }
+        if (mask & PLAYER_UPDATE_MASK_COLOR_OVERRIDE) != 0 {
+            update.color_override = .Some(read_color_override(mut stream, client_cycle)?)
+        }
+
+        blocks.insert(index, update.clone())
+
+        // Apply deferred movement after update blocks are decoded.
+        let pending_move: Option<PendingMove> = context.states[su].pending_move.clone()
+        match pending_move {
+            .Some(pending) => {
+                context.states[su].pending_move = .None
+                let override_value: i32 = match update.movement_flag {
+                    .Some(flag) => flag,
+                    .None => -1,
+                }
+                if override_value == 127 {
+                    context.states[su].tile_x = pending.tile_x
+                    context.states[su].tile_y = pending.tile_y
+                    context.states[su].running = false
+                    context.states[su].has_known_position = true
+                    movements.push(PlayerMovementEvent {
+                        index,
+                        mode: .Teleport,
+                        tile: PlayerTile { x: pending.tile_x, y: pending.tile_y, level: context.states[su].level },
+                        sub_x: .Some(to_sub_coord(pending.tile_x)),
+                        sub_y: .Some(to_sub_coord(pending.tile_y)),
+                        snap: true,
+                        apply_after_blocks: true,
+                    })
+                    continue
+                }
+                let traversal: i32 = if override_value != -1 {
+                    match clamp_traversal(.Some(override_value)) {
+                        .Some(v) => v,
+                        .None => -1,
+                    }
+                } else {
+                    match clamp_traversal(.Some(context.states[su].movement_type)) {
+                        .Some(v) => v,
+                        .None => -1,
+                    }
+                }
+                if traversal < 0 {
+                    traversal = 1
+                }
+                let running = traversal == 2
+                context.states[su].tile_x = pending.tile_x
+                context.states[su].tile_y = pending.tile_y
+                context.states[su].running = running
+                context.states[su].has_known_position = true
+                let dirs = pending.directions.clone()
+                let traversals: Vec<i32> = if dirs.is_empty() {
+                    [traversal]
+                } else {
+                    std.Vec.filled(dirs.len(), traversal)
+                }
+                movements.push(PlayerMovementEvent {
+                    index,
+                    mode: if running { .Run } else { .Walk },
+                    tile: PlayerTile { x: pending.tile_x, y: pending.tile_y, level: context.states[su].level },
+                    running: .Some(running),
+                    directions: if dirs.is_empty() { .None } else { .Some(dirs) },
+                    traversals: .Some(traversals),
+                    sub_x: .Some(to_sub_coord(pending.tile_x)),
+                    sub_y: .Some(to_sub_coord(pending.tile_y)),
+                    apply_after_blocks: true,
+                })
+            }
+            .None => {}
+        }
+    }
+}
+
+fn find_slot_zero_spot(spots: [SpotAnimationUpdate]) -> Option<SpotAnimationUpdate> {
+    for spot in spots {
+        let slot: i32 = match spot.slot {
+            .Some(s) => s,
+            .None => 0,
+        }
+        if slot == 0 {
+            return .Some(spot)
+        }
+    }
+    .None
+}
+
+fn read_spot_animations(mut stream: BitStream, cycle_base: i32) -> Vec<SpotAnimationUpdate> fails { rs.io.DataError } {
+    let count = stream.read_unsigned_byte_a()?
+    let list: Vec<SpotAnimationUpdate> = []
+    let i: i32 = 0
+    while i < count {
+        let slot = stream.read_unsigned_byte()?
+        let id = stream.read_unsigned_short_be()?
+        let packed = stream.read_unsigned_int_ime()?
+        let height = js.ushr(packed, 16) & 0xffff
+        let delay = (packed & 0xffff) + cycle_base
+        let spot_id: i32 = if id == 65535 { -1 } else { id }
+        // id -1 removes the spot animation in that slot.
+        list.push(SpotAnimationUpdate { slot: .Some(slot & 0xff), id: spot_id, height, delay })
+        i += 1
+    }
+    list
+}
+
+fn read_animation(mut stream: BitStream) -> AnimationUpdate fails { rs.io.DataError } {
+    let seq = stream.read_unsigned_short_lea()?
+    if seq == 65535 {
+        seq = -1
+    }
+    let delay = stream.read_unsigned_byte()?
+    AnimationUpdate { seq_id: seq, delay }
+}
+
+fn read_actions(mut stream: BitStream) -> PlayerActionStrings {
+    let a = stream.read_string_cp1252_null_terminated()
+    let b = stream.read_string_cp1252_null_terminated()
+    let c = stream.read_string_cp1252_null_terminated()
+    PlayerActionStrings { first: a, second: b, third: c }
+}
+
+@overflow(wrap)
+fn read_color_override(mut stream: BitStream, cycle_base: i32) -> ColorOverrideUpdate fails { rs.io.DataError } {
+    let start_cycle = cycle_base + stream.read_unsigned_short_le()?
+    let end_cycle = cycle_base + stream.read_unsigned_short_le()?
+    let hue = to_signed_byte(stream.read_unsigned_byte_s()?)
+    let sat = stream.read_byte()?
+    let lum = to_signed_byte(stream.read_unsigned_byte_a()?)
+    let amount = to_signed_byte(stream.read_unsigned_byte_c()?)
+    ColorOverrideUpdate { start_cycle, end_cycle, hue, sat, lum, amount }
+}
+
+fn decode_huffman_chat(payload: Vec<u8>, huffman: Option<rs.chat.Huffman>) -> str {
+    match huffman {
+        .Some(h) => {
+            let inner = BitStream.new(payload.view_of())
+            match try inner.read_u_short_smart() {
+                .Ok(raw_len) => {
+                    let text_len: i32 = if raw_len < 32767 { raw_len } else { 32767 }
+                    if text_len >= 0 {
+                        let out: Vec<u8> = std.Vec.filled(text_len.to_u64(), 0u8)
+                        let _ = h.decompress(payload.view_of(), inner.byte_position(), mut out.view_of_mut(), 0, text_len)
+                        return cp1252_string(out.view_of())
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+    cp1252_string(payload.view_of())
+}
+
+fn read_chat(mut stream: BitStream, huffman: Option<rs.chat.Huffman>) -> Option<ChatUpdate> fails { rs.io.DataError } {
+    let packed_color = stream.read_unsigned_short_le()?
+    let player_type = stream.read_unsigned_byte_s()?
+    let auto_chat = stream.read_unsigned_byte_s()? == 1
+    let length = stream.read_unsigned_byte_c()?
+    let payload = stream.read_bytes(length)?
+    if payload.is_empty() {
+        return .None
+    }
+    let text = rs.chat.normalize_public_chat_text_osrs(decode_huffman_chat(payload, huffman))
+    .Some(ChatUpdate {
+        color: js.ushr(packed_color, 8),
+        effect: packed_color & 0xff,
+        player_type,
+        auto_chat,
+        text,
+    })
+}
+
+fn read_extended_chat(mut stream: BitStream, huffman: Option<rs.chat.Huffman>) -> Option<ChatUpdate> fails { rs.io.DataError } {
+    let packed_color = stream.read_unsigned_short_le()?
+    let player_type = stream.read_unsigned_byte_c()?
+    let auto_chat = stream.read_unsigned_byte_s()? == 1
+    let length = stream.read_unsigned_byte_c()?
+    let color_id = js.ushr(packed_color, 8)
+    let extra_len: i32 = if color_id >= 13 && color_id <= 20 { color_id - 12 } else { 0 }
+    let payload = stream.read_bytes(length)?
+    if payload.is_empty() {
+        return .None
+    }
+    let extra: Vec<u8> = []
+    if extra_len > 0 {
+        let i: i32 = 0
+        while i < extra_len {
+            extra.push(stream.read_unsigned_byte_a()?.to_u8())
+            i += 1
+        }
+    }
+    .Some(ChatUpdate {
+        color: color_id,
+        effect: packed_color & 0xff,
+        player_type,
+        auto_chat,
+        text: rs.chat.normalize_public_chat_text_osrs(decode_huffman_chat(payload, huffman)),
+        extra: if extra_len > 0 { .Some(extra) } else { .None },
+    })
+}
+
+@overflow(wrap)
+fn read_hitsplats(mut stream: BitStream, client_cycle: i32) -> (Vec<HitsplatUpdate>, Vec<HealthBarUpdate>) fails { rs.io.DataError } {
+    let hits: Vec<HitsplatUpdate> = []
+    let count = stream.read_unsigned_byte_c()?
+    let i: i32 = 0
+    while i < count {
+        let type_: i32 = -1
+        let damage: i32 = -1
+        let type2: i32 = -1
+        let damage2: i32 = -1
+        let first = stream.read_u_short_smart()?
+        if first == 32767 {
+            type_ = stream.read_u_short_smart()?
+            damage = stream.read_u_short_smart()?
+            type2 = stream.read_u_short_smart()?
+            damage2 = stream.read_u_short_smart()?
+        } else if first != 32766 {
+            type_ = first
+            damage = stream.read_u_short_smart()?
+        }
+        let delay = stream.read_u_short_smart()?
+        // Even sentinel 32766 (type=-1) still calls Actor.addHitSplat.
+        hits.push(HitsplatUpdate {
+            type_,
+            damage,
+            type2,
+            damage2,
+            delay_cycles: delay,
+        })
+        i += 1
+    }
+    let health_bars: Vec<HealthBarUpdate> = []
+    let health_count = stream.read_unsigned_byte_c()?
+    let j: i32 = 0
+    while j < health_count {
+        let id = stream.read_u_short_smart()?
+        let value = stream.read_u_short_smart()?
+        if value != 32767 {
+            let delay_cycles = stream.read_u_short_smart()?
+            let health = stream.read_unsigned_byte()?
+            let health2: i32 = if value > 0 { stream.read_unsigned_byte_a()? } else { health }
+            health_bars.push(HealthBarUpdate {
+                id,
+                cycle: client_cycle + delay_cycles,
+                health,
+                health2,
+                cycle_offset: value,
+            })
+        } else {
+            health_bars.push(HealthBarUpdate {
+                id,
+                cycle: client_cycle,
+                health: 0,
+                health2: 0,
+                cycle_offset: 0,
+                removed: true,
+            })
+        }
+        j += 1
+    }
+    (hits, health_bars)
+}

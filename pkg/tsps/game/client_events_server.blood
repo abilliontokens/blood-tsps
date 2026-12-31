@@ -1,0 +1,987 @@
+// Server-event handlers: every subscribe* callback inside
+// initCacheDependent (game/OsrsClient.ts:3649-4546) as a direct game.App call.
+// The network layer decodes a message and calls the matching handler; the
+// PlayerSyncManager callbacks the original passes inline are game.App methods
+// here too.
+namespace game
+
+/// Varp 173 (option_run), synced from the server's run state.
+pub const VARP_OPTION_RUN: i32 = 173
+
+/// Varbit 25 (stamina_active), synced from run-energy state.
+pub const VARBIT_STAMINA_ACTIVE: i32 = 25
+
+/// Chat message type for trade requests (common/chat/ChatMessageType).
+pub const CHAT_TYPE_TRADE_REQUEST: i32 = 101
+
+/// The notification colour (0xff981f) used for every server notification.
+pub const NOTIFICATION_COLOUR: i32 = 16763423
+
+fn strip_cr(s: str) -> str {
+    std.text.replace(s, "\r", "")
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// `<br>`, `<br/>`, `<br />` (any case) become newlines, as the original's
+/// notification body cleanup does before stripping carriage returns.
+fn br_to_newline(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let is_br: bool = i + 3 <= bytes.len()
+            && bytes[i] == 60
+            && lower_byte(bytes[i + 1]) == 98
+            && lower_byte(bytes[i + 2]) == 114
+        if is_br {
+            let j: u64 = i + 3
+            while j < bytes.len() && (bytes[j] == 32 || bytes[j] == 9 || bytes[j] == 47) {
+                j += 1
+            }
+            if j < bytes.len() && bytes[j] == 62 {
+                out.push(10)
+                i = j + 1
+                continue
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn preview_200(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let count: i32 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if (b & 0xc0) != 0x80 {
+            count += 1
+            if count > 200 {
+                return s[0..i].clone()
+            }
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+/// Remove `<img=N>` markup tags (the original's sender normalization).
+/// Renamed from strip_img_tags: OsrsFields' client_core copy only strips
+/// leading tags, while chat sender normalization needs every tag removed.
+fn strip_img_tags_events(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let starts_img: bool = i + 5 <= bytes.len()
+            && bytes[i] == 60
+            && lower_byte(bytes[i + 1]) == 105
+            && lower_byte(bytes[i + 2]) == 109
+            && lower_byte(bytes[i + 3]) == 103
+            && bytes[i + 4] == 61
+        if starts_img {
+            let j: u64 = i + 5
+            while j < bytes.len() && bytes[j] >= 48 && bytes[j] <= 57 {
+                j += 1
+            }
+            if j < bytes.len() && bytes[j] == 62 {
+                i = j + 1
+                continue
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Welcome: align interpolation to the server tick and restart animations.
+pub fn App.on_welcome(mut app: game.App, tick_ms: i32) {
+    app.player_anim_controller.reset(mut app.player_ecs)
+    app.player_movement_sync.set_server_tick_ms(mut app.player_ecs, tick_ms)
+}
+
+/// Socket closed: connection-lost while reconnecting, login otherwise.
+pub fn App.on_disconnect(mut app: game.App, will_reconnect: bool) needs { host.Net, host.Storage, host.Log, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Clock, host.Timer, gl.Gl, host.Random } {
+    if will_reconnect {
+        app.update_game_state(game.login.GameState.ConnectionLost)
+    } else {
+        app.update_game_state(game.login.GameState.LoginScreen)
+    }
+}
+
+/// Reconnection exhausted: timed-out login shows the try-again screen;
+/// an in-game drop returns to a clean login.
+pub fn App.on_reconnect_failed(mut app: game.App) needs { host.Net, host.Storage, host.Log, host.Dom, host.Http, host.Jobs, host.Cache, host.Audio, host.Clock, host.Timer, gl.Gl, host.Random } {
+    if app.current_game_state() == game.login.GameState.Connecting {
+        app.login_state.login_index = game.login.LoginIndex.TryAgain
+        app.login_state.set_response("", "Connection timed out.", "Please try using a different world.", "")
+        app.update_game_state(game.login.GameState.LoginScreen)
+        return
+    }
+    app.login_state.reset()
+    app.update_game_state(game.login.GameState.LoginScreen)
+}
+
+/// Server tick: advance player sync, finish replaced world entities, prune
+/// walked waypoints, and rebuild ground-item meshes when items are pending.
+pub fn App.on_server_tick(mut app: game.App, tick: i32) needs { host.Log, host.Clock, host.Cache, host.Jobs, host.Timer, gl.Gl } {
+    app.player_sync_manager.advance_server_tick(tick)
+    app.finish_replaced_world_entities()
+    app.player_ecs.on_server_tick()
+    app.prune_walked_waypoints()
+    if app.ground_item_meshes_pending || app.ground_items.get_all_stacks().len() > 0 {
+        app.refresh_ground_item_meshes()
+    }
+}
+
+/// Handshake: capture the server-assigned id, identity and appearance.
+pub fn App.on_handshake(mut app: game.App, payload: HandshakePayload) needs { host.Log, host.Clock, host.Cache, host.Audio, host.Dom, host.Timer, host.Net, gl.Gl, host.Storage, host.Http, host.Jobs, host.Random } {
+    let new_id: i32 = payload.id
+    if app.controlled_player_server_id != -1 && app.controlled_player_server_id != new_id {
+        let hopping_world: bool = app.current_game_state() == game.login.GameState.LoggedIn
+            || app.current_game_state() == game.login.GameState.Reconnecting
+            || app.current_game_state() == game.login.GameState.PleaseWait
+        app.reset_world(hopping_world)
+    }
+    let is_members_world: bool = payload.members_world ?? true
+    if is_members_world != app.is_members_world {
+        app.is_members_world = is_members_world
+        let taken_base = move app.obj_type_loader.base
+        match move taken_base {
+            .PostProcessed(loader) => {
+                loader.set_members_world(is_members_world)
+                app.obj_type_loader.base = .PostProcessed(move loader)
+            }
+            .CustomDefinition(def) => {
+                app.obj_type_loader.base = .CustomDefinition(move def)
+            }
+        }
+        app.obj_type_loader.clear_cache()
+    }
+    match payload.name {
+        .Some(name) => {
+            app.local_player_name = name.clone()
+            app.var_manager.set_varbit(8119, 1)
+        }
+        .None => {}
+    }
+    let next_icons: Vec<i32> = match payload.chat_icons.clone() {
+        .Some(icons) => {
+            let kept: Vec<i32> = []
+            for icon in icons {
+                if icon >= 0 {
+                    kept.push(icon)
+                }
+            }
+            kept
+        }
+        .None => [],
+    }
+    let next_prefix: str = payload.chat_prefix.clone() ?? ""
+    let identity_changed: bool = next_prefix != app.local_chat_name_prefix || next_icons.len() != app.local_chat_name_icons.len()
+    if !identity_changed {
+        let i: u64 = 0
+        while i < next_icons.len() {
+            if next_icons[i] != app.local_chat_name_icons[i] {
+                identity_changed = true
+            }
+            i += 1
+        }
+    }
+    app.local_chat_name_icons = next_icons.clone()
+    app.local_chat_name_prefix = next_prefix.clone()
+    if identity_changed {
+        app.transmit_cycles.mark_chat_transmit()
+        app.redraw_chat_input_line()
+    }
+    app.local_player_is_admin = match payload.is_admin {
+        .Some(admin) => admin,
+        .None => next_icons.contains(1),
+    }
+    if app.controlled_player_server_id == -1 {
+        app.controlled_player_server_id = new_id
+    } else if app.controlled_player_server_id != new_id {
+        app.player_anim_controller.release(mut app.player_ecs, app.controlled_player_server_id)
+        app.player_ecs.reassign_server_id(app.controlled_player_server_id, new_id)
+        app.controlled_player_server_id = new_id
+    }
+    let ecs_index: Option<i32> = app.player_ecs.get_index_for_server_id(app.controlled_player_server_id)
+    match ecs_index {
+        .None => {
+            ecs_index = .Some(app.player_ecs.allocate_player(app.controlled_player_server_id))
+        }
+        .Some(_) => {}
+    }
+    match ecs_index {
+        .Some(idx) => {
+            match payload.name.clone() {
+                .Some(name) => app.player_ecs.set_name(idx, .Some(name)),
+                .None => {}
+            }
+            match payload.appearance.clone() {
+                .Some(appearance) => {
+                    let pa = app.build_player_appearance_from_payload(appearance, true)
+                    app.player_ecs.set_appearance(idx, .Some(pa))
+                    // The handshake path passes the real NPC type loader,
+                    // as the original's deps bag does.
+                    match app.build_player_base_deps() {
+                        .Some(deps) => {
+                            let deps = deps
+                            app.player_ecs.ensure_base_for_index(idx, mut deps)
+                            let game.ecs.PlayerBaseDeps { player_model_loader, npc_model_loader, npc_type_loader, bas_type_loader } = move deps
+                            rs.config.player.PlayerModelLoader.release(move player_model_loader)
+                            rs.config.npctype.NpcModelLoader.release(move npc_model_loader)
+                            match move npc_type_loader {
+                                .Some(_) => {}
+                                .None => {}
+                            }
+                            match move bas_type_loader {
+                                .Some(_) => {}
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let _ = app.loading_tracker.mark_complete(game.state.LoadingRequirement.HandshakeComplete)
+}
+
+/// Wire template chunks arrive nested by plane/row; the scene loaders
+/// take the flat wire order (unflatten_chunks' inverse).
+fn flatten_template_chunks(nested: Vec<Vec<Vec<i32>>>) -> Vec<i32> {
+    let flat: Vec<i32> = []
+    for plane in nested.view_of() {
+        for row in plane.view_of() {
+            for value in row.view_of() {
+                flat.push(value.clone())
+            }
+        }
+    }
+    flat
+}
+
+pub fn App.on_rebuild_region(mut app: game.App, payload: RebuildRegionPayload) needs { host.Log, host.Timer } {
+    host.Log.line("[OsrsClient] REBUILD_REGION received: regionX=${payload.region_x} regionY=${payload.region_y} regions=${payload.map_regions.len()}")
+    app.client_state.in_instance = true
+    app.client_state.instance_template_chunks = .Some(payload.template_chunks.clone())
+    let flat_chunks: Vec<i32> = flatten_template_chunks(payload.template_chunks)
+    app.load_instance_scene(flat_chunks.view_of(), payload.region_x, payload.region_y)
+}
+
+pub fn App.on_rebuild_normal(mut app: game.App, payload: RebuildNormalPayload) needs { host.Log, host.Timer, gl.Gl } {
+    host.Log.line("[OsrsClient] REBUILD_NORMAL received: regionX=${payload.region_x} regionY=${payload.region_y} regions=${payload.map_regions.len()}")
+    let was_in_instance: bool = app.client_state.in_instance
+    app.client_state.in_instance = false
+    app.client_state.instance_template_chunks = .None
+    if was_in_instance || app.renderer_instance_active() {
+        app.clear_instance_scene()
+    }
+}
+
+pub fn App.on_rebuild_world_entity(mut app: game.App, payload: RebuildWorldEntityPayload) needs { host.Log, host.Jobs, host.Cache, host.Clock, host.Timer } {
+    host.Log.line("[OsrsClient] REBUILD_WORLDENTITY received: entity=${payload.entity_index} config=${payload.config_id} size=${payload.size_x}x${payload.size_z} regionX=${payload.region_x} regionY=${payload.region_y} regions=${payload.map_regions.len()}")
+    let entity_world_x: i32 = payload.region_x * 8 + 4
+    let entity_world_y: i32 = payload.region_y * 8 + 4
+    // The original collects added locs into `extraLocs`, which stays empty
+    // on this path; the deck build receives that empty list.
+    let extra_locs: Vec<ExtraLoc> = []
+    let flat_chunks: Vec<i32> = flatten_template_chunks(payload.template_chunks)
+    app.load_world_entity_scene(payload.entity_index, flat_chunks.view_of(), payload.region_x, payload.region_y, entity_world_x, entity_world_y, payload.size_x, payload.size_z, extra_locs.view_of(), payload.config_id, payload.extra_npcs.view_of(), payload.base_plane ?? 0)
+    app.schedule_world_entity_loc_rebuild(payload.entity_index)
+    app.sync_local_world_view()
+}
+
+pub fn App.on_world_entity_info(mut app: game.App, payload: network.server_connection.types.WorldEntityInfoPayload) needs { host.Log, host.Cache, host.Clock } {
+    app.handle_world_entity_info(payload)
+}
+
+/// Feed one fine movement position into continuous movement, when present.
+fn continuous_receive(mut app: game.App, position: common.movement.ContinuousMovementPosition) needs { host.Clock } {
+    if app.continuous_movement.take() is .Some(cm) {
+        let ecs = std.mem.replace(mut app.player_ecs, game.ecs.PlayerEcs.new())
+        let preferred_world_view_id: i32 = match ecs.get_index_for_server_id(app.controlled_player_server_id) {
+            .Some(idx) => ecs.get_world_view_id(idx),
+            .None => -1,
+        }
+        let wvm = std.mem.replace(mut app.world_view_manager, game.worldview.WorldViewManager.new())
+        let renderer_opt: Option<render.WebGLOsrsRenderer> = match move app.renderer {
+            .Some(r) => {
+                app.renderer = .None
+                .Some(r)
+            },
+            .None => { app.renderer = .None; .None },
+        }
+        cm.receive(
+            mut ecs,
+            app.controlled_player_server_id,
+            position,
+            { (plane, x, y) -> i32 => collision_flag_opt(renderer_opt, wvm, preferred_world_view_id, plane, x, y) },
+            { (x, y, plane) -> i32 => game.utils.clamp_plane(plane) },
+            true,
+        )
+        app.player_ecs = move ecs
+        app.world_view_manager = move wvm
+        match move renderer_opt {
+            .Some(r) => {
+                app.renderer = match move app.renderer {
+                    .Some(existing) => {
+                        render.WebGLOsrsRenderer.release(move existing)
+                        .Some(move r)
+                    },
+                    .None => .Some(move r),
+                }
+            },
+            .None => {}
+        }
+        app.continuous_movement = .Some(move cm)
+    }
+}
+
+/// Drop one player from continuous movement, when present.
+fn continuous_remove(mut app: game.App, server_id: i32) {
+    if app.continuous_movement.take() is .Some(cm) {
+        cm.remove(mut app.player_ecs, server_id)
+        app.continuous_movement = .Some(move cm)
+    }
+}
+
+pub fn App.on_movement_position(mut app: game.App, position: common.movement.ContinuousMovementPosition) needs { host.Clock } {
+    continuous_receive(mut app, position)
+}
+
+/// Player sync frame: movement first, then the sync manager, then the
+/// local world view and the first-scene preparation while loading.
+pub fn App.on_player_sync(mut app: game.App, frame: game.sync.PlayerSyncFrame) needs { host.Log, host.Clock, host.Cache, host.Storage, host.Dom } {
+    if frame.local_index >= 0 {
+        app.last_player_sync_local_index = frame.local_index
+    }
+    for removal in frame.removals.clone() {
+        continuous_remove(mut app, removal.index)
+    }
+    for position in frame.fine_positions.clone() {
+        continuous_receive(mut app, position)
+    }
+    game.sync.handle_player_sync_frame(mut app, frame.clone())
+    for position in frame.fine_positions.clone() {
+        if position.index != app.controlled_player_server_id {
+            continuous_receive(mut app, position)
+        }
+    }
+    app.sync_local_world_view()
+    match game.sync.get_player_server_tile(app, app.controlled_player_server_id) {
+        .Some(tile) => app.client_state.scene_position_ready = true,
+        .None => {}
+    }
+    if app.current_game_state() == game.login.GameState.LoadingGame {
+        match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+            .Some(local_index) => {
+                if app.player_ecs.get_world_view_id(local_index) < 0 {
+                    match game.sync.get_player_server_tile(app, app.controlled_player_server_id) {
+                        .Some(tile) => app.prepare_initial_scene(tile.tile_x, tile.tile_y),
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Server-sent default animations (fallback path; see appearance blocks).
+pub fn App.on_player_anim(mut app: game.App, anim: ServerPlayerSeqs) needs { host.Log, host.Cache, host.Clock } {
+    app.server_player_seqs = .Some(anim.clone())
+    match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(idx) => app.player_ecs.set_anim_set(idx, .Some(game.ecs.player_anim_set_from_server_seqs(anim.clone())), true),
+        .None => app.player_ecs.set_default_anim_set(game.ecs.player_anim_set_from_server_seqs(anim)),
+    }
+}
+
+pub fn App.on_inventory_update(mut app: game.App, update: network.server_connection.types.InventoryServerUpdate) needs { host.Log, host.Clock, host.Cache, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    app.handle_inventory_server_update(update)
+}
+
+pub fn App.on_bank_update(mut app: game.App, update: network.server_connection.types.BankServerUpdate) needs { host.Log, host.Clock, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    app.handle_bank_server_update(update)
+}
+
+pub fn App.on_collection_log_update(mut app: game.App, update: network.server_connection.types.CollectionLogServerPayload) needs { host.Log, host.Clock, host.Cache } {
+    app.handle_collection_log_server_update(update)
+}
+
+pub fn App.on_shop_update(mut app: game.App, update: network.server_connection.types.ShopWindowState) needs { host.Log, host.Clock, host.Cache } {
+    app.handle_shop_server_update(update)
+}
+
+pub fn App.on_trade_update(mut app: game.App, move update: network.server_connection.types.TradeWindowState) needs { host.Log, host.Clock, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    app.handle_trade_server_update(move update)
+}
+
+pub fn App.on_ground_item_update(mut app: game.App, payload: network.server_connection.types.GroundItemsServerPayload) needs { host.Log, host.Clock, host.Cache, host.Jobs, host.Timer, gl.Gl } {
+    app.apply_ground_item_update(payload)
+}
+
+/// Combat state: weapon category drives varbit 357 and the com_mode
+/// transmit (varp 43) is forced even when the style did not change.
+pub fn App.on_combat_state(mut app: game.App, state: CombatState) needs { host.Log, host.Clock, host.Cache } {
+    app.combat_weapon_category = state.weapon_category ?? 0
+    app.var_manager.set_varbit(357, app.combat_weapon_category)
+    match state.weapon_item_id {
+        .Some(id) => app.combat_weapon_item_id = id,
+        .None => {}
+    }
+    match state.auto_retaliate {
+        .Some(on) => app.set_auto_retaliate(on, true),
+        .None => {}
+    }
+    match state.active_style {
+        .Some(style) => app.set_combat_style_slot(style, true, .Some(app.combat_weapon_category)),
+        .None => {}
+    }
+    app.transmit_cycles.mark_var_transmit(.Some(43))
+    match state.active_prayers.clone() {
+        .Some(prayers) => app.set_active_prayers(prayers, true),
+        .None => {}
+    }
+    match state.quick_prayers.clone() {
+        .Some(prayers) => app.set_quick_prayers(prayers, true),
+        .None => {
+            if state.quick_prayers_present {
+                app.set_quick_prayers([], true)
+            }
+        }
+    }
+    match state.quick_prayers_enabled {
+        .Some(on) => app.set_quick_prayers_enabled(on, true),
+        .None => {
+            if state.quick_prayers_enabled_present {
+                app.set_quick_prayers_enabled(false, true)
+            }
+        }
+    }
+    match state.active_spell_id {
+        .Some(spell) => {
+            if state.active_spell_present {
+                app.set_combat_spell(.Some(spell), true)
+            }
+        }
+        .None => {
+            if state.active_spell_present {
+                app.set_combat_spell(.None, true)
+            }
+        }
+    }
+    match state.special_energy {
+        .Some(energy) => app.update_special_energy(energy),
+        .None => {}
+    }
+    match state.special_activated {
+        .Some(on) => app.set_special_attack_enabled(on, true),
+        .None => {}
+    }
+}
+
+pub fn App.on_spell_result(mut app: game.App, payload: network.server_connection.types.SpellResultPayload) needs { host.Log, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    app.handle_spell_result(payload)
+}
+
+pub fn App.on_projectile(mut app: game.App, launch: common.projectiles.ProjectileLaunch) needs { host.Cache, host.Clock, host.Log } {
+    app.on_server_projectile(launch)
+}
+
+pub fn App.on_npc_info(mut app: game.App, payload: network.server_connection.types.NpcInfoPayload) needs { host.Log, host.Clock, host.Cache } {
+    app.apply_npc_info(payload)
+}
+
+pub fn App.on_npc_specific_effect(mut app: game.App, effect: NpcSpecificEffectPayload) needs { host.Log, host.Clock, host.Cache } {
+    if effect.kind == "headicon" {
+        app.apply_npc_specific_head_icon(effect)
+    } else {
+        app.apply_npc_specific_effect(effect)
+    }
+}
+
+/// A spot animation: record cast-spot timing for players, then register
+/// with the renderer (player, npc, or world tile).
+pub fn App.on_spot(mut app: game.App, payload: SpotPayload) needs { host.Log, host.Clock, host.Cache } {
+    let delay_cycles: i32 = match payload.delay_cycles {
+        .Some(d) => {
+            if d < 0 { 0 } else { d }
+        }
+        .None => 0,
+    }
+    let start_cycle: i32 = app.transmit_cycles.cycle_cntr + delay_cycles
+    match payload.player_id {
+        .Some(player_id) => {
+            let server_id: i32 = player_id
+            match app.player_ecs.get_index_for_server_id(server_id) {
+                .Some(ecs_index) => {
+                    app.last_cast_spot_start_cycle_by_player.insert(server_id, start_cycle)
+                    app.last_spot_graphic_by_player.insert(server_id, payload.spot_id)
+                    app.register_spot_animation(server_id, ecs_index, payload.spot_id, payload.height ?? 0, start_cycle)
+                    app.notify_actor_graphic("player", server_id, payload.spot_id)
+                }
+                .None => {}
+            }
+        }
+        .None => {
+            match payload.npc_id {
+                .Some(npc_server_id) => {
+                    app.register_npc_spot_animation(npc_server_id, payload.spot_id, payload.height ?? 0, start_cycle)
+                    app.notify_actor_graphic("npc", npc_server_id, payload.spot_id)
+                }
+                .None => {
+                    match payload.tile_x {
+                        .Some(tile_x) => {
+                            match payload.tile_y {
+                                .Some(tile_y) => app.register_world_spot_animation(payload.spot_id, tile_x, tile_y, payload.tile_level ?? 0, payload.height ?? 0, start_cycle),
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One server sound: range-check positioned sounds against the camera
+/// target (or the controlled player's tile), then play with loop/delay.
+pub fn App.on_sound(mut app: game.App, payload: SoundPayload) needs { host.Log, host.Audio, host.Cache, host.Random, host.Clock } {
+    if app.sound_effect_system.is_none() {
+        return
+    }
+    let wire_loops: i32 = payload.loops ?? 1
+    if wire_loops <= 0 {
+        return
+    }
+    let has_position: bool = payload.x.is_some() && payload.y.is_some()
+    let taken = std.mem.take(mut app.sound_effect_system)
+    match taken {
+        .Some(sfx) => {
+            let in_range: bool = true
+            match payload.radius {
+                .Some(radius) => {
+                    if has_position {
+                        app.update_sound_listener()
+                        let tile_x: Option<i32> = match app.get_camera_target_position() {
+                            .Some(_) => .None,
+                            .None => match app.get_controlled_player_movement_tile() {
+                                .Some(tile) => .Some(tile.tile_x),
+                                .None => .None,
+                            },
+                        }
+                        let tile_y: Option<i32> = match app.get_camera_target_position() {
+                            .Some(_) => .None,
+                            .None => match app.get_controlled_player_movement_tile() {
+                                .Some(tile) => .Some(tile.tile_y),
+                                .None => .None,
+                            },
+                        }
+                        in_range = match (tile_x, tile_y) {
+                            (.Some(tx), .Some(ty)) => sfx.is_area_sound_in_range_tiles(payload.x ?? 0, payload.y ?? 0, radius.to_f64(), tx, ty),
+                            _ => sfx.is_area_sound_in_range(payload.x ?? 0, payload.y ?? 0, radius.to_f64()),
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if in_range {
+                let radius_scene: Option<i32> = match payload.radius {
+                    .Some(radius) => {
+                        if has_position { .Some(radius * 128) } else { .None }
+                    }
+                    .None => .None,
+                }
+                let position: Option<(i32, i32, i32)> = if has_position {
+                    .Some(((payload.x ?? 0) * 128 + 64, (payload.y ?? 0) * 128 + 64, (payload.level ?? 0) * 128))
+                } else {
+                    .None
+                }
+                let delay_ms: Option<f64> = match payload.delay_cycles {
+                    .Some(d) => .Some((d * 20).to_f64()),
+                    .None => .None,
+                }
+                let sound_position: Option<game.audio.SoundPosition> = match position {
+                    .Some((px, py, pz)) => .Some(game.audio.SoundPosition { x: px.to_f64(), y: py.to_f64(), z: pz.to_f64() }),
+                    .None => .None,
+                }
+                let sound_radius: Option<f64> = match radius_scene {
+                    .Some(r) => .Some(r.to_f64()),
+                    .None => .None,
+                }
+                let attenuation: Option<i32> = match payload.attenuation {
+                    .Some(a) => .Some(a.to_i32()),
+                    .None => .None,
+                }
+                sfx.play_sound_effect(payload.sound_id, game.audio.PlaySoundOptions { loops: .Some(wire_loops - 1), delay_ms: delay_ms, position: sound_position, radius: sound_radius, attenuation: attenuation })
+            }
+            app.sound_effect_system = .Some(move sfx)
+        }
+        .None => {}
+    }
+}
+
+pub fn App.on_play_song(mut app: game.App, payload: PlaySongPayload) needs { host.Audio, host.Log, host.Cache } {
+    if payload.track_id >= 0 {
+        app.play_song(payload.track_id, payload.fade_out_delay ?? 0, payload.fade_out_duration ?? 100, payload.fade_in_delay ?? 100, payload.fade_in_duration ?? 0)
+    }
+}
+
+pub fn App.on_play_jingle(mut app: game.App, payload: PlayJinglePayload) needs { host.Audio, host.Log, host.Cache } {
+    if payload.jingle_id >= 0 {
+        app.play_jingle(payload.jingle_id, payload.delay ?? 0)
+    }
+}
+
+/// One chat message: track trade requests and public-chat styles, add to
+/// history with friend/ignore flags, and mark the chat transmit.
+pub fn App.on_chat_message(mut app: game.App, msg: ChatMessagePayload) needs { host.Log, host.Clock } {
+    let chat_type: i32 = msg.chat_type ?? msg.message_type
+    let is_trade_request: bool = chat_type == CHAT_TYPE_TRADE_REQUEST
+    match game.chat_request_option(chat_type, msg.text.clone()) {
+        .Some(option) => {
+            match msg.from.clone() {
+                .Some(from) => {
+                    match msg.player_id {
+                        .Some(player_id) => {
+                            app.chat_requests_by_name.insert(std.text.lower(std.text.trim(from)), ChatRequest { player_id: player_id, option: option })
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match msg.player_id {
+        .Some(player_id) => {
+            match msg.style {
+                .Some(style) => app.player_sync_manager.set_public_chat_style(player_id, game.sync.PublicChatStyle { color: style & 0xff, effect: js.sar(style, 8) & 0xff, pattern: msg.chat_pattern.clone() }),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let text: str = if is_trade_request {
+        match msg.from.clone() {
+            .Some(from) => "${from} ${msg.text}",
+            .None => msg.text.clone(),
+        }
+    } else {
+        msg.text.clone()
+    }
+    let normalized_sender: str = std.text.lower(std.text.trim(strip_img_tags_events(msg.from.clone() ?? "")))
+    let is_from_friend: bool = false
+    for friend in app.friend_list.clone() {
+        if std.text.lower(friend.name.clone()) == normalized_sender {
+            is_from_friend = true
+        }
+    }
+    let is_from_ignored: bool = false
+    for ignored in app.ignore_list.clone() {
+        if std.text.lower(ignored.name.clone()) == normalized_sender {
+            is_from_ignored = true
+        }
+    }
+    app.chat_history.add_message(chat_type, text, msg.from.clone() ?? "", msg.prefix.clone() ?? "", is_from_friend, is_from_ignored, app.now_ms, app.cycle_cntr())
+    app.transmit_cycles.mark_chat_transmit()
+}
+
+/// Friends-chat snapshot: keep server order through the sort scripts, then
+/// publish to the CS2 social lists.
+pub fn App.on_friends_chat(mut app: game.App, snapshot: FriendsChatSnapshot) {
+    let friend_snapshots: Vec<common.social.FriendSnapshot> = []
+    for friend in snapshot.friends.clone() {
+        friend_snapshots.push(common.social.FriendSnapshot { name: friend.name.clone(), world: friend.world, rank: friend.rank, previous_name: friend.previous_name.clone(), is_online: friend.is_online })
+    }
+    app.friend_login_updates.update(friend_snapshots.view_of(), app.now_ms.to_i64())
+    let members: Option<Vec<rs.cs2.handlers.ClanMember>> = match snapshot.channel.clone() {
+        .Some(channel) => .Some(channel.members),
+        .None => .None,
+    }
+    let (ordered_friends, ordered_ignores, ordered_members) = app.social_sort.order_snapshot(snapshot.friends.clone(), snapshot.ignores.clone(), members)
+    app.friend_list = ordered_friends
+    app.ignore_list = ordered_ignores
+    app.clan_members = ordered_members
+    match snapshot.channel.clone() {
+        .Some(channel) => {
+            app.clan_name = channel.name.clone()
+            app.clan_owner = channel.owner.clone()
+            app.clan_rank = channel.local_rank
+            app.friends_chat_min_kick = channel.min_kick_rank
+        }
+        .None => {
+            app.clan_name = ""
+            app.clan_owner = ""
+            app.clan_rank = 0
+            app.friends_chat_min_kick = 0
+        }
+    }
+    app.transmit_cycles.mark_friend_transmit()
+    app.transmit_cycles.mark_clan_transmit()
+}
+
+/// Clan snapshot: own/listened settings and channels, affined maps without
+/// the listened clan, the outfit parameter, and both clan transmits.
+pub fn App.on_clans(mut app: game.App, payload: ClansPayload) {
+    app.clan_settings = payload.settings.get_cloned(OWN_CLAN_TYPE)
+    app.clan_channel = payload.channels.get_cloned(OWN_CLAN_TYPE)
+    app.listened_clan_settings = payload.settings.get_cloned(LISTENED_CLAN_TYPE)
+    app.listened_clan_channel = payload.channels.get_cloned(LISTENED_CLAN_TYPE)
+    let affined_settings: std.Map<i32, rs.cs2.handlers.ClanSettings> = std.Map.new()
+    for kind in payload.settings.keys() {
+        if kind != LISTENED_CLAN_TYPE {
+            match payload.settings.get_cloned(kind) {
+                .Some(settings) => affined_settings.insert(kind, settings),
+                .None => {}
+            }
+        }
+    }
+    app.affined_clan_settings = affined_settings
+    let affined_channels: std.Map<i32, rs.cs2.handlers.ClanChannel> = std.Map.new()
+    for kind in payload.channels.keys() {
+        if kind != LISTENED_CLAN_TYPE {
+            match payload.channels.get_cloned(kind) {
+                .Some(channel) => affined_channels.insert(kind, channel),
+                .None => {}
+            }
+        }
+    }
+    app.affined_clan_channels = affined_channels
+    app.clan_vars = payload.vars.clone()
+    let outfit: i32 = match payload.settings.get_cloned(OWN_CLAN_TYPE) {
+        .Some(settings) => match settings.parameters {
+            .Some(params) => params.get_cloned(11) ?? 0,
+            .None => 0,
+        },
+        .None => 0,
+    }
+    app.clan_motif.set_local_clan_outfit(outfit)
+    app.transmit_cycles.mark_clan_settings_transmit()
+    app.transmit_cycles.mark_clan_channel_transmit()
+}
+
+fn notification_default_title(kind: str) -> str {
+    match kind {
+        "loot" => "Loot",
+        "league_task" => "League Task Completed",
+        "collection_log" => "Collection log",
+        "achievement" => "Achievement",
+        "level_up" => "Level up",
+        "quest" => "Quest",
+        "warning" => "Warning",
+        "info" => "Info",
+        _ => "",
+    }
+}
+
+/// Server notification: pick the default title by kind and display it
+/// through the notification CS2 path.
+pub fn App.on_notification(mut app: game.App, event: NotificationEvent) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let given_title: str = event.title.clone() ?? ""
+    let body: str = strip_cr(br_to_newline(event.message.clone()))
+    let title: str = if !given_title.is_empty() { given_title } else { notification_default_title(event.kind.clone()) }
+    host.Log.line("[Notification] recv kind=${event.kind} message=\"${preview_200(body.clone())}\"")
+    app.on_notification_display(title, body, NOTIFICATION_COLOUR)
+}
+
+/// Skills update: refresh skills_map, drop a pending spell on death, and
+/// recompute the combat level from base levels.
+pub fn App.on_skills(mut app: game.App, update: SkillsUpdate) needs { host.Log, host.Cache, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    for entry in update.skills.clone() {
+        let stat = SkillState {
+            current_level: entry.current_level ?? entry.base_level ?? 1,
+            base_level: entry.base_level ?? 1,
+            xp: entry.xp ?? 0,
+        }
+        app.skills_map.insert(entry.id, stat)
+        app.transmit_cycles.mark_stat_transmit(.Some(entry.id))
+    }
+    let hitpoints_dead: bool = false
+    for entry in update.skills.clone() {
+        if entry.id == rs.skill.SkillId.Hitpoints.value() {
+            hitpoints_dead = (entry.current_level ?? 1) <= 0
+        }
+    }
+    if hitpoints_dead {
+        app.clear_selected_spell()
+    }
+    let attack: i32 = app.skill_base(rs.skill.SkillId.Attack.value())
+    let strength: i32 = app.skill_base(rs.skill.SkillId.Strength.value())
+    let defence: i32 = app.skill_base(rs.skill.SkillId.Defence.value())
+    let hitpoints: i32 = app.skill_base(rs.skill.SkillId.Hitpoints.value())
+    let prayer: i32 = app.skill_base(rs.skill.SkillId.Prayer.value())
+    let ranged: i32 = app.skill_base(rs.skill.SkillId.Ranged.value())
+    let magic: i32 = app.skill_base(rs.skill.SkillId.Magic.value())
+    let base: f64 = 0.25 * (defence.to_f64() + hitpoints.to_f64() + (prayer / 2).to_f64())
+    let melee: f64 = 0.325 * (attack.to_f64() + strength.to_f64())
+    let range: f64 = 0.325 * ((ranged.to_f64() * 1.5).floor())
+    let mage: f64 = 0.325 * ((magic.to_f64() * 1.5).floor())
+    let best: f64 = if melee > range && melee > mage {
+        melee
+    } else if range > mage {
+        range
+    } else {
+        mage
+    }
+    let combat_level: i32 = (base + best).floor().to_i32()
+    let clamped: i32 = if combat_level < 3 {
+        3
+    } else if combat_level > 126 {
+        126
+    } else {
+        combat_level
+    }
+    app.set_own_combat_level(clamped)
+}
+
+pub fn App.skill_base(app: game.App, skill_id: i32) -> i32 {
+    match app.skills_map.get_cloned(skill_id) {
+        .Some(s) => s.base_level,
+        .None => 1,
+    }
+}
+
+/// Run energy: store percent/units/weight, sync varp 173 and varbit 25
+/// under the server-sync guard, and mark the misc transmit.
+pub fn App.on_run_energy(mut app: game.App, state: RunEnergyState) {
+    app.run_energy_percent = state.percent
+    app.run_energy_units = state.units
+    app.player_weight = state.weight
+    app.run_mode = state.running
+    let new_varp: i32 = if state.running { 1 } else { 0 }
+    if app.var_manager.get_varp(VARP_OPTION_RUN) != new_varp {
+        app.server_varp_sync = true
+        app.var_manager.server_sync = true
+        app.var_manager.set_varp(VARP_OPTION_RUN, new_varp)
+        app.server_varp_sync = false
+        app.var_manager.server_sync = false
+    }
+    let stamina_active: i32 = if state.stamina_ticks > 0 { 1 } else { 0 }
+    if app.var_manager.get_varbit(VARBIT_STAMINA_ACTIVE) != stamina_active {
+        app.server_varp_sync = true
+        app.var_manager.server_sync = true
+        app.var_manager.set_varbit(VARBIT_STAMINA_ACTIVE, stamina_active)
+        app.server_varp_sync = false
+        app.var_manager.server_sync = false
+    }
+    app.transmit_cycles.mark_misc_transmit()
+}
+
+/// Server path debug waypoints. (The original's __pathDebug comparison
+/// logging is dropped with common/debug; the overlay data is kept.)
+pub fn App.on_server_path(mut app: game.App, waypoints: Option<Vec<PathWaypoint>>) {
+    app.server_path_waypoints = match waypoints {
+        .Some(points) => {
+            let mapped: Vec<Waypoint> = []
+            for point in points {
+                mapped.push(Waypoint { x: point.x, y: point.y })
+            }
+            .Some(mapped)
+        }
+        .None => .None,
+    }
+}
+
+/// Player-sync hitsplat: route to the renderer, or queue the flush when
+/// the renderer is not up yet. (Plugin hitsplat hooks are dropped.)
+pub fn App.on_player_hitsplat(mut app: game.App, payload: HitsplatPayload) needs { host.Cache, host.Log, host.Clock } {
+    app.notify_actor_hitsplat(payload.clone())
+    if app.renderer.is_some() {
+        app.register_hitsplat(payload)
+    } else {
+        app.hitsplat_flush.queue_hitsplat(payload)
+    }
+}
+
+/// Player-sync health bar, routed like hitsplats.
+pub fn App.on_player_health_bar(mut app: game.App, payload: HealthBarPayload) needs { host.Cache, host.Log, host.Clock } {
+    app.notify_actor_health(payload.clone())
+    if app.renderer.is_some() {
+        app.register_player_health_bar(payload)
+    } else {
+        app.hitsplat_flush.queue_player_health_bar(payload)
+    }
+}
+
+/// NPC health-bar registration, routed like the player one: to the
+/// renderer when it is up, else into the hitsplat flush queue. The
+/// renderer branch delegates the game.HealthBarPayload ->
+/// render.NpcHealthBarUpdateEvent conversion to the renderer unit's
+/// App.register_npc_health_bar_update.
+pub fn App.register_npc_health_bar(mut app: game.App, payload: HealthBarPayload) {
+    if app.renderer.is_some() {
+        app.register_npc_health_bar_update(payload)
+    } else {
+        app.hitsplat_flush.queue_npc_health_bar(payload)
+    }
+}
+
+/// Player-sync public chat into chat history (types: privileged auto 91,
+/// privileged 1, auto 90, normal 2).
+pub fn App.on_player_public_chat(mut app: game.App, server_id: i32, text: str, player_type: i32, mod_icon: Option<i32>, auto_chat: bool) needs { host.Log, host.Clock } {
+    let from_name: str = match app.player_ecs.get_index_for_server_id(server_id) {
+        .Some(idx) => app.player_ecs.get_name(idx) ?? "",
+        .None => "",
+    }
+    let icon: str = match mod_icon {
+        .Some(icon_id) => {
+            if icon_id >= 0 { "<img=$icon_id>" } else { "" }
+        }
+        .None => "",
+    }
+    let sender: str = "${icon}${from_name}"
+    let privileged: bool = match rs.chat.get_player_type_info(player_type) {
+        .Some(info) => info.is_privileged,
+        .None => false,
+    }
+    let message_type: i32 = if privileged {
+        if auto_chat { 91 } else { 1 }
+    } else if auto_chat {
+        90
+    } else {
+        2
+    }
+    app.chat_history.add_message(message_type, text, sender, "", false, false, app.now_ms, app.cycle_cntr())
+    app.transmit_cycles.mark_chat_transmit()
+}
+
+/// Overhead chat text: empty when the message filter drops it. (The
+/// plugin overhead-text hook is dropped, so text passes through.)
+pub fn App.overhead_chat_text(mut app: game.App, server_id: i32, text: str) -> str {
+    let is_local: bool = server_id == app.controlled_player_server_id
+    let message_filter: str = if app.cs2_vms.is_empty() { "" } else { app.cs2_vms[0].message_filter.clone() }
+    if rs.cs2.chat_history.is_overhead_chat_filtered(.Some(message_filter), text.clone(), is_local) {
+        return ""
+    }
+    text.clone()
+}
+
+pub fn App.on_player_interaction_index(mut app: game.App, server_id: i32, interaction_index: i32) {
+    if server_id == app.controlled_player_server_id {
+        app.player_interaction_system.sync_server_interaction(interaction_index)
+    }
+}
+
+pub fn App.on_player_appearance_update(mut app: game.App, server_id: i32, data: BitstreamAppearance) needs { host.Log, host.Cache, host.Clock } {
+    app.apply_bitstream_appearance(server_id, data)
+}
+
+pub fn App.on_player_world_view_assignment(mut app: game.App, ecs_index: i32, world_view_id: i32) {
+    if world_view_id >= 0 {
+        app.world_view_manager.add_player_to_world_view(world_view_id, ecs_index)
+    }
+}

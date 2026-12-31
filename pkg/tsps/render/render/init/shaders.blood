@@ -1,0 +1,480 @@
+// Port of render/render/init/shaders.ts: creating the scene programs
+// (and the frame/hover/hitsplat/ui inline pairs), adopting recompiled
+// programs into the existing Program objects, and constructing the
+// overlay stack on top of them.
+//
+// Blood adaptations: program sources come from the asset pak through
+// render.shaders; the plugin program-source transform and the
+// scene-programs-ready hook are dropped with the plugins; creation is
+// synchronous (no promise batch); overlay provider closures became the
+// overlays' Blood context fields (the hitsplat var-value getter has no
+// capturing form and reads 0 until that ctx is reworked).
+namespace render.render.init
+
+fn scene_program_sources(r: render.WebGLOsrsRenderer, pak: assets.Pak) -> Vec<(str, str)> fails { assets.Error } {
+    let supports_multi_draw: bool = match r.draw_backend.clone() {
+        .Some(backend) => backend.supports_multi_draw,
+        .None => false
+    }
+    let sources: Vec<(str, str)> = []
+    sources.push(render.shaders.create_main_program(pak, false, supports_multi_draw)?)
+    sources.push(render.shaders.create_main_program(pak, true, supports_multi_draw)?)
+    sources.push(render.shaders.create_npc_program(pak, true, supports_multi_draw)?)
+    sources.push(render.shaders.create_npc_program(pak, false, supports_multi_draw)?)
+    sources.push(render.shaders.create_projectile_program(pak, true, supports_multi_draw)?)
+    sources.push(render.shaders.create_projectile_program(pak, false, supports_multi_draw)?)
+    sources.push(render.shaders.create_player_program(pak, true, supports_multi_draw)?)
+    sources.push(render.shaders.create_player_program(pak, false, supports_multi_draw)?)
+    sources
+}
+
+fn create_scene_program(mut app: picogl.App, source: (str, str)) -> picogl.Program needs { gl.Gl } {
+    let (vs, fs) = source
+    app.create_program_sources(.Source(vs.clone()), .Source(fs.clone()), [])
+}
+
+fn map_next_unit(units: std.Map<str, i32>) -> i32 {
+    let best: i32 = -1
+    for name in units.keys() {
+        match units.get_cloned(name.clone()) {
+            .Some(unit) => {
+                if unit > best {
+                    best = unit
+                }
+            }
+            .None => {}
+        }
+    }
+    best + 1
+}
+
+/// Moves `fresh`'s GL program into `target` (`adoptProgram`). Draw calls hold their textures and
+/// uniform buffers by unit, so a sampler or block keeps the unit `target` gave it by name, a new
+/// one takes the next free unit, and names the new program lacks keep theirs (their textures are
+/// still bound).
+fn adopt_program(mut state: picogl.State, mut target: picogl.Program, fresh: picogl.Program) needs { gl.Gl } {
+    gl.Gl.use_program(fresh.program)
+    for name in fresh.samplers.keys() {
+        if !target.samplers.contains(name.clone()) {
+            let unit: i32 = map_next_unit(target.samplers)
+            target.samplers.insert(name.clone(), unit)
+        }
+        let unit: i32 = match target.samplers.get_cloned(name) {
+            .Some(found) => found,
+            .None => 0
+        }
+        gl.Gl.uniform1i(gl.Gl.get_uniform_location(fresh.program, name), unit)
+    }
+    for name in fresh.uniform_blocks.keys() {
+        if !target.uniform_blocks.contains(name.clone()) {
+            let unit: i32 = map_next_unit(target.uniform_blocks)
+            target.uniform_blocks.insert(name.clone(), unit)
+        }
+        let unit: i32 = match target.uniform_blocks.get_cloned(name) {
+            .Some(found) => found,
+            .None => 0
+        }
+        gl.Gl.uniform_block_binding(fresh.program, gl.Gl.get_uniform_block_index(fresh.program, name), unit.to_u32())
+    }
+    target.sampler_count = map_next_unit(target.samplers)
+    target.uniform_block_count = map_next_unit(target.uniform_blocks)
+    gl.Gl.delete_program(target.program)
+    target.program = fresh.program
+    target.uniforms = fresh.uniforms.clone()
+    target.vertex_source = fresh.vertex_source.clone()
+    target.fragment_source = fresh.fragment_source.clone()
+    // Neither PicoGL wrapper is current any more: the next bind() uses the new program.
+    state.current_program = 0
+}
+
+/// Recompiles the scene programs from the current sources. Every draw call holds its Program object, so the
+/// objects stay and only their GL programs are swapped. (The original's plugin source transform
+/// is dropped with the plugins.)
+pub fn render.WebGLOsrsRenderer.rebuild_scene_programs(mut r: render.WebGLOsrsRenderer, pak: assets.Pak) needs { gl.Gl } fails { assets.Error } {
+    let targets: Vec<Option<picogl.Program>> = [
+        r.main_program.clone(),
+        r.main_alpha_program.clone(),
+        r.npc_program.clone(),
+        r.npc_program_opaque.clone(),
+        r.projectile_program.clone(),
+        r.projectile_program_opaque.clone(),
+        r.player_program.clone(),
+        r.player_program_opaque.clone()
+    ]
+    let sources = scene_program_sources(r, pak)?
+    let fresh: Vec<picogl.Program> = []
+    for source in sources.view_of() {
+        fresh.push(create_scene_program(mut r.app, source.clone()))
+    }
+    let i: u64 = 0
+    while i < targets.len() && i < fresh.len() {
+        match move targets[i].clone() {
+            .Some(target) => { let target = target
+                adopt_program(mut r.app.state, mut target, fresh[i].clone())
+                match i {
+                    0u64 => r.main_program = .Some(target),
+                    1u64 => r.main_alpha_program = .Some(target),
+                    2u64 => r.npc_program = .Some(target),
+                    3u64 => r.npc_program_opaque = .Some(target),
+                    4u64 => r.projectile_program = .Some(target),
+                    5u64 => r.projectile_program_opaque = .Some(target),
+                    6u64 => r.player_program = .Some(target),
+                    7u64 => r.player_program_opaque = .Some(target),
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+}
+
+fn hover_line_sources() -> (str, str) {
+    (
+        "#version 300 es\n\nlayout(std140, column_major) uniform;\n\nprecision highp float;\n\n// Inline SceneUniforms (can't use #include in runtime strings)\nuniform SceneUniforms {\n    mat4 u_viewProjMatrix;\n    mat4 u_viewMatrix;\n    mat4 u_projectionMatrix;\n    vec4 u_skyColor;\n    vec4 u_sceneHslOverride;\n    vec2 u_cameraPos;\n    vec2 u_playerPos;\n    float u_renderDistance;\n    float u_fogDepth;\n    float u_currentTime;\n    float u_brightness;\n    float u_colorBanding;\n    float u_isNewTextureAnim;\n    float u_fogHeight;\n    float u_fogBaseHeight;\n    float u_smoothBanding;\n    vec4 u_weatherWind;\n};\n\nlayout(location=0) in vec3 a_position;\n\nvoid main(){\n    vec4 pos = u_viewMatrix * vec4(a_position, 1.0);\n    gl_Position = u_projectionMatrix * pos;\n}",
+        "#version 300 es\n\nprecision mediump float;\n\nuniform vec4 u_color;\n\nout vec4 fragColor;\nvoid main(){\n    fragColor = u_color;\n}"
+    )
+}
+
+fn hitsplat_sources() -> (str, str) {
+    (
+        "#version 300 es\nlayout(std140, column_major) uniform;\nprecision highp float;\n\nuniform SceneUniforms {\n    mat4 u_viewProjMatrix;\n    mat4 u_viewMatrix;\n    mat4 u_projectionMatrix;\n    vec4 u_skyColor;\n    vec4 u_sceneHslOverride;\n    vec2 u_cameraPos;\n    vec2 u_playerPos;\n    float u_renderDistance;\n    float u_fogDepth;\n    float u_currentTime;\n    float u_brightness;\n    float u_colorBanding;\n    float u_isNewTextureAnim;\n    float u_fogHeight;\n    float u_fogBaseHeight;\n    float u_smoothBanding;\n    vec4 u_weatherWind;\n};\n\nlayout(location=0) in vec2 a_position; // pixel offset from anchor\nlayout(location=1) in vec2 a_texCoord;\n\nout vec2 v_uv;\n\nuniform vec2 u_screenSize;\nuniform vec3 u_centerWorld;\n\nvoid main(){\n    vec4 centerClip = u_projectionMatrix * (u_viewMatrix * vec4(u_centerWorld, 1.0));\n    if (centerClip.w <= 0.0) {\n        gl_Position = vec4(2.0, 2.0, 1.0, 1.0);\n        v_uv = a_texCoord;\n        return;\n    }\n\n    // Anchor and offset on whole pixels, so every part of one hitsplat moves together.\n    vec2 center = floor((centerClip.xy / centerClip.w * 0.5 + 0.5) * u_screenSize + 0.5);\n    vec2 snappedOffset = floor(a_position + vec2(0.5, 0.5));\n    vec2 ndc = (center + vec2(snappedOffset.x, -snappedOffset.y)) / u_screenSize * 2.0 - 1.0;\n    gl_Position = vec4(ndc * centerClip.w, centerClip.z, centerClip.w);\n    v_uv = a_texCoord;\n}",
+        "#version 300 es\n\nprecision mediump float;\n\nin highp vec2 v_uv;\n\nuniform sampler2D u_sprite;\nuniform vec4 u_tint;\n\nout vec4 fragColor;\n${ui.devoverlay.TEXEL_AA_GLSL}\nvoid main(){\n    vec4 c = texelAa(u_sprite, v_uv);\n    if (c.a < 0.01) discard;\n    fragColor = vec4(c.rgb * u_tint.rgb, c.a * u_tint.a);\n}"
+    )
+}
+
+fn ui_tabs_sources() -> (str, str) {
+    (
+        "#version 300 es\n\nlayout(location=0) in vec2 a_position;\nlayout(location=1) in vec2 a_texCoord;\n\nuniform vec2 u_screenSize;\n\nout vec2 v_uv;\n\nvoid main(){\n    vec2 px = (a_position + vec2(0.5, 0.5)) / u_screenSize;\n    vec2 ndc = vec2(px.x * 2.0 - 1.0, 1.0 - px.y * 2.0);\n    gl_Position = vec4(ndc, 0.0, 1.0);\n    v_uv = a_texCoord;\n}",
+        "#version 300 es\n\nprecision mediump float;\n\nin vec2 v_uv;\n\nuniform sampler2D u_sprite;\nuniform vec4 u_tint;\n\nout vec4 fragColor;\n\nvoid main(){\n    vec4 c = texture(u_sprite, v_uv);\n    if (c.a < 0.01) discard;\n    fragColor = vec4(c.rgb * u_tint.rgb, c.a * u_tint.a);\n}"
+    )
+}
+
+fn add_overlay(mut r: render.WebGLOsrsRenderer, move overlay: ui.devoverlay.AnyOverlay, clip_to_viewport: bool) {
+    match move r.overlay_manager {
+        .Some(manager) => { let manager = manager
+            manager.add(move overlay, clip_to_viewport)
+            r.overlay_manager = .Some(manager)
+        }
+        .None => {
+            let manager = ui.devoverlay.OverlayManager.new()
+            manager.add(move overlay, clip_to_viewport)
+            r.overlay_manager = .Some(manager)
+        }
+    }
+}
+
+fn cache_info_of(app: game.App) -> Option<rs.cache.CacheInfo> {
+    match app.loaded_cache.clone() {
+        .Some(loaded) => .Some(loaded.info),
+        .None => .None
+    }
+}
+
+/// Create every scene program plus the overlay stack (`initShaders`).
+/// Returns the created programs, FXAA last when it linked.
+pub fn render.WebGLOsrsRenderer.init_shaders(mut r: render.WebGLOsrsRenderer, mut app: game.App, pak: assets.Pak) -> Vec<picogl.Program> needs { gl.Gl, host.Cache, host.Log, host.Clock, host.Canvas2d } fails { assets.Error } {
+    // Create FXAA separately so a Metal/ANGLE link failure on iOS Safari
+    // cannot reject the entire program batch (player/NPC/etc.).
+    let sources = scene_program_sources(r, pak)?
+    let programs: Vec<picogl.Program> = []
+    for source in sources.view_of() {
+        programs.push(create_scene_program(mut r.app, source.clone()))
+    }
+    programs.push(create_scene_program(mut r.app, render.shaders.frame_program(pak)?))
+    programs.push(create_scene_program(mut r.app, hover_line_sources()))
+    programs.push(create_scene_program(mut r.app, hitsplat_sources()))
+    programs.push(create_scene_program(mut r.app, ui_tabs_sources()))
+    r.main_program = .Some(programs[0].clone())
+    r.main_alpha_program = .Some(programs[1].clone())
+    r.npc_program = .Some(programs[2].clone())
+    r.npc_program_opaque = .Some(programs[3].clone())
+    r.projectile_program = .Some(programs[4].clone())
+    r.projectile_program_opaque = .Some(programs[5].clone())
+    r.player_program = .Some(programs[6].clone())
+    r.player_program_opaque = .Some(programs[7].clone())
+    r.frame_program = .Some(programs[8].clone())
+    r.hover_line_program = .Some(programs[9].clone())
+    r.hitsplat_program = .Some(programs[10].clone())
+    match r.quad_array.clone() {
+        .Some(quad_array) => {
+            r.frame_draw_call = .Some(r.app.create_draw_call(programs[8].clone(), quad_array, true))
+        }
+        .None => {}
+    }
+    match try render.shaders.frame_fxaa_program(pak) {
+        .Ok(fxaa_source) => {
+            let fxaa_program = create_scene_program(mut r.app, fxaa_source)
+            r.frame_fxaa_program = .Some(fxaa_program.clone())
+            match r.quad_array.clone() {
+                .Some(quad_array) => {
+                    r.frame_fxaa_draw_call = .Some(r.app.create_draw_call(fxaa_program.clone(), quad_array, true))
+                }
+                .None => {}
+            }
+            programs.push(fxaa_program)
+        }
+        .Err(_) => {
+            host.Log.line("[render.WebGLOsrsRenderer] FXAA unavailable; continuing without it")
+            r.frame_fxaa_program = .None
+            r.frame_fxaa_draw_call = .None
+            r.fxaa_enabled = false
+        }
+    }
+    match r.hover_line_program.clone() {
+        .Some(_) => {
+            match r.scene_uniform_buffer.clone() {
+                .Some(scene_uniforms) => {
+                    match move r.overlay_manager {
+                        .Some(manager) => { let manager = manager
+                            manager.dispose(mut r.app)
+                            manager.init(mut r.app, scene_uniforms)
+                            r.overlay_manager = .Some(manager)
+                        }
+                        .None => {
+                            let manager = ui.devoverlay.OverlayManager.new()
+                            manager.init(mut r.app, scene_uniforms)
+                            r.overlay_manager = .Some(manager)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    // Init GFX manager/renderer (spot animations)
+    r.gfx_manager = .Some(render.gfx.GfxManager.new())
+    r.gfx_renderer = .Some(render.gfx.GfxRenderer.new())
+    // Init projectile manager and renderer
+    r.projectile_manager = .Some(render.projectiles.ProjectileManager.new())
+    r.projectile_renderer = .Some(render.projectiles.ProjectileRenderer.new())
+    let has_manager: bool = r.overlay_manager.is_some()
+    let has_scene_uniforms: bool = r.scene_uniform_buffer.is_some()
+    let has_hitsplat_program: bool = r.hitsplat_program.is_some()
+    let has_hover_program: bool = r.hover_line_program.is_some()
+    let scene_uniforms: Option<picogl.UniformBuffer> = r.scene_uniform_buffer.clone()
+    // Overlays created now but registered late (after the other overlays,
+    // before widgets), held as locals until their registration point.
+    // Create hitsplat overlay now; register it later so it renders after
+    // the plugin/world post-present overlays but before widgets.
+    let hitsplat_overlay: Option<ui.devoverlay.HitsplatOverlay> = if has_manager && has_hitsplat_program && has_scene_uniforms {
+        match (r.hitsplat_program.clone(), scene_uniforms.clone()) {
+            (.Some(program), .Some(uniforms)) => {
+                let ctx = ui.devoverlay.HitsplatContext {
+                    cache_system: .Some(app.cache_system.clone()),
+                    cache_info: cache_info_of(app)
+                }
+                let overlay = ui.devoverlay.HitsplatOverlay.new(program, ctx)
+                overlay.init(mut r.app, uniforms)
+                .Some(overlay)
+            }
+            _ => .None,
+        }
+    } else { .None }
+    // Create health bar overlay now; register it later so it renders after
+    // the plugin/world post-present overlays but before widgets.
+    let health_bar_any: Option<ui.devoverlay.AnyOverlay> = if has_manager && has_hitsplat_program && has_scene_uniforms {
+        match (r.hitsplat_program.clone(), scene_uniforms.clone()) {
+            (.Some(program), .Some(uniforms)) => {
+                let ctx = ui.devoverlay.HealthBarContext {
+                    cache_system: .Some(app.cache_system.clone()),
+                    cache_info: cache_info_of(app)
+                }
+                let overlay = ui.devoverlay.HealthBarOverlay.new(program, ctx)
+                let any_overlay = ui.devoverlay.AnyOverlay.HealthBar(Box.new(move overlay))
+                any_overlay.init(mut r.app, uniforms)
+                .Some(any_overlay)
+            }
+            _ => .None,
+        }
+    } else { .None }
+    // Add overhead chat overlay to manager if available
+    if has_manager && has_hitsplat_program && has_scene_uniforms {
+        match (r.hitsplat_program.clone(), scene_uniforms.clone()) {
+            (.Some(program), .Some(uniforms)) => {
+                let overlay = ui.devoverlay.OverheadTextOverlay.new(app.cache_system, app.palette)
+                overlay.init(mut r.app, uniforms)
+                add_overlay(mut r, .OverheadText(Box.new(move overlay)), true)
+            }
+            _ => {}
+        }
+    }
+    // Register the native Tutorial Island hint arrow overlay.
+    if has_manager && has_hitsplat_program && has_scene_uniforms {
+        match scene_uniforms.clone() {
+            .Some(uniforms) => {
+                let overlay = ui.devoverlay.TutorialHintOverlay.new(app.cache_system)
+                let any_overlay = ui.devoverlay.AnyOverlay.TutorialHint(Box.new(move overlay))
+                any_overlay.init(mut r.app, uniforms)
+                add_overlay(mut r, move any_overlay, true)
+            }
+            .None => {}
+        }
+    }
+    // Create overhead prayer overlay now; registered after the health bar overlay
+    // so head icons stack above bars in the shared per-actor offset chain.
+    let overhead_prayer_overlay: Option<ui.devoverlay.OverheadPrayerOverlay> = if has_manager && has_hitsplat_program && has_scene_uniforms {
+        match (r.hitsplat_program.clone(), scene_uniforms.clone()) {
+            (.Some(program), .Some(uniforms)) => {
+                let ctx = ui.devoverlay.OverheadPrayerContext {
+                    cache_system: .Some(app.cache_system.clone())
+                }
+                let overlay = ui.devoverlay.OverheadPrayerOverlay.new(program, ctx)
+                overlay.init(mut r.app, uniforms)
+                .Some(overlay)
+            }
+            _ => .None,
+        }
+    } else { .None }
+    // Add login screen overlay
+    if has_manager && has_scene_uniforms {
+        match scene_uniforms.clone() {
+            .Some(uniforms) => {
+                let overlay = ui.devoverlay.LoginOverlay.new(app.login_renderer.clone(), app.login_state.clone())
+                let any_overlay = ui.devoverlay.AnyOverlay.Login(Box.new(move overlay))
+                any_overlay.init(mut r.app, uniforms)
+                add_overlay(mut r, move any_overlay, false)
+            }
+            .None => {}
+        }
+    }
+    // Add loading message overlay ("Loading - please wait." during LOADING_GAME state)
+    if has_manager && has_scene_uniforms {
+        match scene_uniforms.clone() {
+            .Some(uniforms) => {
+                let overlay = ui.devoverlay.LoadingMessageOverlay.new()
+                overlay.attach_state_machine(app.state_machine.get_state())
+                // The scene-loading flag is supplied by the renderer each
+                // frame (`!mapManager.isViewSquareReady(frameCount)`).
+                overlay.init(mut r.app, uniforms)
+                add_overlay(mut r, .LoadingMessage(Box.new(move overlay)), false)
+            }
+            .None => {}
+        }
+    }
+    // Add object id devoverlay (labels for loc ids around player). The original's
+    // loc-id/interactable provider closures have no capturing form in Blood; the
+    // overlay reads both from its update path instead.
+    if has_manager && has_hitsplat_program && has_scene_uniforms {
+        match (r.hitsplat_program.clone(), scene_uniforms.clone()) {
+            (.Some(program), .Some(uniforms)) => {
+                let ctx = ui.devoverlay.ObjectIdOverlayContext {
+                    cache_system: .Some(app.cache_system.clone())
+                }
+                let overlay = ui.devoverlay.ObjectIdOverlay.new(program, ctx)
+                overlay.scale = 1.0
+                overlay.color = 0xffffff
+                let radius: i32 = app.render_distance / 8
+                overlay.radius = if radius > 1 { radius } else { 1 }
+                let any_overlay = ui.devoverlay.AnyOverlay.ObjectId(Box.new(move overlay))
+                any_overlay.init(mut r.app, uniforms)
+                add_overlay(mut r, move any_overlay, true)
+            }
+            _ => {}
+        }
+    }
+    // Add collision devoverlay (walkable tiles around player)
+    if has_manager && has_hover_program && has_scene_uniforms {
+        match (r.hover_line_program.clone(), scene_uniforms.clone()) {
+            (.Some(program), .Some(uniforms)) => {
+                let overlay = ui.devoverlay.WalkableOverlay.new(program)
+                overlay.radius = 12
+                overlay.enabled = app.show_collision_overlay
+                overlay.init(mut r.app, uniforms)
+                add_overlay(mut r, .Walkable(Box.new(move overlay)), true)
+            }
+            _ => {}
+        }
+    }
+    // Add tile marker overlay (hover, destination, and current true tile outline)
+    if has_manager && has_hover_program && has_scene_uniforms {
+        match (r.hover_line_program.clone(), scene_uniforms.clone()) {
+            (.Some(program), .Some(uniforms)) => {
+                let overlay = ui.devoverlay.TileMarkerOverlay.new(program)
+                overlay.init(mut r.app, uniforms)
+                add_overlay(mut r, .TileMarker(Box.new(move overlay)), true)
+            }
+            _ => {}
+        }
+    }
+    // Add tile text overlay (3D coordinate labels for hover/dest/player tiles)
+    if has_manager && has_hitsplat_program && has_scene_uniforms {
+        match (r.hitsplat_program.clone(), scene_uniforms.clone()) {
+            (.Some(program), .Some(uniforms)) => {
+                let ctx = ui.devoverlay.TileTextContext {
+                    cache_system: .Some(app.cache_system.clone())
+                }
+                let overlay = ui.devoverlay.TileTextOverlay.new(program, ctx)
+                let any_overlay = ui.devoverlay.AnyOverlay.TileText(Box.new(move overlay))
+                any_overlay.init(mut r.app, uniforms)
+                add_overlay(mut r, move any_overlay, true)
+            }
+            _ => {}
+        }
+    }
+    if has_manager && has_hitsplat_program && has_scene_uniforms {
+        match (r.hitsplat_program.clone(), scene_uniforms.clone()) {
+            (.Some(program), .Some(uniforms)) => {
+                let overlay = ui.devoverlay.GroundItemOverlay.new(app.cache_system)
+                let any_overlay = ui.devoverlay.AnyOverlay.GroundItem(Box.new(move overlay))
+                any_overlay.init(mut r.app, uniforms)
+                add_overlay(mut r, move any_overlay, true)
+            }
+            _ => {}
+        }
+    }
+    if has_manager && has_scene_uniforms {
+        match scene_uniforms.clone() {
+            .Some(uniforms) => {
+                let overlay = ui.devoverlay.InteractHighlightOverlay.new()
+                overlay.init(mut r.app, uniforms)
+                add_overlay(mut r, .InteractHighlight(Box.new(move overlay)), true)
+            }
+            .None => {}
+        }
+    }
+    // Draw actor damage overlays after the plugin/world post-present overlays so they
+    // cannot cover them, but before widgets so game UI still stays on top. Keep
+    // Per-actor element order: health bars, then head icons, then hitsplats on top.
+    match move health_bar_any {
+        .Some(any_overlay) => add_overlay(mut r, move any_overlay, true),
+        .None => {}
+    }
+    match move overhead_prayer_overlay {
+        .Some(overlay) => add_overlay(mut r, .OverheadPrayer(Box.new(move overlay)), true),
+        .None => {}
+    }
+    match move hitsplat_overlay {
+        .Some(overlay) => add_overlay(mut r, .Hitsplat(Box.new(move overlay)), true),
+        .None => {}
+    }
+    // Add widgets overlay for UI rendering
+    if has_manager && has_scene_uniforms {
+        let widget_host = widgets.gl.WidgetsOverlayHost.new(r.app.width, r.app.height)
+        widget_host.has_scene_uniforms = true
+        match move widget_host.player_chathead_factory {
+            .Some(old) => {
+                render.PlayerChatheadFactory.release(move old)
+                widget_host.player_chathead_factory = std.mem.replace(mut r.player_chathead_factory, .None)
+            }
+            .None => {
+                widget_host.player_chathead_factory = std.mem.replace(mut r.player_chathead_factory, .None)
+            }
+        }
+        let widgets_overlay = widgets.gl.create_widgets_overlay(mut app, mut widget_host)
+        // app.item_icon_renderer is the single home (ensured in create).
+        match move r.player_chathead_factory {
+            .Some(old) => {
+                render.PlayerChatheadFactory.release(move old)
+                r.player_chathead_factory = std.mem.replace(mut widget_host.player_chathead_factory, .None)
+            }
+            .None => {
+                r.player_chathead_factory = std.mem.replace(mut widget_host.player_chathead_factory, .None)
+            }
+        }
+        widgets.gl.WidgetsOverlayHost.release(move widget_host)
+        add_overlay(mut r, .Widgets(Box.new(move widgets_overlay)), false)
+    }
+    programs
+}

@@ -1,0 +1,2033 @@
+// Port of render/render/frame/render.ts (`render`). Plugin hooks
+// (runeLite postBeforeRender, interaction pointer, HD/weather settings,
+// actor hiding, head icons, ground-item overlay entries, tile-marker
+// config, scenery settings) keep their no-plugin branches; the frame
+// recorder (`common/debug`, dropped) reads as absent throughout.
+namespace render.render.frame
+
+const WELCOME_SCREEN_GROUP_ID: i32 = 378
+
+fn mat4_fs(m: js.Mat4) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < 16 {
+        out.push(m.m[i])
+        i += 1
+    }
+    out
+}
+
+fn vec2_fs(v: js.Vec2) -> Vec<f32> {
+    [v.v[0], v.v[1]]
+}
+
+fn vec4_fs(v: js.Vec4) -> Vec<f32> {
+    [v.v[0], v.v[1], v.v[2], v.v[3]]
+}
+
+/// `String.fromCharCode(code)` for one typed character.
+fn char_string(code: i32) -> str {
+    let out: Vec<u8> = []
+    let _ = out.push_scalar(code.to_u32())
+    out.into_str_lossy()
+}
+
+fn login_overlay_state() -> ui.devoverlay.OverlayState {
+    let state = ui.devoverlay.OverlayState.new()
+    state.client_tick_phase = 0.0
+    state
+}
+
+fn hitsplat_value(values: Vec<i32>, slot: i32) -> i32 {
+    if slot >= 0 && slot.to_u64() < values.len() {
+        values[slot.to_u64()]
+    } else {
+        0
+    }
+}
+
+fn player_server_id_at(app: game.App, index: i32) -> i32 {
+    match app.player_ecs.get_server_id_for_index(index) {
+        .Some(id) => id,
+        .None => -1
+    }
+}
+
+/// Rebuild approaching far squares in place (TS `syncSceneryDetail`):
+/// with the scenery plugin dropped there are no settings, so squares are
+/// never built far-only here.
+pub fn render.WebGLOsrsRenderer.sync_scenery_detail(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Clock } {
+    let player: Option<render.SceneryPlayerPos> = match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(pid) => .Some(render.SceneryPlayerPos { x: app.player_ecs.get_x(pid).to_f64() / 128.0, y: app.player_ecs.get_y(pid).to_f64() / 128.0, world_view_id: app.player_ecs.get_world_view_id(pid) }),
+        .None => .None,
+    }
+    render.sync_scenery_detail(mut r.scenery_detail_state, mut r.map_manager, app.client_state.in_instance, .None, player, host.Clock.now_ms())
+}
+
+pub fn render.WebGLOsrsRenderer.render(mut r: render.WebGLOsrsRenderer, mut app: game.App, time: f64, delta_time: f64, resized: bool) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Random, host.Timer, host.Images } fails { rs.cache.CacheError, rs.io.DataError, std.Malformed } {
+    app.gear_visuals.set_time(time)
+
+    r.profiler.start_frame()
+
+    // Keep the in-world overlay scales and the published UI scale on the interface's current
+    // render scale. It changes without a resize: on login (the login screen has its own scale),
+    // when Stretched Mode is switched or its Resizable scaling moves, and with the in-game
+    // Interface scaling. onResize fires before host.app exists, so the first frame sets it too.
+    let buf_w = r.app.width
+    let buf_h = r.app.height
+    if buf_w > 0 && buf_h > 0 {
+        let overlay_scale = r.compute_ui_render_metrics(mut app, buf_w, buf_h).render_scale_x
+        if !r.overlays_scale_initialized || r.ui_render_scale != overlay_scale {
+            match move r.overlay_manager {
+                .Some(manager) => { let manager = manager
+                    manager.set_overlay_scales(overlay_scale, overlay_scale, overlay_scale, overlay_scale, overlay_scale * render.RENDER_CONSTANTS.health_bar_visual_scale, overlay_scale)
+                    r.overlay_manager = .Some(manager)
+                }
+                .None => { r.overlay_manager = .None }
+            }
+            r.ui_render_scale = overlay_scale
+            r.overlays_scale_initialized = true
+        }
+    }
+
+    let on_login_screen = app.is_on_login_screen()
+    let logged_in = app.is_logged_in()
+    let login_like_state = !logged_in
+    r.last_login_like_state = .Some(login_like_state)
+    let is_mobile = app.login_state.device.is_mobile_mode()
+    let desired_image_rendering: str = if login_like_state && is_mobile { "pixelated" } else { "" }
+    host.Dom.set_image_rendering(desired_image_rendering)
+
+    // Reset frame accumulators
+    r.frame_indices = 0
+    r.frame_batches = 0
+    let show_debug_timer = app.input_manager.is_key_down("KeyY")
+    let profile_gpu_timer = r.profiler.enabled
+
+    let frame_count = r.stats.frame_count
+
+    let time_sec = time / 1000.0
+
+    // Use server tick index for cross-client alignment
+    let server_tick: i64 = network.server_connection.timing.get_current_tick(app).to_i64()
+    let ticks_elapsed_i64: i64 = server_tick - r.last_tick.to_i64()
+    if ticks_elapsed_i64 > 1 {
+        ticks_elapsed_i64 = 1
+    }
+    let ticks_elapsed: i32 = ticks_elapsed_i64.to_i32()
+    if ticks_elapsed > 0 {
+        r.last_tick = server_tick.to_i32()
+    }
+
+    // Use client cycles (20ms each) for hitsplat timing
+    let client_cycle = network.server_connection.timing.get_client_cycle(mut app)
+
+    // Use server-derived phase to anchor interpolation within the active client tick.
+    // We map the server's millisecond offset onto the local tick cadence so that
+    // render-time blending stays in sync without lagging one whole server cycle.
+    let phase_from_server: f64 = std.f64.NAN
+    let tick_phase = network.server_connection.timing.get_server_tick_phase_now(app)
+    let tick_length_ms: i32 = if tick_phase.tick_ms < 1 { 1 } else { tick_phase.tick_ms }
+    let clamped_phase: f64 = if tick_phase.phase < 0.0 { 0.0 } else if tick_phase.phase > 1.0 { 1.0 } else { tick_phase.phase }
+    let ms_into_server_tick = clamped_phase * tick_length_ms.to_f64()
+    let client_tick_ms = r.client_tick_duration_ms
+    if client_tick_ms > 0 {
+        let ms_into_client_tick = ms_into_server_tick % client_tick_ms.to_f64()
+        phase_from_server = ms_into_client_tick / client_tick_ms.to_f64()
+    }
+    if !phase_from_server.is_finite() {
+        let ticks_f = time_sec / r.client_tick_duration_sec()
+        let client_tick = ticks_f.floor()
+        phase_from_server = ticks_f - client_tick
+    }
+    r.client_tick_phase = if phase_from_server < 0.0 { 0.0 } else if phase_from_server > 1.0 { 1.0 } else { phase_from_server }
+
+    // Maintain local integration pace based on the authoritative client cycle (Client.cycle),
+    // not wallclock-derived render time.
+    let client_tick = client_cycle
+
+    if !r.has_client_tick_baseline {
+        r.last_client_tick = client_tick
+        r.has_client_tick_baseline = true
+        r.pending_client_ticks = 0
+    } else {
+        let delta_ticks: i64 = client_tick.to_i64() - r.last_client_tick.to_i64()
+        if delta_ticks < 0 {
+            // Client cycle can reset on world hops/login; treat as a new baseline.
+            r.last_client_tick = client_tick
+            r.pending_client_ticks = 0
+        } else if delta_ticks > 0 {
+            let pending: i64 = r.pending_client_ticks.to_i64() + delta_ticks
+            let cap: i64 = render.RENDER_CONSTANTS.max_client_tick_debt.to_i64()
+            if pending > cap {
+                pending = cap
+            }
+            r.pending_client_ticks = pending.to_i32()
+            r.last_client_tick = client_tick
+        }
+    }
+
+    let client_ticks_elapsed: i32 = 0
+    if r.pending_client_ticks > 0 {
+        client_ticks_elapsed = if r.pending_client_ticks < render.RENDER_CONSTANTS.max_client_ticks_per_frame { r.pending_client_ticks } else { render.RENDER_CONSTANTS.max_client_ticks_per_frame }
+        r.pending_client_ticks -= client_ticks_elapsed
+    }
+
+    // ========== Title/Login Rendering (before game resource checks) ==========
+    // Non-game states only need title/login overlays, not world resources like textureArray.
+    r.sync_mobile_login_input(mut app, false)
+    // Dev-only scene preview: render the world logged out instead of the
+    // login screen, streaming around the camera (see OsrsClient.scenePreviewEnabled).
+    let scene_preview = !logged_in && app.scene_preview_enabled && app.loaded_cache.is_some()
+    if !logged_in && !scene_preview {
+        // A held scene is of this session; the next login starts without one.
+        r.held_scene_framebuffer = .None
+        // Transfer click state for this frame ()
+        app.input_manager.on_frame_start()
+        let ui_metrics = r.compute_ui_render_metrics(mut app, r.app.width, r.app.height)
+        app.login_renderer.sync_mobile_viewport_state(app.login_state.clone(), r.is_mobile_login_keyboard_open())
+        app.login_renderer.update_layout(r.app.width, r.app.height)
+
+        if on_login_screen {
+            // Keep login input mapping in sync with the current canvas dimensions before click handling.
+            // Other non-game states (e.g. cache downloading/loading) still use the title overlay path
+            // but must not drive login-form interaction.
+            let char_code = app.input_manager.read_char()
+            while char_code != -1 {
+                let text = char_string(char_code)
+                app.handle_login_key_input("", text)
+                char_code = app.input_manager.read_char()
+            }
+            // Handle special keys from key events
+            let key_events = app.input_manager.key_events.clone()
+            for key_event in key_events.view_of() {
+                if key_event.code == "Tab" {
+                    app.handle_login_key_input("Tab", "")
+                } else if key_event.code == "Enter" || key_event.code == "NumpadEnter" {
+                    // Enter = Play, the login button, or a field switch
+                    app.submit_login_from_keyboard()
+                } else if key_event.code == "Backspace" {
+                    app.handle_login_key_input("Backspace", "")
+                }
+            }
+            app.input_manager.key_events.clear()
+
+            // Handle mouse clicks for login buttons
+            if app.input_manager.click_mode3 != 0 && app.input_manager.save_click_x != -1.0 && app.input_manager.save_click_y != -1.0 {
+                let action = app.handle_login_mouse_click(app.input_manager.save_click_x, app.input_manager.save_click_y, app.input_manager.click_mode3)
+                let should_refocus_mobile_login_input = is_mobile && (if app.login_state.picker_open { game.plugins.characters.CharactersPlugin.text_input(app.login_state).is_some() } else { app.login_state.login_index == .LoginForm && app.login_state.virtual_keyboard_visible }) && app.input_manager.is_touch
+                if should_refocus_mobile_login_input {
+                    r.sync_mobile_login_input(mut app, true)
+                } else {
+                    r.sync_mobile_login_input(mut app, false)
+                }
+                if action == .Some("connect") {
+                    app.send_login_request()
+                }
+                // Clear click mode to prevent further processing
+                app.input_manager.click_mode3 = 0
+                app.input_manager.save_click_x = -1.0
+                app.input_manager.save_click_y = -1.0
+            }
+
+            // Tick login animation
+            app.tick_login()
+        } else {
+            app.input_manager.key_events.clear()
+        }
+
+        // Skip normal world rendering while not logged in.
+        // But still flush packets. The widget overlay lives on a separate canvas,
+        // so explicitly blank it here before we skip the normal post-present pass.
+        match move r.overlay_manager {
+            .Some(manager) => { let manager = manager
+                manager.widgets_clear_and_hide()
+                r.overlay_manager = .Some(manager)
+            }
+            .None => { r.overlay_manager = .None }
+        }
+        network.packet.flush_packets(mut app)
+
+        // Clear default framebuffer for login screen overlay
+        r.app.default_draw_framebuffer()
+        r.app.clear_color(0.0, 0.0, 0.0, 1.0)
+        r.app.clear()
+
+        // Draw login screen overlay only
+        match move r.overlay_manager {
+            .Some(manager) => { let manager = manager
+                manager.login_set_game_state(app.current_game_state())
+                r.overlay_manager = .Some(manager)
+            }
+            .None => { r.overlay_manager = .None }
+        }
+        if !r.ui_hidden {
+            match move r.overlay_manager {
+                .Some(manager) => { let manager = manager
+                    r.overlay_manager = .None
+                    if manager.has_login() {
+                        let args = ui.devoverlay.OverlayUpdateArgs {
+                            time,
+                            delta: delta_time,
+                            resolution: ui.devoverlay.Resolution { width: r.app.width, height: r.app.height },
+                            state: login_overlay_state(),
+                            helpers: r.get_overlay_helpers(mut app)
+                        }
+                        let picogl_app = std.mem.replace(mut r.app, picogl.App.new())
+                        manager.login_update_and_draw(args, mut picogl_app, mut app, mut r, ui.devoverlay.RenderPhase.PostPresent)
+                        let app_fresh = std.mem.replace(mut r.app, picogl_app)
+                        let _ = move app_fresh
+                        r.overlay_manager = match move r.overlay_manager {
+                            .Some(existing) => {
+                                ui.devoverlay.OverlayManager.release(move existing)
+                                .Some(manager)
+                            },
+                            .None => .Some(manager),
+                        }
+                    } else {
+                        r.overlay_manager = match move r.overlay_manager {
+                            .Some(existing) => {
+                                ui.devoverlay.OverlayManager.release(move existing)
+                                .Some(manager)
+                            },
+                            .None => .Some(manager),
+                        }
+                    }
+                }
+                .None => { r.overlay_manager = .None }
+            }
+        }
+
+        // Also draw loading message overlay during login screen (for testing visibility)
+        // Note: LoadingMessageOverlay subscribes to state machine, so no need to setGameState()
+        if !r.ui_hidden {
+            match move r.overlay_manager {
+                .Some(manager) => { let manager = manager
+                    r.overlay_manager = .None
+                    if manager.has_loading() {
+                        manager.loading_set_scene_loading(!r.map_manager.is_view_square_ready(r.stats.frame_count, app.client_state.in_instance))
+                        let args = ui.devoverlay.OverlayUpdateArgs {
+                            time,
+                            delta: delta_time,
+                            resolution: ui.devoverlay.Resolution { width: r.app.width, height: r.app.height },
+                            state: login_overlay_state(),
+                            helpers: r.get_overlay_helpers(mut app)
+                        }
+                        let picogl_app = std.mem.replace(mut r.app, picogl.App.new())
+                        manager.loading_update_and_draw(args, mut picogl_app, mut app, mut r, ui.devoverlay.RenderPhase.PostPresent)
+                        let app_fresh = std.mem.replace(mut r.app, picogl_app)
+                        let _ = move app_fresh
+                        r.overlay_manager = match move r.overlay_manager {
+                            .Some(existing) => {
+                                ui.devoverlay.OverlayManager.release(move existing)
+                                .Some(manager)
+                            },
+                            .None => .Some(manager),
+                        }
+                    } else {
+                        r.overlay_manager = match move r.overlay_manager {
+                            .Some(existing) => {
+                                ui.devoverlay.OverlayManager.release(move existing)
+                                .Some(manager)
+                            },
+                            .None => .Some(manager),
+                        }
+                    }
+                }
+                .None => { r.overlay_manager = .None }
+            }
+        }
+
+        r.profiler.end_frame(delta_time)
+        return // Skip rest of render while not logged in
+    }
+
+    // ========== Game Resource Checks ==========
+    r.sync_scene_framebuffer_size(mut app)
+    if r.needs_framebuffer_update || r.get_requested_msaa_samples() != r.msaa_samples_requested {
+        r.init_framebuffer(mut app)
+    }
+
+    if r.main_program.is_none() || r.main_alpha_program.is_none() || r.npc_program.is_none() || r.scene_uniform_buffer.is_none() || r.framebuffer.is_none() || r.texture_framebuffer.is_none() || r.frame_draw_call.is_none() || r.texture_array.is_none() || r.texture_materials.is_none() || r.water_textures.is_none() {
+        return
+    }
+
+    if show_debug_timer || profile_gpu_timer {
+        match move r.timer {
+            .Some(timer) => {
+                timer.start(host.Clock.now_ms())
+                r.timer = .Some(timer)
+            }
+            .None => {
+                r.timer = .None
+            }
+        }
+    }
+
+    if resized {
+        r.resolution_uni.v[0] = r.app.width.to_f32()
+        r.resolution_uni.v[1] = r.app.height.to_f32()
+    }
+
+    // The terrain clamp is a render-only pitch. Clear the previous frame's value
+    // before input so camera controls continue to operate on the player's pitch.
+    app.camera.set_scene_pitch_override(.None)
+
+    r.profiler.start_phase("input")
+    r.handle_input(mut app, delta_time)
+    app.update_ground_item_mesh_handoffs()
+
+    // Tick mouse cross animation (OSRS-style visual feedback)
+    app.client_state.tick_mouse_cross()
+
+    // Flush any queued binary packets to the server (OSRS-style)
+    network.packet.flush_packets(mut app)
+    r.profiler.end_phase()
+
+    // Defer follow-camera and matrices until after tick updates to keep player centered
+    if r.cull_back_face {
+        r.app.enable(gl.CULL_FACE)
+    } else {
+        r.app.disable(gl.CULL_FACE)
+    }
+
+    let direct_texture_scene_pass = r.should_use_direct_texture_scene_pass()
+    let scene_framebuffer = if direct_texture_scene_pass {
+        match r.texture_framebuffer.clone() {
+            .Some(fb) => fb,
+            .None => return
+        }
+    } else {
+        match r.framebuffer.clone() {
+            .Some(fb) => fb,
+            .None => return
+        }
+    }
+
+    r.app.enable(gl.DEPTH_TEST)
+    r.app.depth_mask(true)
+
+    r.app.draw_framebuffer(scene_framebuffer)
+    let scene_render_width0 = r.scene_render_width
+    let scene_render_height0 = r.scene_render_height
+    r.app.viewport(0, 0, scene_render_width0, scene_render_height0)
+
+    r.profiler.start_phase("tick")
+    // Advance projectiles before their position/rotation is packed into actor data.
+    match r.projectile_manager.clone() {
+        .Some(manager) => {
+            let manager = manager
+            manager.update(mut app, mut r, .Some(delta_time))
+            r.projectile_manager = .Some(manager)
+        }
+        .None => {}
+    }
+    // Dynamic path always uses current appearance; no NPC fallback rebuild
+    // Always keep dynamic player animation enabled; do not switch to pre-baked clips.
+    // This removes the prebake path entirely for players, even with multiple players present.
+    r.tick_pass(mut app, time_sec, ticks_elapsed, client_ticks_elapsed, client_cycle)?
+    r.profiler.end_phase()
+
+    app.camera.apply_smoothing(delta_time, r.map_manager)
+    // Now update follow camera and matrices using up-to-date player position
+    if app.player_ecs.size() > 0 {
+        r.update_camera_follow(mut app, .Some(delta_time), .Some(time_sec))
+    }
+    // Ensure camera uses valid dimensions
+    let cam_width: i32 = if r.app.width > 1 { r.app.width } else { 1 }
+    let cam_height: i32 = if r.app.height > 1 { r.app.height } else { 1 }
+    r.sync_camera_viewport_unit_scale(mut app)
+    let scene_viewport = r.get_scene_viewport_widget_rect(mut app)
+    app.camera.update(cam_width, cam_height, scene_viewport.x, scene_viewport.y, scene_viewport.width, scene_viewport.height)
+    let effective_scene_viewport = render.render.viewport_rect.get_camera_viewport_rect(app.camera)
+    let scene_framebuffer_viewport = r.scale_viewport_rect_to_scene_buffer(effective_scene_viewport.clone())
+    r.update_sky_color(mut app)
+    // While the player's square builds (after a teleport), the frame texture keeps the last
+    // scene drawn and is presented again with the interface over it (SceneFrameHold).
+    let player_square_ready = r.map_manager.is_square_drawn_at(r.player_pos_uni.v[0].to_i32(), r.player_pos_uni.v[1].to_i32(), frame_count, app.client_state.in_instance)
+    let held_matches = match r.held_scene_framebuffer.clone() {
+        .Some(held) => match r.texture_framebuffer.clone() {
+            .Some(tex) => held.framebuffer == tex.framebuffer && r.held_scene_width == r.scene_render_width && r.held_scene_height == r.scene_render_height,
+            .None => false
+        },
+        .None => false
+    }
+    let hold_scene = r.scene_frame_hold.update(held_matches, player_square_ready, host.Clock.now_ms())
+    // keep CS2-visible viewport zoom in sync with the viewport widget size
+    // (Client.viewportZoom; i.e., Rasterizer3D.get3dZoom()) so scripts and widget models scale correctly.
+    if !app.cs2_vms.is_empty() {
+        app.cs2_vms[0].context.viewport_zoom = app.camera.compute_viewport_zoom_for_size(scene_viewport.width, scene_viewport.height).to_f64()
+    }
+
+    let restore_camera = r.apply_camera_shake(mut app, client_cycle)
+    if restore_camera.is_some() {
+        app.camera.update(cam_width, cam_height, scene_viewport.x, scene_viewport.y, scene_viewport.width, scene_viewport.height)
+    }
+
+    // Boat transforms live in view space, so rebuild them for this camera.
+    match move r.world_entity_animator {
+        .Some(animator) => {
+            let animator = animator
+            animator.compose(app.camera.view_matrix)
+            r.world_entity_animator = .Some(animator)
+        }
+        .None => {
+            r.world_entity_animator = .None
+        }
+    }
+
+    // Update hovered tile using latest camera matrices
+    r.profiler.start_phase("hover")
+    r.update_hovered_tile(mut app)
+    r.profiler.end_phase()
+
+    // Map manager streaming/visibility update.
+    r.profiler.start_phase("mapMgr")
+    if scene_preview {
+        // No player to stream around, so the camera is the focal point. The
+        // base is quantised so the streaming grid is not rebuilt every frame.
+        let preview_tile_x = app.camera.get_pos_x()
+        let preview_tile_z = app.camera.get_pos_z()
+        r.player_pos_uni.v[0] = preview_tile_x.to_f32()
+        r.player_pos_uni.v[1] = preview_tile_z.to_f32()
+        let half_tiles: i32 = game.SCENE_STREAM_HALF_TILES
+        let base_x: i64 = (preview_tile_x / 8.0).floor().to_i64() * 8 - half_tiles.to_i64()
+        if base_x < 0 {
+            base_x = 0
+        }
+        let base_y: i64 = (preview_tile_z / 8.0).floor().to_i64() * 8 - half_tiles.to_i64()
+        if base_y < 0 {
+            base_y = 0
+        }
+        app.client_state.base_x = base_x.to_i32()
+        app.client_state.base_y = base_y.to_i32()
+    }
+    // Aboard a boat, stream around the boat's projected position (playerPosUni) rather
+    // than the server's scene base.
+    let stream_around_player = r.get_controlled_player_world_view_id(mut app) >= 0
+    let render_distance = r.resolve_effective_render_distance_tiles(mut app, frame_count)
+    // Server scene rebases at local tile 16/88. Load enough static scenery
+    // beyond those edges for the requested view, without changing simulation.
+    let scenery_padding = game.get_scenery_padding(render_distance)
+    r.sync_hd_map_streaming_policy(mut app)
+    let loading_padding = render.resolve_map_loading_padding(app.expanded_map_loading, scenery_padding.to_f64())
+    if scene_preview || app.client_state.scene_position_ready {
+        let radius: i32 = {
+            let by_distance: i32 = ((render_distance.to_f64() + 32.0) / 64.0).ceil().to_i32()
+            if app.map_radius > by_distance { app.map_radius } else { by_distance }
+        }
+        let base_x_arg: i32 = if stream_around_player { -1 } else { app.client_state.base_x }
+        let base_y_arg: i32 = if stream_around_player { -1 } else { app.client_state.base_y }
+        let px = r.player_pos_uni.v[0].to_f64()
+        let pz = r.player_pos_uni.v[1].to_f64()
+        r.map_manager.update(px, pz, app.camera, frame_count, radius, app.client_state.in_instance, .Some((base_x_arg, base_y_arg)), .Some(loading_padding.to_i32()), .Some(render_distance), .None, .None)
+        // The TS manager fires its load/remove/add/current-map callbacks
+        // synchronously inside update; drain the queued equivalents here.
+        r.drain_map_manager_events(mut app)
+    }
+    r.sync_scenery_detail(mut app)
+    r.sync_stream_generation_from_map_manager(mut app)
+    r.profiler.end_phase()
+
+    // Stream boundaries may move while maps load. Keep the fog range stable.
+    let player_x = r.player_pos_uni.v[0].to_f64()
+    let player_z = r.player_pos_uni.v[1].to_f64()
+    // Weather and HD sky overrides are gone: the authored sky color and the
+    // non-HD fog settings are the whole story.
+    let fog_options = render.fog_settings(r, render_distance.to_f64())
+    let fog_range = render.resolve_fog_range(fog_options)
+    r.frame_fog_end = fog_range.fog_end
+    // With every atmosphere plugin off the fog range is disabled (fog_end -1),
+    // so the frame fog height and base height stay 0, as in the original's off branch.
+    r.frame_fog_height = 0.0
+    let fog_base_height: f64 = 0.0
+    r.frame_fog_base_height = fog_base_height
+    if !hold_scene {
+        r.clear_scene_framebuffer(scene_framebuffer_viewport.clone(), r.sky_color.clone())
+    }
+
+    // Update scene uniform buffer
+    r.profiler.start_phase("sceneUbo")
+    r.camera_pos_uni.v[0] = app.camera.get_pos_x().to_f32()
+    r.camera_pos_uni.v[1] = app.camera.get_pos_z().to_f32()
+    match r.scene_uniform_buffer.clone() {
+        .Some(ub) => {
+            let ub = ub
+            ub.set(0, .Fs(mat4_fs(app.camera.view_proj_matrix)))
+            ub.set(1, .Fs(mat4_fs(app.camera.view_matrix)))
+            ub.set(2, .Fs(mat4_fs(app.camera.projection_matrix)))
+            ub.set(3, .Fs(vec4_fs(r.sky_color)))
+            ub.set(4, .Fs(vec4_fs(r.scene_hsl_override)))
+            ub.set(5, .Fs(vec2_fs(r.camera_pos_uni)))
+            ub.set(6, .Fs(vec2_fs(r.player_pos_uni)))
+            ub.set(7, .F(fog_range.fog_end.to_f32()))
+            ub.set(8, .F(fog_range.fog_depth.to_f32()))
+            ub.set(9, .F(time_sec.to_f32()))
+            ub.set(10, .F(r.brightness.to_f32()))
+            ub.set(11, .I(r.color_banding))
+            ub.set(12, .B(app.is_new_texture_anim))
+            ub.set(13, .F(r.frame_fog_height.to_f32()))
+            ub.set(14, .F(fog_base_height.to_f32()))
+            // Smooth terrain gives a tile's corners different hues, which only the RGB path can blend.
+            ub.set(15, .I(if r.smooth_terrain { 1 } else { 0 }))
+            // Weather wind: no weather system in the port.
+            ub.set(16, .F(0.0))
+            ub.update()
+            r.scene_uniform_buffer = .Some(ub)
+        }
+        .None => {}
+    }
+    r.profiler.end_phase()
+
+    // CPU-side interactions with latest camera
+    r.profiler.start_phase("interact")
+    r.roof_plane_limit = .Some(r.compute_frame_roof_plane_limit(mut app))
+    let left_clicked_now = app.input_manager.left_click_x != -1.0 && app.input_manager.left_click_y != -1.0
+    let picked_now = app.input_manager.pick_x != -1.0 && app.input_manager.pick_y != -1.0
+    let cycle_changed = client_cycle != r.last_interaction_client_cycle
+    let menu_state_changed = r.last_interaction_menu_open != app.menu_open
+    let should_run_interaction_pass = app.tooltips || left_clicked_now || picked_now || cycle_changed || menu_state_changed
+    if (!app.input_manager.is_pointer_lock() || app.input_manager.has_interaction_pointer_override()) && should_run_interaction_pass {
+        r.check_interactions(mut app)
+        r.last_interaction_client_cycle = client_cycle
+        r.last_interaction_menu_open = app.menu_open
+    } else {
+        r.last_interaction_raycast_hit_count = 0
+        r.last_interaction_menu_option_count = 0
+    }
+    app.refresh_mouseover_after_pick()
+    r.profiler.end_phase()
+
+    r.profiler.start_phase("actorData")
+    let actor_index = r.update_actor_data_texture()
+    r.profiler.end_phase()
+
+    r.profiler.start_phase("projectiles")
+    match r.gfx_manager.clone() {
+        .Some(manager) => {
+            let manager = manager
+            manager.update(mut app, host.Clock.now_ms(), client_cycle)
+            r.gfx_manager = .Some(manager)
+        }
+        .None => {}
+    }
+    r.profiler.end_phase()
+
+    let npc_data_texture_index = actor_index
+    let player_data_texture_index = actor_index
+    let npc_data_texture: Option<picogl.Texture> = if actor_index >= 0 && actor_index.to_u64() < r.actor_data_texture_buffer.len() {
+        r.actor_data_texture_buffer[actor_index.to_u64()].clone()
+    } else {
+        .None
+    }
+    let player_data_texture: Option<picogl.Texture> = npc_data_texture.clone()
+
+    r.profiler.start_phase("roof")
+    // The camera transform positions the scene within the full-window GL viewport;
+    // scissoring also clips geometry that projects beyond the gameframe viewport.
+    r.app.enable(gl.SCISSOR_TEST)
+    let scissor_y = r.scene_render_height - (scene_framebuffer_viewport.y + scene_framebuffer_viewport.height)
+    r.app.scissor(scene_framebuffer_viewport.x, scissor_y, scene_framebuffer_viewport.width, scene_framebuffer_viewport.height)
+    // The plugin before-scene hook is dropped: with no plugins the actor
+    // passes run in the main flow below, as they do here.
+    r.profiler.end_phase()
+
+    let opaque_indices: i32 = 0
+    let opaque_batches: i32 = 0
+    let opaque_actor_indices: i32 = 0
+    let opaque_actor_batches: i32 = 0
+    let transparent_indices: i32 = 0
+    let transparent_batches: i32 = 0
+    let transparent_npc_indices: i32 = 0
+    let transparent_npc_batches: i32 = 0
+    let transparent_player_indices: i32 = 0
+    let transparent_player_batches: i32 = 0
+    r.frame_roof_filtered_range_count = 0
+    r.frame_roof_total_range_count = 0
+
+    if !hold_scene {
+        let pass_start_indices = r.frame_indices
+        let pass_start_batches = r.frame_batches
+        // The plugin background hook is dropped (it answered false): the skybox draws.
+        r.draw_skybox(mut app, render.SkyboxCamera { view_proj_matrix: app.camera.view_proj_matrix, pos_x: app.camera.get_pos_x(), pos_y: app.camera.get_pos_y(), pos_z: app.camera.get_pos_z() })?
+        r.app.disable(gl.BLEND)
+        r.profiler.start_phase("opaque")
+        pass_start_indices = r.frame_indices
+        pass_start_batches = r.frame_batches
+        r.render_opaque_pass(mut app)
+        opaque_indices = if r.frame_indices - pass_start_indices > 0 { r.frame_indices - pass_start_indices } else { 0 }
+        opaque_batches = if r.frame_batches - pass_start_batches > 0 { r.frame_batches - pass_start_batches } else { 0 }
+        r.profiler.end_phase()
+        // The pre-scene shadow passes also draw actors.
+        r.profiler.start_phase("opaqueActor")
+        pass_start_indices = r.frame_indices
+        pass_start_batches = r.frame_batches
+        r.render_opaque_actor_pass(mut app, player_data_texture_index, player_data_texture.clone())?
+        opaque_actor_indices = if r.frame_indices - pass_start_indices > 0 { r.frame_indices - pass_start_indices } else { 0 }
+        opaque_actor_batches = if r.frame_batches - pass_start_batches > 0 { r.frame_batches - pass_start_batches } else { 0 }
+        r.profiler.end_phase()
+
+        r.app.enable(gl.BLEND)
+        r.profiler.start_phase("transparent")
+        pass_start_indices = r.frame_indices
+        pass_start_batches = r.frame_batches
+        r.render_transparent_pass(mut app)
+        transparent_indices = if r.frame_indices - pass_start_indices > 0 { r.frame_indices - pass_start_indices } else { 0 }
+        transparent_batches = if r.frame_batches - pass_start_batches > 0 { r.frame_batches - pass_start_batches } else { 0 }
+        r.profiler.end_phase()
+        r.profiler.start_phase("transpNpc")
+        pass_start_indices = r.frame_indices
+        pass_start_batches = r.frame_batches
+        r.render_transparent_npc_pass(mut app, npc_data_texture_index, npc_data_texture.clone())?
+        transparent_npc_indices = if r.frame_indices - pass_start_indices > 0 { r.frame_indices - pass_start_indices } else { 0 }
+        transparent_npc_batches = if r.frame_batches - pass_start_batches > 0 { r.frame_batches - pass_start_batches } else { 0 }
+        r.profiler.end_phase()
+        r.profiler.start_phase("transpPlayer")
+        pass_start_indices = r.frame_indices
+        pass_start_batches = r.frame_batches
+        r.render_transparent_player_pass(mut app, player_data_texture_index, player_data_texture.clone())?
+        transparent_player_indices = if r.frame_indices - pass_start_indices > 0 { r.frame_indices - pass_start_indices } else { 0 }
+        transparent_player_batches = if r.frame_batches - pass_start_batches > 0 { r.frame_batches - pass_start_batches } else { 0 }
+        r.profiler.end_phase()
+
+        r.profiler.start_phase("afterScene")
+        r.profiler.end_phase()
+
+        r.draw_scene_tile_overlays(mut app, time, delta_time)
+    }
+
+    r.app.disable(gl.SCISSOR_TEST)
+
+    // Can't sample from the scene renderbuffer, so only blit when the scene pass
+    // didn't already render directly into the texture framebuffer.
+    r.profiler.start_phase("blit")
+    if !direct_texture_scene_pass && !hold_scene {
+        r.resolve_scene_framebuffer()
+    }
+    if !hold_scene && player_square_ready {
+        r.held_scene_framebuffer = r.texture_framebuffer.clone()
+        r.held_scene_width = r.scene_render_width
+        r.held_scene_height = r.scene_render_height
+    }
+    let app_w = r.app.width
+    let app_h = r.app.height
+    r.app.viewport(0, 0, app_w, app_h)
+    r.profiler.end_phase()
+
+    // Restore baseline camera before actor2d-style overlays (OSRS drawEntities restore semantics).
+    match move restore_camera {
+        .Some(saved) => {
+            r.restore_camera_shake(mut app, saved)
+            app.camera.update(cam_width, cam_height, scene_viewport.x, scene_viewport.y, scene_viewport.width, scene_viewport.height)
+            match move r.world_entity_animator {
+                .Some(animator) => {
+                    let animator = animator
+                    animator.compose(app.camera.view_matrix)
+                    r.world_entity_animator = .Some(animator)
+                }
+                .None => {
+                    r.world_entity_animator = .None
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // Update overlays and draw pre-present overlays (e.g., hitsplats) into frame texture.
+    r.profiler.start_phase("overlayFrame")
+    r.reset_health_bar_output()
+    r.reset_hitsplat_output()
+    r.reset_overhead_text_output()
+    r.reset_overhead_prayer_output()
+    let player_world_x: Option<f64> = .None
+    let player_world_z: Option<f64> = .None
+    let player_level: i32 = game.scene.resolve_ground_item_stack_plane(r.get_player_raw_plane(mut app))
+    let player_raw_level: i32 = r.get_player_raw_plane(mut app)
+    let player_anchor_idx: i64 = 0
+    let player_frame_count = r.player_renderer.get_frame_count()
+    let player_frame_heights = r.player_renderer.get_frame_heights()
+    let player_default_height_tiles: Option<f64> = .Some(r.player_renderer.get_default_height_tiles())
+    let hitsplat_max_entries = r.get_frame_hitsplat_max_entries(mut app)
+    let health_bar_max_entries = r.get_frame_health_bar_max_entries(mut app)
+    let overhead_text_max_entries = r.get_frame_overhead_text_max_entries(mut app)
+    let overhead_prayer_max_entries = r.get_frame_overhead_prayer_max_entries(mut app)
+    let ground_overlay_max_entries = r.get_frame_ground_item_overlay_max_entries(mut app)
+    let ground_overlay_radius = r.get_frame_ground_item_overlay_radius(mut app)
+
+    {
+        let n_hs = app.player_ecs.size()
+        if n_hs > 0 {
+            let controlled_id = app.controlled_player_server_id
+            let controlled_idx: i64 = match app.player_ecs.get_index_for_server_id(controlled_id) {
+                .Some(i) => i.to_i64(),
+                .None => 0
+            }
+            player_anchor_idx = controlled_idx
+            if r.should_show_player_overheads(app, player_anchor_idx.to_i32()) {
+                let px = app.player_ecs.get_x(player_anchor_idx.to_i32())
+                let py = app.player_ecs.get_y(player_anchor_idx.to_i32())
+                player_world_x = .Some(px.to_f64() / 128.0)
+                player_world_z = .Some(py.to_f64() / 128.0)
+                player_level = app.player_ecs.get_level(player_anchor_idx.to_i32())
+                player_raw_level = player_level
+            }
+        }
+    }
+
+    let player_place: Option<render.ActorOverlayTilePos> = match player_world_x {
+        .Some(wx) => {
+            match player_world_z {
+                .Some(wz) => r.actor_overlay_position(app, app.player_ecs.get_world_view_id(player_anchor_idx.to_i32()), wx, wz),
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+    match player_place.clone() {
+        .Some(place) => {
+            if r.hitsplat_output.len().to_i64() < hitsplat_max_entries.to_i64() {
+                let local_player_height_fallback: f64 = match app.player_ecs.get_default_height_tiles(app.gear_visuals, player_anchor_idx.to_i32()) {
+                    .Some(h) => h,
+                    .None => match player_default_height_tiles {
+                        .Some(h) => h,
+                        .None => r.player_default_height_tiles
+                    }
+                }
+                let hitsplat_offset = r.resolve_player_hitsplat_offset(mut app, player_anchor_idx.to_i32(), .Some(local_player_height_fallback))
+                let health_bar_offset = r.resolve_player_logical_height_tiles(mut app, player_anchor_idx.to_i32(), .Some(local_player_height_fallback)) + 15.0 / 128.0
+                let player_server_id = r.get_effective_controlled_player_id(app)
+                if player_server_id > 0 {
+                    let state: Option<game.actor.ActorHitsplatState> = match r.player_hitsplats.get_view(player_server_id) {
+                        .Some(s) => .Some(s.to_owned()),
+                        .None => .None
+                    }
+                    match state {
+                        .Some(state) => {
+                            let slot: i32 = 0
+                            while slot < 4 && r.hitsplat_output.len().to_i64() < hitsplat_max_entries.to_i64() {
+                                match r.get_hitsplat_visibility(mut app, state.clone(), slot, client_cycle) {
+                                    .Some(anim_progress) => {
+                                        let entry = r.acquire_hitsplat_entry()
+                                        entry.world_x = place.x
+                                        entry.world_z = place.z
+                                        entry.plane = player_level
+                                        entry.footprint_radius = .Some(render.PLAYER_FOOTPRINT_RADIUS.to_f64())
+                                        entry.height_offset_tiles = .Some(hitsplat_offset)
+                                        entry.damage = .Some(hitsplat_value(state.hit_splat_values.clone(), slot))
+                                        entry.count = .Some(1)
+                                        entry.color = .None
+                                        entry.scale = .Some(render.RENDER_CONSTANTS.hitsplat_scale)
+                                        entry.variant = .Some(slot & 3)
+                                        entry.style = .Some(hitsplat_value(state.hit_splat_types.clone(), slot))
+                                        entry.type2 = .Some(hitsplat_value(state.hit_splat_types2.clone(), slot))
+                                        entry.damage2 = .Some(hitsplat_value(state.hit_splat_values2.clone(), slot))
+                                        entry.anim_progress = .Some(anim_progress)
+                                        r.hitsplat_output.push(entry)
+                                    }
+                                    .None => {}
+                                }
+                                slot += 1
+                            }
+                        }
+                        .None => {}
+                    }
+                    let health_out = std.mem.replace(mut r.health_bar_output, [])
+                    r.append_actor_health_bars(mut app, player_server_id, .Player, place.x, place.z, player_level, render.PLAYER_FOOTPRINT_RADIUS.to_f64(), health_bar_offset, mut health_out, client_cycle, health_bar_max_entries)
+                    let health_fresh = std.mem.replace(mut r.health_bar_output, health_out)
+                    let _ = move health_fresh
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // Other players' overhead text first; the local player's is appended after
+    // NPC text so it settles last in the overlap pass and draws on top.
+    let local_player_text_idx: Option<i32> = r.get_controlled_player_ecs_index(mut app)
+    {
+        let count = app.player_ecs.size()
+        let i: i32 = 0
+        while i < count {
+            let is_local = match local_player_text_idx {
+                .Some(idx) => i == idx,
+                .None => false
+            }
+            if !is_local {
+                let overhead_out = std.mem.replace(mut r.overhead_text_output, [])
+                r.append_player_overhead_text(mut app, i, mut overhead_out, overhead_text_max_entries, player_default_height_tiles)
+                let overhead_fresh = std.mem.replace(mut r.overhead_text_output, overhead_out)
+                let _ = move overhead_fresh
+            }
+            i += 1
+        }
+    }
+
+    // NPC overhead text (forced chat / say)
+    for ecs_id in app.npc_ecs.active_ids() {
+        if r.overhead_text_output.len().to_i64() < overhead_text_max_entries.to_i64() {
+            match app.npc_ecs.get_overhead_text(ecs_id) {
+                .Some(chat_state) => {
+                    if !chat_state.text.is_empty() {
+                let local_x = app.npc_ecs.get_x(ecs_id)
+                let local_y = app.npc_ecs.get_y(ecs_id)
+                let mid = app.npc_ecs.get_map_id(ecs_id)
+                let map_x = (mid >> 8) & 255
+                let map_y = mid & 255
+                let base_world_x = map_x.to_f64() * 64.0 + local_x.to_f64() / 128.0
+                let base_world_z = map_y.to_f64() * 64.0 + local_y.to_f64() / 128.0
+                // A crewmate on a boat stands in deck coordinates: place the text where the deck is drawn.
+                let world_view_id = app.npc_ecs.get_world_view_id(ecs_id)
+                let skip = false
+                if world_view_id >= 0 {
+                    match r.project_deck_to_world(world_view_id, base_world_x * 128.0, base_world_z * 128.0) {
+                        .Some(projected) => {
+                            base_world_x = projected.x / 128.0
+                            base_world_z = projected.y / 128.0
+                        }
+                        .None => {
+                            skip = true
+                        }
+                    }
+                }
+                if !skip {
+                    let plane = app.npc_ecs.get_level(ecs_id)
+                    // Same anchor as hitsplats and health bars: the posed model's
+                    // height, not the static bounds (see OverlayHost for details).
+                    let npc_type_id = app.npc_ecs.get_npc_type_id(ecs_id)
+                    let anchor = r.resolve_npc_overlay_anchor(mut app, ecs_id, base_world_x, base_world_z, .Some(npc_type_id))
+                    let overhead = r.acquire_overhead_text_entry()
+                    overhead.world_x = anchor.world_x
+                    overhead.world_z = anchor.world_z
+                    overhead.plane = plane
+                    overhead.text = chat_state.text.clone()
+                    overhead.color = r.map_overhead_color(.Some(0))
+                    overhead.color_id = .Some(0)
+                    overhead.effect = 0
+                    overhead.mod_icon = .None
+                    overhead.pattern = .None
+                    let duration: f64 = 100.0
+                    let remaining: f64 = if chat_state.remaining < 0 { 0.0 } else if chat_state.remaining.to_f64() > duration { duration } else { chat_state.remaining.to_f64() }
+                    overhead.duration = duration
+                    overhead.remaining = remaining
+                    overhead.life = r.compute_overhead_alpha(overhead.clone())
+                    overhead.footprint_radius = .Some(r.get_npc_footprint_radius(mut app, .Some(npc_type_id)).to_f64())
+                    overhead.group_key = .Some(r.make_actor_group_key(true, app.npc_ecs.get_server_id(ecs_id)))
+                    overhead.height_offset_tiles = anchor.logical_height_tiles + anchor.lift_tiles + 15.0 / 128.0
+                    r.overhead_text_output.push(overhead)
+                    }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    {
+        let labels = game.highlights.collect_tagged_npc_highlight_names(mut app)
+        for label in labels.view_of() {
+            if r.overhead_text_output.len().to_i64() >= overhead_text_max_entries.to_i64() {
+                break
+            }
+            let local_x = app.npc_ecs.get_x(label.ecs_id)
+            let local_y = app.npc_ecs.get_y(label.ecs_id)
+            let mid = app.npc_ecs.get_map_id(label.ecs_id)
+            let map_x = (mid >> 8) & 255
+            let map_y = mid & 255
+            let base_world_x = map_x.to_f64() * 64.0 + local_x.to_f64() / 128.0
+            let base_world_z = map_y.to_f64() * 64.0 + local_y.to_f64() / 128.0
+            let world_view_id = app.npc_ecs.get_world_view_id(label.ecs_id)
+            let skip = false
+            if world_view_id >= 0 {
+                match r.project_deck_to_world(world_view_id, base_world_x * 128.0, base_world_z * 128.0) {
+                    .Some(projected) => {
+                        base_world_x = projected.x / 128.0
+                        base_world_z = projected.y / 128.0
+                    }
+                    .None => {
+                        skip = true
+                    }
+                }
+            }
+            if !skip {
+                let npc_type_id = app.npc_ecs.get_npc_type_id(label.ecs_id)
+                let anchor = r.resolve_npc_overlay_anchor(mut app, label.ecs_id, base_world_x, base_world_z, .Some(npc_type_id))
+                let overhead = r.acquire_overhead_text_entry()
+                overhead.world_x = anchor.world_x
+                overhead.world_z = anchor.world_z
+                overhead.plane = app.npc_ecs.get_level(label.ecs_id)
+                overhead.text = label.text.clone()
+                overhead.color = label.color
+                overhead.color_id = .Some(-1)
+                overhead.font_id = .Some(label.font_id)
+                overhead.effect = 0
+                overhead.mod_icon = .None
+                overhead.pattern = .None
+                overhead.duration = 1.0
+                overhead.remaining = 1.0
+                overhead.life = 1.0
+                overhead.footprint_radius = .Some(r.get_npc_footprint_radius(mut app, .Some(npc_type_id)).to_f64())
+                overhead.group_key = .None
+                overhead.height_offset_tiles = anchor.logical_height_tiles + 15.0 / 128.0
+                r.overhead_text_output.push(overhead)
+            }
+        }
+    }
+
+    // Local player's overhead text settles last in the overlap pass.
+    match local_player_text_idx {
+        .Some(idx) => {
+            let overhead_out = std.mem.replace(mut r.overhead_text_output, [])
+            r.append_player_overhead_text(mut app, idx, mut overhead_out, overhead_text_max_entries, player_default_height_tiles)
+            let overhead_fresh = std.mem.replace(mut r.overhead_text_output, overhead_out)
+            let _ = move overhead_fresh
+        }
+        .None => {}
+    }
+    // The plugin append-local-player-overheads hook is dropped with the plugins.
+
+    // Render overhead skull and prayer icons for all players.
+    {
+        let count = app.player_ecs.size()
+        if count > 0 {
+            let i: i32 = 0
+            while i < count {
+                if r.overhead_prayer_output.len().to_i64() < overhead_prayer_max_entries.to_i64() && r.should_show_player_overheads(app, i) {
+                    let head_icon_pk = app.player_ecs.get_head_icon_pk(i)
+                    let head_icon_prayer = app.player_ecs.get_head_icon_prayer(i)
+                    // The yellow Castle Wars flag arrow rides the carrier as a head icon.
+                    let server_id_i = player_server_id_at(app, i)
+                    let is_hinted = app.hint_arrow.type_ == 3 && server_id_i == app.hint_arrow.player_id
+                    if head_icon_pk >= 0 || head_icon_prayer >= 0 || is_hinted {
+                        let place = r.actor_overlay_position(app, app.player_ecs.get_world_view_id(i), app.player_ecs.get_x(i).to_f64() / 128.0, app.player_ecs.get_y(i).to_f64() / 128.0)
+                        match place {
+                            .Some(place) => {
+                                let plane = app.player_ecs.get_level(i)
+                                let entry = r.acquire_overhead_prayer_entry()
+                                entry.world_x = place.x
+                                entry.world_z = place.z
+                                entry.plane = plane
+                                entry.footprint_radius = .Some(render.PLAYER_FOOTPRINT_RADIUS.to_f64())
+                                entry.group_key = .Some(r.make_actor_group_key(false, match app.player_ecs.get_server_id_for_index(i) { .Some(v) => v, .None => 0 }))
+                                entry.head_icon_pk = head_icon_pk
+                                entry.head_icon_prayer = head_icon_prayer
+                                entry.head_icon_hint = .Some(is_hinted)
+                                entry.custom_head_icons = .Some([])
+                                entry.height_offset_tiles = r.resolve_player_head_icon_offset(mut app, i, player_default_height_tiles)
+                                r.overhead_prayer_output.push(entry)
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+
+    // NPC head icons are cache-defined and can contain multiple sprites, such
+    // as the Kalphite Queen's simultaneous Protect from Magic and Missiles.
+    for ecs_id in app.npc_ecs.active_ids() {
+        if r.overhead_prayer_output.len().to_i64() < overhead_prayer_max_entries.to_i64() {
+            let npc_type_id0 = app.npc_ecs.get_npc_type_id(ecs_id)
+            let npc_type = r.get_effective_npc_type(mut app, npc_type_id0)
+            let server_icons: Option<Vec<game.NpcHeadIcon>> = match app.npc_head_icons.get_view(app.npc_ecs.get_server_id(ecs_id)) {
+                .Some(icons) => .Some(icons.to_owned()),
+                .None => .None
+            }
+            let npc_head_icons: Vec<ui.devoverlay.NpcHeadIcon> = []
+            match server_icons {
+                .Some(icons) => {
+                    for icon in icons.view_of() {
+                        if icon.archive_id >= 0 && icon.sprite_id >= 0 {
+                            npc_head_icons.push(ui.devoverlay.NpcHeadIcon { archive_id: icon.archive_id, sprite_id: icon.sprite_id })
+                        }
+                    }
+                }
+                .None => {
+                    match npc_type.clone() {
+                        .Some(t) => {
+                            match t.head_icon_sprite_ids.clone() {
+                                .Some(archives) => {
+                                    match t.head_icon_sprite_indices.clone() {
+                                        .Some(sprites) => {
+                                            let ai: u64 = 0
+                                            while ai < archives.len() {
+                                                let archive_id = archives[ai]
+                                                let sprite_id = if ai < sprites.len() { sprites[ai] } else { -1 }
+                                                if archive_id >= 0 && sprite_id >= 0 {
+                                                    npc_head_icons.push(ui.devoverlay.NpcHeadIcon { archive_id, sprite_id })
+                                                }
+                                                ai += 1
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            if !npc_head_icons.is_empty() {
+                let mid = app.npc_ecs.get_map_id(ecs_id)
+                let base_world_x = ((mid >> 8) & 255).to_f64() * 64.0 + app.npc_ecs.get_x(ecs_id).to_f64() / 128.0
+                let base_world_z = (mid & 255).to_f64() * 64.0 + app.npc_ecs.get_y(ecs_id).to_f64() / 128.0
+                // Posed-model anchor like the health bar, not the raw model bounds.
+                let anchor = r.resolve_npc_overlay_anchor(mut app, ecs_id, base_world_x, base_world_z, .Some(npc_type_id0))
+                let place = r.actor_overlay_position(app, app.npc_ecs.get_world_view_id(ecs_id), anchor.world_x, anchor.world_z)
+                match place {
+                    .Some(place) => {
+                        let entry = r.acquire_overhead_prayer_entry()
+                        entry.world_x = place.x
+                        entry.world_z = place.z
+                        entry.plane = app.npc_ecs.get_level(ecs_id)
+                        entry.footprint_radius = .Some(r.get_npc_footprint_radius(mut app, .Some(npc_type_id0)).to_f64())
+                        entry.group_key = .Some(r.make_actor_group_key(true, app.npc_ecs.get_server_id(ecs_id)))
+                        entry.height_offset_tiles = anchor.logical_height_tiles + anchor.lift_tiles + 15.0 / 128.0
+                        entry.head_icon_pk = -1
+                        entry.head_icon_prayer = -1
+                        entry.npc_head_icons = .Some(npc_head_icons)
+                        r.overhead_prayer_output.push(entry)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+
+    // Render hitsplats for other players
+    {
+        let count = app.player_ecs.size()
+        if count > 0 && !r.player_hitsplats.is_empty() {
+            let controlled_id = r.get_effective_controlled_player_id(app)
+            let i: i32 = 0
+            while i < count {
+                let both_full = r.hitsplat_output.len().to_i64() >= hitsplat_max_entries.to_i64() && r.health_bar_output.len().to_i64() >= health_bar_max_entries.to_i64()
+                if both_full {
+                    break
+                }
+                // Every player's splats draw, not only the one whose model the tile shows.
+                if !app.player_ecs.get_is_hidden(i) {
+                    let server_id_opt = app.player_ecs.get_server_id_for_index(i)
+                    match server_id_opt {
+                        .Some(server_id) => {
+                            if server_id != 0 && server_id != controlled_id {
+                                let state: Option<game.actor.ActorHitsplatState> = match r.player_hitsplats.get_view(server_id) {
+                                    .Some(s) => .Some(s.to_owned()),
+                                    .None => .None
+                                }
+                                match state {
+                                    .Some(state) => {
+                                        let place = r.actor_overlay_position(app, app.player_ecs.get_world_view_id(i), app.player_ecs.get_x(i).to_f64() / 128.0, app.player_ecs.get_y(i).to_f64() / 128.0)
+                                        match place {
+                                            .Some(place) => {
+                                                let plane = app.player_ecs.get_level(i)
+                                                let player_height_fallback: f64 = match app.player_ecs.get_default_height_tiles(app.gear_visuals, i) {
+                                                    .Some(h) => h,
+                                                    .None => 200.0 / 128.0
+                                                }
+                                                let hitsplat_offset = r.resolve_player_hitsplat_offset(mut app, i, .Some(player_height_fallback))
+                                                let health_bar_offset = r.resolve_player_logical_height_tiles(mut app, i, .Some(player_height_fallback)) + 15.0 / 128.0
+                                                let slot: i32 = 0
+                                                while slot < 4 && r.hitsplat_output.len().to_i64() < hitsplat_max_entries.to_i64() {
+                                                    match r.get_hitsplat_visibility(mut app, state.clone(), slot, client_cycle) {
+                                                        .Some(anim_progress) => {
+                                                            let entry = r.acquire_hitsplat_entry()
+                                                            entry.world_x = place.x
+                                                            entry.world_z = place.z
+                                                            entry.plane = plane
+                                                            entry.footprint_radius = .Some(render.PLAYER_FOOTPRINT_RADIUS.to_f64())
+                                                            entry.height_offset_tiles = .Some(hitsplat_offset)
+                                                            entry.damage = .Some(hitsplat_value(state.hit_splat_values.clone(), slot))
+                                                            entry.count = .Some(1)
+                                                            entry.color = .None
+                                                            entry.scale = .Some(render.RENDER_CONSTANTS.hitsplat_scale)
+                                                            entry.variant = .Some(slot & 3)
+                                                            entry.style = .Some(hitsplat_value(state.hit_splat_types.clone(), slot))
+                                                            entry.type2 = .Some(hitsplat_value(state.hit_splat_types2.clone(), slot))
+                                                            entry.damage2 = .Some(hitsplat_value(state.hit_splat_values2.clone(), slot))
+                                                            entry.anim_progress = .Some(anim_progress)
+                                                            r.hitsplat_output.push(entry)
+                                                        }
+                                                        .None => {}
+                                                    }
+                                                    slot += 1
+                                                }
+                                                if server_id > 0 && r.health_bar_output.len().to_i64() < health_bar_max_entries.to_i64() {
+                                                    let health_out = std.mem.replace(mut r.health_bar_output, [])
+                                                    r.append_actor_health_bars(mut app, server_id, .Player, place.x, place.z, plane, render.PLAYER_FOOTPRINT_RADIUS.to_f64(), health_bar_offset, mut health_out, client_cycle, health_bar_max_entries)
+                                                    let health_fresh = std.mem.replace(mut r.health_bar_output, health_out)
+                                                    let _ = move health_fresh
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+
+    match move r.overlay_manager {
+        .Some(manager) => { let manager = manager
+            manager.sync_object_id_walkable(
+                if (app.render_distance / 8) > 1 { app.render_distance / 8 } else { 1 },
+                app.show_object_tile_ids,
+                if app.collision_overlay_radius != 0 { if app.collision_overlay_radius > 1 { app.collision_overlay_radius } else { 1 } } else { 12 },
+                app.show_collision_overlay
+            )
+            r.overlay_manager = .Some(manager)
+        }
+        .None => { r.overlay_manager = .None }
+    }
+
+    r.hitsplat_seen_npc.clear()
+    let should_process_npc_overlays = r.overlay_manager.is_some() && (!r.npc_hitsplats.is_empty() || !r.npc_health_bars.is_empty())
+    if should_process_npc_overlays {
+        let visible_i: i32 = 0
+        let visible_count = r.map_manager.visible_map_count()
+        while visible_i < visible_count {
+            let both_full = r.hitsplat_output.len().to_i64() >= hitsplat_max_entries.to_i64() && r.health_bar_output.len().to_i64() >= health_bar_max_entries.to_i64()
+            if both_full {
+                break
+            }
+            if visible_i >= 0 && visible_i.to_u64() < r.map_manager.visible_maps.len() {
+                let map = r.map_manager.visible_maps[visible_i.to_u64()].clone()
+                if !map.npc_entity_ids.is_empty() {
+                    let j: i32 = 0
+                    while j < map.npc_entity_ids.len().to_i32() {
+                        let both_full2 = r.hitsplat_output.len().to_i64() >= hitsplat_max_entries.to_i64() && r.health_bar_output.len().to_i64() >= health_bar_max_entries.to_i64()
+                        if both_full2 {
+                            break
+                        }
+                        let ecs_id = map.npc_entity_ids[j.to_u64()]
+                        let seen_before = r.hitsplat_seen_npc.contains(ecs_id)
+                        if ecs_id > 0 && !seen_before && r.should_render_npc_ownership_from_map(mut app, map.clone(), ecs_id) && r.get_effective_npc_type(mut app, app.npc_ecs.get_npc_type_id(ecs_id)).is_some() && app.npc_ecs.is_active(ecs_id) && app.npc_ecs.get_world_view_id(ecs_id) < 0 {
+                            let _ = r.hitsplat_seen_npc.insert(ecs_id)
+                            emit_npc_overlays(mut r, mut app, ecs_id, -1, player_level, client_cycle, hitsplat_max_entries, health_bar_max_entries)
+                        }
+                        j += 1
+                    }
+                }
+            }
+            visible_i += 1
+        }
+        // NPCs on a boat's deck aren't on the main map's squares.
+        for (view_id, view) in app.world_view_manager.world_views.entries() {
+            if view_id >= 0 {
+                for ecs_id in view.npc_ids.items_view() {
+                    let seen_before = r.hitsplat_seen_npc.contains(ecs_id)
+                    let active = app.npc_ecs.is_active(ecs_id)
+                    if !seen_before && active {
+                        let _ = r.hitsplat_seen_npc.insert(ecs_id)
+                        emit_npc_overlays(mut r, mut app, ecs_id, view_id, player_level, client_cycle, hitsplat_max_entries, health_bar_max_entries)
+                    }
+                }
+            }
+        }
+    }
+
+    // Spot animations were previously collected from SpotAnimationManager; no-op now.
+    // Ground-item overlay entries came from a plugin hook; with plugins dropped
+    // there are none, so `ground_overlay_entries` stays absent below.
+
+    // The world keeps streaming underneath the non-interactive connecting screen.
+    let login_game_state = if app.current_game_state() == .LoadingGame { game.login.GameState.Connecting } else { app.current_game_state() }
+    match move r.overlay_manager {
+        .Some(manager) => { let manager = manager
+            manager.login_set_game_state(login_game_state)
+            r.overlay_manager = .Some(manager)
+        }
+        .None => { r.overlay_manager = .None }
+    }
+
+    if !r.ui_hidden {
+        // Reset the per-actor 2D element offsets before this frame's draws.
+        r.actor_2d_stacks.with_mutex() { mut m => m.clear() }
+        // Reuse the scene-pass args (drawSceneTileOverlays has already run this frame)
+        // instead of allocating a fresh args/state/resolution tree every frame.
+        let args = r.ensure_overlay_update_args(mut app, true)
+        args.time = time
+        args.delta = delta_time
+        args.resolution.width = r.app.width
+        args.resolution.height = r.app.height
+        args.state.hover_enabled = app.hover_overlay_enabled
+        args.state.hover_tile = .None
+        args.state.player_level = player_level
+        args.state.player_raw_level = .Some(player_raw_level)
+        args.state.dest_tile = .None
+        args.state.current_tile = .None
+        args.state.tile_highlights = .None
+        args.state.heading_indicator = .None
+        args.state.client_tick_phase = r.client_tick_phase
+        args.state.player_frame_count = .Some(player_frame_count)
+        args.state.player_freeze_frame = .Some(r.player_freeze_frame)
+        args.state.player_fixed_frame = .Some(r.player_fixed_frame)
+        args.state.player_frame_index = .None
+        args.state.player_frame_height_tiles = player_frame_heights.clone()
+        args.state.player_default_height_tiles = player_default_height_tiles
+        args.state.player_world_x = player_world_x
+        args.state.player_world_z = player_world_z
+        args.state.actor_server_tiles = .None
+        args.state.hitsplats = .Some(r.hitsplat_output.clone())
+        args.state.health_bars = if r.health_bar_output.is_empty() { .None } else { .Some(r.health_bar_output.clone()) }
+        args.state.overhead_texts = if r.overhead_text_output.is_empty() { .None } else { .Some(r.overhead_text_output.clone()) }
+        args.state.overhead_prayers = if r.overhead_prayer_output.is_empty() { .None } else { .Some(r.overhead_prayer_output.clone()) }
+        args.state.ground_items = .None
+        args.state.game_cycle = .Some(client_cycle)
+        match move args.state.actor_2d_stacks {
+            .Some(stacks) => Shared.release_mutex(move stacks),
+            .None => {}
+        }
+        args.state.actor_2d_stacks = .Some(r.actor_2d_stacks.share())
+        match move r.overlay_manager {
+            .Some(manager) => { let manager = manager
+                manager.update(mut r.profiler, args.duplicate())
+                r.overlay_manager = .Some(manager)
+            }
+            .None => { r.overlay_manager = .None }
+        }
+        if !hold_scene {
+            match move r.overlay_manager {
+                .Some(manager) => { let manager = manager
+                    r.overlay_manager = .None
+                    let picogl_app = std.mem.replace(mut r.app, picogl.App.new())
+                    let profiler = std.mem.replace(mut r.profiler, render.PerformanceProfiler.new())
+                    manager.draw(mut picogl_app, mut app, mut r, mut profiler, ui.devoverlay.RenderPhase.ToFrameTexture, .Some(effective_scene_viewport.clone()))
+                    let app_fresh = std.mem.replace(mut r.app, picogl_app)
+                    let _ = move app_fresh
+                    let profiler_fresh = std.mem.replace(mut r.profiler, profiler)
+                    let _ = move profiler_fresh
+                    r.overlay_manager = match move r.overlay_manager {
+                        .Some(existing) => {
+                            ui.devoverlay.OverlayManager.release(move existing)
+                            .Some(manager)
+                        },
+                        .None => .Some(manager),
+                    }
+                }
+                .None => { r.overlay_manager = .None }
+            }
+        }
+        args.release_stacks()
+    }
+
+    r.app.disable(gl.DEPTH_TEST)
+    r.app.depth_mask(false)
+
+    r.app.disable(gl.BLEND)
+
+    r.profiler.start_phase("present")
+    // Shader Effects normally draws straight to screen. FXAA needs its result as a texture;
+    // the HD color grade that also forced the texture path is dropped with HD.
+    let fxaa_on = r.frame_fxaa_draw_call.is_some() && r.fxaa_enabled
+    let frame_texture: Option<picogl.Texture> = match r.texture_framebuffer.clone() {
+        .Some(fb) => {
+            if fb.color_attachments.is_empty() {
+                .None
+            } else {
+                match fb.color_attachments[0].clone() {
+                    .Some(.Texture(tex)) => .Some(tex),
+                    _ => .None
+                }
+            }
+        }
+        .None => .None
+    }
+    let frame_texture2: Option<picogl.Texture> = frame_texture.clone()
+
+    r.app.clear_mask(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
+    r.app.clear_color(r.sky_color.v[0], r.sky_color.v[1], r.sky_color.v[2], r.sky_color.v[3])
+    r.app.default_draw_framebuffer()
+    r.app.clear()
+
+    {
+        let composite_program: Option<picogl.Program> = if fxaa_on {
+            match r.frame_fxaa_program.clone() {
+                .Some(p) => .Some(p),
+                .None => .None
+            }
+        } else {
+            match r.frame_program.clone() {
+                .Some(p) => .Some(p),
+                .None => .None
+            }
+        }
+        match composite_program.clone() {
+            .Some(prog) => {
+                let composite = if fxaa_on {
+                    match r.frame_fxaa_draw_call.clone() {
+                        .Some(dc) => dc,
+                        .None => return
+                    }
+                } else {
+                    match r.frame_draw_call.clone() {
+                        .Some(dc) => dc,
+                        .None => return
+                    }
+                }
+                if fxaa_on {
+                    composite.uniform("u_resolution", .Fs(vec2_fs(r.resolution_uni)))
+                }
+                match frame_texture2.clone() {
+                    .Some(tex) => composite.texture(prog.clone(), "u_frame", tex),
+                    .None => {}
+                }
+                let va = match r.quad_array.clone() {
+                    .Some(v) => v,
+                    .None => return
+                }
+                composite.draw(mut r.app.state, mut prog, va, true)
+            }
+            .None => {}
+        }
+    }
+    r.profiler.end_phase()
+
+    // Update and draw overlays (post-present).
+    r.profiler.start_phase("overlayPost")
+    let loading_game = app.current_game_state() == .LoadingGame
+    {
+        let post_level: i32 = r.get_player_base_plane(mut app)
+        let post_raw_level: i32 = r.get_player_raw_plane(mut app)
+        // Tile markers came from a plugin; the disabled config is the off branch.
+        let tile_markers_config = game.plugins.tilemarkers.types.TileMarkersPluginConfig { enabled: false, show_destination_tile: false, show_current_tile: false, destination_tile_color: 0xa9a753, current_tile_color: 0x808080 }
+        // Compute player world position for post-present overlays
+        // Use current position (no interpolation) to match player model rendering
+        let post_player_world_x: Option<f64> = .None
+        let post_player_world_z: Option<f64> = .None
+        match r.get_controlled_player_ecs_index(mut app) {
+            .Some(idx) => {
+                let px = app.player_ecs.get_x(idx)
+                let py = app.player_ecs.get_y(idx)
+                post_player_world_x = .Some(px.to_f64() / 128.0)
+                post_player_world_z = .Some(py.to_f64() / 128.0)
+            }
+            .None => {}
+        }
+        // Keep devoverlay state synced
+        match move r.overlay_manager {
+            .Some(manager) => { let manager = manager
+                manager.sync_object_id_walkable(
+                    if (app.render_distance / 8) > 1 { app.render_distance / 8 } else { 1 },
+                    app.show_object_tile_ids,
+                    if app.collision_overlay_radius != 0 { if app.collision_overlay_radius > 1 { app.collision_overlay_radius } else { 1 } } else { 12 },
+                    app.show_collision_overlay
+                )
+                r.overlay_manager = .Some(manager)
+            }
+            .None => { r.overlay_manager = .None }
+        }
+        r.sync_tile_marker_overlay_config(tile_markers_config.clone())
+        let args = r.ensure_overlay_update_args(mut app, false)
+        args.time = time
+        args.delta = delta_time
+        args.resolution.width = r.app.width
+        args.resolution.height = r.app.height
+        r.populate_tile_marker_overlay_state(mut app, mut args.state, tile_markers_config.clone(), post_level, post_raw_level)
+        args.state.client_tick_phase = r.client_tick_phase
+        args.state.player_world_x = post_player_world_x
+        args.state.player_world_z = post_player_world_z
+        // Dev overlay: show non-interpolated server tiles for all actors (NPCs + Players)
+        if args.state.hover_enabled {
+            // PERF: Reuse cached array instead of creating new one each frame
+            r.cached_actor_server_tiles_count = 0
+            r.actor_server_tiles_name_counts.clear()
+
+            // Players
+            {
+                let n = app.player_ecs.size()
+                let i: i32 = 0
+                while i < n {
+                    match app.player_ecs.get_server_id_for_index(i) {
+                        .Some(server_id) => {
+                            if server_id > 0 {
+                                match app.player_movement_sync.get_state(server_id) {
+                                    .Some(st) => {
+                                        let idx = r.cached_actor_server_tiles_count
+                                        r.cached_actor_server_tiles_count += 1
+                                        if idx >= 0 && idx.to_u64() >= r.cached_actor_server_tiles.len() {
+                                            r.cached_actor_server_tiles.push(ui.devoverlay.ActorServerTile { x: 0.0, y: 0.0, plane: 0, kind: .Player, server_id: 0, label: "".clone() })
+                                        }
+                                        if idx >= 0 && idx.to_u64() < r.cached_actor_server_tiles.len() {
+                                            let entry = r.cached_actor_server_tiles[idx.to_u64()].clone()
+                                            entry.x = st.tile_x.to_f64()
+                                            entry.y = st.tile_y.to_f64()
+                                            entry.plane = st.level
+                                            entry.kind = .Player
+                                            entry.server_id = server_id
+                                            entry.label = "".clone()
+                                            r.cached_actor_server_tiles[idx.to_u64()] = entry
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    i += 1
+                }
+            }
+
+            // NPCs (visible maps only, like other devoverlays)
+            r.actor_server_tiles_seen_npc.clear()
+            {
+                let mi: i32 = 0
+                let visible_count = r.map_manager.visible_map_count()
+                while mi < visible_count {
+                    if mi >= 0 && mi.to_u64() < r.map_manager.visible_maps.len() {
+                        let map = r.map_manager.visible_maps[mi.to_u64()].clone()
+                        if !map.npc_entity_ids.is_empty() {
+                            let j: i32 = 0
+                            while j < map.npc_entity_ids.len().to_i32() {
+                                let ecs_id = map.npc_entity_ids[j.to_u64()]
+                                if ecs_id > 0 && app.npc_ecs.is_active(ecs_id) {
+                                    let server_id = app.npc_ecs.get_server_id(ecs_id)
+                                    if server_id > 0 && !r.actor_server_tiles_seen_npc.contains(server_id) {
+                                        let _ = r.actor_server_tiles_seen_npc.insert(server_id)
+                                        match app.npc_ecs.get_server_state(ecs_id) {
+                                            .Some(st) => {
+                                                let label: str = "".clone()
+                                                let tid = app.npc_ecs.get_npc_type_id(ecs_id)
+                                                if tid > 0 {
+                                                    match try_load_npc_type_for_name(mut app, tid) {
+                                                        .Some(base) => {
+                                                            let resolved = match base.transform_id(app.var_manager) {
+                                                                .Some(variant_id) => match try app.npc_type_loader.load_cloned(variant_id) {
+                                                                    .Ok(v) => v,
+                                                                    .Err(e) => {
+                                                                        ui.devoverlay.OverlayUpdateArgs.release_stacks(move args)
+                                                                        fail e
+                                                                    }
+                                                                },
+                                                                .None => base.clone()
+                                                            }
+                                                            let resolved_id = resolved.id
+                                                            match r.npc_name_cache.get_view(resolved_id) {
+                                                                .Some(cached) => {
+                                                                    label = cached.to_owned()
+                                                                }
+                                                                .None => {
+                                                                    let name = if !resolved.name.is_empty() && resolved.name != "null" { resolved.name.clone() } else { "".clone() }
+                                                                    r.npc_name_cache.insert(resolved_id, name.clone())
+                                                                    label = name
+                                                                }
+                                                            }
+                                                        }
+                                                        .None => {}
+                                                    }
+                                                }
+                                                let idx = r.cached_actor_server_tiles_count
+                                                r.cached_actor_server_tiles_count += 1
+                                                if idx >= 0 && idx.to_u64() >= r.cached_actor_server_tiles.len() {
+                                                    r.cached_actor_server_tiles.push(ui.devoverlay.ActorServerTile { x: 0.0, y: 0.0, plane: 0, kind: .Npc, server_id: 0, label: "".clone() })
+                                                }
+                                                if idx >= 0 && idx.to_u64() < r.cached_actor_server_tiles.len() {
+                                                    let entry = r.cached_actor_server_tiles[idx.to_u64()].clone()
+                                                    entry.x = st.tile_x.to_f64()
+                                                    entry.y = st.tile_y.to_f64()
+                                                    entry.plane = st.plane
+                                                    entry.kind = .Npc
+                                                    entry.server_id = server_id
+                                                    entry.label = label.clone()
+                                                    r.cached_actor_server_tiles[idx.to_u64()] = entry
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                }
+                                j += 1
+                            }
+                        }
+                    }
+                    mi += 1
+                }
+            }
+
+            // If multiple NPCs share the same name, append server id so each label is trackable.
+            {
+                let count = r.cached_actor_server_tiles_count
+                let ci: i32 = 0
+                while ci < count {
+                    if ci >= 0 && ci.to_u64() < r.cached_actor_server_tiles.len() {
+                        let entry = r.cached_actor_server_tiles[ci.to_u64()].clone()
+                        if entry.kind == .Npc && !entry.label.is_empty() {
+                            let current: i32 = match r.actor_server_tiles_name_counts.get_view(entry.label.clone()) {
+                                .Some(v) => v,
+                                .None => 0
+                            }
+                            r.actor_server_tiles_name_counts.insert(entry.label.clone(), current + 1)
+                        }
+                    }
+                    ci += 1
+                }
+                ci = 0
+                while ci < count {
+                    if ci >= 0 && ci.to_u64() < r.cached_actor_server_tiles.len() {
+                        let entry = r.cached_actor_server_tiles[ci.to_u64()].clone()
+                        if entry.kind == .Npc && !entry.label.is_empty() {
+                            let name_count: i32 = match r.actor_server_tiles_name_counts.get_view(entry.label.clone()) {
+                                .Some(v) => v,
+                                .None => 0
+                            }
+                            if name_count > 1 {
+                                entry.label = "${entry.label} (${entry.server_id})".clone()
+                                r.cached_actor_server_tiles[ci.to_u64()] = entry
+                            }
+                        }
+                    }
+                    ci += 1
+                }
+            }
+
+            // PERF: Set array length directly instead of .slice() to avoid allocation
+            let active_count = r.cached_actor_server_tiles_count
+            if active_count > 0 {
+                let tiles: Vec<ui.devoverlay.ActorServerTile> = []
+                let ti: i32 = 0
+                while ti < active_count && ti.to_u64() < r.cached_actor_server_tiles.len() {
+                    tiles.push(r.cached_actor_server_tiles[ti.to_u64()].clone())
+                    ti += 1
+                }
+                args.state.actor_server_tiles = .Some(tiles)
+            } else {
+                args.state.actor_server_tiles = .None
+            }
+        } else {
+            args.state.actor_server_tiles = .None
+        }
+        if !r.ui_hidden && loading_game {
+            match move r.overlay_manager {
+                .Some(manager) => { let manager = manager
+                    manager.widgets_clear_and_hide()
+                    r.overlay_manager = .Some(manager)
+                }
+                .None => { r.overlay_manager = .None }
+            }
+            r.app.disable(gl.SCISSOR_TEST)
+            r.app.default_draw_framebuffer()
+            let vw = r.app.width
+            let vh = r.app.height
+            r.app.viewport(0, 0, vw, vh)
+            match move r.overlay_manager {
+                .Some(manager) => { let manager = manager
+                    r.overlay_manager = .None
+                    let picogl_app = std.mem.replace(mut r.app, picogl.App.new())
+                    manager.login_update_and_draw(args.duplicate(), mut picogl_app, mut app, mut r, ui.devoverlay.RenderPhase.PostPresent)
+                    let app_fresh = std.mem.replace(mut r.app, picogl_app)
+                    let _ = move app_fresh
+                    r.overlay_manager = match move r.overlay_manager {
+                        .Some(existing) => {
+                            ui.devoverlay.OverlayManager.release(move existing)
+                            .Some(manager)
+                        },
+                        .None => .Some(manager),
+                    }
+                }
+                .None => { r.overlay_manager = .None }
+            }
+            match move r.overlay_manager {
+                .Some(manager) => { let manager = manager
+                    manager.loading_set_loading_percent(r.map_manager.login_progress(r.stats.frame_count, app.client_state.in_instance).to_f64())
+                    manager.loading_set_scene_loading(!r.map_manager.is_view_square_ready(r.stats.frame_count, app.client_state.in_instance))
+                    r.overlay_manager = .None
+                    let picogl_app = std.mem.replace(mut r.app, picogl.App.new())
+                    manager.loading_update_and_draw(args.duplicate(), mut picogl_app, mut app, mut r, ui.devoverlay.RenderPhase.PostPresent)
+                    let app_fresh = std.mem.replace(mut r.app, picogl_app)
+                    let _ = move app_fresh
+                    r.overlay_manager = match move r.overlay_manager {
+                        .Some(existing) => {
+                            ui.devoverlay.OverlayManager.release(move existing)
+                            .Some(manager)
+                        },
+                        .None => .Some(manager),
+                    }
+                }
+                .None => { r.overlay_manager = .None }
+            }
+        } else if !r.ui_hidden {
+            match move r.overlay_manager {
+                .Some(manager) => { let manager = manager
+                    manager.update(mut r.profiler, args.duplicate())
+                    r.overlay_manager = .Some(manager)
+                }
+                .None => { r.overlay_manager = .None }
+            }
+            match move r.overlay_manager {
+                .Some(manager) => { let manager = manager
+                    r.overlay_manager = .None
+                    let picogl_app = std.mem.replace(mut r.app, picogl.App.new())
+                    let profiler = std.mem.replace(mut r.profiler, render.PerformanceProfiler.new())
+                    manager.draw(mut picogl_app, mut app, mut r, mut profiler, ui.devoverlay.RenderPhase.PostPresent, .Some(effective_scene_viewport.clone()))
+                    let app_fresh = std.mem.replace(mut r.app, picogl_app)
+                    let _ = move app_fresh
+                    let profiler_fresh = std.mem.replace(mut r.profiler, profiler)
+                    let _ = move profiler_fresh
+                    r.overlay_manager = match move r.overlay_manager {
+                        .Some(existing) => {
+                            ui.devoverlay.OverlayManager.release(move existing)
+                            .Some(manager)
+                        },
+                        .None => .Some(manager),
+                    }
+                }
+                .None => { r.overlay_manager = .None }
+            }
+            match move r.overlay_manager {
+                .Some(manager) => { let manager = manager
+                    if manager.has_login() {
+                        manager.login_set_game_state(app.current_game_state())
+                        manager.login_update(args.duplicate())
+                    }
+                    r.overlay_manager = .Some(manager)
+                }
+                .None => { r.overlay_manager = .None }
+            }
+        }
+        ui.devoverlay.OverlayUpdateArgs.release_stacks(move args)
+    }
+    r.profiler.end_phase()
+
+    if !loading_game && app.widget_manager.root_interface == WELCOME_SCREEN_GROUP_ID {
+        // Keep the loaded scene hot, but hide its final image behind the Welcome Screen.
+        r.app.disable(gl.SCISSOR_TEST)
+        r.app.clear_color(0.0, 0.0, 0.0, 1.0)
+        r.app.default_draw_framebuffer()
+        r.app.clear()
+    }
+
+    r.ensure_world_entity_overlays_loaded(mut app, time)
+
+    let map_apply_count: i32 = 0
+    // Load new map squares
+    r.profiler.start_phase("mapApply")
+    map_apply_count += r.apply_ready_stream_generation_batch(mut app)?
+    let map_data = r.take_prepared_queued_map(mut app)
+    match map_data {
+        .Some(map_data) => {
+            let first_map_id = rs.map.get_map_square_id(map_data.map_x, map_data.map_y)
+            let first_batch_id: Option<i32> = match r.queued_loc_reload_batch_by_map.get_view(first_map_id) {
+                .Some(v) => .Some(v),
+                .None => .None
+            }
+            let to_apply: Vec<render.loader.SdMapData> = [map_data.clone()]
+            match first_batch_id {
+                .Some(first_batch) => {
+                    let _ = r.queued_loc_reload_batch_by_map.remove(first_map_id)
+                    while !r.maps_to_load.is_empty() {
+                        let peeked = match r.maps_to_load.front() {
+                            .Some(m) => m.clone(),
+                            .None => break
+                        }
+                        let next_map_id = rs.map.get_map_square_id(peeked.map_x, peeked.map_y)
+                        let next_batch_id: Option<i32> = match r.queued_loc_reload_batch_by_map.get_view(next_map_id) {
+                            .Some(v) => .Some(v),
+                            .None => .None
+                        }
+                        match next_batch_id {
+                            .Some(b) => {
+                                if b != first_batch {
+                                    break
+                                }
+                            }
+                            .None => break
+                        }
+                        match r.maps_to_load.pop_front() {
+                            .Some(next) => {
+                                let _ = r.queued_loc_reload_batch_by_map.remove(next_map_id)
+                                to_apply.push(next)
+                            }
+                            .None => break
+                        }
+                    }
+                }
+                .None => {}
+            }
+
+            for pending_map in to_apply.view_of() {
+                if !r.is_valid_map_data(mut app, pending_map.clone()) {
+                    render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, pending_map.blob_id)
+                    host.Log.line("[tsps] [render.WebGLOsrsRenderer] mapsToLoad rejected: mapX=${pending_map.map_x} mapY=${pending_map.map_y} cacheName=${pending_map.cache_name} loadNpcs=${pending_map.load_npcs} smooth=${pending_map.smooth_terrain}")
+                    continue
+                }
+                host.Log.line("[tsps] [render.WebGLOsrsRenderer] mapsToLoad applying: mapX=${pending_map.map_x} mapY=${pending_map.map_y} verts=${pending_map.tile_render_flags.len}")
+                map_apply_count += 1
+                let is_pending_instance = match r.pending_instance_scene.clone() {
+                    .Some(p) => p.map_x == pending_map.map_x && p.map_y == pending_map.map_y,
+                    .None => false
+                }
+                if is_pending_instance {
+                    r.replace_scene_with_instance(mut app, pending_map.clone())
+                }
+                let main_program = match r.main_program.clone() { .Some(p) => p, .None => continue }
+                let main_alpha_program = match r.main_alpha_program.clone() { .Some(p) => p, .None => continue }
+                let npc_program = match r.npc_program.clone() { .Some(p) => p, .None => continue }
+                let texture_array = match r.texture_array.clone() { .Some(p) => p, .None => continue }
+                let texture_materials = match r.texture_materials.clone() { .Some(p) => p, .None => continue }
+                let water_textures = match r.water_textures.clone() { .Some(p) => p, .None => continue }
+                let scene_uniform_buffer = match r.scene_uniform_buffer.clone() { .Some(p) => p, .None => continue }
+                r.load_map(mut app, main_program, main_alpha_program, npc_program, texture_array, texture_materials, water_textures, scene_uniform_buffer, pending_map.clone())?
+                // Configure world entity overlay maps: set interactionPlane + deck height
+                let entity_indices = r.world_entity_overlays.keys()
+                for entity_index in entity_indices {
+                    let overlay = match r.world_entity_overlays.get_view(entity_index) {
+                        .Some(o) => o.to_owned(),
+                        .None => continue
+                    }
+                    let overlay_map_x = 200 + entity_index
+                    let overlay_map_y = 200 + entity_index
+                    if pending_map.map_x != overlay_map_x || pending_map.map_y != overlay_map_y {
+                        continue
+                    }
+                    let overlay_map_id = rs.map.get_map_square_id(overlay_map_x, overlay_map_y)
+                    let overlay_map = match r.map_manager.map_squares.get_view(overlay_map_id) {
+                        .Some(m) => m.to_owned(),
+                        .None => continue
+                    }
+                    // Use server-provided basePlane (authoritative), fall back to cache
+                    let base_plane: i32 = if overlay.base_plane != 0 {
+                        overlay.base_plane
+                    } else {
+                        match try_load_world_entity_type(app, overlay.config_id) {
+                            .Some(t) => t.base_plane,
+                            .None => 0
+                        }
+                    }
+                    // Single source of truth: all interaction/height queries
+                    // on this overlay map use the deck plane.
+                    if overlay_map.interaction_plane != base_plane {
+                        let overlay_map = overlay_map.clone()
+                        overlay_map.interaction_plane = base_plane
+                        r.map_manager.map_squares.insert(overlay_map_id, overlay_map.clone())
+                        // Its ground items were built with the square, before the deck plane
+                        // was known: lay them on the deck.
+                        let stacks: Option<Vec<game.data.ground.ClientGroundItemStack>> = match r.ground_item_stacks.get_view(overlay_map_id) {
+                            .Some(s) => std.Option.Some(s.to_owned()),
+                            .None => .None
+                        }
+                        if r.rebuild_ground_items_for_map(mut app, mut overlay_map, stacks)? {
+                            let _ = r.ground_item_stack_hashes.remove(overlay_map_id)
+                        }
+                    }
+                    match overlay.deck_height.clone() {
+                        .Some(dh) => {
+                            if dh != 0 {
+                                continue
+                            }
+                        }
+                        .None => {}
+                    }
+                    if base_plane == 0 {
+                        overlay.deck_height = .Some(0)
+                        r.world_entity_overlays.insert(entity_index, overlay.clone())
+                        continue
+                    }
+                    if overlay_map.height_map_data.is_empty() {
+                        continue
+                    }
+                    let hm_size = overlay_map.height_map_size
+                    let hm_x: i32 = 48 + 4
+                    let hm_y: i32 = 48 + 4
+                    if hm_x >= 0 && hm_x < hm_size && hm_y >= 0 && hm_y < hm_size {
+                        let idx: i64 = base_plane.to_i64() * hm_size.to_i64() * hm_size.to_i64() + hm_y.to_i64() * hm_size.to_i64() + hm_x.to_i64()
+                        let raw_val: i32 = if idx >= 0 && idx.to_u64() < overlay_map.height_map_data.len() { overlay_map.height_map_data[idx.to_u64()].to_i32() } else { 0 }
+                        overlay.deck_height = .Some(-(raw_val * 8))
+                        r.world_entity_overlays.insert(entity_index, overlay.clone())
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    r.profiler.end_phase()
+
+    // Amortize expensive texture mipmap rebuilds outside the hot map-load path.
+    r.profiler.start_phase("mipmaps")
+    r.maybe_regenerate_texture_mipmaps(time)
+    r.profiler.end_phase()
+
+    // Update positions for custom labels
+    r.profiler.start_phase("labels")
+    r.update_custom_labels(mut app)
+    r.profiler.end_phase()
+
+    if show_debug_timer || profile_gpu_timer {
+        match move r.timer {
+            .Some(timer) => {
+                let timer = timer
+                timer.end(host.Clock.now_ms())
+                r.timer = .Some(move timer)
+            }
+            .None => {
+                r.timer = .None
+            }
+        }
+    }
+
+    // Update public stats for devoverlay
+    r.stats.draw_batches = r.frame_batches
+    r.stats.indices_submitted = r.frame_indices
+    r.stats.triangles_submitted = r.frame_indices / 3
+    r.stats.vertices_submitted = r.stats.indices_submitted
+    r.stats.visible_maps = r.map_manager.visible_map_count()
+    r.stats.loaded_maps = r.map_manager.map_squares.len().to_i32()
+
+    let tracked_pass_indices = opaque_indices + opaque_actor_indices + transparent_indices + transparent_npc_indices + transparent_player_indices
+    let tracked_pass_batches = opaque_batches + opaque_actor_batches + transparent_batches + transparent_npc_batches + transparent_player_batches
+    let untracked_pass_indices: i32 = if r.frame_indices - tracked_pass_indices > 0 { r.frame_indices - tracked_pass_indices } else { 0 }
+    let untracked_pass_batches: i32 = if r.frame_batches - tracked_pass_batches > 0 { r.frame_batches - tracked_pass_batches } else { 0 }
+
+    // Record stats for profiler
+    r.profiler.record_draw_call(r.stats.draw_batches, r.stats.triangles_submitted)
+    r.profiler.record_gauge("visibleMaps", r.stats.visible_maps.to_f64())
+    r.profiler.record_gauge("loadedMaps", r.stats.loaded_maps.to_f64())
+    r.profiler.record_gauge("fpsLimit", if r.stats.frame_budget_ms > 0.0 { 1000.0 / r.stats.frame_budget_ms } else { 0.0 })
+    r.profiler.record_gauge("frameBudgetMs", r.stats.frame_budget_ms)
+    r.profiler.record_gauge("callbackDeltaMs", r.stats.callback_delta_ms)
+    r.profiler.record_gauge("estimatedRefreshHz", r.stats.estimated_refresh_hz)
+    r.profiler.record_gauge("limiterSkippedCallbacks", r.stats.limiter_skipped_callbacks.to_f64())
+    r.profiler.record_gauge("limiterSkipDebtMs", r.stats.limiter_skip_debt_ms)
+    r.profiler.record_gauge("timeoutScheduler", if r.stats.used_timeout_scheduler { 1.0 } else { 0.0 })
+    r.profiler.record_gauge("frameJsMs", if host.Clock.now_ms() - r.stats.frame_time_start > 0.0 { host.Clock.now_ms() - r.stats.frame_time_start } else { 0.0 })
+    r.profiler.record_gauge("resolutionScale", if app.mobile_effective_resolution_scale != 0.0 { app.mobile_effective_resolution_scale } else { 1.0 })
+    r.profiler.record_gauge("canvasPixelsMp", (r.app.width.to_f64() * r.app.height.to_f64()) / 1000000.0)
+    r.profiler.record_gauge("scenePixelsMp", (r.scene_render_width.to_f64() * r.scene_render_height.to_f64()) / 1000000.0)
+    r.profiler.record_gauge("queuedMaps", (r.maps_to_load.len().to_i64() + r.get_pending_stream_map_count(app).to_i64()).to_f64())
+    r.profiler.record_gauge("mapApplyCount", map_apply_count.to_f64())
+    r.profiler.record_gauge("pendingLocUpdates", r.pending_loc_updates.len().to_f64())
+    r.profiler.record_gauge("interactionHits", r.last_interaction_raycast_hit_count.to_f64())
+    r.profiler.record_gauge("menuOptions", r.last_interaction_menu_option_count.to_f64())
+    r.profiler.record_gauge("actorRenderCount", r.actor_render_count.to_f64())
+    r.profiler.record_gauge("groundItemMaps", r.ground_item_stacks.len().to_f64())
+    r.profiler.record_gauge("lodVisibleMaps", r.last_lod_visible_map_count.to_f64())
+    r.profiler.record_gauge("fullDetailVisibleMaps", r.last_full_detail_visible_map_count.to_f64())
+    r.profiler.record_gauge("distanceCulledVisibleMaps", r.last_distance_culled_visible_map_count.to_f64())
+    r.profiler.record_gauge("renderDistanceTiles", r.get_frame_render_distance_tiles(mut app).to_f64())
+    r.profiler.record_gauge("renderDistanceBaseTiles", app.render_distance.to_f64())
+    r.profiler.record_gauge("lodThreshold", r.last_lod_threshold.to_f64())
+    r.profiler.record_gauge("roofPlaneLimit", r.get_roof_plane_limit(mut app).to_f64())
+    r.profiler.record_gauge("roofFilteredRanges", r.frame_roof_filtered_range_count.to_f64())
+    r.profiler.record_gauge("roofTotalRanges", r.frame_roof_total_range_count.to_f64())
+    r.profiler.record_gauge("roofFilterPct", (r.frame_roof_filtered_range_count.to_f64() / if r.frame_roof_total_range_count > 1 { r.frame_roof_total_range_count.to_f64() } else { 1.0 }) * 100.0)
+    r.profiler.record_gauge("triOpaque", (opaque_indices / 3).to_f64())
+    r.profiler.record_gauge("triOpaqueActor", (opaque_actor_indices / 3).to_f64())
+    r.profiler.record_gauge("triTransparent", (transparent_indices / 3).to_f64())
+    r.profiler.record_gauge("triTranspNpc", (transparent_npc_indices / 3).to_f64())
+    r.profiler.record_gauge("triTranspPlayer", (transparent_player_indices / 3).to_f64())
+    r.profiler.record_gauge("triUntracked", (untracked_pass_indices / 3).to_f64())
+    r.profiler.record_gauge("batchOpaque", opaque_batches.to_f64())
+    r.profiler.record_gauge("batchOpaqueActor", opaque_actor_batches.to_f64())
+    r.profiler.record_gauge("batchTransparent", transparent_batches.to_f64())
+    r.profiler.record_gauge("batchTranspNpc", transparent_npc_batches.to_f64())
+    r.profiler.record_gauge("batchTranspPlayer", transparent_player_batches.to_f64())
+    r.profiler.record_gauge("batchUntracked", untracked_pass_batches.to_f64())
+    r.finish_render_frame(mut app, delta_time, show_debug_timer, profile_gpu_timer)
+
+    // Emote timers are advanced per-tick above.
+}
+
+fn emit_npc_overlays(mut r: render.WebGLOsrsRenderer, mut app: game.App, ecs_id: i32, world_view_id: i32, _player_level: i32, client_cycle: i32, hitsplat_max_entries: i32, health_bar_max_entries: i32) needs { host.Cache, host.Log, host.Clock } {
+    let local_x = app.npc_ecs.get_x(ecs_id)
+    let local_y = app.npc_ecs.get_y(ecs_id)
+    let server_id = app.npc_ecs.get_server_id(ecs_id)
+    if server_id <= 0 {
+        return
+    }
+    let state: Option<game.actor.ActorHitsplatState> = match r.npc_hitsplats.get_view(server_id) {
+        .Some(s) => .Some(s.to_owned()),
+        .None => .None
+    }
+    let hb: Option<game.actor.ActorHealthBarsState> = match r.npc_health_bars.get_view(server_id) {
+        .Some(s) => .Some(s.to_owned()),
+        .None => .None
+    }
+    let has_health = match hb {
+        .Some(h) => !h.bars.is_empty(),
+        .None => false
+    }
+    if !has_health && state.is_none() {
+        return
+    }
+    let npc_map_id = app.npc_ecs.get_map_id(ecs_id)
+    let npc_map_x = (npc_map_id >> 8) & 255
+    let npc_map_y = npc_map_id & 255
+    let base_world_x = npc_map_x.to_f64() * 64.0 + local_x.to_f64() / 128.0
+    let base_world_z = npc_map_y.to_f64() * 64.0 + local_y.to_f64() / 128.0
+    // Raw plane: overlay anchor heights apply bridge promotion
+    // per sample, mirroring the model placement plane.
+    let plane = app.npc_ecs.get_level(ecs_id)
+    let npc_type_id = app.npc_ecs.get_npc_type_id(ecs_id)
+    let footprint_radius = r.get_npc_footprint_radius(mut app, .Some(npc_type_id))
+    let overlay_anchor = r.resolve_npc_overlay_anchor(mut app, ecs_id, base_world_x, base_world_z, .Some(npc_type_id))
+    let place = r.actor_overlay_position(app, world_view_id, overlay_anchor.world_x, overlay_anchor.world_z)
+    match place {
+        .Some(place) => {
+            let world_x = place.x
+            let world_z = place.z
+            let lift: f64 = overlay_anchor.lift_tiles
+            let hitsplat_offset = overlay_anchor.logical_height_tiles * 0.5 + lift
+            let health_bar_offset = overlay_anchor.logical_height_tiles + lift + 15.0 / 128.0
+            if has_health && r.health_bar_output.len().to_i64() < health_bar_max_entries.to_i64() {
+                let health_out = std.mem.replace(mut r.health_bar_output, [])
+                r.append_actor_health_bars(mut app, server_id, .Npc, world_x, world_z, plane, footprint_radius.to_f64(), health_bar_offset, mut health_out, client_cycle, health_bar_max_entries)
+                let _ = std.mem.replace(mut r.health_bar_output, health_out)
+            }
+            match state {
+                .Some(state) => {
+                    let slot: i32 = 0
+                    while slot < 4 && r.hitsplat_output.len().to_i64() < hitsplat_max_entries.to_i64() {
+                        match r.get_hitsplat_visibility(mut app, state.clone(), slot, client_cycle) {
+                            .Some(anim_progress) => {
+                                let entry = r.acquire_hitsplat_entry()
+                                entry.world_x = world_x
+                                entry.world_z = world_z
+                                entry.plane = plane
+                                entry.footprint_radius = .Some(footprint_radius.to_f64())
+                                entry.height_offset_tiles = .Some(hitsplat_offset)
+                                entry.damage = .Some(hitsplat_value(state.hit_splat_values.clone(), slot))
+                                entry.count = .Some(1)
+                                entry.color = .None
+                                entry.scale = .Some(render.RENDER_CONSTANTS.hitsplat_scale)
+                                entry.variant = .Some(slot & 3)
+                                entry.style = .Some(hitsplat_value(state.hit_splat_types.clone(), slot))
+                                entry.type2 = .Some(hitsplat_value(state.hit_splat_types2.clone(), slot))
+                                entry.damage2 = .Some(hitsplat_value(state.hit_splat_values2.clone(), slot))
+                                entry.anim_progress = .Some(anim_progress)
+                                r.hitsplat_output.push(entry)
+                            }
+                            .None => {}
+                        }
+                        slot += 1
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+fn try_load_world_entity_type(app: game.App, id: i32) -> Option<rs.config.worldentitytype.WorldEntityType> needs { host.Cache, host.Log, host.Clock } {
+    let loader = match app.world_entity_type_loader.clone() {
+        .Some(l) => l,
+        .None => return .None
+    }
+    let t = loader.load_cloned(id) catch { _ => return .None }
+    .Some(t)
+}
+
+fn try_load_npc_type_for_name(mut app: game.App, id: i32) -> Option<rs.config.npctype.NpcType> needs { host.Cache, host.Log, host.Clock } {
+    let t = app.npc_type_loader.load_cloned(id) catch { _ => return .None }
+    .Some(t)
+}

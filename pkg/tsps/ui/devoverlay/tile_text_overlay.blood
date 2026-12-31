@@ -1,0 +1,438 @@
+// Port of ui/devoverlay/TileTextOverlay.ts: the hovered tile's coordinates,
+// anchored above the tile and kept inside the viewport edges.
+namespace ui.devoverlay
+
+/// How the overlay reaches the cache (the original's TileTextContext cache
+/// getter as a plain field).
+pub struct TileTextContext {
+    pub cache_system: Option<rs.cache.CacheSystem> = .None
+}
+
+priv struct TileTextGlyphMeta {
+    pub ch: i32,
+    pub u0: f64,
+    pub v0: f64,
+    pub u1: f64,
+    pub v1: f64,
+    pub w: i32,
+    pub h: i32,
+    pub lb: i32,
+    pub tb: i32,
+    pub adv: i32
+}
+
+@derive(Copy, Eq, Show)
+priv enum TileTextMode {
+    TileFlags,
+    CoordsOnly
+}
+
+priv struct TileTextEntry {
+    pub x: i32,
+    pub y: i32,
+    pub base_plane: i32,
+    pub dy: f64,
+    pub color: i32,
+    pub mode: TileTextMode,
+    pub text_override: Option<str> = .None
+}
+
+const TILE_TEXT_MAX_GLYPHS_PER_ENTRY: i32 = 32
+const TILE_TEXT_VERTS_PER_GLYPH: i32 = 12
+
+fn tile_text_texture_options() -> picogl.TextureOptions {
+    picogl.TextureOptions {
+        internal_format: .Some(gl.RGBA8),
+        type_: .Some(gl.UNSIGNED_BYTE),
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST),
+        wrap_s: .Some(gl.CLAMP_TO_EDGE),
+        wrap_t: .Some(gl.CLAMP_TO_EDGE),
+    }
+}
+
+fn tile_text_metric(values: [i32], ch: i32, fallback: i32) -> i32 {
+    if ch < 0 { return fallback }
+    let u = ch.to_u64()
+    if u >= values.len() { return fallback }
+    let v = values[u]
+    if v != 0 { v } else { fallback }
+}
+
+fn tile_text_metric_plain(values: [i32], ch: i32) -> i32 {
+    if ch < 0 { return 0 }
+    let u = ch.to_u64()
+    if u >= values.len() { return 0 }
+    values[u]
+}
+
+/// The tile text overlay.
+pub struct TileTextOverlay {
+    pub program: picogl.Program,
+    pub ctx: TileTextContext,
+    priv positions: Option<picogl.VertexBuffer> = .None,
+    priv uvs: Option<picogl.VertexBuffer> = .None,
+    priv array: Option<picogl.VertexArray> = .None,
+    priv draw_call: Option<picogl.DrawCall> = .None,
+    priv screen_size: Vec<f32> = [0.0, 0.0],
+    priv tint: Vec<f32> = [1.0, 1.0, 1.0, 1.0],
+    priv center_world: Vec<f32> = [0.0, 0.0, 0.0],
+    priv batched_verts: Vec<f32> = [],
+    priv batched_uvs: Vec<f32> = [],
+    priv tex: Option<picogl.Texture> = .None,
+    priv glyphs: std.Map<i32, TileTextGlyphMeta> = std.Map.new(),
+    priv ascent: i32 = 12,
+    pub font_id: i32 = ui.FONT_BOLD_12,
+    pub scale: f64 = 1.0,
+    pub color: i32 = 0xffffff,
+    priv last_hover_enabled: bool = false,
+    priv last_hover_tile: Option<HoverTile> = .None,
+    priv last_player_level: i32 = 0
+}
+
+pub fn TileTextOverlay.new(program: picogl.Program, ctx: TileTextContext) -> TileTextOverlay {
+    let floats = (TILE_TEXT_MAX_GLYPHS_PER_ENTRY * TILE_TEXT_VERTS_PER_GLYPH).to_u64()
+    let batched_verts: Vec<f32> = Vec.filled(floats, 0.0)
+    let batched_uvs: Vec<f32> = Vec.filled(floats, 0.0)
+    TileTextOverlay { program: program.clone(), ctx: ctx.clone(), batched_verts, batched_uvs }
+}
+
+fn tile_text_build_atlas(mut o: TileTextOverlay, mut app: picogl.App, charset: str) needs { gl.Gl, host.Cache } {
+    let .Some(cache_system) = o.ctx.cache_system.clone() else { return }
+    let .Some(bmp) = rs.font.BitmapFont.try_load(cache_system, o.font_id) else { return }
+    o.ascent = bmp.ascent
+    let chars: Vec<i32> = []
+    let ci: u64 = 0
+    while ci < charset.len() {
+        let ch = charset.byte(ci).to_i32()
+        let seen: bool = false
+        for existing in chars.view_of() {
+            if existing == ch { seen = true }
+        }
+        if !seen { chars.push(ch) }
+        ci += 1
+    }
+    let metas: Vec<TileTextGlyphMeta> = []
+    let width_total: i32 = 2
+    let height_max: i32 = 1
+    for ch in chars.view_of() {
+        let w = tile_text_metric(bmp.widths, ch, 1)
+        let h = tile_text_metric(bmp.heights, ch, 1)
+        let lb = tile_text_metric_plain(bmp.left_bearings, ch)
+        let tb = tile_text_metric_plain(bmp.top_bearings, ch)
+        let adv = tile_text_metric(bmp.advances, ch, w)
+        metas.push(TileTextGlyphMeta { ch, u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0, w, h, lb, tb, adv })
+        width_total += w + 1
+        if h > height_max { height_max = h }
+    }
+    let atlas_w = if width_total < 0 { 0 } else { width_total }
+    let atlas_h = if height_max < 1 { 1 } else { height_max }
+    let pixels: Vec<u8> = Vec.filled((atlas_w.to_i64() * atlas_h.to_i64() * 4).to_u64(), 0u8)
+    let pen_x: i32 = 1
+    for m in metas.view_of() {
+        let meta: TileTextGlyphMeta = m.clone()
+        let w = meta.w
+        let h = meta.h
+        let glyph_pixels: Option<Vec<u8>> = if meta.ch >= 0 && meta.ch.to_u64() < bmp.glyph_pixels.len() {
+            bmp.glyph_pixels[meta.ch.to_u64()].clone()
+        } else {
+            .None
+        }
+        match glyph_pixels {
+            .Some(gp) => {
+                let y: i32 = 0
+                while y < h {
+                    let x: i32 = 0
+                    while x < w {
+                        let src_i = (y * w + x).to_u64()
+                        let idx: u64 = if src_i < gp.len() { gp[src_i].to_u64() } else { 0u64 }
+                        if idx != 0u64 {
+                            let di = ((pen_x + x + y * atlas_w) * 4).to_u64()
+                            if di + 3u64 < pixels.len() {
+                                pixels[di] = 255u8
+                                pixels[di + 1u64] = 255u8
+                                pixels[di + 2u64] = 255u8
+                                pixels[di + 3u64] = 255u8
+                            }
+                        }
+                        x += 1
+                    }
+                    y += 1
+                }
+            },
+            .None => {},
+        }
+        let placed = TileTextGlyphMeta {
+            ch: meta.ch,
+            u0: pen_x.to_f64() / atlas_w.to_f64(),
+            v0: 0.0,
+            u1: (pen_x + w).to_f64() / atlas_w.to_f64(),
+            v1: h.to_f64() / atlas_h.to_f64(),
+            w,
+            h,
+            lb: meta.lb,
+            tb: meta.tb,
+            adv: meta.adv,
+        }
+        o.glyphs.insert(meta.ch, placed)
+        pen_x += w + 1
+    }
+    let tex = app.create_texture_2d(.U8(pixels), atlas_w, atlas_h, tile_text_texture_options())
+    o.tex = .Some(tex)
+}
+
+/// Create the GL buffers and build the glyph atlas. Inherent, not a trait
+/// method: Blood 0.0.28 trait methods cannot carry `needs`; AnyOverlay.init dispatches here.
+pub fn TileTextOverlay.init(mut o: TileTextOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        let floats = (TILE_TEXT_MAX_GLYPHS_PER_ENTRY * TILE_TEXT_VERTS_PER_GLYPH).to_u64()
+        let zeros: Vec<f32> = Vec.filled(floats, 0.0)
+        o.positions = .Some(app.create_vertex_buffer(gl.FLOAT, 2, .F32(zeros.clone()), gl.STATIC_DRAW))
+        o.uvs = .Some(app.create_vertex_buffer(gl.FLOAT, 2, .F32(zeros), gl.STATIC_DRAW))
+        let va: picogl.VertexArray = app.create_vertex_array()
+        match o.positions.clone() {
+            .Some(positions) => {
+                let va2 = va.clone()
+                va2.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+                o.array = .Some(va2)
+            },
+            .None => { o.array = .Some(va) },
+        }
+        match o.uvs.clone() {
+            .Some(uvs) => {
+                let va3 = match o.array.clone() {
+                    .Some(existing) => existing,
+                    .None => app.create_vertex_array(),
+                }
+                va3.vertex_attribute_buffer(mut app.state, 1, uvs, picogl.AttribOptions {})
+                o.array = .Some(va3)
+            },
+            .None => {},
+        }
+        let array_for_call: picogl.VertexArray = match o.array.clone() {
+            .Some(existing) => existing,
+            .None => app.create_vertex_array(),
+        }
+        let dc = app.create_draw_call(o.program.clone(), array_for_call.clone(), true)
+        dc.uniform_block(o.program.clone(), "SceneUniforms", scene_uniforms.clone())
+        dc.uniform_f32s("u_screenSize", o.screen_size.clone())
+        dc.uniform_f32s("u_tint", o.tint.clone())
+        dc.set_primitive(gl.TRIANGLES)
+        o.draw_call = .Some(dc)
+        tile_text_build_atlas(mut o, mut app, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ,:'-_.()[]/+")
+    }
+
+impl ui.devoverlay.Overlay for TileTextOverlay {
+    fn update(mut o: TileTextOverlay, args: OverlayUpdateArgs) {
+        o.last_hover_enabled = args.state.hover_enabled
+        o.last_hover_tile = args.state.hover_tile.clone()
+        o.last_player_level = args.state.player_level
+    }
+
+}
+
+/// Draw the hover tile text for the post-present phase (inherent: trait methods cannot carry `needs`).
+pub fn TileTextOverlay.draw(mut o: TileTextOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, _clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        if phase != .PostPresent { return }
+        let .Some(positions0) = o.positions.clone() else { return }
+        let .Some(uvs0) = o.uvs.clone() else { return }
+        let .Some(array0) = o.array.clone() else { return }
+        let .Some(draw_call0) = o.draw_call.clone() else { return }
+        let .Some(tex) = o.tex.clone() else { return }
+        let helpers = renderer.get_overlay_helpers(mut game_app)
+        let get_tile_render_flag = helpers.get_tile_render_flag_at
+        let get_effective_plane = helpers.get_effective_plane_for_tile
+        let sample_height = helpers.sample_height_at_exact_plane
+
+        let base_plane = o.last_player_level
+        let entries: Vec<TileTextEntry> = []
+        if o.last_hover_enabled {
+            match o.last_hover_tile.clone() {
+                .Some(hover) => {
+                    entries.push(TileTextEntry {
+                        x: hover.x,
+                        y: hover.y,
+                        base_plane,
+                        dy: 0.6,
+                        color: 0xffff00,
+                        mode: .CoordsOnly,
+                        text_override: .Some("tile (${hover.x}, ${hover.y})"),
+                    })
+                },
+                .None => {},
+            }
+        }
+        if entries.is_empty() { return }
+
+        o.screen_size[0] = app.width.to_f32()
+        o.screen_size[1] = app.height.to_f32()
+        app.enable(gl.BLEND)
+        app.disable(gl.DEPTH_TEST)
+
+        let scale: f64 = if o.scale == 0.0 || o.scale.is_nan() { 1.0 } else { o.scale }
+
+        for e in entries.view_of() {
+            let text: str = match e.mode {
+                .TileFlags => {
+                    let f0 = get_tile_render_flag(game_app, renderer, 0, e.x, e.y)
+                    let f1 = get_tile_render_flag(game_app, renderer, 1, e.x, e.y)
+                    let f2 = get_tile_render_flag(game_app, renderer, 2, e.x, e.y)
+                    let f3 = get_tile_render_flag(game_app, renderer, 3, e.x, e.y)
+                    "${e.x}, ${e.y} $f0,$f1,$f2,$f3)"
+                },
+                .CoordsOnly => {
+                    match e.text_override.clone() {
+                        .Some(t) => t,
+                        .None => {
+                            let empty: str = ""
+                            empty.clone()
+                        },
+                    }
+                },
+            }
+            if text.is_empty() { continue }
+
+            let eff_plane = get_effective_plane(mut game_app, mut renderer, e.x, e.y, e.base_plane)
+            let h = sample_height(mut game_app, mut renderer, e.x.to_f64() + 0.5, e.y.to_f64() + 0.5, eff_plane)
+            let center_x = e.x.to_f64() + 0.5
+            let center_y = h - e.dy
+            let center_z = e.y.to_f64() + 0.5
+            o.center_world[0] = center_x.to_f32()
+            o.center_world[1] = center_y.to_f32()
+            o.center_world[2] = center_z.to_f32()
+
+            o.tint[0] = (((e.color >> 16) & 0xff).to_f64() / 255.0).to_f32()
+            o.tint[1] = (((e.color >> 8) & 0xff).to_f64() / 255.0).to_f32()
+            o.tint[2] = ((e.color & 0xff).to_f64() / 255.0).to_f32()
+            o.tint[3] = 1.0
+
+            let adv_total: f64 = 0.0
+            let ci: u64 = 0
+            while ci < text.len() {
+                let ch = text.byte(ci).to_i32()
+                let adv: i32 = match o.glyphs.get_view(ch) {
+                    .Some(g) => g.adv,
+                    .None => 0,
+                }
+                adv_total += adv.to_f64() + (if ci > 0u64 { 0.75 } else { 0.0 })
+                ci += 1
+            }
+            let text_width = adv_total * scale
+            let text_height = o.ascent.to_f64() * scale
+            let pen_x: f64 = -(text_width / 2.0)
+            let pen_y: f64 = -(text_height / 2.0)
+
+            // Keep labels visible when hovering near viewport edges.
+            match helpers.world_to_screen {
+                .Some(world_to_screen) => {
+                    match world_to_screen(mut game_app, mut renderer, center_x, center_y, center_z) {
+                        .Some(anchor) => {
+                            if anchor.len() >= 2 {
+                                let pad = 2.0
+                                let anchor_x = js.to_int32(anchor[0].to_f64()).to_f64()
+                                let anchor_y = js.to_int32(anchor[1].to_f64()).to_f64()
+                                let left = anchor_x + pen_x
+                                let right = left + text_width
+                                if left < pad {
+                                    pen_x += pad - left
+                                } else if right > o.screen_size[0].to_f64() - pad {
+                                    pen_x -= right - (o.screen_size[0].to_f64() - pad)
+                                }
+                                let top = anchor_y + pen_y
+                                let bottom = top + text_height
+                                if top < pad {
+                                    pen_y += pad - top
+                                } else if bottom > o.screen_size[1].to_f64() - pad {
+                                    pen_y -= bottom - (o.screen_size[1].to_f64() - pad)
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+
+            let glyph_count: i32 = 0
+            let ci2: u64 = 0
+            while ci2 < text.len() && glyph_count < TILE_TEXT_MAX_GLYPHS_PER_ENTRY {
+                let ch = text.byte(ci2).to_i32()
+                match o.glyphs.get_view(ch).clone() {
+                    .Some(g) => {
+                        let gw = js.to_int32(g.w.to_f64() * scale)
+                        let gh = js.to_int32(g.h.to_f64() * scale)
+                        let gx = js.to_int32(pen_x + g.lb.to_f64() * scale)
+                        let gy = js.to_int32(pen_y + g.tb.to_f64() * scale)
+                        let vi = (glyph_count * TILE_TEXT_VERTS_PER_GLYPH).to_u64()
+                        let v: Vec<f32> = [
+                            gx.to_f32(), gy.to_f32(),
+                            gx.to_f32(), (gy + gh).to_f32(),
+                            (gx + gw).to_f32(), (gy + gh).to_f32(),
+                            gx.to_f32(), gy.to_f32(),
+                            (gx + gw).to_f32(), (gy + gh).to_f32(),
+                            (gx + gw).to_f32(), gy.to_f32(),
+                        ]
+                        let uv: Vec<f32> = [
+                            g.u0.to_f32(), g.v0.to_f32(),
+                            g.u0.to_f32(), g.v1.to_f32(),
+                            g.u1.to_f32(), g.v1.to_f32(),
+                            g.u0.to_f32(), g.v0.to_f32(),
+                            g.u1.to_f32(), g.v1.to_f32(),
+                            g.u1.to_f32(), g.v0.to_f32(),
+                        ]
+                        let k: u64 = 0
+                        while k < 12u64 {
+                            o.batched_verts[vi + k] = v[k]
+                            o.batched_uvs[vi + k] = uv[k]
+                            k += 1
+                        }
+                        pen_x += g.adv.to_f64() * scale + 0.75 * scale
+                        glyph_count += 1
+                    },
+                    .None => {},
+                }
+                ci2 += 1
+            }
+
+            if glyph_count > 0 {
+                let vert_count = (glyph_count * TILE_TEXT_VERTS_PER_GLYPH).to_u64()
+                let verts: Vec<f32> = o.batched_verts[0u64..vert_count].to_vec()
+                let uvs_data: Vec<f32> = o.batched_uvs[0u64..vert_count].to_vec()
+                let positions: picogl.VertexBuffer = positions0.clone()
+                let uvs: picogl.VertexBuffer = uvs0.clone()
+                positions.data(mut app.state, 0, .F32(verts))
+                uvs.data(mut app.state, 0, .F32(uvs_data))
+                let dc: picogl.DrawCall = draw_call0.clone()
+                dc.uniform_f32s("u_screenSize", o.screen_size.clone())
+                dc.uniform_f32s("u_centerWorld", o.center_world.clone())
+                dc.uniform_f32s("u_tint", o.tint.clone())
+                dc.texture(o.program.clone(), "u_sprite", tex.clone())
+                let prog: picogl.Program = o.program.clone()
+                dc.draw(mut app.state, mut prog, array0.clone(), true)
+            }
+        }
+    }
+
+/// Delete the GL objects and atlas texture (inherent, as draw).
+pub fn TileTextOverlay.dispose(mut o: TileTextOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        match o.positions.clone() {
+            .Some(vb) => vb.delete(),
+            .None => {},
+        }
+        match o.uvs.clone() {
+            .Some(vb) => vb.delete(),
+            .None => {},
+        }
+        match o.array.clone() {
+            .Some(va) => va.delete(mut app.state),
+            .None => {},
+        }
+        match o.tex.clone() {
+            .Some(tex) => tex.delete(mut app.state),
+            .None => {},
+        }
+        o.positions = .None
+        o.uvs = .None
+        o.array = .None
+        o.tex = .None
+        o.glyphs.clear()
+}

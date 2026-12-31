@@ -1,0 +1,343 @@
+// runCs1.ts: CS1 (IF1) comparison evaluation. The TS Cs1Context (a widget
+// lookup plus the whole osrsClient) becomes the widgets.WidgetManager (widget
+// lookup) plus a plain-data Cs1Context the game.App fills from its skills map,
+// var manager and client state per call; the VarManager travels separately
+// as a view. Out-of-range instruction reads yield 0, as JS `undefined|0`;
+// a missing instruction list evaluates to -2, a thrown evaluation to -1
+// (instr fetches past the end return the accumulator via opcode 0).
+namespace widgets.cs1
+
+/// Skills whose CS1 total (opcode 9) counts them.
+const SKILLS_ENABLED: [bool; 25] = [
+    true, true, true, true, true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true, true, true, true, false,
+    false,
+]
+
+/// Cumulative XP per level (`(acc/4)|0` over the level-step sum), as the
+/// TS module-level IIFE computes it.
+const SKILLS_XP_TABLE: [i32; 99] = [
+    83, 174, 276, 388, 512, 650, 801, 969, 1154,
+    1358, 1584, 1833, 2107, 2411, 2746, 3115, 3523, 3973,
+    4470, 5018, 5624, 6291, 7028, 7842, 8740, 9730, 10824,
+    12031, 13363, 14833, 16456, 18247, 20224, 22406, 24815, 27473,
+    30408, 33648, 37224, 41171, 45529, 50339, 55649, 61512, 67983,
+    75127, 83014, 91721, 101333, 111945, 123660, 136594, 150872, 166636,
+    184040, 203254, 224466, 247886, 273742, 302288, 333804, 368599, 407015,
+    449428, 496254, 547953, 605032, 668051, 737627, 814445, 899257, 992895,
+    1096278, 1210421, 1336443, 1475581, 1629200, 1798808, 1986068, 2192818, 2421087,
+    2673114, 2951373, 3258594, 3597792, 3972294, 4385776, 4842295, 5346332, 5902831,
+    6517253, 7195629, 7944614, 8771558, 9684577, 10692629, 11805606, 13034431, 14391160,
+]
+
+/// Client facts CS1 reads, resolved by the caller (defaults match the TS
+/// absent-client fallbacks: level 1, xp 0, members world true, combat 3).
+/// Skill vectors are indexed by skill id; short/empty means absent.
+pub struct Cs1Context {
+    pub skill_current: Vec<i32> = [],
+    pub skill_base: Vec<i32> = [],
+    pub skill_xp: Vec<i32> = [],
+    pub members_world: bool = true,
+    pub members_items: std.Map<i32, bool> = std.Map.new(),
+    pub run_energy: i32 = 0,
+    pub player_weight: i32 = 0,
+    pub player_tile_x: i32 = 0,
+    pub player_tile_y: i32 = 0,
+    pub local_player_combat_level: i32 = 3
+}
+
+pub fn Cs1Context.new() -> Cs1Context {
+    Cs1Context {}
+}
+
+/// Item ids gated by opcodes 4/10 in one instruction list (the third operand
+/// of each), in first-use order without duplicates. Operand counts mirror
+/// eval_cs1_instruction; unknown opcodes end the walk.
+fn collect_cs1_item_ids(instr: Vec<i32>, mut out: Vec<i32>) {
+    let pos: u64 = 0
+    loop {
+        if pos >= instr.len() {
+            return
+        }
+        let opcode = instr[pos]
+        pos += 1
+        if opcode == 0 {
+            return
+        } else if opcode == 4 || opcode == 10 {
+            // group, child, item_id
+            let _ = next_word(instr.clone(), mut pos)
+            let _ = next_word(instr.clone(), mut pos)
+            let item_id = next_word(instr.clone(), mut pos)
+            if item_id != -1 {
+                let seen: bool = false
+                for existing in out.view_of() {
+                    if existing == item_id {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    out.push(item_id)
+                }
+            }
+        } else if opcode == 1 || opcode == 2 || opcode == 3 || opcode == 5 || opcode == 6 || opcode == 7 || opcode == 14 || opcode == 20 {
+            let _ = next_word(instr.clone(), mut pos)
+        } else if opcode == 13 {
+            let _ = next_word(instr.clone(), mut pos)
+            let _ = next_word(instr.clone(), mut pos)
+        } else if opcode == 8 || opcode == 9 || opcode == 11 || opcode == 12 || opcode == 15 || opcode == 16 || opcode == 17 || opcode == 18 || opcode == 19 {
+        } else {
+            return
+        }
+    }
+}
+
+/// Item ids whose members gate CS1 opcodes 4/10 evaluations for one widget.
+pub fn cs1_item_ids_for_widget(mut m: widgets.WidgetManager, uid: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let .Some(w) = m.widget_by_uid(uid) else { return out }
+    for instr in w.cs1_instructions.view_of() {
+        collect_cs1_item_ids(instr.clone(), mut out)
+    }
+    out
+}
+
+/// Item ids gated by CS1 opcodes 4/10 across every loaded widget.
+pub fn cs1_all_item_ids(mut m: widgets.WidgetManager) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for uid in m.widgets.keys() {
+        for instr in w_cs1_instructions(mut m, uid) {
+            collect_cs1_item_ids(instr, mut out)
+        }
+    }
+    out
+}
+
+fn w_cs1_instructions(mut m: widgets.WidgetManager, uid: i32) -> Vec<Vec<i32>> {
+    match m.widget_by_uid(uid) {
+        .Some(w) => w.cs1_instructions.clone(),
+        .None => [],
+    }
+}
+
+fn skill_at(values: Vec<i32>, skill_id: i32, fallback: i32) -> i32 {
+    if skill_id < 0 {
+        return fallback
+    }
+    match values.get_view(skill_id.to_u64()) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+fn skill_current_level(ctx: Cs1Context, skill_id: i32) -> i32 {
+    skill_at(ctx.skill_current.clone(), skill_id, 1)
+}
+
+fn skill_base_level(ctx: Cs1Context, skill_id: i32) -> i32 {
+    skill_at(ctx.skill_base.clone(), skill_id, 1)
+}
+
+fn skill_xp(ctx: Cs1Context, skill_id: i32) -> i32 {
+    skill_at(ctx.skill_xp.clone(), skill_id, 0)
+}
+
+fn is_members_item(ctx: Cs1Context, item_id: i32) -> bool {
+    match ctx.members_items.get_cloned(item_id) {
+        .Some(m) => m,
+        .None => false,
+    }
+}
+
+fn get_varp(var_manager: Option<view rs.config.vartype.VarManager>, varp_id: i32) -> i32 {
+    match var_manager {
+        .Some(vm) => rs.config.vartype.VarManager.get_varp(vm, varp_id),
+        .None => 0,
+    }
+}
+
+fn get_varbit(var_manager: Option<view rs.config.vartype.VarManager>, varbit_id: i32) -> i32 {
+    match var_manager {
+        .Some(vm) => rs.config.vartype.VarManager.get_varbit(vm, varbit_id),
+        .None => 0,
+    }
+}
+
+/// Next instruction word; out-of-range reads 0 (JS `undefined|0`).
+fn next_word(instr: Vec<i32>, mut pos: u64) -> i32 {
+    let v = match instr.get_view(pos) {
+        .Some(x) => x,
+        .None => 0,
+    }
+    pos += 1
+    v
+}
+
+/// Item count/presence in a widget's cached itemIds (itemId+1 encoding),
+/// gated on the members check as opcodes 4/10 do.
+fn gated_item_count(mut m: widgets.WidgetManager, group: i32, child: i32, item_id: i32, ctx: Cs1Context, count_only: bool) -> i32 {
+    if item_id == -1 {
+        return 0
+    }
+    if is_members_item(ctx, item_id) && !ctx.members_world {
+        return 0
+    }
+    let uid = js.shl(group & 0xffff, 16) | (child & 0xffff)
+    let .Some(w) = m.widget_by_uid(uid) else { return 0 }
+    let item_ids = w.item_ids.clone()
+    let item_quantities = w.item_quantities.clone()
+    let value: i32 = 0
+    let i: u64 = 0
+    while i < item_ids.len() {
+        if item_ids[i] == item_id + 1 {
+            if !count_only {
+                return 999999999
+            }
+            if i < item_quantities.len() {
+                let q = item_quantities[i]
+                value = js.to_int32(value.to_f64() + q.to_f64())
+            }
+        }
+        i += 1
+    }
+    value
+}
+
+/// CS1 comparison execution for the widget `uid`: every comparison must
+/// hold (0/1 eq, 2 lt, 3 gt, 4 neq; anything else eq). No comparisons
+/// (non-IF1 widget) is false, as in TS.
+pub fn run_cs1(
+    mut m: widgets.WidgetManager,
+    uid: i32,
+    ctx: Cs1Context,
+    var_manager: Option<view rs.config.vartype.VarManager>,
+) -> bool {
+    let .Some(w) = m.widget_by_uid(uid) else { return false }
+    let comparisons = w.cs1_comparisons.clone()
+    let comparison_values = w.cs1_comparison_values.clone()
+    if comparisons.is_empty() || comparison_values.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < comparisons.len() {
+        let value = eval_cs1_instruction(mut m, uid, i.to_i32(), ctx, var_manager)
+        let target = if i < comparison_values.len() { comparison_values[i] } else { 0 }
+        let op = comparisons[i].to_i32()
+        if op == 2 {
+            if value >= target { return false }
+        } else if op == 3 {
+            if value <= target { return false }
+        } else if op == 4 {
+            if value == target { return false }
+        } else if value != target {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Evaluate one CS1 instruction list. Missing list/index: -2.
+@overflow(wrap)
+pub fn eval_cs1_instruction(
+    mut m: widgets.WidgetManager,
+    uid: i32,
+    index: i32,
+    ctx: Cs1Context,
+    var_manager: Option<view rs.config.vartype.VarManager>,
+) -> i32 {
+    let .Some(w) = m.widget_by_uid(uid) else { return -2 }
+    let all = w.cs1_instructions.clone()
+    if index < 0 || index.to_u64() >= all.len() {
+        return -2
+    }
+    let instr = all[index.to_u64()].clone()
+    let acc: i32 = 0
+    let pos: u64 = 0
+    let pending_op: i32 = 0
+    loop {
+        let opcode = next_word(instr, mut pos)
+        let value: i32 = 0
+        let next_op: i32 = 0
+        if opcode == 0 {
+            return acc
+        } else if opcode == 1 {
+            value = skill_current_level(ctx, next_word(instr, mut pos))
+        } else if opcode == 2 {
+            value = skill_base_level(ctx, next_word(instr, mut pos))
+        } else if opcode == 3 {
+            value = skill_xp(ctx, next_word(instr, mut pos))
+        } else if opcode == 4 {
+            let group = next_word(instr, mut pos)
+            let child = next_word(instr, mut pos)
+            let item_id = next_word(instr, mut pos)
+            value = gated_item_count(mut m, group, child, item_id, ctx, true)
+        } else if opcode == 5 {
+            value = get_varp(var_manager, next_word(instr, mut pos))
+        } else if opcode == 6 {
+            let base = skill_base_level(ctx, next_word(instr, mut pos))
+            let idx = base - 1
+            if idx < 0 { idx = 0 }
+            if idx > 98 { idx = 98 }
+            value = SKILLS_XP_TABLE[idx.to_u64()]
+        } else if opcode == 7 {
+            let raw = get_varp(var_manager, next_word(instr, mut pos))
+            value = js.to_int32((raw.to_f64() * 100.0) / 46875.0)
+        } else if opcode == 8 {
+            value = ctx.local_player_combat_level
+        } else if opcode == 9 {
+            let total: i32 = 0
+            let s: u64 = 0
+            while s < 25 {
+                if SKILLS_ENABLED[s] {
+                    total = total + skill_base_level(ctx, s.to_i32())
+                }
+                s += 1
+            }
+            value = total
+        } else if opcode == 10 {
+            let group = next_word(instr, mut pos)
+            let child = next_word(instr, mut pos)
+            let item_id = next_word(instr, mut pos)
+            value = gated_item_count(mut m, group, child, item_id, ctx, false)
+        } else if opcode == 11 {
+            value = ctx.run_energy
+        } else if opcode == 12 {
+            value = ctx.player_weight
+        } else if opcode == 13 {
+            let varp_id = next_word(instr, mut pos)
+            let bit = next_word(instr, mut pos)
+            let raw = get_varp(var_manager, varp_id)
+            value = if (raw & js.shl(1, bit)) != 0 { 1 } else { 0 }
+        } else if opcode == 14 {
+            value = get_varbit(var_manager, next_word(instr, mut pos))
+        } else if opcode == 15 {
+            next_op = 1
+        } else if opcode == 16 {
+            next_op = 2
+        } else if opcode == 17 {
+            next_op = 3
+        } else if opcode == 18 {
+            value = ctx.player_tile_x
+        } else if opcode == 19 {
+            value = ctx.player_tile_y
+        } else if opcode == 20 {
+            value = next_word(instr, mut pos)
+        }
+        if next_op == 0 {
+            if pending_op == 0 {
+                acc = acc + value
+            } else if pending_op == 1 {
+                acc = acc - value
+            } else if pending_op == 2 {
+                if value != 0 {
+                    acc = js.to_int32(acc.to_f64() / value.to_f64())
+                }
+            } else if pending_op == 3 {
+                acc = js.imul(acc, value)
+            }
+            pending_op = 0
+        } else {
+            pending_op = next_op
+        }
+    }
+}

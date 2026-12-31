@@ -1,0 +1,198 @@
+namespace game.widgets.input
+
+// Widget scroll-wheel input from `game/widgets/input/widgetScrollWheelInput.ts`.
+// OSRS runs every scroll listener under the cursor down to the first component
+// that stops the wheel; the viewport's zoom listener is always the last.
+
+/// The toplevels' overlay_atmosphere slots (gamevals toplevel_osrs_stretch, toplevel_pre_eoc,
+/// toplevel_display and toplevel): full-screen screen effects (the Last Man Standing fog tint, cave
+/// darkness, fades) mount there, and they never take the wheel from the camera.
+fn is_atmosphere_slot(container_uid: i32) -> bool {
+    let group = js.ushr(container_uid, 16)
+    let child = container_uid & 65535
+    (group == 161 && child == 1) || (group == 164 && child == 1) || (group == 165 && child == 9) || (group == 548 && child == 27)
+}
+
+fn is_if3_not_false(w: widgets.WidgetNode) -> bool {
+    w.is_if3 != .Some(false)
+}
+
+fn is_atmosphere_effect(app: game.App, group_id: i32) -> bool {
+    let group_id = group_id
+    let seen: std.Set<i32> = std.Set.new()
+    // A screen effect may mount its own layer inside itself: Fossil Island's underwater water
+    // layer (169) is mounted at 609:2, and 609 itself in overlay_atmosphere 161:1. Walk the
+    // mount chain so the nested layer is still recognised as part of the effect.
+    while !seen.contains(group_id) {
+        seen.insert(group_id)
+        let container = match app.widget_manager.get_container_uid_for_group(group_id) {
+            .Some(c) => c,
+            .None => return false,
+        }
+        if is_atmosphere_slot(container) { return true }
+        let parent_group = js.ushr(container, 16)
+        if parent_group == 0 || parent_group == group_id { return false }
+        group_id = parent_group
+    }
+    false
+}
+
+fn scroll_context(mx: f64, w: widgets.WidgetNode, wheel_step: i32) -> rs.cs2.ScriptEvent {
+    let abs_x: i32 = w.abs_x ?? w.x
+    let event = rs.cs2.ScriptEvent.new()
+    event.widget_uid = w.uid
+    event.mouse_x = js.to_int32(mx - abs_x.to_f64())
+    event.mouse_y = wheel_step
+    event
+}
+
+pub fn process_widget_scroll_wheel_input(mut app: game.App, frame: WidgetInputFrame) needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let wheel_delta = app.input_manager.wheel_delta_y
+    let pinch_delta = app.input_manager.pinch_zoom_delta
+    // Also while a widget is dragged, as natively: the bank scrolls under a held item.
+    if (wheel_delta == 0.0 && pinch_delta == 0.0) || frame.hits.is_empty() { return }
+
+    let consumed_wheel = false
+    let blocked_by_visible_widget = false
+
+    let i: i64 = frame.hits.len().to_i64() - 1
+    while i >= 0 {
+        let w_uid = frame.hits[i.to_u64()]
+        let w = match app.widget_manager.get_widget_by_uid(w_uid) {
+            .Some(w) => w.to_owned(),
+            .None => {
+                i -= 1
+                continue
+            }
+        }
+
+        // Skip effectively hidden widgets
+        if app.widget_manager.is_effectively_hidden(w_uid) {
+            i -= 1
+            continue
+        }
+
+        // Camera zoom blocking is based on actual visible widget surfaces.
+        // Listener-only widgets (for example buff_bar transmit children) must not block,
+        // nor screen effects drawn over the scene.
+        if !blocked_by_visible_widget && widgets.menu.is_visible_widget_surface_at(w.clone(), js.to_int32(frame.mx), js.to_int32(frame.my), mut app.text_templates) && !is_atmosphere_effect(app, w.group_id) {
+            blocked_by_visible_widget = true
+        }
+
+        let legacy_scroll: bool = match w.on_scroll.clone() {
+            .Some(scroll_args) => !scroll_args.is_empty(),
+            .None => false,
+        }
+        let has_js_scroll: bool = match app.widget_js_listeners.get_cloned(w_uid) {
+            .Some(widgets.custom.WidgetJsListener.ScrollWheel) => true,
+            _ => false,
+        }
+        let has_scroll_handler = has_js_scroll || w.has_event_handler(widgets.WidgetEventType.OnScroll) || legacy_scroll
+        if !has_scroll_handler {
+            // A blocker still owns the wheel when its content has no listener (or is at
+            // a boundary). Otherwise the unconsumed delta reaches camera zoom below it.
+            if (w.no_scroll_through) && is_if3_not_false(w.clone()) {
+                blocked_by_visible_widget = true
+                break
+            }
+            i -= 1
+            continue
+        }
+
+        let script_id: i32 = match w.get_event_handler(widgets.WidgetEventType.OnScroll) {
+            .Some(handler) => handler.script_id,
+            .None => match w.on_scroll.clone() {
+                .Some(scroll_args) => if scroll_args.is_empty() {
+                    -1
+                } else {
+                    match scroll_args[0].clone() {
+                        .Int(id) => id,
+                        _ => -1,
+                    }
+                },
+                .None => -1,
+            },
+        }
+        let is_viewport_zoom = script_id == rs.cs2.SCROLL_WHEEL_ZOOM_SCRIPT
+        if is_viewport_zoom && blocked_by_visible_widget { break }
+        // "Scroll wheel can change zoom distance" off: the wheel is used up and does not zoom,
+        // and it is not forwarded to the HD follow camera.
+        if is_viewport_zoom && app.var_manager.get_varbit(common.VARBIT_CAMERA_ZOOM_MOUSE_DISABLED) == 1 {
+            consumed_wheel = true
+            break
+        }
+
+        let pinch_zoom = is_viewport_zoom && (pinch_delta != 0.0 || app.input_manager.get_camera_zoom_delta() != wheel_delta)
+        if !pinch_zoom && wheel_delta == 0.0 {
+            if (w.no_scroll_through) && is_if3_not_false(w.clone()) {
+                blocked_by_visible_widget = true
+                break
+            }
+            i -= 1
+            continue
+        }
+        // A script gets the number of notches turned, not just the direction.
+        let wheel_step: i32 = if pinch_zoom {
+            if app.input_manager.get_camera_zoom_delta() > 0.0 { 1 } else { -1 }
+        } else {
+            app.input_manager.wheel_notches_y()
+        }
+        if wheel_step == 0 {
+            // Part of a notch (a trackpad mid-gesture): the listener owns the wheel but has
+            // nothing to scroll by yet, and the travel must not reach the camera instead.
+            consumed_wheel = true
+            if is_viewport_zoom || ((w.no_scroll_through) && is_if3_not_false(w.clone())) { break }
+            i -= 1
+            continue
+        }
+
+        if pinch_zoom {
+            // Scale the zoom increment after plugin callbacks so Control-to-zoom still
+            // applies (plugins are gone; the VM scales while the flag is set), and read
+            // the script's exact FOV targets from the camera-zoom varcs: native FOV
+            // readback rounds, so tiny pinch steps accumulate from the exact targets.
+            app.set_pinch_zoom_scaling(true)
+            let low = app.var_manager.get_varc_int(runelite.api.gameval.var_client_id.CAMERA_ZOOM_SMALL)
+            let high = app.var_manager.get_varc_int(runelite.api.gameval.var_client_id.CAMERA_ZOOM_BIG)
+            if low >= 0 && high >= 0 {
+                app.set_viewport_fov_override(low, high)
+            }
+        }
+        if has_js_scroll {
+            let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+            widgets.custom.CustomInterfaceRuntime.invoke_js_scroll_wheel(mut rt, mut app, w_uid, wheel_step)
+            let rt_fresh = std.mem.replace(mut app.custom_interfaces, rt)
+            let _ = move rt_fresh
+        } else if w.has_event_handler(widgets.WidgetEventType.OnScroll) {
+            let ctx = scroll_context(frame.mx, w.clone(), wheel_step)
+            app.invoke_widget_event_handler(w_uid, "onScroll", ctx)
+        } else {
+            let ctx = scroll_context(frame.mx, w.clone(), wheel_step)
+            match w.on_scroll.clone() {
+                .Some(scroll_args) => {
+                    app.execute_script_listener(w_uid, game.widgets.script_listener_values(scroll_args).view_of(), ctx)
+                }
+                .None => {}
+            }
+        }
+        if pinch_zoom {
+            app.set_pinch_zoom_scaling(false)
+            app.clear_viewport_fov_override()
+        }
+
+        consumed_wheel = true
+        // Preserve the original delta only for a gesture that reached the viewport.
+        if is_viewport_zoom {
+            app.input_manager.viewport_wheel_delta_y = app.input_manager.get_camera_zoom_delta()
+        }
+        // OSRS runs every scroll listener under the cursor down to the first component that
+        // stops the wheel (noscrollthrough); the viewport's zoom listener is always the last.
+        if is_viewport_zoom || ((w.no_scroll_through) && is_if3_not_false(w.clone())) { break }
+        i -= 1
+    }
+
+    // Block camera zoom if scroll was consumed or the pointer is over a zoom-blocking widget.
+    if consumed_wheel || blocked_by_visible_widget {
+        app.input_manager.clear_wheel()
+    }
+}

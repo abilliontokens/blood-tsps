@@ -44,15 +44,46 @@ export function httpImports(env: WasmEnv, bridge: HostBridge) {
                 timeoutMs,
             );
         },
+        // Headers cross as "Name: value" lines joined by '\n'.
+        http_post_headers: (
+            req: number,
+            urlPtr: number,
+            urlLen: number,
+            bodyPtr: number,
+            bodyLen: number,
+            headersPtr: number,
+            headersLen: number,
+            timeoutMs: number,
+        ) => {
+            const url = text(env, urlPtr, urlLen);
+            const body = copyBytes(env, bodyPtr, bodyLen);
+            const headers: Record<string, string> = {};
+            for (const line of text(env, headersPtr, headersLen).split("\n")) {
+                const colon = line.indexOf(":");
+                if (colon > 0) headers[line.slice(0, colon).trim()] = line.slice(colon + 1).trim();
+            }
+            void request(
+                bridge,
+                req,
+                (signal) => fetch(url, { method: "POST", body, headers, signal }),
+                timeoutMs,
+            );
+        },
         img_decode: (req: number, ptr: number, len: number) => {
             const data = copyBytes(env, ptr, len);
             const finish = (w: number, h: number, rgba: Uint8Array) =>
                 bridge.imageDone(req, w, h, rgba);
             const fail = () => finish(0, 0, empty());
-            const url = URL.createObjectURL(new Blob([data.buffer as ArrayBuffer], { type: imageType(data) }));
+            // A `data:` URL is already an image source (the Blood caller may
+            // hand us the URL text instead of decoded bytes).
+            const isDataUrl =
+                data.length >= 5 && data[0] === 0x64 && data[1] === 0x61 && data[2] === 0x74 && data[3] === 0x61 && data[4] === 0x3a;
+            const url = isDataUrl
+                ? ""
+                : URL.createObjectURL(new Blob([data.buffer as ArrayBuffer], { type: imageType(data) }));
             const img = new Image();
             img.onload = () => {
-                URL.revokeObjectURL(url);
+                if (url) URL.revokeObjectURL(url);
                 try {
                     const canvas = document.createElement("canvas");
                     canvas.width = img.naturalWidth;
@@ -61,16 +92,16 @@ export function httpImports(env: WasmEnv, bridge: HostBridge) {
                     if (!ctx) return fail();
                     ctx.drawImage(img, 0, 0);
                     const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                    finish(canvas.width, canvas.height, pixels.data);
+                    finish(canvas.width, canvas.height, new Uint8Array(pixels.data));
                 } catch {
                     fail();
                 }
             };
             img.onerror = () => {
-                URL.revokeObjectURL(url);
+                if (url) URL.revokeObjectURL(url);
                 fail();
             };
-            img.src = url;
+            img.src = isDataUrl ? text(env, ptr, len) : url;
         },
     };
 }

@@ -1,0 +1,258 @@
+namespace render.buffer
+
+// The last three words carry the normal/colour, position fractions, and authored material/UV.
+pub const ACTOR_VERTEX_STRIDE: i32 = 24
+pub const ACTOR_AUTHORED_MATERIAL_OFFSET: i32 = 20
+
+// Valid octahedral normals use values 1 through 255 in both bytes. Zero means
+// no actor material. This code selects the shader's geometric face normal.
+pub const ACTOR_FACE_NORMAL: i32 = 1
+pub const FIRST_PACKED_ACTOR_NORMAL: i32 = 256
+
+/// An opaque player face carries its decal rank (Model.faceDecalRanks, 1..3) as vertex alpha 255 - rank.
+/// The player shaders read alpha 252..254 back as opaque and lift the face that many decal steps.
+pub fn decal_rank_alpha(alpha: i32, rank: Option<i32>) -> i32 {
+    match rank {
+        .Some(r) => if alpha == 255 && r != 0 { 255 - r } else { alpha },
+        .None => alpha,
+    }
+}
+
+/// Packed smooth (and optionally vanilla flat) actor normals for one model's
+/// vertices, plus the rest-pose model they were welded against.
+pub struct ActorNormalData {
+    pub smooth: Vec<i32>,
+    pub vanilla_flat: Option<Vec<i32>>,
+    pub baked_model: Option<rs.model.Model>,
+}
+
+/// Packs a direction into the octahedral two-byte normal (0 = no normal).
+pub fn pack_actor_normal(x_in: f64, y_in: f64, z: f64) -> i32 {
+    let length = x_in.abs() + y_in.abs() + z.abs()
+    if length < 0.0000000001 { return 0 }
+    let x = x_in / length
+    let y = y_in / length
+    if z < 0.0 {
+        let old_x = x
+        x = (1.0 - y.abs()) * (if x < 0.0 { -1.0 } else { 1.0 })
+        y = (1.0 - old_x.abs()) * (if y < 0.0 { -1.0 } else { 1.0 })
+    }
+    js.to_int32((128.0 + x * 127.0).round()) | js.shl(js.to_int32((128.0 + y * 127.0).round()), 8)
+}
+
+/// Reusable per-rest-pose normal storage. The original caches one of these per
+/// base model in a WeakMap; here the caller (a pose cache, or SceneBuffer)
+/// owns it and passes it in, welding once in the rest pose.
+pub struct ActorNormalScratch {
+    groups: Vec<i32>,
+    sums: Vec<f32>,
+    normals: Vec<i32>,
+    vanilla_sums: Vec<i32>,
+    vanilla_normals: Vec<i32>,
+    has_vanilla: bool,
+}
+
+/// Welds coincident rest-pose vertices into shared normal groups.
+pub fn ActorNormalScratch.new(base_model: rs.model.Model) -> ActorNormalScratch {
+    let welded: std.Map<str, i32> = std.Map.new()
+    let groups: Vec<i32> = []
+    let i: i32 = 0
+    while i < base_model.vertices_count {
+        let key = "${base_model.vertices_x[i.to_u64()].to_bits()}:${base_model.vertices_y[i.to_u64()].to_bits()}:${base_model.vertices_z[i.to_u64()].to_bits()}"
+        let group = match welded.lookup_str(key) {
+            .Some(g) => g,
+            .None => {
+                let g = welded.len().to_i32()
+                welded.insert_str_view(key, g)
+                g
+            },
+        }
+        groups.push(group)
+        i += 1
+    }
+    let group_count = welded.len().to_i32()
+    ActorNormalScratch {
+        groups,
+        sums: Vec.filled(group_count.to_u64() * 3u64, 0.0f32),
+        normals: Vec.filled(base_model.vertices_count.to_u64(), 0),
+        vanilla_sums: [],
+        vanilla_normals: [],
+        has_vanilla: false,
+    }
+}
+
+fn scratch_for(move scratch: ActorNormalScratch, base_model: rs.model.Model, vertex_count: i32) -> ActorNormalScratch {
+    if scratch.normals.len().to_i32() != vertex_count {
+        return ActorNormalScratch.new(base_model)
+    }
+    scratch
+}
+
+/// Rebuilds posed normals in reusable storage; weld once in the rest pose.
+/// Returns a copy of the packed normals (the caller packs them into its
+/// geometry before building another pose).
+pub fn ActorNormalScratch.build(mut scratch: ActorNormalScratch, model: rs.model.Model, base_model: rs.model.Model) -> Vec<i32> {
+    scratch = scratch_for(move scratch, base_model.clone(), model.vertices_count)
+    let i: u64 = 0
+    while i < scratch.sums.len() {
+        scratch.sums[i] = 0.0f32
+        i += 1
+    }
+    let face: i32 = 0
+    while face < model.face_count {
+        if model.face_colors3[face.to_u64()] != -2 {
+            let a = model.indices1[face.to_u64()]
+            let b = model.indices2[face.to_u64()]
+            let c = model.indices3[face.to_u64()]
+            let ab_x = model.vertices_x[b.to_u64()].to_f64() - model.vertices_x[a.to_u64()].to_f64()
+            let ab_y = model.vertices_y[b.to_u64()].to_f64() - model.vertices_y[a.to_u64()].to_f64()
+            let ab_z = model.vertices_z[b.to_u64()].to_f64() - model.vertices_z[a.to_u64()].to_f64()
+            let ac_x = model.vertices_x[c.to_u64()].to_f64() - model.vertices_x[a.to_u64()].to_f64()
+            let ac_y = model.vertices_y[c.to_u64()].to_f64() - model.vertices_y[a.to_u64()].to_f64()
+            let ac_z = model.vertices_z[c.to_u64()].to_f64() - model.vertices_z[a.to_u64()].to_f64()
+            let nx = ab_y * ac_z - ab_z * ac_y
+            let ny = ab_z * ac_x - ab_x * ac_z
+            let nz = ab_x * ac_y - ab_y * ac_x
+            let length_sq = nx * nx + ny * ny + nz * nz
+            if length_sq >= 0.00000000000000000001 {
+                let inverse = 1.0 / length_sq.sqrt()
+                let sx = (nx * inverse).to_f32()
+                let sy = (ny * inverse).to_f32()
+                let sz = (nz * inverse).to_f32()
+                let ga = (scratch.groups[a.to_u64()] * 3).to_u64()
+                let gb = (scratch.groups[b.to_u64()] * 3).to_u64()
+                let gc = (scratch.groups[c.to_u64()] * 3).to_u64()
+                scratch.sums[ga] += sx
+                scratch.sums[ga + 1u64] += sy
+                scratch.sums[ga + 2u64] += sz
+                scratch.sums[gb] += sx
+                scratch.sums[gb + 1u64] += sy
+                scratch.sums[gb + 2u64] += sz
+                scratch.sums[gc] += sx
+                scratch.sums[gc + 1u64] += sy
+                scratch.sums[gc + 2u64] += sz
+            }
+        }
+        face += 1
+    }
+    let v: i32 = 0
+    while v < scratch.normals.len().to_i32() {
+        let offset = (scratch.groups[v.to_u64()] * 3).to_u64()
+        scratch.normals[v.to_u64()] = pack_actor_normal(
+            scratch.sums[offset].to_f64(), scratch.sums[offset + 1u64].to_f64(), scratch.sums[offset + 2u64].to_f64())
+        v += 1
+    }
+    scratch.normals.clone()
+}
+
+/// Uses the cache's unmerged vertex indices and render types, as
+/// ModelData.calculateVertexNormals does.
+pub fn ActorNormalScratch.build_vanilla(mut scratch: ActorNormalScratch, model: rs.model.Model) -> Vec<i32> {
+    if !scratch.has_vanilla {
+        scratch.vanilla_sums = Vec.filled(model.vertices_count.to_u64() * 3u64, 0)
+        scratch.vanilla_normals = Vec.filled(model.vertices_count.to_u64(), 0)
+        scratch.has_vanilla = true
+    }
+    let i: u64 = 0
+    while i < scratch.vanilla_sums.len() {
+        scratch.vanilla_sums[i] = 0
+        i += 1
+    }
+    let face: i32 = 0
+    while face < model.face_count {
+        let skip = match model.face_render_types {
+            .Some(rts) => if rts.is_empty() { false } else { rts[face.to_u64()] != 0 },
+            .None => false,
+        }
+        if !skip {
+            let a = model.indices1[face.to_u64()]
+            let b = model.indices2[face.to_u64()]
+            let c = model.indices3[face.to_u64()]
+            let ab_x = model.vertices_x[b.to_u64()].to_f64() - model.vertices_x[a.to_u64()].to_f64()
+            let ab_y = model.vertices_y[b.to_u64()].to_f64() - model.vertices_y[a.to_u64()].to_f64()
+            let ab_z = model.vertices_z[b.to_u64()].to_f64() - model.vertices_z[a.to_u64()].to_f64()
+            let ac_x = model.vertices_x[c.to_u64()].to_f64() - model.vertices_x[a.to_u64()].to_f64()
+            let ac_y = model.vertices_y[c.to_u64()].to_f64() - model.vertices_y[a.to_u64()].to_f64()
+            let ac_z = model.vertices_z[c.to_u64()].to_f64() - model.vertices_z[a.to_u64()].to_f64()
+            let nx = js.to_int32(ab_y * ac_z - ab_z * ac_y)
+            let ny = js.to_int32(ab_z * ac_x - ab_x * ac_z)
+            let nz = js.to_int32(ab_x * ac_y - ab_y * ac_x)
+            let guard: i32 = 0
+            while guard < 40 {
+                let m = max3(nx.abs(), ny.abs(), nz.abs())
+                if m <= 8192 { break }
+                nx = js.sar(nx, 1)
+                ny = js.sar(ny, 1)
+                nz = js.sar(nz, 1)
+                guard += 1
+            }
+            let len_f = (nx.to_f64() * nx.to_f64() + ny.to_f64() * ny.to_f64() + nz.to_f64() * nz.to_f64()).sqrt()
+            let length = if len_f.trunc().to_i64() < 1 { 1 } else { js.to_int32(len_f.trunc()) }
+            let sx = trunc_div(nx * 256, length)
+            let sy = trunc_div(ny * 256, length)
+            let sz = trunc_div(nz * 256, length)
+            let ga = (a * 3).to_u64()
+            let gb = (b * 3).to_u64()
+            let gc = (c * 3).to_u64()
+            scratch.vanilla_sums[ga] += sx
+            scratch.vanilla_sums[ga + 1u64] += sy
+            scratch.vanilla_sums[ga + 2u64] += sz
+            scratch.vanilla_sums[gb] += sx
+            scratch.vanilla_sums[gb + 1u64] += sy
+            scratch.vanilla_sums[gb + 2u64] += sz
+            scratch.vanilla_sums[gc] += sx
+            scratch.vanilla_sums[gc + 1u64] += sy
+            scratch.vanilla_sums[gc + 2u64] += sz
+        }
+        face += 1
+    }
+    let v: i32 = 0
+    while v < scratch.vanilla_normals.len().to_i32() {
+        let offset = (v * 3).to_u64()
+        scratch.vanilla_normals[v.to_u64()] = pack_actor_normal(
+            scratch.vanilla_sums[offset].to_f64(),
+            scratch.vanilla_sums[offset + 1u64].to_f64(),
+            scratch.vanilla_sums[offset + 2u64].to_f64())
+        v += 1
+    }
+    scratch.vanilla_normals.clone()
+}
+
+fn max3(a: i32, b: i32, c: i32) -> i32 {
+    let m = if a > b { a } else { b }
+    if m > c { m } else { c }
+}
+
+/// Integer division truncating toward zero (JS Math.trunc of the quotient);
+/// the inputs are bounded by the halving loop above, so no overflow.
+fn trunc_div(num: i32, den: i32) -> i32 {
+    num / den
+}
+
+/// Rebuilds posed normals for `model` welded against `base_model` (the model
+/// itself when the pose is the rest pose). A fresh scratch welds per call;
+/// pose caches that rebuild often should hold an ActorNormalScratch instead.
+pub fn build_actor_normals(model: rs.model.Model, base_model: rs.model.Model) -> Vec<i32> {
+    let scratch = ActorNormalScratch.new(base_model.clone())
+    scratch.build(model, base_model)
+}
+
+/// Smooth normals always; vanilla flat normals too when `preserve_vanilla`
+/// and the model has flat-shaded faces (faceColors3 == -1).
+pub fn build_actor_normal_data(model: rs.model.Model, base_model: rs.model.Model, preserve_vanilla: bool) -> ActorNormalData {
+    let scratch = ActorNormalScratch.new(base_model.clone())
+    let smooth = scratch.build(model.clone(), base_model.clone())
+    let vanilla_flat: Option<Vec<i32>> = .None
+    if preserve_vanilla {
+        let has_flat = false
+        let face: i32 = 0
+        while face < model.face_count {
+            if model.face_colors3[face.to_u64()] == -1 { has_flat = true }
+            face += 1
+        }
+        if has_flat {
+            vanilla_flat = .Some(scratch.build_vanilla(model))
+        }
+    }
+    ActorNormalData { smooth, vanilla_flat, baked_model: .Some(base_model.clone()) }
+}

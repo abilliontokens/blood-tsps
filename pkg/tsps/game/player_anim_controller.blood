@@ -1,0 +1,936 @@
+// Port of game/PlayerAnimController.ts. The original's constructor
+// dependencies (PlayerEcs, SeqTypeLoader, SeqFrameLoader, frame-sound
+// callback) become per-call parameters: the controller owns only its
+// per-player state maps (game.App holds the controller; the ECS and loaders
+// stay with their owners). Frame sounds are returned from tick as
+// FrameSoundEvents instead of a callback. SeqType frame lengths are read
+// from the type itself, exactly as SeqType.getFrameLength does (it ignores
+// its loader argument in the original too).
+namespace game
+
+/// One player's action sequence state (the original's PlayerSeqState).
+@derive(Copy, Eq, Show)
+pub struct PlayerSeqState {
+    pub seq_id: i32 = -1,
+    pub frame: i32 = 0,
+    pub frame_cycle: i32 = 0,
+    pub delay: i32 = 0,
+    pub loop_counter: i32 = 0,
+}
+
+/// One player's movement sequence state.
+@derive(Copy, Eq, Show)
+pub struct PlayerMovementSeqState {
+    pub seq_id: i32 = -1,
+    pub frame: i32 = 0,
+    pub frame_cycle: i32 = 0,
+    pub loop_counter: i32 = 0,
+}
+
+/// A frame sound to play: the frame of this sequence just started for this
+/// player. The caller loads the SeqType (for its sound tables) and plays
+/// it (the original's PlayerFrameSoundHandler).
+pub struct FrameSoundEvent {
+    pub server_id: i32,
+    pub ecs_index: i32,
+    pub seq_id: i32,
+    pub frame: i32,
+}
+
+/// The PlayerEcs surface the controller drives (implemented by
+/// game.ecs.PlayerEcs in its unit).
+pub trait PlayerAnimEcs {
+    fn pac_index_for_server_id(ecs: Self, server_id: i32) -> Option<i32>
+    fn pac_all_server_ids(ecs: Self) -> Vec<i32>
+    fn pac_set_anim_seq_frame(mut ecs: Self, idx: i32, frame: i32)
+    fn pac_set_anim_seq_frame_cycle(mut ecs: Self, idx: i32, frame_cycle: i32)
+    fn pac_set_anim_seq_delay(mut ecs: Self, idx: i32, delay: i32)
+    fn pac_set_anim_loop_counter(mut ecs: Self, idx: i32, count: i32)
+    fn pac_set_anim_seq_id(mut ecs: Self, idx: i32, seq_id: i32)
+    fn pac_set_anim_action_seq_id(mut ecs: Self, idx: i32, seq_id: i32)
+    fn pac_get_anim_seq_frame(ecs: Self, idx: i32) -> i32
+    fn pac_get_anim_seq_frame_cycle(ecs: Self, idx: i32) -> i32
+    fn pac_get_anim_seq_delay(ecs: Self, idx: i32) -> i32
+    fn pac_get_anim_seq_id(ecs: Self, idx: i32) -> i32
+    fn pac_get_anim_movement_seq_id(ecs: Self, idx: i32) -> i32
+    fn pac_get_forced_movement_steps(ecs: Self, idx: i32) -> i32
+    fn pac_get_client_cycle(ecs: Self) -> i32
+    fn pac_get_forced_move_start_cycle(ecs: Self, idx: i32) -> i32
+    fn pac_get_forced_move_end_cycle(ecs: Self, idx: i32) -> i32
+}
+
+/// Loads a sequence type by id, None when it cannot be loaded (the
+/// original's try/catch around its loader). Traits are pure, so the
+/// production lookup preloads the ids a step needs (see below) and the
+/// controller steps stay pure map reads.
+pub trait SeqTypeLookup {
+    fn load_seq_type(mut seqs: Self, seq_id: i32) -> Option<rs.config.seqtype.SeqType>
+}
+
+/// A lookup backed by seq types resolved up front through the app's
+/// custom seq loader (custom and sampled sequences resolve as in the TS
+/// CustomSeqTypeLoader; unloadable ids are absent, answering None).
+pub struct PreloadedSeqLookup {
+    pub types: std.Map<i32, rs.config.seqtype.SeqType>,
+}
+
+pub fn PreloadedSeqLookup.for_app(mut app: game.App, ids: [i32]) -> PreloadedSeqLookup needs { host.Cache, host.Log, host.Clock } {
+    let types: std.Map<i32, rs.config.seqtype.SeqType> = std.Map.new()
+    for id in ids {
+        if id < 0 || types.lookup(id).is_some() { continue }
+        match try app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, id) {
+            .Ok(t) => { types.insert(id, t) },
+            .Err(_) => {}
+        }
+    }
+    PreloadedSeqLookup { types }
+}
+
+impl SeqTypeLookup for PreloadedSeqLookup {
+    fn load_seq_type(mut s: PreloadedSeqLookup, seq_id: i32) -> Option<rs.config.seqtype.SeqType> {
+        s.types.lookup(seq_id)
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct FrameSoundKeys {
+    action: i32 = -1,
+    movement: i32 = -1,
+}
+
+/// Per-player action/movement sequence stepping. States are small copies:
+/// every mutation saves back to the maps, mirroring the original's live
+/// objects.
+pub struct PlayerAnimController {
+    priv states: std.Map<i32, PlayerSeqState> = std.Map.new(),
+    priv movement_states: std.Map<i32, PlayerMovementSeqState> = std.Map.new(),
+    /// The seq|frame each player's action and movement sounds last played
+    /// for, so a frame plays once.
+    priv sound_frames: std.Map<i32, FrameSoundKeys> = std.Map.new(),
+}
+
+pub fn PlayerAnimController.new() -> PlayerAnimController {
+    PlayerAnimController {}
+}
+
+pub fn PlayerAnimController.state_for(mut c: PlayerAnimController, server_id: i32) -> PlayerSeqState {
+    match c.states.lookup(server_id) {
+        .Some(state) => state,
+        .None => {
+            let state: PlayerSeqState = PlayerSeqState {}
+            c.states.insert(server_id, state)
+            state
+        }
+    }
+}
+
+pub fn PlayerAnimController.save_state(mut c: PlayerAnimController, server_id: i32, state: PlayerSeqState) {
+    c.states.insert(server_id, state)
+}
+
+pub fn PlayerAnimController.movement_state_for(mut c: PlayerAnimController, server_id: i32) -> PlayerMovementSeqState {
+    match c.movement_states.lookup(server_id) {
+        .Some(state) => state,
+        .None => {
+            let state: PlayerMovementSeqState = PlayerMovementSeqState {}
+            c.movement_states.insert(server_id, state)
+            state
+        }
+    }
+}
+
+pub fn PlayerAnimController.save_movement_state(mut c: PlayerAnimController, server_id: i32, state: PlayerMovementSeqState) {
+    c.movement_states.insert(server_id, state)
+}
+
+/// Every sequence id the controller currently tracks (action and movement
+/// states): what a preload for the next step must resolve.
+pub fn PlayerAnimController.active_seq_ids(c: PlayerAnimController) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    for (_, state) in c.states.entries() {
+        if state.seq_id >= 0 { ids.push(state.seq_id) }
+    }
+    for (_, state) in c.movement_states.entries() {
+        if state.seq_id >= 0 { ids.push(state.seq_id) }
+    }
+    ids
+}
+
+fn safe_load_seq_type<L: SeqTypeLookup>(mut seqs: L, seq_id: i32) -> Option<rs.config.seqtype.SeqType> {
+    seqs.load_seq_type(seq_id)
+}
+
+/// SequenceDefinition.restartMode (opcode 11), surfaced as replyMode;
+/// default 2 when the type cannot load.
+fn get_restart_mode<L: SeqTypeLookup>(mut seqs: L, seq_id: i32) -> i32 {
+    match safe_load_seq_type(mut seqs, seq_id) {
+        .Some(seq_type) => seq_type.reply_mode,
+        .None => 2,
+    }
+}
+
+/// Animation interrupt priority; default forced priority is 5, never
+/// below 0.
+fn get_forced_priority<L: SeqTypeLookup>(mut seqs: L, seq_id: i32) -> i32 {
+    let priority: i32 = match safe_load_seq_type(mut seqs, seq_id) {
+        .Some(seq_type) => seq_type.forced_priority,
+        .None => 5,
+    }
+    if priority < 0 { 0 } else { priority }
+}
+
+/// Whether the type carries any frame sound table (the original's
+/// frameSounds/soundEffects presence guard in playFrameSound).
+fn seq_type_has_sounds(seq_type: rs.config.seqtype.SeqType) -> bool {
+    let has_effects: bool = match seq_type.sound_effects {
+        .Some(effects) => !effects.is_empty(),
+        .None => false,
+    }
+    let has_frames: bool = match seq_type.frame_sounds {
+        .Some(frames) => !frames.is_empty(),
+        .None => false,
+    }
+    has_effects || has_frames
+}
+
+/// Apply an action sequence update from the server. `delay` is the
+/// sequenceDelay option (ticks before the animation starts, default 0).
+pub fn PlayerAnimController.handle_server_sequence<E: PlayerAnimEcs, L: SeqTypeLookup>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    mut seqs: L,
+    server_id: i32,
+    seq_id: i32,
+    delay: i32,
+) {
+    if server_id < 0 {
+        return
+    }
+    let delay: i32 = if delay < 0 { 0 } else { delay }
+    let next_seq: i32 = seq_id
+
+    let state: PlayerSeqState = c.state_for(server_id)
+    let current_seq: i32 = state.seq_id
+
+    if current_seq == next_seq && next_seq != -1 {
+        let restart_mode: i32 = get_restart_mode(mut seqs, next_seq)
+        if restart_mode == 1 {
+            // Full restart
+            let restarted: PlayerSeqState = PlayerSeqState { seq_id: state.seq_id, delay: delay }
+            c.save_state(server_id, restarted)
+            c.write_ecs_delay_and_loop(mut ecs, server_id, restarted)
+        } else if restart_mode == 2 {
+            // Reset loop counter only, keep frame/cycle/delay
+            let restarted: PlayerSeqState = PlayerSeqState {
+                seq_id: state.seq_id,
+                frame: state.frame,
+                frame_cycle: state.frame_cycle,
+                delay: state.delay,
+                loop_counter: 0,
+            }
+            c.save_state(server_id, restarted)
+            c.write_ecs_loop(mut ecs, server_id, restarted)
+        }
+        // restartMode === 0: do nothing
+        return
+    }
+
+    // Sequence clear always applies
+    if next_seq == -1 {
+        let cleared: PlayerSeqState = clear_sequence(mut ecs, server_id)
+        c.save_state(server_id, cleared)
+        return
+    }
+
+    // Different sequence: replace only if forcedPriority >= current
+    // forcedPriority.
+    if current_seq == -1 || get_forced_priority(mut seqs, next_seq) >= get_forced_priority(mut seqs, current_seq) {
+        let replaced: PlayerSeqState = PlayerSeqState { seq_id: next_seq, delay: delay }
+        c.save_state(server_id, replaced)
+        c.write_ecs_full(mut ecs, server_id, replaced, true)
+    }
+}
+
+/// Movement cancel: when a new step is queued, cancel the current action
+/// sequence if SeqType.priority == 1.
+pub fn PlayerAnimController.cancel_sequence_on_move<E: PlayerAnimEcs, L: SeqTypeLookup>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    mut seqs: L,
+    server_id: i32,
+) {
+    if server_id < 0 {
+        return
+    }
+    let state: PlayerSeqState = match c.states.lookup(server_id) {
+        .Some(s) => s,
+        .None => return,
+    }
+    if state.seq_id < 0 {
+        return
+    }
+    let seq_type: rs.config.seqtype.SeqType = match safe_load_seq_type(mut seqs, state.seq_id) {
+        .Some(t) => t,
+        .None => return,
+    }
+    if seq_type.priority == 1 {
+        let cleared: PlayerSeqState = clear_sequence(mut ecs, server_id)
+        c.save_state(server_id, cleared)
+    }
+}
+
+/// Advance sequences by the given number of client ticks (20ms each).
+/// Returns the frame sounds that started during those ticks.
+pub fn PlayerAnimController.tick<E: PlayerAnimEcs, L: SeqTypeLookup>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    mut seqs: L,
+    client_ticks: i32,
+) -> Vec<FrameSoundEvent> {
+    let events: Vec<FrameSoundEvent> = []
+    let total: i32 = if client_ticks < 0 { 0 } else { client_ticks }
+    if total == 0 {
+        return events
+    }
+
+    let t: i32 = 0
+    while t < total {
+        for server_id in ecs.pac_all_server_ids().view_of() {
+            let idx: i32 = match ecs.pac_index_for_server_id(server_id) {
+                .Some(i) => i,
+                .None => continue,
+            }
+
+            // === Action sequence (Actor.sequence) ===
+            let state: PlayerSeqState = c.state_for(server_id)
+            if state.seq_id >= 0 {
+                let pause_at_delay_one: bool = false
+                // When moving at the moment an animation starts and the
+                // sequence allows movement, the client holds sequenceDelay
+                // at 1 until pending steps are consumed.
+                if state.delay <= 1 {
+                    let precedence_animating: i32 = match safe_load_seq_type(mut seqs, state.seq_id) {
+                        .Some(seq_type) => seq_type.precedence_animating,
+                        .None => -1,
+                    }
+                    if precedence_animating == 1 {
+                        let moving_snapshot: i32 = ecs.pac_get_forced_movement_steps(idx)
+                        if moving_snapshot > 0 {
+                            let cycle: u64 = ecs.pac_get_client_cycle().to_u32().to_u64()
+                            let forced_start: u64 = ecs.pac_get_forced_move_start_cycle(idx).to_u32().to_u64()
+                            let forced_end: u64 = ecs.pac_get_forced_move_end_cycle(idx).to_u32().to_u64()
+                            if forced_start <= cycle && forced_end < cycle {
+                                pause_at_delay_one = true
+                                if state.delay != 1 {
+                                    state.delay = 1
+                                    c.save_state(server_id, state)
+                                    c.write_ecs_delay(mut ecs, server_id, state)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !pause_at_delay_one && state.delay == 0 {
+                    state = c.step_active_sequence(mut ecs, mut seqs, server_id, state)
+                    c.save_state(server_id, state)
+                }
+
+                // OSRS: sequenceDelay decrements after stepping.
+                if !pause_at_delay_one && state.delay > 0 {
+                    state.delay -= 1
+                    c.save_state(server_id, state)
+                    c.write_ecs_delay(mut ecs, server_id, state)
+                }
+            } else {
+                // Keep delay coherent for cleared states.
+                if state.delay != 0 {
+                    state.delay = 0
+                    c.save_state(server_id, state)
+                }
+            }
+
+            // Mirror the action frame state into ECS so movement /
+            // forced-movement logic can consult it. This is read on the
+            // next client tick (before we step again), matching the
+            // reference checks that use
+            // `sequenceFrameCycle + 1 > frameLengths[sequenceFrame]`.
+            if state.seq_id >= 0 {
+                ecs.pac_set_anim_seq_frame(idx, state.frame)
+                ecs.pac_set_anim_seq_frame_cycle(idx, state.frame_cycle)
+            } else {
+                ecs.pac_set_anim_seq_frame(idx, 0)
+                ecs.pac_set_anim_seq_frame_cycle(idx, 0)
+            }
+
+            // === Movement sequence (Actor.movementSequence) ===
+            c.step_movement_sequence(mut ecs, mut seqs, server_id, idx)
+
+            // Frame sounds play here, as each frame starts, rather than
+            // from a renderer's draw pass, so they play under every
+            // renderer and for players off screen.
+            c.emit_frame_sounds(mut seqs, server_id, idx, state, mut events)
+        }
+        t += 1
+    }
+    events
+}
+
+pub fn PlayerAnimController.emit_frame_sounds<L: SeqTypeLookup>(
+    mut c: PlayerAnimController,
+    mut seqs: L,
+    server_id: i32,
+    idx: i32,
+    state: PlayerSeqState,
+    mut out: Vec<FrameSoundEvent>,
+) {
+    let keys: FrameSoundKeys = match c.sound_frames.lookup(server_id) {
+        .Some(k) => k,
+        .None => FrameSoundKeys {},
+    }
+    let action_key: i32 = if state.seq_id >= 0 && state.delay == 0 {
+        frame_key(state.seq_id, state.frame)
+    } else {
+        -1
+    }
+    if action_key != keys.action {
+        keys.action = action_key
+        if action_key >= 0 {
+            push_frame_sound_event(mut seqs, server_id, idx, state.seq_id, state.frame, mut out)
+        }
+    }
+    let movement: Option<PlayerMovementSeqState> = c.movement_states.lookup(server_id)
+    let movement_key: i32 = match movement {
+        .Some(m) => {
+            if m.seq_id >= 0 { frame_key(m.seq_id, m.frame) } else { -1 }
+        }
+        .None => -1,
+    }
+    if movement_key != keys.movement {
+        keys.movement = movement_key
+        match movement {
+            .Some(m) => {
+                if movement_key >= 0 {
+                    push_frame_sound_event(mut seqs, server_id, idx, m.seq_id, m.frame, mut out)
+                }
+            }
+            .None => {}
+        }
+    }
+    c.sound_frames.insert(server_id, keys)
+}
+
+fn push_frame_sound_event<L: SeqTypeLookup>(
+    mut seqs: L,
+    server_id: i32,
+    idx: i32,
+    seq_id: i32,
+    frame: i32,
+    mut out: Vec<FrameSoundEvent>,
+) {
+    let seq_type: rs.config.seqtype.SeqType = match safe_load_seq_type(mut seqs, seq_id) {
+        .Some(t) => t,
+        .None => return,
+    }
+    if !seq_type_has_sounds(seq_type) {
+        return
+    }
+    out.push(FrameSoundEvent {
+        server_id: server_id,
+        ecs_index: idx,
+        seq_id: seq_id,
+        frame: frame,
+    })
+}
+
+/// The player's action sequence state, or its seated holding pose when it
+/// has none (content/Seats: somebody in a seat who does nothing holds
+/// their weapon).
+pub fn PlayerAnimController.get_sequence_state<E: PlayerAnimEcs>(
+    c: PlayerAnimController,
+    mut app: game.App,
+    ecs: E,
+    server_id: i32,
+) -> Option<PlayerSeqState> needs { host.Log, host.Clock, host.Cache } {
+    if server_id < 0 {
+        return .None
+    }
+    match c.states.lookup(server_id) {
+        .Some(s) => {
+            if s.seq_id < 0 {
+                c.seated_state(mut app, ecs, server_id)
+            } else {
+                .Some(s)
+            }
+        }
+        .None => c.seated_state(mut app, ecs, server_id),
+    }
+}
+
+pub fn PlayerAnimController.seated_state<E: PlayerAnimEcs>(
+    c: PlayerAnimController,
+    mut app: game.App,
+    ecs: E,
+    server_id: i32,
+) -> Option<PlayerSeqState> needs { host.Log, host.Clock, host.Cache } {
+    let index: i32 = match ecs.pac_index_for_server_id(server_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if !content.sits(ecs.pac_get_anim_movement_seq_id(index)) {
+        return .None
+    }
+    let seq_id: i32 = ecs.pac_get_anim_seq_id(index)
+    if seq_id < 0 {
+        return .None
+    }
+    .Some(PlayerSeqState { seq_id: seq_id, frame: content.holding_frame(mut app, seq_id) })
+}
+
+pub fn PlayerAnimController.get_movement_sequence_state(
+    c: PlayerAnimController,
+    server_id: i32,
+) -> Option<PlayerMovementSeqState> {
+    if server_id < 0 {
+        return .None
+    }
+    match c.movement_states.lookup(server_id) {
+        .Some(s) => {
+            if s.seq_id < 0 { .None } else { .Some(s) }
+        }
+        .None => .None,
+    }
+}
+
+pub fn PlayerAnimController.set_animation<E: PlayerAnimEcs>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    server_id: i32,
+    sequence: i32,
+) {
+    let index: i32 = match ecs.pac_index_for_server_id(server_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let state: PlayerSeqState = PlayerSeqState {
+        seq_id: sequence,
+        frame: ecs.pac_get_anim_seq_frame(index),
+        frame_cycle: ecs.pac_get_anim_seq_frame_cycle(index),
+        delay: ecs.pac_get_anim_seq_delay(index),
+        loop_counter: c.state_for(server_id).loop_counter,
+    }
+    c.save_state(server_id, state)
+    ecs.pac_set_anim_action_seq_id(index, sequence)
+}
+
+pub fn PlayerAnimController.set_action_frame<E: PlayerAnimEcs>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    server_id: i32,
+    frame: i32,
+) {
+    let state: PlayerSeqState = c.state_for(server_id)
+    state.frame = frame
+    c.save_state(server_id, state)
+    match ecs.pac_index_for_server_id(server_id) {
+        .Some(index) => ecs.pac_set_anim_seq_frame(index, frame),
+        .None => {}
+    }
+}
+
+pub fn PlayerAnimController.set_movement_frame<E: PlayerAnimEcs>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    server_id: i32,
+    frame: i32,
+) {
+    let state: PlayerMovementSeqState = c.movement_state_for(server_id)
+    match ecs.pac_index_for_server_id(server_id) {
+        .Some(index) => state.seq_id = ecs.pac_get_anim_movement_seq_id(index),
+        .None => {}
+    }
+    state.frame = frame
+    c.save_movement_state(server_id, state)
+}
+
+pub fn PlayerAnimController.release<E: PlayerAnimEcs>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    server_id: i32,
+) {
+    if server_id < 0 {
+        return
+    }
+    match c.states.lookup(server_id) {
+        .Some(_) => {
+            clear_sequence(mut ecs, server_id)
+        }
+        .None => {}
+    }
+    c.states.remove(server_id)
+    c.movement_states.remove(server_id)
+    let _ = c.sound_frames.remove(server_id)
+}
+
+pub fn PlayerAnimController.reset<E: PlayerAnimEcs>(mut c: PlayerAnimController, mut ecs: E) {
+    for server_id in c.states.keys().view_of() {
+        clear_sequence(mut ecs, server_id)
+    }
+    c.states = std.Map.new()
+    c.movement_states = std.Map.new()
+    c.sound_frames = std.Map.new()
+}
+
+// --- stepping ---
+
+pub fn PlayerAnimController.step_active_sequence<E: PlayerAnimEcs, L: SeqTypeLookup>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    mut seqs: L,
+    server_id: i32,
+    state: PlayerSeqState,
+) -> PlayerSeqState {
+    let seq_type: rs.config.seqtype.SeqType = match safe_load_seq_type(mut seqs, state.seq_id) {
+        .Some(t) => t,
+        .None => return clear_sequence(mut ecs, server_id),
+    }
+    if seq_type.is_skeletal_seq() {
+        c.step_cached_sequence(mut ecs, server_id, state, seq_type)
+    } else if !seq_type.frame_ids.is_empty() {
+        c.step_frame_sequence(mut ecs, server_id, state, seq_type)
+    } else {
+        clear_sequence(mut ecs, server_id)
+    }
+}
+
+pub fn PlayerAnimController.step_frame_sequence<E: PlayerAnimEcs>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    server_id: i32,
+    state: PlayerSeqState,
+    seq_type: rs.config.seqtype.SeqType,
+) -> PlayerSeqState {
+    let frame_count: i32 = seq_type.frame_ids.len().to_i32()
+    if frame_count <= 0 {
+        return clear_sequence(mut ecs, server_id)
+    }
+
+    let frame0: i32 = state.frame
+    let cycle0: i32 = state.frame_cycle + 1
+    let loop_counter0: i32 = state.loop_counter
+
+    let frame1: i32 = frame0
+    let cycle1: i32 = cycle0
+    if frame1 < frame_count {
+        let len: i32 = seq_type.get_frame_length(frame1)
+        if cycle1 > len {
+            cycle1 = 1
+            frame1 += 1
+        }
+    }
+
+    if frame1 >= frame_count {
+        frame1 -= seq_type.frame_step
+        let loop_counter1: i32 = loop_counter0 + 1
+        let max_loops: i32 = if seq_type.max_loops < 0 { 0 } else { seq_type.max_loops }
+        if loop_counter0 + 1 >= max_loops {
+            return clear_sequence(mut ecs, server_id)
+        }
+        if frame1 < 0 || frame1 >= frame_count {
+            return clear_sequence(mut ecs, server_id)
+        }
+        // fallthrough with the looped frame below
+        let stepped: PlayerSeqState = PlayerSeqState {
+            seq_id: state.seq_id,
+            frame: frame1,
+            frame_cycle: cycle1,
+            delay: state.delay,
+            loop_counter: loop_counter1,
+        }
+        if state.loop_counter != loop_counter1 {
+            c.write_ecs_loop(mut ecs, server_id, stepped)
+        }
+        return stepped
+    }
+
+    let stepped: PlayerSeqState = PlayerSeqState {
+        seq_id: state.seq_id,
+        frame: frame1,
+        frame_cycle: cycle1,
+        delay: state.delay,
+        loop_counter: loop_counter0,
+    }
+    if state.loop_counter != loop_counter0 {
+        c.write_ecs_loop(mut ecs, server_id, stepped)
+    }
+    stepped
+}
+
+pub fn PlayerAnimController.step_cached_sequence<E: PlayerAnimEcs>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    server_id: i32,
+    state: PlayerSeqState,
+    seq_type: rs.config.seqtype.SeqType,
+) -> PlayerSeqState {
+    let duration: i32 = seq_type.get_skeletal_duration()
+    if duration <= 0 {
+        return clear_sequence(mut ecs, server_id)
+    }
+
+    let frame0: i32 = state.frame + 1
+    let loop_counter0: i32 = state.loop_counter
+
+    if frame0 >= duration {
+        let frame1: i32 = frame0 - seq_type.frame_step
+        let loop_counter1: i32 = loop_counter0 + 1
+        let max_loops: i32 = if seq_type.max_loops < 0 { 0 } else { seq_type.max_loops }
+        if loop_counter1 >= max_loops {
+            return clear_sequence(mut ecs, server_id)
+        }
+        if frame1 < 0 || frame1 >= duration {
+            return clear_sequence(mut ecs, server_id)
+        }
+        let stepped: PlayerSeqState = PlayerSeqState {
+            seq_id: state.seq_id,
+            frame: frame1,
+            frame_cycle: 0,
+            delay: state.delay,
+            loop_counter: loop_counter1,
+        }
+        if state.loop_counter != loop_counter1 {
+            c.write_ecs_loop(mut ecs, server_id, stepped)
+        }
+        return stepped
+    }
+
+    let stepped: PlayerSeqState = PlayerSeqState {
+        seq_id: state.seq_id,
+        frame: frame0,
+        frame_cycle: 0,
+        delay: state.delay,
+        loop_counter: loop_counter0,
+    }
+    if state.loop_counter != loop_counter0 {
+        c.write_ecs_loop(mut ecs, server_id, stepped)
+    }
+    stepped
+}
+
+fn clear_sequence<E: PlayerAnimEcs>(mut ecs: E, server_id: i32) -> PlayerSeqState {
+    let cleared: PlayerSeqState = PlayerSeqState {}
+    write_ecs_full(mut ecs, server_id, cleared, true)
+    cleared
+}
+
+pub fn PlayerAnimController.step_movement_sequence<E: PlayerAnimEcs, L: SeqTypeLookup>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    mut seqs: L,
+    server_id: i32,
+    ecs_index: i32,
+) {
+    let next_seq_id: i32 = ecs.pac_get_anim_movement_seq_id(ecs_index)
+    let state: PlayerMovementSeqState = c.movement_state_for(server_id)
+    if state.seq_id != next_seq_id {
+        // Movement frames are NOT reset on seq change; bounds checks in
+        // stepping reset if needed.
+        state.seq_id = next_seq_id
+    }
+
+    if state.seq_id < 0 {
+        // Keep state coherent for cleared sequences.
+        if state.frame != 0 || state.frame_cycle != 0 || state.loop_counter != 0 {
+            c.save_movement_state(server_id, PlayerMovementSeqState { seq_id: state.seq_id })
+            return
+        }
+        c.save_movement_state(server_id, state)
+        return
+    }
+
+    let seq_type: rs.config.seqtype.SeqType = match safe_load_seq_type(mut seqs, state.seq_id) {
+        .Some(t) => t,
+        .None => {
+            c.save_movement_state(server_id, PlayerMovementSeqState {})
+            return
+        }
+    }
+
+    if seq_type.is_skeletal_seq() {
+        c.save_movement_state(server_id, step_movement_cached_sequence(state, seq_type))
+    } else if !seq_type.frame_ids.is_empty() {
+        c.save_movement_state(server_id, step_movement_frame_sequence(state, seq_type))
+    } else {
+        c.save_movement_state(server_id, PlayerMovementSeqState {})
+    }
+}
+
+fn step_movement_frame_sequence(
+    state: PlayerMovementSeqState,
+    seq_type: rs.config.seqtype.SeqType,
+) -> PlayerMovementSeqState {
+    let frame_count: i32 = seq_type.frame_ids.len().to_i32()
+    if frame_count <= 0 {
+        return PlayerMovementSeqState {}
+    }
+
+    let frame0: i32 = state.frame
+    let cycle0: i32 = state.frame_cycle + 1
+    let loop_counter0: i32 = state.loop_counter
+
+    let frame1: i32 = frame0
+    let cycle1: i32 = cycle0
+    let loop_counter1: i32 = loop_counter0
+    if frame1 < frame_count {
+        let len: i32 = seq_type.get_frame_length(frame1)
+        if cycle1 > len {
+            cycle1 = 1
+            frame1 += 1
+        }
+    }
+
+    if frame1 >= frame_count {
+        if seq_type.frame_step > 0 {
+            frame1 -= seq_type.frame_step
+            if seq_type.looping {
+                loop_counter1 += 1
+            }
+            let max_loops: i32 = if seq_type.max_loops < 0 { 0 } else { seq_type.max_loops }
+            let should_reset: bool = frame1 < 0 || frame1 >= frame_count || (seq_type.looping && loop_counter1 >= max_loops)
+            if should_reset {
+                frame1 = 0
+                cycle1 = 0
+                loop_counter1 = 0
+            }
+        } else {
+            frame1 = 0
+            cycle1 = 0
+            loop_counter1 = 0
+        }
+    }
+
+    PlayerMovementSeqState {
+        seq_id: state.seq_id,
+        frame: frame1,
+        frame_cycle: cycle1,
+        loop_counter: loop_counter1,
+    }
+}
+
+fn step_movement_cached_sequence(
+    state: PlayerMovementSeqState,
+    seq_type: rs.config.seqtype.SeqType,
+) -> PlayerMovementSeqState {
+    let duration: i32 = seq_type.get_skeletal_duration()
+    if duration <= 0 {
+        return PlayerMovementSeqState {}
+    }
+
+    let frame0: i32 = state.frame + 1
+    let loop_counter0: i32 = state.loop_counter
+
+    let frame1: i32 = frame0
+    let loop_counter1: i32 = loop_counter0
+    if frame1 >= duration {
+        if seq_type.frame_step > 0 {
+            frame1 -= seq_type.frame_step
+            if seq_type.looping {
+                loop_counter1 += 1
+            }
+            let max_loops: i32 = if seq_type.max_loops < 0 { 0 } else { seq_type.max_loops }
+            let should_reset: bool = frame1 < 0 || frame1 >= duration || (seq_type.looping && loop_counter1 >= max_loops)
+            if should_reset {
+                frame1 = 0
+                loop_counter1 = 0
+            }
+        } else {
+            frame1 = 0
+            loop_counter1 = 0
+        }
+    }
+
+    PlayerMovementSeqState {
+        seq_id: state.seq_id,
+        frame: frame1,
+        frame_cycle: 0,
+        loop_counter: loop_counter1,
+    }
+}
+
+// --- ECS writes ---
+
+fn write_ecs_full<E: PlayerAnimEcs>(
+    mut ecs: E,
+    server_id: i32,
+    state: PlayerSeqState,
+    seq_changed: bool,
+) {
+    let idx: i32 = match ecs.pac_index_for_server_id(server_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if seq_changed {
+        ecs.pac_set_anim_seq_id(idx, state.seq_id)
+    }
+    ecs.pac_set_anim_seq_delay(idx, state.delay)
+    ecs.pac_set_anim_loop_counter(idx, state.loop_counter)
+    ecs.pac_set_anim_seq_frame(idx, state.frame)
+    ecs.pac_set_anim_seq_frame_cycle(idx, state.frame_cycle)
+}
+
+pub fn PlayerAnimController.write_ecs_full<E: PlayerAnimEcs>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    server_id: i32,
+    state: PlayerSeqState,
+    seq_changed: bool,
+) {
+    write_ecs_full(mut ecs, server_id, state, seq_changed)
+}
+
+pub fn PlayerAnimController.write_ecs_delay<E: PlayerAnimEcs>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    server_id: i32,
+    state: PlayerSeqState,
+) {
+    let idx: i32 = match ecs.pac_index_for_server_id(server_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    ecs.pac_set_anim_seq_delay(idx, state.delay)
+}
+
+pub fn PlayerAnimController.write_ecs_loop<E: PlayerAnimEcs>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    server_id: i32,
+    state: PlayerSeqState,
+) {
+    let idx: i32 = match ecs.pac_index_for_server_id(server_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    ecs.pac_set_anim_loop_counter(idx, state.loop_counter)
+}
+
+pub fn PlayerAnimController.write_ecs_delay_and_loop<E: PlayerAnimEcs>(
+    mut c: PlayerAnimController,
+    mut ecs: E,
+    server_id: i32,
+    state: PlayerSeqState,
+) {
+    let idx: i32 = match ecs.pac_index_for_server_id(server_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    ecs.pac_set_anim_seq_delay(idx, state.delay)
+    ecs.pac_set_anim_loop_counter(idx, state.loop_counter)
+    ecs.pac_set_anim_seq_frame(idx, state.frame)
+    ecs.pac_set_anim_seq_frame_cycle(idx, state.frame_cycle)
+}
+
+@overflow(wrap)
+fn frame_key(seq_id: i32, frame: i32) -> i32 {
+    seq_id * 65536 + (frame & 0xffff)
+}

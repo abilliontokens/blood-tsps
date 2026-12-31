@@ -1,0 +1,320 @@
+// Port of render/render/overlays4.ts: server-event registration for health
+// bars, hitsplats and spot animations, the player idle-sequence bound, and
+// the per-frame actor tile selection. Methods on
+// render.WebGLOsrsRenderer (TS `host.`); `host.osrsClient.*` becomes `app.*`.
+// The TS try/catch around gfx spawns is dropped (the gfx calls do not fail).
+namespace render
+
+/// One NPC health-bar update event (`registerNpcHealthBarUpdate`'s `bar`).
+pub struct NpcHealthBarUpdate {
+    pub id: i32
+    pub cycle: i32
+    pub health: i32
+    pub health2: i32
+    pub cycle_offset: i32
+    pub removed: Option<bool> = .None
+}
+
+/// TS `registerNpcHealthBarUpdate`'s event argument.
+pub struct NpcHealthBarUpdateEvent {
+    pub server_id: i32
+    pub bar: NpcHealthBarUpdate
+}
+
+/// TS registerNpcHealthBarUpdate.
+pub fn WebGLOsrsRenderer.register_npc_health_bar_update(mut r: render.WebGLOsrsRenderer, event: NpcHealthBarUpdateEvent) {
+    let server_id: i32 = event.server_id
+    if server_id <= 0 {
+        return
+    }
+    let def_id: i32 = event.bar.id
+    if event.bar.removed ?? false {
+        let actor: game.actor.ActorHealthBarsState = match r.npc_health_bars.get_cloned(server_id) {
+            .Some(a) => a,
+            .None => return
+        }
+        r.actor_remove_health_bar(mut actor, def_id)
+        if actor.bars.is_empty() {
+            let _ = r.npc_health_bars.remove(server_id)
+        } else {
+            r.npc_health_bars.insert(server_id, move actor)
+        }
+        return
+    }
+
+    let state: game.actor.ActorHealthBarsState = match r.npc_health_bars.get_cloned(server_id) {
+        .Some(a) => a,
+        .None => r.ensure_actor_health_bars(mut r.npc_health_bars, server_id)
+    }
+    let update: game.actor.HealthBarUpdateState = game.actor.HealthBarUpdateState {
+        cycle: event.bar.cycle,
+        health: event.bar.health,
+        health2: event.bar.health2,
+        cycle_offset: event.bar.cycle_offset
+    }
+    r.actor_add_health_bar(mut state, def_id, update)
+    r.npc_health_bars.insert(server_id, move state)
+}
+
+/// TS clearNpcHealthBars.
+pub fn WebGLOsrsRenderer.clear_npc_health_bars(mut r: render.WebGLOsrsRenderer, server_id: i32) {
+    let _ = r.npc_health_bars.remove(server_id)
+}
+
+/// TS clearPlayerHealthBars.
+pub fn WebGLOsrsRenderer.clear_player_health_bars(mut r: render.WebGLOsrsRenderer, server_id: i32) {
+    let _ = r.player_health_bars.remove(server_id)
+}
+
+/// TS registerHitsplat. Timing is in client cycles (20 ms each).
+pub fn WebGLOsrsRenderer.register_hitsplat(mut r: render.WebGLOsrsRenderer, mut app: game.App, event: game.HitsplatEventPayload) needs { host.Cache, host.Log, host.Clock } {
+    let client_cycle: i32 = network.server_connection.timing.get_client_cycle(mut app)
+
+    let delay_cycles: i32 = match event.delay_cycles {
+        .Some(v) => if v > 0 { v } else { 0 },
+        .None => 0
+    }
+
+    // Preserve raw value parity (`-1` is meaningful for sentinel no-type hitsplats).
+    let damage: i32 = event.damage
+    let type_: i32 = match event.style {
+        .Some(v) => v,
+        .None => -1
+    }
+    let type2: i32 = match event.type2 {
+        .Some(v) => v,
+        .None => -1
+    }
+    let damage2: i32 = match event.damage2 {
+        .Some(v) => v,
+        .None => -1
+    }
+    let target_id: i32 = event.target_id
+    if event.target_kind == .Player {
+        if target_id > 0 {
+            let controlled_id: i32 = app.controlled_player_server_id
+            if controlled_id <= 0 {
+                r.pending_controlled_player_server_id = .Some(target_id)
+            } else if r.pending_controlled_player_server_id.is_some() {
+                r.pending_controlled_player_server_id = .None
+            }
+        }
+        let state: game.actor.ActorHitsplatState = render.ensure_hitsplat_state(mut r.player_hitsplats, target_id)
+        r.add_hit_splat_osrs(mut app, mut state, type_, damage, type2, damage2, client_cycle, delay_cycles)
+        r.player_hitsplats.insert(target_id, state)
+    } else {
+        let state: game.actor.ActorHitsplatState = render.ensure_hitsplat_state(mut r.npc_hitsplats, target_id)
+        r.add_hit_splat_osrs(mut app, mut state, type_, damage, type2, damage2, client_cycle, delay_cycles)
+        r.npc_hitsplats.insert(target_id, state)
+    }
+    // Use client cycle for trim operations too
+    r.trim_hitsplats(mut app, client_cycle)
+    r.trim_health_bars(mut app, client_cycle)
+}
+
+/// TS registerSpotAnimation.
+pub fn WebGLOsrsRenderer.register_spot_animation(mut r: render.WebGLOsrsRenderer, mut app: game.App, event: game.sync.PlayerSpotAnimationEvent) needs { host.Clock, host.Log, host.Cache } {
+    let sid: i32 = event.server_id
+    let spot_id: i32 = event.spot_id
+    let slot: Option<i32> = match event.slot {
+        .Some(v) => .Some(v & 0xff),
+        .None => .None
+    }
+    let manager: render.gfx.GfxManager = match r.gfx_manager.take() {
+        .Some(m) => m,
+        .None => return
+    }
+    let renderer: render.gfx.GfxRenderer = match r.gfx_renderer.take() {
+        .Some(gr) => gr,
+        .None => {
+            r.gfx_manager = .Some(move manager)
+            return
+        }
+    }
+    if spot_id < 0 {
+        let clear_slot: i32 = slot ?? 0
+        manager.clear_attached_slot_player(mut app, sid, .Some(clear_slot))
+    } else {
+        let offset_tiles: f64 = event.height.to_f64() / 128.0
+        let anchor: render.gfx.GfxAnchor = if offset_tiles != 0.0 { .Offset } else { .Ground }
+        let y_offset: Option<f64> = if offset_tiles != 0.0 { .Some(offset_tiles) } else { .None }
+        let cycle: i32 = network.server_connection.timing.get_client_cycle(mut app)
+        let _id: i32 = manager.spawn_attached_to_player(mut app, mut renderer.cache, spot_id, sid, anchor, y_offset, false, .Some(event.start_cycle), slot, cycle)
+    }
+    r.gfx_renderer = .Some(move renderer)
+    r.gfx_manager = .Some(move manager)
+}
+
+/// TS clearNpcSpotAnimations.
+pub fn WebGLOsrsRenderer.clear_npc_spot_animations(mut r: render.WebGLOsrsRenderer, mut app: game.App, server_id: i32) {
+    match r.gfx_manager.take() {
+        .Some(manager) => {
+            let manager = manager
+            manager.remove_actor_instances(mut app, .Npc, server_id)
+            r.gfx_manager = .Some(move manager)
+        }
+        .None => {}
+    }
+}
+
+/// TS registerNpcSpotAnimation.
+pub fn WebGLOsrsRenderer.register_npc_spot_animation(mut r: render.WebGLOsrsRenderer, mut app: game.App, event: game.NpcSpotAnimationEvent) needs { host.Clock, host.Log, host.Cache } {
+    let sid: i32 = event.npc_server_id
+    let spot_id: i32 = event.spot_id
+    let slot: i32 = match event.slot {
+        .Some(v) => v & 0xff,
+        .None => 0
+    }
+    let manager: render.gfx.GfxManager = match r.gfx_manager.take() {
+        .Some(m) => m,
+        .None => return
+    }
+    let renderer: render.gfx.GfxRenderer = match r.gfx_renderer.take() {
+        .Some(gr) => gr,
+        .None => {
+            r.gfx_manager = .Some(move manager)
+            return
+        }
+    }
+    if spot_id < 0 {
+        manager.clear_attached_slot_npc(mut app, sid, .Some(slot))
+    } else {
+        let offset_tiles: f64 = event.height.to_f64() / 128.0
+        let anchor: render.gfx.GfxAnchor = if offset_tiles != 0.0 { .Offset } else { .Ground }
+        let y_offset: Option<f64> = if offset_tiles != 0.0 { .Some(offset_tiles) } else { .None }
+        let cycle: i32 = network.server_connection.timing.get_client_cycle(mut app)
+        let _id: i32 = manager.spawn_attached_to_npc(mut app, mut renderer.cache, spot_id, sid, anchor, y_offset, false, .Some(event.start_cycle), .Some(slot), cycle)
+    }
+    r.gfx_renderer = .Some(move renderer)
+    r.gfx_manager = .Some(move manager)
+}
+
+/// TS registerWorldSpotAnimation.
+pub fn WebGLOsrsRenderer.register_world_spot_animation(mut r: render.WebGLOsrsRenderer, mut app: game.App, event: game.WorldSpotAnimationEvent) -> Option<i32> needs { host.Clock, host.Log, host.Cache } {
+    let height_units: i32 = event.height ?? 0
+    let height_tiles: Option<f64> = if height_units != 0 { .Some(height_units.to_f64() / 128.0) } else { .None }
+    let loop_: bool = event.looped
+    let level: i32 = event.level ?? 0
+    let manager: render.gfx.GfxManager = match r.gfx_manager.take() {
+        .Some(m) => m,
+        .None => return .None
+    }
+    let renderer: render.gfx.GfxRenderer = match r.gfx_renderer.take() {
+        .Some(gr) => gr,
+        .None => {
+            r.gfx_manager = .Some(move manager)
+            return .None
+        }
+    }
+    let cycle: i32 = network.server_connection.timing.get_client_cycle(mut app)
+    let id: i32 = manager.spawn_at_tile(mut app, mut renderer.cache, event.spot_id, event.tile_x, event.tile_y, level, height_tiles, .Some(event.start_cycle), loop_, host.Clock.now_ms(), cycle)
+    r.gfx_renderer = .Some(move renderer)
+    r.gfx_manager = .Some(move manager)
+    .Some(id)
+}
+
+/// TS killWorldSpotAnimation.
+pub fn WebGLOsrsRenderer.kill_world_spot_animation(mut r: render.WebGLOsrsRenderer, mut app: game.App, id: i32) {
+    match r.gfx_manager.take() {
+        .Some(manager) => {
+            let manager = manager
+            manager.kill(mut app, id)
+            r.gfx_manager = .Some(move manager)
+        }
+        .None => {}
+    }
+}
+
+/// TS resolvePlayerIdleSeqMaxId.
+pub fn WebGLOsrsRenderer.resolve_player_idle_seq_max_id(mut r: render.WebGLOsrsRenderer, app: game.App) -> i32 {
+    if r.player_idle_seq_max_id >= 0 {
+        return r.player_idle_seq_max_id
+    }
+    let fallback_max: i32 = 12000
+    let max_id: i32 = fallback_max
+    let seq_loader = app.seq_type_loader.clone()
+    let count: i32 = seq_loader.get_count(app.sampled_animations)
+    if count > 0 {
+        max_id = count - 1
+        if max_id < 0 {
+            max_id = 0
+        }
+    }
+    r.player_idle_seq_max_id = max_id
+    max_id
+}
+
+/// TS ensureActorTileSelectionForFrame.
+pub fn WebGLOsrsRenderer.ensure_actor_tile_selection_for_frame(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Log, host.Cache, host.Clock } {
+    r.reset_actor_tile_selection_frame_if_needed()
+    if r.frame_actor_tile_selection_built {
+        return
+    }
+
+    r.frame_actor_tile_selection_built = true
+
+    let render_self: bool = app.render_self
+    let controlled_server_id: i32 = app.controlled_player_server_id
+    let controlled_pid: Option<i32> = if controlled_server_id > 0 {
+        app.player_ecs.get_index_for_server_id(controlled_server_id)
+    } else {
+        .None
+    }
+
+    match controlled_pid {
+        .Some(pid) => {
+            if render_self && r.is_player_scene_tile_marker_candidate(app, pid) {
+                r.register_player_scene_tile_candidate(mut app, pid, 5)
+            }
+        }
+        .None => {}
+    }
+
+    let combat_target_pid: Option<i32> = r.get_combat_target_player_ecs_index(app)
+    match combat_target_pid {
+        .Some(pid) => {
+            let is_controlled: bool = match controlled_pid {
+                .Some(c) => pid == c,
+                .None => false
+            }
+            if !is_controlled && r.is_player_scene_tile_marker_candidate(app, pid) {
+                r.register_player_scene_tile_candidate(mut app, pid, 4)
+            }
+        }
+        .None => {}
+    }
+
+    let renderable_npc_ids: std.Set<i32> = r.collect_renderable_npc_ids(mut app)
+    r.register_npc_scene_tile_candidates_by_priority(mut app, .First, 3, renderable_npc_ids.clone())
+
+    let active_server_ids: Vec<i32> = app.player_ecs.get_all_server_ids()
+    active_server_ids.sort()
+    for server_id in active_server_ids.view_of() {
+        let pid: Option<i32> = app.player_ecs.get_index_for_server_id(server_id)
+        let player_pid: i32 = match pid {
+            .Some(p) => p,
+            .None => continue
+        }
+        let is_controlled: bool = match controlled_pid {
+            .Some(c) => player_pid == c,
+            .None => false
+        }
+        if is_controlled {
+            continue
+        }
+        let is_combat_target: bool = match combat_target_pid {
+            .Some(c) => player_pid == c,
+            .None => false
+        }
+        if is_combat_target {
+            continue
+        }
+        if !r.is_player_scene_tile_marker_candidate(app, player_pid) {
+            continue
+        }
+        r.register_player_scene_tile_candidate(mut app, player_pid, 2)
+    }
+
+    r.register_npc_scene_tile_candidates_by_priority(mut app, .Default, 1, renderable_npc_ids.clone())
+    r.register_npc_scene_tile_candidates_by_priority(mut app, .Last, 0, renderable_npc_ids)
+}

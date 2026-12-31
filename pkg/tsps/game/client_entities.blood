@@ -1,0 +1,227 @@
+namespace game
+
+// OsrsClient WORLDENTITY_INFO handling: per-tick world-entity lifecycle
+// (truncation despawns, surviving-entity position/mask updates, new spawns),
+// the replaced-boat grace period, and putting the local player in the world
+// view of the boat whose deck they stand in.
+
+/// Process a WORLDENTITY_INFO packet — per-tick world entity lifecycle update.
+///
+/// 1. Truncation: entities beyond oldCount in the previous active list are
+///    despawned (or kept briefly when a replacement spawned where they were).
+/// 2. Per-entity update: 0=despawn, 1=no change, 2=queuePosition, 3=setPosition.
+/// 3. Mask updates (animation, action mask) applied per entity.
+/// 4. New spawns appended (scene data already loaded via REBUILD_WORLDENTITY).
+pub fn App.handle_world_entity_info(mut app: game.App, payload: network.server_connection.types.WorldEntityInfoPayload) needs { host.Log, host.Cache, host.Clock } {
+    app.finish_replaced_world_entities()
+    let prev = app.active_world_entity_ids.clone()
+    let next: Vec<i32> = []
+    let idx: i32 = 0
+    while idx < prev.len().to_i32() {
+        let entity_id = prev[idx.to_u64()]
+        if idx >= payload.old_count {
+            // Phase 1: truncation — despawn entities beyond oldCount.
+            app.despawn_world_entity_after_info(entity_id, payload.new_spawns.view_of())
+            idx += 1
+            continue
+        }
+        if idx.to_u64() >= payload.old_updates.len() {
+            // The wire guarantees oldUpdates.len() == oldCount; keep the
+            // entity rather than trap if it ever does not.
+            next.push(entity_id)
+            idx += 1
+            continue
+        }
+        let upd = payload.old_updates[idx.to_u64()].clone()
+        if upd.update_type == 0 {
+            app.despawn_world_entity_after_info(entity_id, payload.new_spawns.view_of())
+            idx += 1
+            continue
+        }
+        next.push(entity_id)
+        match app.world_view_manager.take_world_entity(entity_id) {
+            .Some(entity) => {
+                if upd.update_type >= 2 {
+                    if upd.position_delta is .Some(delta) {
+                        let target = if entity.pending_path_step_count == 0 { entity.position.clone() } else { entity.path_steps[0].position.clone() }
+                        let raw_orientation: f64 = target.orientation + delta.orientation.to_f64()
+                        let new_position = game.worldview.Position {
+                            x: target.x + delta.x.to_f64(),
+                            y: target.y + delta.y.to_f64(),
+                            z: target.z + delta.z.to_f64(),
+                            orientation: if raw_orientation >= 2048.0 { raw_orientation - 2048.0 } else if raw_orientation < 0.0 { raw_orientation + 2048.0 } else { raw_orientation },
+                        }
+                        if upd.update_type == 2 {
+                            entity.queue_position(new_position, network.server_connection.timing.get_client_cycle(mut app))
+                        } else {
+                            entity.set_position(new_position)
+                        }
+                    }
+                }
+                if upd.mask is .Some(mask) {
+                    app.apply_world_entity_mask(entity_id, mut entity, mask)
+                }
+                app.world_view_manager.put_world_entity(entity_id, entity)
+            },
+            .None => {},
+        }
+        idx += 1
+    }
+
+    // Phase 3: register new spawns (scene data already loaded via
+    // REBUILD_WORLDENTITY). One reusing a replaced boat's index has already
+    // rebuilt its scene in place.
+    for spawn in payload.new_spawns.view_of() {
+        let _ = app.replaced_world_entities.remove(spawn.entity_index)
+        next.push(spawn.entity_index)
+        match app.world_view_manager.take_world_entity(spawn.entity_index) {
+            .Some(entity) => {
+                entity.draw_mode = spawn.draw_mode
+                entity.set_position(game.worldview.Position { x: spawn.position.x.to_f64(), y: spawn.position.y.to_f64(), z: spawn.position.z.to_f64(), orientation: spawn.position.orientation.to_f64() })
+                if spawn.mask is .Some(mask) {
+                    app.apply_world_entity_mask(spawn.entity_index, mut entity, mask)
+                }
+                app.world_view_manager.put_world_entity(spawn.entity_index, entity)
+            },
+            .None => {},
+        }
+    }
+
+    app.active_world_entity_ids = next
+}
+
+pub fn App.apply_world_entity_mask(mut app: game.App, entity_index: i32, mut entity: game.worldview.WorldEntity, mask: network.server_connection.types.WorldEntityMaskPayload) needs { host.Log, host.Cache, host.Clock } {
+    if mask.action_mask is .Some(action_mask) {
+        entity.action_mask = action_mask
+    }
+    if mask.animation_id is .Some(animation_id) {
+        let anim_id = if animation_id == 65535 { -1 } else { animation_id }
+        entity.sequence_animation_id = anim_id
+        entity.sequence_frame = mask.sequence_frame ?? 0
+        let config_id = entity.config_id
+        match move app.renderer {
+            .Some(renderer) => {
+                app.renderer = .None
+                match move renderer.world_entity_animator {
+                    .Some(animator) => {
+                        renderer.world_entity_animator = .None
+                        animator.set_sequence_animation(entity_index, anim_id, config_id, network.server_connection.timing.get_client_cycle(mut app))
+                        renderer.world_entity_animator = match move renderer.world_entity_animator {
+                            .Some(existing) => {
+                                render.WorldEntityAnimator.release(move existing)
+                                .Some(move animator)
+                            },
+                            .None => .Some(move animator),
+                        }
+                    },
+                    .None => { renderer.world_entity_animator = .None },
+                }
+                app.renderer = match move app.renderer {
+                    .Some(existing) => {
+                        render.WebGLOsrsRenderer.release(move existing)
+                        .Some(move renderer)
+                    },
+                    .None => .Some(move renderer),
+                }
+            },
+            .None => { app.renderer = .None },
+        }
+    }
+}
+
+pub fn App.despawn_world_entity_after_info(mut app: game.App, entity_index: i32, new_spawns: [network.server_connection.types.WorldEntityNewSpawn]) needs { host.Log } {
+    let replacements = app.replacements_for(entity_index, new_spawns)
+    if replacements.is_empty() {
+        app.despawn_world_entity(entity_index)
+    } else {
+        app.replaced_world_entities.insert(entity_index, game.ReplacedWorldEntity { replacements, until: app.now_ms + 5000.0 })
+    }
+}
+
+/// New spawns within a few tiles of where a despawned entity was: its replacements.
+pub fn App.replacements_for(app: game.App, entity_index: i32, new_spawns: [network.server_connection.types.WorldEntityNewSpawn]) -> Vec<i32> {
+    let .Some(entity) = app.world_view_manager.get_world_entity(entity_index) else { return [] }
+    let near: i32 = 8 * 128
+    let out: Vec<i32> = []
+    for spawn in new_spawns {
+        if spawn.entity_index == entity_index { continue }
+        if std.i32.abs(spawn.position.x - entity.position.x.to_i32()) <= near && std.i32.abs(spawn.position.z - entity.position.z.to_i32()) <= near {
+            out.push(spawn.entity_index)
+        }
+    }
+    out
+}
+
+/// Removes replaced boats whose replacement's deck is drawn now (or that
+/// waited too long).
+pub fn App.finish_replaced_world_entities(mut app: game.App) needs { host.Log } {
+    for entity_index in app.replaced_world_entities.keys() {
+        let .Some(entry) = app.replaced_world_entities.get_cloned(entity_index) else { continue }
+        let drawn = false
+        match move app.renderer {
+            .Some(renderer) => {
+                for replacement in entry.replacements.view_of() {
+                    if renderer.get_overlay_map_for_entity(replacement).is_some() {
+                        drawn = true
+                        break
+                    }
+                }
+                app.renderer = .Some(move renderer)
+            },
+            .None => { app.renderer = .None },
+        }
+        if drawn || app.now_ms > entry.until {
+            let _ = app.replaced_world_entities.remove(entity_index)
+            app.despawn_world_entity(entity_index)
+        }
+    }
+}
+
+pub fn App.despawn_world_entity(mut app: game.App, entity_index: i32) needs { host.Log } {
+    host.Log.line("[OsrsClient] Despawning world entity $entity_index")
+    // Before the world view goes: its bounds say which added locs were the boat's.
+    match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            renderer.clear_world_entity_locs(mut app, entity_index)
+            renderer.clear_world_entity(mut app, entity_index)
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move renderer)
+                },
+                .None => .Some(move renderer),
+            }
+        },
+        .None => { app.renderer = .None },
+    }
+    if app.controlled_player_server_id >= 0 {
+        if app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) is .Some(local_idx) {
+            // Only a boat the local player is on takes them off it; other
+            // boats come and go.
+            if app.player_ecs.get_world_view_id(local_idx) == entity_index {
+                app.player_ecs.set_world_view_id(local_idx, -1)
+                app.world_view_manager.remove_player_from_world_view(entity_index, local_idx)
+            }
+        }
+    }
+}
+
+/// Puts the local player in the world view of the boat whose deck scene they
+/// stand in, or the main world (-1). The server sends every nearby boat's
+/// scene, so being sent a boat doesn't mean being on it; where the player
+/// stands decides.
+pub fn App.sync_local_world_view(mut app: game.App) {
+    if app.controlled_player_server_id < 0 { return }
+    let .Some(local_idx) = app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) else { return }
+    let .Some(tile) = app.player_sync_manager.get_server_tile(app, app.controlled_player_server_id) else { return }
+    let next = match app.world_view_manager.find_world_view_at(tile.tile_x, tile.tile_y) {
+        .Some(view) => if view.id != -1 { view.id } else { -1 },
+        .None => -1,
+    }
+    let current = app.player_ecs.get_world_view_id(local_idx)
+    if next == current { return }
+    if current >= 0 { app.world_view_manager.remove_player_from_world_view(current, local_idx) }
+    app.player_ecs.set_world_view_id(local_idx, next)
+    if next >= 0 { app.world_view_manager.add_player_to_world_view(next, local_idx) }
+}

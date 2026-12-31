@@ -1,0 +1,588 @@
+// Port of render/render/worldEntity.ts: world-entity overlay scenes (boat
+// decks drawn over the world), their load continuation, rebuild debouncing
+// and transforms. Methods on render.WebGLOsrsRenderer (TS `host.`);
+// `host.osrsClient.*` becomes `app.*`. The async deck build becomes a
+// registered job plus `complete_world_entity_load`; the 150 ms loc-rebuild
+// debounce is a host.Timer kind routed back to
+// `world_entity_loc_rebuild_timer_fired`.
+namespace render
+
+/// host.Timer kind for the world-entity loc-rebuild debounce (150 ms).
+pub const TIMER_WORLD_ENTITY_LOC_REBUILD: i32 = 3110
+
+/// One in-flight world-entity deck build (job id is the map key).
+pub struct PendingWorldEntityLoad {
+    pub entity_index: i32
+    pub load_token: i32
+    pub overlay_map_id: i32
+}
+
+fn world_entity_identity() -> Vec<f32> {
+    let m: js.Mat4 = js.Mat4.identity()
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < 16 {
+        out.push(m.m[i])
+        i += 1
+    }
+    out
+}
+
+fn world_entity_mat4_to_vec(m: js.Mat4) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < 16 {
+        out.push(m.m[i])
+        i += 1
+    }
+    out
+}
+
+fn world_entity_animator_transform(r: render.WebGLOsrsRenderer, entity_index: i32) -> Option<js.Mat4> {
+    match r.world_entity_animator {
+        .Some(animator) => animator.get_transform(entity_index),
+        .None => .None
+    }
+}
+
+/// TS loadWorldEntityScene (the synchronous start; the worker completion
+/// lands in `complete_world_entity_load`).
+pub fn WebGLOsrsRenderer.load_world_entity_scene(mut r: render.WebGLOsrsRenderer, mut app: game.App, entity_index: i32, template_chunks: Vec<Vec<Vec<i32>>>, region_x: i32, region_y: i32, world_x: i32, world_y: i32, size_x: i32, size_z: i32, extra_locs: Vec<render.WorldEntityExtraLoc>, config_id: i32 = -1, extra_npcs: Option<Vec<render.WorldEntityExtraNpc>> = .None, base_plane: i32 = 0) needs { host.Log, host.Jobs, host.Cache, host.Clock } {
+    if app.loaded_cache.is_none() {
+        return
+    }
+
+    let load_token: i32 = r.next_world_entity_load_token
+    r.next_world_entity_load_token += 1
+    r.world_entity_load_tokens.insert(entity_index, load_token)
+    let existing_entity: Option<game.worldview.WorldEntity> = app.world_view_manager.get_world_entity(entity_index)
+    // A rebuild (a facility built, deck locs changed) keeps the current deck drawn, placed
+    // and animating until the new one replaces it in place (MapManager.addMap), so the
+    // boat doesn't vanish while the new scene builds.
+    let previous: Option<render.WorldEntityOverlay> = r.world_entity_overlays.get_cloned(entity_index)
+    let rebuilding: bool = previous.is_some()
+
+    let scene_tiles_x: i32 = {
+        let first_row_len: i32 = if template_chunks.is_empty() {
+            13
+        } else if template_chunks[0].is_empty() {
+            13
+        } else {
+            template_chunks[0].len().to_i32()
+        }
+        first_row_len * 8
+    }
+    let scene_tiles_y: i32 = {
+        let inner_len: i32 = if template_chunks.is_empty() {
+            13
+        } else if template_chunks[0].is_empty() {
+            13
+        } else if template_chunks[0][0].is_empty() {
+            13
+        } else {
+            template_chunks[0][0].len().to_i32()
+        }
+        inner_len * 8
+    }
+    let scene_size_half: f64 = scene_tiles_x.to_f64() / 2.0
+    let entity_world_base_x: f64 = world_x.to_f64() - scene_size_half
+    let entity_world_base_y: f64 = world_y.to_f64() - scene_tiles_y.to_f64() / 2.0
+
+    // Use a unique mapX/Y for the overlay that won't collide with real map squares
+    let overlay_map_x: i32 = 200 + entity_index
+    let overlay_map_y: i32 = 200 + entity_index
+    let overlay_map_id: i32 = rs.map.get_map_square_id(overlay_map_x, overlay_map_y)
+    r.map_manager.loading_map_ids.insert(overlay_map_id)
+
+    host.Log.line("[render.WebGLOsrsRenderer] Loading world entity overlay: entity=${entity_index} config=${config_id} source=(${region_x},${region_y}) worldPos=(${world_x},${world_y}) renderBase=(${entity_world_base_x},${entity_world_base_y})")
+
+    let deck_height: Option<i32> = match previous.clone() {
+        .Some(prev) => {
+            if rebuilding && prev.config_id == config_id {
+                prev.deck_height
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    r.world_entity_overlays.insert(entity_index, render.WorldEntityOverlay {
+        entity_index,
+        config_id,
+        template_chunks: template_chunks.clone(),
+        region_x,
+        region_y,
+        world_x,
+        world_y,
+        size_x,
+        size_z,
+        extra_locs: extra_locs.clone(),
+        extra_npcs: extra_npcs.clone(),
+        base_plane,
+        deck_height
+    })
+
+    // Register with WorldViewManager
+    let base_x: i32 = js.to_int32(entity_world_base_x.floor())
+    let base_y: i32 = js.to_int32(entity_world_base_y.floor())
+    let view_extra_locs: Vec<game.worldview.WorldViewExtraLoc> = []
+    for loc in extra_locs.view_of() {
+        view_extra_locs.push(game.worldview.WorldViewExtraLoc {
+            id: loc.id,
+            x: loc.x,
+            y: loc.y,
+            level: loc.level,
+            shape: loc.shape,
+            rotation: loc.rotation
+        })
+    }
+    let view_extra_npcs: Option<Vec<game.worldview.WorldViewExtraNpc>> = match extra_npcs.clone() {
+        .Some(npcs) => {
+            let mapped: Vec<game.worldview.WorldViewExtraNpc> = []
+            for npc in npcs.view_of() {
+                mapped.push(game.worldview.WorldViewExtraNpc {
+                    id: npc.id,
+                    x: npc.x,
+                    y: npc.y,
+                    level: npc.level
+                })
+            }
+            .Some(mapped)
+        }
+        .None => .None
+    }
+    app.world_view_manager.create_world_view(entity_index, scene_tiles_x, scene_tiles_y, game.worldview.WorldViewOpts {
+        base_x: .Some(base_x),
+        base_y: .Some(base_y),
+        config_id: .Some(config_id),
+        template_chunks: .Some(template_chunks.clone()),
+        region_x: .Some(region_x),
+        region_y: .Some(region_y),
+        world_x: .Some(world_x),
+        world_y: .Some(world_y),
+        size_x_entity: .Some(size_x),
+        size_z_entity: .Some(size_z),
+        extra_locs: .Some(view_extra_locs),
+        extra_npcs: view_extra_npcs
+    }, existing_entity)
+
+    let config_changed: bool = match previous.clone() {
+        .Some(prev) => prev.config_id != config_id,
+        .None => false
+    }
+    if config_id >= 0 && (!rebuilding || config_changed) {
+        r.ensure_world_entity_animator(mut app)
+        match move r.world_entity_animator {
+            .Some(animator) => {
+                let animator = animator
+                animator.add_entity(entity_index, config_id, r.last_tick)
+                r.world_entity_animator = .Some(move animator)
+            }
+            .None => {
+                r.world_entity_animator = .None
+            }
+        }
+    }
+
+    // Collect extra locs from addedLocs that fall within the source region
+    let chunk_size: i32 = 8
+    let scene_base_x: i32 = (region_x - 6) * chunk_size
+    let scene_base_y: i32 = (region_y - 6) * chunk_size
+    let scene_max_x: i32 = scene_base_x + 13 * chunk_size
+    let scene_max_y: i32 = scene_base_y + 13 * chunk_size
+    let all_extra_locs: Vec<render.loader.SdMapExtraLoc> = []
+    for loc in extra_locs.view_of() {
+        all_extra_locs.push(render.loader.SdMapExtraLoc {
+            id: loc.id,
+            x: loc.x,
+            y: loc.y,
+            level: loc.level,
+            shape: loc.shape,
+            rotation: loc.rotation
+        })
+    }
+    for loc in r.added_locs.values() {
+        if loc.x >= scene_base_x && loc.x < scene_max_x && loc.y >= scene_base_y && loc.y < scene_max_y {
+            all_extra_locs.push(render.loader.SdMapExtraLoc {
+                id: loc.loc_id,
+                x: loc.x,
+                y: loc.y,
+                level: loc.level,
+                shape: loc.shape,
+                rotation: loc.rotation
+            })
+        }
+    }
+    let extra_npc_count: i32 = match extra_npcs.clone() {
+        .Some(npcs) => npcs.len().to_i32(),
+        .None => 0
+    }
+    host.Log.line("[render.WebGLOsrsRenderer] World entity overlay: ${all_extra_locs.len()} extra locs, ${extra_npc_count} extra NPCs")
+
+    // Loc animations (and replaced locs) on the deck, keyed by deck tile like extra locs.
+    let deck_loc_overrides: std.Map<str, render.LocOverride> = std.Map.new()
+    for entry in r.loc_overrides.entries() {
+        let parts: Vec<str> = std.text.split(entry.0.clone(), ",")
+        let key_x: i32 = if parts.is_empty() || parts[0].is_empty() {
+            0
+        } else {
+            let parsed: i64 = std.text.parse_i64(parts[0].clone()) catch { _ => 0i64 }
+            parsed.to_i32()
+        }
+        let key_y: i32 = if parts.len() < 2 || parts[1].is_empty() {
+            0
+        } else {
+            let parsed: i64 = std.text.parse_i64(parts[1].clone()) catch { _ => 0i64 }
+            parsed.to_i32()
+        }
+        if key_x >= scene_base_x && key_x < scene_max_x && key_y >= scene_base_y && key_y < scene_max_y {
+            deck_loc_overrides.insert(entry.0.clone(), entry.1.clone())
+        }
+    }
+
+    let max_level: i32 = if r.max_level < 0 {
+        0
+    } else if r.max_level > rs.scene.MAX_LEVELS - 1 {
+        rs.scene.MAX_LEVELS - 1
+    } else {
+        r.max_level
+    }
+    let input: render.loader.SdMapLoaderInput = render.loader.SdMapLoaderInput {
+        map_x: overlay_map_x,
+        map_y: overlay_map_y,
+        max_level,
+        load_npcs: r.load_npcs,
+        smooth_terrain: r.smooth_terrain,
+        minimize_draw_calls: !r.has_multi_draw,
+        loaded_texture_ids: r.loaded_texture_ids.clone(),
+        loc_overrides: deck_loc_overrides,
+        instance: .Some(render.loader.InstanceInput {
+            template_chunks: template_chunks.clone(),
+            region_x,
+            region_y
+        }),
+        override_render_pos: .Some(render.loader.RenderPos { x: entity_world_base_x, y: entity_world_base_y }),
+        extra_locs: all_extra_locs,
+        extra_npcs: match extra_npcs.clone() {
+            .Some(npcs) => npcs,
+            .None => []
+        }
+    }
+
+    let job_id: i32 = match move app.worker_pool {
+        .Some(pool) => {
+            let pool = pool
+            let job: i32 = pool.queue_load(input)
+            app.worker_pool = .Some(move pool)
+            job
+        }
+        .None => {
+            app.worker_pool = .None
+            return
+        }
+    }
+    r.pending_world_entity_loads.insert(job_id, render.PendingWorldEntityLoad {
+        entity_index,
+        load_token,
+        overlay_map_id
+    })
+}
+
+/// The job-done routing entry point for world-entity deck builds.
+pub fn WebGLOsrsRenderer.complete_world_entity_load(mut r: render.WebGLOsrsRenderer, job_id: i32, move map_data: Option<render.loader.SdMapData>) needs { host.Log } {
+    let pending: render.PendingWorldEntityLoad = match r.pending_world_entity_loads.remove(job_id) {
+        .Some(p) => p,
+        .None => return
+    }
+    let current_token: Option<i32> = r.world_entity_load_tokens.get_cloned(pending.entity_index)
+    let token_matches: bool = match current_token {
+        .Some(t) => t == pending.load_token,
+        .None => false
+    }
+    if !token_matches {
+        return
+    }
+
+    match map_data {
+        .Some(data) => {
+            host.Log.line("[render.WebGLOsrsRenderer] World entity overlay loaded: entity=${pending.entity_index} vertices=${data.terrain.vertices.len + data.loc.vertices.len + data.door.vertices.len}")
+            r.maps_to_load.push_back(data)
+            r.map_manager.loading_map_ids.insert(pending.overlay_map_id)
+            let _ = r.map_manager.world_entity_map_ids.insert(pending.overlay_map_id)
+        }
+        .None => {
+            let _ = r.map_manager.loading_map_ids.remove(pending.overlay_map_id)
+        }
+    }
+}
+
+/// TS ensureWorldEntityOverlaysLoaded.
+pub fn WebGLOsrsRenderer.ensure_world_entity_overlays_loaded(mut r: render.WebGLOsrsRenderer, mut app: game.App, now_ms: f64) needs { host.Log, host.Jobs, host.Cache, host.Clock } {
+    for entry in r.world_entity_overlays.entries() {
+        let entity_index: i32 = entry.0
+        let overlay: render.WorldEntityOverlay = entry.1.clone()
+        let overlay_map_x: i32 = 200 + entity_index
+        let overlay_map_y: i32 = 200 + entity_index
+        let overlay_map_id: i32 = rs.map.get_map_square_id(overlay_map_x, overlay_map_y)
+        if r.map_manager.map_squares.contains(overlay_map_id) {
+            continue
+        }
+        if r.map_manager.loading_map_ids.contains(overlay_map_id) {
+            continue
+        }
+
+        let retry_after: f64 = match r.world_entity_reload_after_ms.get_cloned(entity_index) {
+            .Some(t) => t,
+            .None => 0.0
+        }
+        if now_ms < retry_after {
+            continue
+        }
+
+        r.world_entity_reload_after_ms.insert(entity_index, now_ms + 250.0)
+        host.Log.line("[render.WebGLOsrsRenderer] Missing world entity overlay map, reloading entity=${entity_index}")
+        r.load_world_entity_scene(mut app, overlay.entity_index, overlay.template_chunks.clone(), overlay.region_x, overlay.region_y, overlay.world_x, overlay.world_y, overlay.size_x, overlay.size_z, overlay.extra_locs.clone(), overlay.config_id, overlay.extra_npcs.clone(), overlay.base_plane)
+    }
+}
+
+/// TS scheduleWorldEntityLocRebuild (150 ms debounce, shared timer).
+pub fn WebGLOsrsRenderer.schedule_world_entity_loc_rebuild(mut r: render.WebGLOsrsRenderer, entity_index: i32) needs { host.Timer } {
+    r.pending_world_entity_loc_rebuilds.insert(entity_index)
+    if r.world_entity_loc_rebuild_timer != 0 {
+        return
+    }
+    r.world_entity_loc_rebuild_timer = host.Timer.set_timeout(render.TIMER_WORLD_ENTITY_LOC_REBUILD, 150)
+}
+
+/// The TIMER_WORLD_ENTITY_LOC_REBUILD completion.
+pub fn WebGLOsrsRenderer.world_entity_loc_rebuild_timer_fired(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Log, host.Jobs, host.Cache, host.Clock } {
+    r.world_entity_loc_rebuild_timer = 0
+    let entities: Vec<i32> = r.pending_world_entity_loc_rebuilds.items()
+    r.pending_world_entity_loc_rebuilds.clear()
+    for entity_index in entities.view_of() {
+        let overlay: render.WorldEntityOverlay = match r.world_entity_overlays.get_cloned(entity_index) {
+            .Some(o) => o,
+            .None => continue
+        }
+        host.Log.line("[render.WebGLOsrsRenderer] Rebuilding world entity overlay with deferred locs")
+        r.load_world_entity_scene(mut app, overlay.entity_index, overlay.template_chunks.clone(), overlay.region_x, overlay.region_y, overlay.world_x, overlay.world_y, overlay.size_x, overlay.size_z, overlay.extra_locs.clone(), overlay.config_id, overlay.extra_npcs.clone(), overlay.base_plane)
+    }
+}
+
+/// TS ensureWorldEntityAnimator.
+pub fn WebGLOsrsRenderer.ensure_world_entity_animator(mut r: render.WebGLOsrsRenderer, mut app: game.App) {
+    match move r.world_entity_animator {
+        .Some(animator) => {
+            r.world_entity_animator = .Some(animator)
+        }
+        .None => {
+            let we_loader: Option<rs.config.worldentitytype.ArchiveWorldEntityTypeLoader> = match app.world_entity_type_loader {
+                .Some(loader) => .Some(rs.config.worldentitytype.ArchiveWorldEntityTypeLoader.new(loader.loader.cache_info.clone(), loader.loader.archive.clone())),
+                .None => .None,
+            }
+            let seq_loader = custom.animations.CustomSeqTypeLoader.new(
+                custom.animations.CustomTypesSeqLoader.new(app.seq_type_loader.base.base.clone(), app.seq_type_loader.base.cache_info.clone()),
+                app.seq_type_loader.info.clone(),
+            )
+            seq_loader.use_custom_source = app.seq_type_loader.use_custom_source
+            seq_loader.native_count = app.seq_type_loader.native_count
+            seq_loader.archived_seq_ids = app.seq_type_loader.archived_seq_ids.clone()
+            r.world_entity_animator = .Some(render.WorldEntityAnimator.new(move we_loader, .Some(move seq_loader), custom.animations.CustomAnimationRegistry.share(app.custom_animations), custom.animations.SampledAnimationRegistry.share(app.sampled_animations), rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(app.skeletal_seq_loader)))
+        }
+    }
+}
+
+/// TS getWorldEntityIndexForMapId.
+pub fn WebGLOsrsRenderer.get_world_entity_index_for_map_id(r: render.WebGLOsrsRenderer, map_id: i32) -> Option<i32> {
+    for entity_index in r.world_entity_overlays.keys() {
+        let overlay_map_x: i32 = 200 + entity_index
+        let overlay_map_y: i32 = 200 + entity_index
+        if rs.map.get_map_square_id(overlay_map_x, overlay_map_y) == map_id {
+            return .Some(entity_index)
+        }
+    }
+    .None
+}
+
+/// TS getOverlayMapForEntity.
+pub fn WebGLOsrsRenderer.get_overlay_map_for_entity(r: render.WebGLOsrsRenderer, entity_index: i32) -> Option<render.WebGLMapSquare> {
+    let overlay_map_id: i32 = rs.map.get_map_square_id(200 + entity_index, 200 + entity_index)
+    r.map_manager.map_squares.get_cloned(overlay_map_id)
+}
+
+/// TS getWorldEntityTransformForMap.
+pub fn WebGLOsrsRenderer.get_world_entity_transform_for_map(r: render.WebGLOsrsRenderer, map: render.WebGLMapSquare) -> Vec<f32> {
+    if !r.map_manager.world_entity_map_ids.contains(map.id) {
+        return world_entity_identity()
+    }
+    let entity_index: i32 = match r.get_world_entity_index_for_map_id(map.id) {
+        .Some(i) => i,
+        .None => return world_entity_identity()
+    }
+    match world_entity_animator_transform(r, entity_index) {
+        .Some(m) => world_entity_mat4_to_vec(m),
+        .None => world_entity_identity()
+    }
+}
+
+/// TS getWorldEntityTransformForMapOrOverlap.
+pub fn WebGLOsrsRenderer.get_world_entity_transform_for_map_or_overlap(r: render.WebGLOsrsRenderer, map: render.WebGLMapSquare) -> Vec<f32> {
+    let direct: Vec<f32> = r.get_world_entity_transform_for_map(map.clone())
+    // The TS compares by reference to the shared identity; here a missing
+    // animator transform (None) is that case.
+    let direct_is_identity: bool = {
+        let same: bool = direct.len() == 16
+        if same {
+            let identity: Vec<f32> = world_entity_identity()
+            let i: u64 = 0
+            while i < 16 {
+                if direct[i] != identity[i] {
+                    same = false
+                }
+                i += 1
+            }
+        }
+        same
+    }
+    if !direct_is_identity {
+        return direct
+    }
+    for entry in r.world_entity_overlays.entries() {
+        let entity_index: i32 = entry.0
+        let overlay: render.WorldEntityOverlay = entry.1.clone()
+        let entity_map_x: i32 = streaming_floor_div_64_pub(overlay.world_x)
+        let entity_map_y: i32 = streaming_floor_div_64_pub(overlay.world_y)
+        if map.map_x == entity_map_x && map.map_y == entity_map_y {
+            return match world_entity_animator_transform(r, entity_index) {
+                .Some(m) => world_entity_mat4_to_vec(m),
+                .None => world_entity_identity()
+            }
+        }
+    }
+    world_entity_identity()
+}
+
+fn streaming_floor_div_64_pub(value: i32) -> i32 {
+    let quotient: i32 = value / 64
+    let remainder: i32 = value % 64
+    if remainder != 0 && value < 0 {
+        quotient - 1
+    } else {
+        quotient
+    }
+}
+
+/// TS getWorldEntityDeckHeight.
+pub fn WebGLOsrsRenderer.get_world_entity_deck_height(r: render.WebGLOsrsRenderer, overworld_tile_x: i32, overworld_tile_y: i32) -> i32 {
+    let _ = overworld_tile_x
+    let _ = overworld_tile_y
+    for overlay in r.world_entity_overlays.values() {
+        match overlay.deck_height {
+            .Some(h) => {
+                if h != 0 {
+                    return h
+                }
+            }
+            .None => {}
+        }
+    }
+    0
+}
+
+/// TS getNpcModelYOffset.
+pub fn WebGLOsrsRenderer.get_npc_model_y_offset(r: render.WebGLOsrsRenderer, deck_height: i32 = 0) -> i32 {
+    // npc.vert.glsl subtracts this uniform. Invert the shared clearance so
+    // NPCs use the same effective world-space offset as players.
+    -(deck_height + render.ACTOR_GROUND_CLEARANCE_MODEL_UNITS)
+}
+
+/// TS getWorldEntityTransformForTile.
+pub fn WebGLOsrsRenderer.get_world_entity_transform_for_tile(r: render.WebGLOsrsRenderer, tile_x: i32, tile_y: i32) -> Vec<f32> {
+    for entry in r.world_entity_overlays.entries() {
+        let entity_index: i32 = entry.0
+        let overlay: render.WorldEntityOverlay = entry.1.clone()
+        let half_size: f64 = (overlay.size_x.to_f64() * 8.0) / 2.0
+        let min_x: f64 = overlay.world_x.to_f64() - half_size
+        let max_x: f64 = overlay.world_x.to_f64() + half_size
+        let min_y: f64 = overlay.world_y.to_f64() - half_size
+        let max_y: f64 = overlay.world_y.to_f64() + half_size
+        let tx: f64 = tile_x.to_f64()
+        let ty: f64 = tile_y.to_f64()
+        if tx >= min_x && tx < max_x && ty >= min_y && ty < max_y {
+            return match world_entity_animator_transform(r, entity_index) {
+                .Some(m) => world_entity_mat4_to_vec(m),
+                .None => world_entity_identity()
+            }
+        }
+    }
+    world_entity_identity()
+}
+
+fn world_entity_key_xy(key: str) -> (i32, i32) {
+    let parts: Vec<str> = std.text.split(key.clone(), ",")
+    let parse_part: i32 = 0
+    if parts.len() > 0 && !parts[0].is_empty() {
+        let parsed: i64 = std.text.parse_i64(parts[0].clone()) catch { _ => 0i64 }
+        parse_part = parsed.to_i32()
+    }
+    let x: i32 = parse_part
+    let y: i32 = 0
+    if parts.len() > 1 && !parts[1].is_empty() {
+        let parsed: i64 = std.text.parse_i64(parts[1].clone()) catch { _ => 0i64 }
+        y = parsed.to_i32()
+    }
+    (x, y)
+}
+
+/// TS clearWorldEntityLocs.
+pub fn WebGLOsrsRenderer.clear_world_entity_locs(mut r: render.WebGLOsrsRenderer, mut app: game.App, entity_index: i32) {
+    let view = match app.world_view_manager.get_world_view(entity_index) {
+        .Some(v) => v,
+        .None => return
+    }
+    if view.is_top_level() {
+        return
+    }
+    for key in r.added_locs.keys() {
+        let xy: (i32, i32) = world_entity_key_xy(key.clone())
+        if view.contains_tile(xy.0, xy.1) {
+            let _ = r.added_locs.remove(key.clone())
+        }
+    }
+    for key in r.loc_overrides.keys() {
+        let xy: (i32, i32) = world_entity_key_xy(key.clone())
+        if view.contains_tile(xy.0, xy.1) {
+            let _ = r.loc_overrides.remove(key.clone())
+        }
+    }
+    for key in r.loc_spawns.keys() {
+        let xy: (i32, i32) = world_entity_key_xy(key.clone())
+        if view.contains_tile(xy.0, xy.1) {
+            let _ = r.loc_spawns.remove(key.clone())
+        }
+    }
+}
+
+/// TS clearWorldEntity.
+pub fn WebGLOsrsRenderer.clear_world_entity(mut r: render.WebGLOsrsRenderer, mut app: game.App, entity_index: i32) {
+    let overlay_map_x: i32 = 200 + entity_index
+    let overlay_map_y: i32 = 200 + entity_index
+    let overlay_map_id: i32 = rs.map.get_map_square_id(overlay_map_x, overlay_map_y)
+    r.map_manager.world_entity_map_ids.remove(overlay_map_id)
+    r.map_manager.loading_map_ids.remove(overlay_map_id)
+    r.map_manager.remove_map(overlay_map_x, overlay_map_y)
+    let _ = r.world_entity_overlays.remove(entity_index)
+    let _ = r.world_entity_load_tokens.remove(entity_index)
+    let _ = r.world_entity_reload_after_ms.remove(entity_index)
+    match move r.world_entity_animator {
+        .Some(animator) => {
+            let animator = animator
+            animator.remove_entity(entity_index)
+            r.world_entity_animator = .Some(move animator)
+        }
+        .None => {
+            r.world_entity_animator = .None
+        }
+    }
+    app.world_view_manager.remove_world_view(entity_index)
+}

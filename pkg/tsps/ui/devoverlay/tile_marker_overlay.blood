@@ -1,0 +1,613 @@
+// Port of ui/devoverlay/TileMarkerOverlay.ts. Tile outlines on the ground:
+// the hovered tile (yellow), the click-destination tile (blue), the player's
+// true server tile (grey), persistent tile highlights, the dev actor-server
+// tiles, and the helm's heading arrows as world triangles.
+//
+// The helpers the original caches from the update args (height sampling and
+// plane resolution) are fn pointers in OverlayHelpers, stored by `update`
+// for `draw`. Plane resolution happens in `update`, exactly as the original:
+// a tile's own plane when it has a finite one, else the height-sample plane
+// when the renderer supplies one, else the effective plane.
+namespace ui.devoverlay
+
+/// One resolved tile: coordinates plus the plane its corners are sampled on.
+@derive(Copy, Eq, Show)
+pub struct TileData {
+    pub x: i32
+    pub y: i32
+    pub eff_plane: i32
+    pub plane: Option<i32> = .None
+}
+
+/// Which tile's buffers a quad update/draw targets.
+priv enum TileQuad {
+    Hover,
+    Dest
+}
+
+priv fn set_color_from_rgb(color_rgb: i32, alpha: f32) -> js.Vec4 {
+    let rgb = js.to_uint32(color_rgb.to_f64())
+    js.Vec4.from_values(
+        ((rgb >> 16u32) & 0xffu32).to_f32() / 255.0,
+        ((rgb >> 8u32) & 0xffu32).to_f32() / 255.0,
+        (rgb & 0xffu32).to_f32() / 255.0,
+        alpha
+    )
+}
+
+priv fn vec4_flat(color: view js.Vec4) -> Vec<f32> {
+    [color.v[0], color.v[1], color.v[2], color.v[3]].to_vec()
+}
+
+/// The tile marker overlay, sharing the scene program (SceneUniforms block
+/// plus u_color) with the other world overlays.
+pub struct TileMarkerOverlay {
+    pub program: picogl.Program,
+    // Colors (RGBA)
+    pub hover_color: js.Vec4,
+    pub hover_fill_color: js.Vec4,
+    pub dest_color: js.Vec4,
+    pub dest_fill_color: js.Vec4,
+    pub current_color: js.Vec4,
+    pub server_tile_color: js.Vec4,
+    pub hover_line_positions: Option<picogl.VertexBuffer> = .None,
+    pub hover_line_array: Option<picogl.VertexArray> = .None,
+    pub hover_line_draw_call: Option<picogl.DrawCall> = .None,
+    pub hover_fill_positions: Option<picogl.VertexBuffer> = .None,
+    pub hover_fill_array: Option<picogl.VertexArray> = .None,
+    pub hover_fill_draw_call: Option<picogl.DrawCall> = .None,
+    pub dest_line_positions: Option<picogl.VertexBuffer> = .None,
+    pub dest_line_array: Option<picogl.VertexArray> = .None,
+    pub dest_line_draw_call: Option<picogl.DrawCall> = .None,
+    pub dest_fill_positions: Option<picogl.VertexBuffer> = .None,
+    pub dest_fill_array: Option<picogl.VertexArray> = .None,
+    pub dest_fill_draw_call: Option<picogl.DrawCall> = .None,
+    pub current_line_positions: Option<picogl.VertexBuffer> = .None,
+    pub current_line_array: Option<picogl.VertexArray> = .None,
+    pub current_line_draw_call: Option<picogl.DrawCall> = .None,
+    pub tile_highlights: Option<Vec<game.highlights.TileHighlightRenderEntry>> = .None,
+    pub heading_indicator: Option<Vec<game.sailing.OverlayTriangleBatch>> = .None,
+    /// The SceneUniforms buffer from `init`, bound by every draw call here.
+    pub triangle_scene_uniforms: Option<picogl.UniformBuffer> = .None,
+    pub triangle_positions: Option<picogl.VertexBuffer> = .None,
+    pub triangle_array: Option<picogl.VertexArray> = .None,
+    pub triangle_draw_call: Option<picogl.DrawCall> = .None,
+    pub triangle_capacity: i32 = 0,
+    pub triangle_color: js.Vec4,
+    pub scratch_line_color: js.Vec4,
+    pub scratch_fill_color: js.Vec4,
+    pub hover_tile_data: Option<TileData> = .None,
+    pub dest_tile_data: Option<TileData> = .None,
+    pub current_tile_data: Option<TileData> = .None,
+    pub actor_server_tiles: Option<Vec<ActorServerTile>> = .None,
+    pub hover_enabled: bool = true,
+    pub base_plane: i32 = 0,
+    /// Cached corner scratch: four (x, height, z) triples.
+    pub corners: Vec<f32> = Vec.filled(12, 0.0),
+    pub cached_line_data: Vec<f32> = Vec.filled(15, 0.0),
+    pub cached_fill_data: Vec<f32> = Vec.filled(12, 0.0)
+}
+
+pub fn TileMarkerOverlay.new(program: picogl.Program) -> TileMarkerOverlay {
+    TileMarkerOverlay {
+        program: program.clone(),
+        hover_color: js.Vec4.from_values(1.0, 1.0, 0.0, 1.0),
+        hover_fill_color: js.Vec4.from_values(1.0, 1.0, 0.0, 0.25),
+        dest_color: js.Vec4.from_values(0.0, 0.0, 1.0, 1.0),
+        dest_fill_color: js.Vec4.from_values(0.0, 0.0, 1.0, 0.2),
+        current_color: js.Vec4.from_values(0.5, 0.5, 0.5, 1.0),
+        server_tile_color: js.Vec4.from_values(1.0, 0.0, 1.0, 1.0),
+        triangle_color: js.Vec4.from_values(1.0, 1.0, 1.0, 1.0),
+        scratch_line_color: js.Vec4.from_values(1.0, 1.0, 1.0, 1.0),
+        scratch_fill_color: js.Vec4.from_values(1.0, 1.0, 1.0, 0.0)
+    }
+}
+
+priv fn upload_vertex_data(field: Option<picogl.VertexBuffer>, mut state: picogl.State, move data: Vec<f32>) -> Option<picogl.VertexBuffer> needs { gl.Gl } {
+    match field {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.data(mut state, 0, .F32(move data))
+            .Some(buf)
+        }
+        .None => .None
+    }
+}
+
+priv fn tile_draw(field_dc: Option<picogl.DrawCall>, field_va: Option<picogl.VertexArray>, program: picogl.Program, mut state: picogl.State, color: view js.Vec4, primitive: u32) -> Option<picogl.DrawCall> needs { gl.Gl } {
+    match field_dc {
+        .Some(dc0) => {
+            match field_va {
+                .Some(va) => {
+                    let dc = dc0.clone()
+                    let prog = program.clone()
+                    dc.uniform_f32s("u_color", vec4_flat(color))
+                    dc.set_primitive(primitive)
+                    dc.draw(mut state, mut prog, va, true)
+                    .Some(dc)
+                }
+                .None => field_dc
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn delete_vertex_buffer_field(field: Option<picogl.VertexBuffer>) needs { gl.Gl } {
+    match field {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.delete()
+        }
+        .None => {}
+    }
+}
+
+priv fn delete_vertex_array_field(field: Option<picogl.VertexArray>, mut state: picogl.State) needs { gl.Gl } {
+    match field {
+        .Some(va) => {
+            let arr = va.clone()
+            arr.delete(mut state)
+        }
+        .None => {}
+    }
+}
+
+/// Creates the hover/destination/current buffers and draw calls, and the
+/// initial heading-triangle capacity.
+pub fn TileMarkerOverlay.init(mut o: TileMarkerOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let program = o.program.clone()
+    o.triangle_scene_uniforms = .Some(scene_uniforms.clone())
+
+    let hover_line = app.create_vertex_buffer(gl.FLOAT, 3, .F32(Vec.filled(15, 0.0)), gl.STATIC_DRAW)
+    let hover_line_array = app.create_vertex_array()
+    hover_line_array.vertex_attribute_buffer(mut app.state, 0, hover_line, picogl.AttribOptions {})
+    let hover_line_dc = app.create_draw_call(program, hover_line_array, true)
+    hover_line_dc.uniform_block(program, "SceneUniforms", scene_uniforms)
+    hover_line_dc.uniform_f32s("u_color", vec4_flat(o.hover_color))
+    hover_line_dc.set_primitive(gl.LINE_STRIP)
+    o.hover_line_positions = .Some(hover_line)
+    o.hover_line_array = .Some(hover_line_array)
+    o.hover_line_draw_call = .Some(hover_line_dc)
+
+    let hover_fill = app.create_vertex_buffer(gl.FLOAT, 3, .F32(Vec.filled(12, 0.0)), gl.STATIC_DRAW)
+    let hover_fill_array = app.create_vertex_array()
+    hover_fill_array.vertex_attribute_buffer(mut app.state, 0, hover_fill, picogl.AttribOptions {})
+    let hover_fill_dc = app.create_draw_call(program, hover_fill_array, true)
+    hover_fill_dc.uniform_block(program, "SceneUniforms", scene_uniforms)
+    hover_fill_dc.uniform_f32s("u_color", vec4_flat(o.hover_fill_color))
+    hover_fill_dc.set_primitive(gl.TRIANGLE_FAN)
+    o.hover_fill_positions = .Some(hover_fill)
+    o.hover_fill_array = .Some(hover_fill_array)
+    o.hover_fill_draw_call = .Some(hover_fill_dc)
+
+    let dest_line = app.create_vertex_buffer(gl.FLOAT, 3, .F32(Vec.filled(15, 0.0)), gl.STATIC_DRAW)
+    let dest_line_array = app.create_vertex_array()
+    dest_line_array.vertex_attribute_buffer(mut app.state, 0, dest_line, picogl.AttribOptions {})
+    let dest_line_dc = app.create_draw_call(program, dest_line_array, true)
+    dest_line_dc.uniform_block(program, "SceneUniforms", scene_uniforms)
+    dest_line_dc.uniform_f32s("u_color", vec4_flat(o.dest_color))
+    dest_line_dc.set_primitive(gl.LINE_STRIP)
+    o.dest_line_positions = .Some(dest_line)
+    o.dest_line_array = .Some(dest_line_array)
+    o.dest_line_draw_call = .Some(dest_line_dc)
+
+    let dest_fill = app.create_vertex_buffer(gl.FLOAT, 3, .F32(Vec.filled(12, 0.0)), gl.STATIC_DRAW)
+    let dest_fill_array = app.create_vertex_array()
+    dest_fill_array.vertex_attribute_buffer(mut app.state, 0, dest_fill, picogl.AttribOptions {})
+    let dest_fill_dc = app.create_draw_call(program, dest_fill_array, true)
+    dest_fill_dc.uniform_block(program, "SceneUniforms", scene_uniforms)
+    dest_fill_dc.uniform_f32s("u_color", vec4_flat(o.dest_fill_color))
+    dest_fill_dc.set_primitive(gl.TRIANGLE_FAN)
+    o.dest_fill_positions = .Some(dest_fill)
+    o.dest_fill_array = .Some(dest_fill_array)
+    o.dest_fill_draw_call = .Some(dest_fill_dc)
+
+    let current_line = app.create_vertex_buffer(gl.FLOAT, 3, .F32(Vec.filled(15, 0.0)), gl.STATIC_DRAW)
+    let current_line_array = app.create_vertex_array()
+    current_line_array.vertex_attribute_buffer(mut app.state, 0, current_line, picogl.AttribOptions {})
+    let current_line_dc = app.create_draw_call(program, current_line_array, true)
+    current_line_dc.uniform_block(program, "SceneUniforms", scene_uniforms)
+    current_line_dc.uniform_f32s("u_color", vec4_flat(o.current_color))
+    current_line_dc.set_primitive(gl.LINE_STRIP)
+    o.current_line_positions = .Some(current_line)
+    o.current_line_array = .Some(current_line_array)
+    o.current_line_draw_call = .Some(current_line_dc)
+
+    o.ensure_triangle_capacity(mut app, 64)
+}
+
+/// Grows the world-triangle buffer (the helm's heading arrows) to hold
+/// `vertices`.
+pub fn TileMarkerOverlay.ensure_triangle_capacity(mut o: TileMarkerOverlay, mut app: picogl.App, vertices: i32) needs { gl.Gl } {
+    if vertices <= o.triangle_capacity {
+        return
+    }
+    let capacity: i32 = if o.triangle_capacity > 64 { o.triangle_capacity } else { 64 }
+    while capacity < vertices {
+        capacity *= 2
+    }
+    delete_vertex_buffer_field(o.triangle_positions)
+    delete_vertex_array_field(o.triangle_array, mut app.state)
+    o.triangle_positions = .None
+    o.triangle_array = .None
+    o.triangle_draw_call = .None
+
+    let program = o.program.clone()
+    let positions = app.create_vertex_buffer(gl.FLOAT, 3, .F32(Vec.filled((capacity * 3).to_u64(), 0.0)), gl.STATIC_DRAW)
+    let array = app.create_vertex_array()
+    array.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+    let dc = app.create_draw_call(program, array, true)
+    match o.triangle_scene_uniforms {
+        .Some(su) => {
+            dc.uniform_block(program, "SceneUniforms", su)
+        }
+        .None => {}
+    }
+    dc.set_primitive(gl.TRIANGLES)
+    o.triangle_positions = .Some(positions)
+    o.triangle_array = .Some(array)
+    o.triangle_draw_call = .Some(dc)
+    o.triangle_capacity = capacity
+}
+
+pub fn TileMarkerOverlay.set_destination_color(mut o: TileMarkerOverlay, color_rgb: i32) {
+    o.dest_color = set_color_from_rgb(color_rgb, 1.0)
+    o.dest_fill_color = set_color_from_rgb(color_rgb, 0.2)
+}
+
+pub fn TileMarkerOverlay.set_current_tile_color(mut o: TileMarkerOverlay, color_rgb: i32) {
+    o.current_color = set_color_from_rgb(color_rgb, 1.0)
+}
+
+priv fn tile_resolve_plane(tile_x: i32, tile_y: i32, plane: Option<i32>, base_plane: i32, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, helpers: view OverlayHelpers) -> i32 {
+    match plane {
+        .Some(p) => p,
+        .None => {
+            match helpers.get_height_sample_plane_for_tile {
+                .Some(f) => f(mut game_app, mut renderer, tile_x, tile_y, base_plane),
+                .None => {
+                    let effective_plane = helpers.get_effective_plane_for_tile
+                    effective_plane(mut game_app, mut renderer, tile_x, tile_y, base_plane)
+                }
+            }
+        }
+    }
+}
+
+/// Caches the frame's tiles (planes resolved now), highlights, heading
+/// batches and helpers.
+pub fn TileMarkerOverlay.update(mut o: TileMarkerOverlay, args: OverlayUpdateArgs) {
+    o.hover_enabled = args.state.hover_enabled
+    o.actor_server_tiles = args.state.actor_server_tiles.clone()
+    o.tile_highlights = args.state.tile_highlights.clone()
+    o.heading_indicator = args.state.heading_indicator.clone()
+
+    let base_plane = match args.state.player_raw_level {
+        .Some(p) => p,
+        .None => args.state.player_level
+    }
+    o.base_plane = base_plane
+
+    match args.state.hover_tile {
+        .Some(t) => {
+            o.hover_tile_data = .Some(TileData { x: t.x, y: t.y, eff_plane: match t.plane { .Some(p) => p, .None => base_plane }, plane: t.plane })
+        }
+        .None => {
+            o.hover_tile_data = .None
+        }
+    }
+    match args.state.dest_tile {
+        .Some(t) => {
+            o.dest_tile_data = .Some(TileData { x: t.x, y: t.y, eff_plane: base_plane, plane: .None })
+        }
+        .None => {
+            o.dest_tile_data = .None
+        }
+    }
+    match args.state.current_tile {
+        .Some(t) => {
+            o.current_tile_data = .Some(TileData { x: t.x, y: t.y, eff_plane: match t.plane { .Some(p) => p, .None => base_plane }, plane: t.plane })
+        }
+        .None => {
+            o.current_tile_data = .None
+        }
+    }
+}
+
+pub fn TileMarkerOverlay.draw(mut o: TileMarkerOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let helpers = renderer.get_overlay_helpers(mut game_app)
+    let sample_height = helpers.get_tile_height_at_plane
+    let get_effective_plane = helpers.get_effective_plane_for_tile
+    match o.hover_tile_data.clone() {
+        .Some(t) => { let eff = tile_resolve_plane(t.x, t.y, t.plane, o.base_plane, mut game_app, mut renderer, helpers); o.hover_tile_data = .Some(TileData { x: t.x, y: t.y, eff_plane: eff, plane: t.plane }) }
+        .None => {}
+    }
+    match o.dest_tile_data.clone() {
+        .Some(t) => { let eff = tile_resolve_plane(t.x, t.y, t.plane, o.base_plane, mut game_app, mut renderer, helpers); o.dest_tile_data = .Some(TileData { x: t.x, y: t.y, eff_plane: eff, plane: t.plane }) }
+        .None => {}
+    }
+    match o.current_tile_data.clone() {
+        .Some(t) => { let eff = tile_resolve_plane(t.x, t.y, t.plane, o.base_plane, mut game_app, mut renderer, helpers); o.current_tile_data = .Some(TileData { x: t.x, y: t.y, eff_plane: eff, plane: t.plane }) }
+        .None => {}
+    }
+
+    if phase == .ToSceneFramebuffer {
+        o.draw_depth_aware_tiles(mut app, mut game_app, mut renderer, sample_height)
+        return
+    }
+    if phase != .PostPresent {
+        return
+    }
+
+    // Actor server tiles (non-interpolated server positions).
+    let server_tiles = o.actor_server_tiles.clone()
+    match server_tiles {
+        .Some(tiles) => {
+            if o.hover_enabled && tiles.len() > 0 {
+                app.default_draw_framebuffer()
+                app.disable(gl.DEPTH_TEST)
+                app.disable(gl.CULL_FACE)
+                app.disable(gl.BLEND)
+                let ti: u64 = 0
+                while ti < tiles.len() {
+                    let t = tiles[ti]
+                    let tile_x = js.to_int32(t.x)
+                    let tile_y = js.to_int32(t.y)
+                    let eff_plane = get_effective_plane(mut game_app, mut renderer, tile_x, tile_y, t.plane)
+                    o.update_quad_buffers(mut app, mut game_app, mut renderer, .Hover, sample_height, eff_plane, tile_x, tile_y)
+                    let program = o.program.clone()
+                    let color = o.server_tile_color.clone()
+                    o.hover_line_draw_call = tile_draw(o.hover_line_draw_call, o.hover_line_array, program, mut app.state, color, gl.LINE_STRIP)
+                    ti += 1
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let top_highlights = o.tile_highlights.clone()
+    match top_highlights {
+        .Some(highlights) => {
+            if highlights.len() > 0 {
+                app.default_draw_framebuffer()
+                app.disable(gl.DEPTH_TEST)
+                app.disable(gl.CULL_FACE)
+                let hi: u64 = 0
+                while hi < highlights.len() {
+                    let highlight = highlights[hi].clone()
+                    if highlight.always_on_top {
+                        let eff_plane = get_effective_plane(mut game_app, mut renderer, highlight.x, highlight.y, highlight.plane)
+                        o.draw_tile_highlight(mut app, mut game_app, mut renderer, sample_height, eff_plane, highlight.x, highlight.y, highlight.color_rgb, highlight.fill_alpha)
+                    }
+                    hi += 1
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn TileMarkerOverlay.draw_depth_aware_tiles(mut o: TileMarkerOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, sample_height: fn(mut game.App, mut render.WebGLOsrsRenderer, f64, f64, i32) -> f64) needs { gl.Gl } {
+    app.enable(gl.DEPTH_TEST)
+    app.depth_mask(false)
+    app.disable(gl.CULL_FACE)
+
+    match o.hover_tile_data {
+        .Some(t) => {
+            if o.hover_enabled {
+                o.update_quad_buffers(mut app, mut game_app, mut renderer, .Hover, sample_height, t.eff_plane, t.x, t.y)
+                o.draw_quad(mut app, .Hover)
+            }
+        }
+        .None => {}
+    }
+    match o.dest_tile_data {
+        .Some(t) => {
+            o.update_quad_buffers(mut app, mut game_app, mut renderer, .Dest, sample_height, t.eff_plane, t.x, t.y)
+            o.draw_quad(mut app, .Dest)
+        }
+        .None => {}
+    }
+    match o.current_tile_data {
+        .Some(t) => {
+            o.update_corners(mut game_app, mut renderer, sample_height, t.eff_plane, t.x, t.y)
+            o.fill_line_data()
+            o.current_line_positions = upload_vertex_data(o.current_line_positions, mut app.state, o.cached_line_data.clone())
+            app.disable(gl.BLEND)
+            let program = o.program.clone()
+            let color = o.current_color.clone()
+            o.current_line_draw_call = tile_draw(o.current_line_draw_call, o.current_line_array, program, mut app.state, color, gl.LINE_STRIP)
+        }
+        .None => {}
+    }
+
+    let highlights_now = o.tile_highlights.clone()
+    match highlights_now {
+        .Some(highlights) => {
+            if highlights.len() > 0 {
+                let helpers = renderer.get_overlay_helpers(mut game_app)
+                let get_effective_plane = helpers.get_effective_plane_for_tile
+                let hi: u64 = 0
+                while hi < highlights.len() {
+                    let highlight = highlights[hi].clone()
+                    if !highlight.always_on_top {
+                        let eff_plane = get_effective_plane(mut game_app, mut renderer, highlight.x, highlight.y, highlight.plane)
+                        o.draw_tile_highlight(mut app, mut game_app, mut renderer, sample_height, eff_plane, highlight.x, highlight.y, highlight.color_rgb, highlight.fill_alpha)
+                    }
+                    hi += 1
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let heading_now = o.heading_indicator.clone()
+    match heading_now {
+        .Some(batches) => {
+            o.draw_triangle_batches(mut app, batches.view_of())
+        }
+        .None => {}
+    }
+
+    app.depth_mask(true)
+}
+
+priv fn TileMarkerOverlay.draw_quad(mut o: TileMarkerOverlay, mut app: picogl.App, quad: TileQuad) needs { gl.Gl } {
+    app.enable(gl.BLEND)
+    let program = o.program.clone()
+    match quad {
+        .Hover => {
+            let fill_color = o.hover_fill_color.clone()
+            o.hover_fill_draw_call = tile_draw(o.hover_fill_draw_call, o.hover_fill_array, program, mut app.state, fill_color, gl.TRIANGLE_FAN)
+            app.disable(gl.BLEND)
+            let line_color = o.hover_color.clone()
+            o.hover_line_draw_call = tile_draw(o.hover_line_draw_call, o.hover_line_array, program, mut app.state, line_color, gl.LINE_STRIP)
+        }
+        .Dest => {
+            let fill_color = o.dest_fill_color.clone()
+            o.dest_fill_draw_call = tile_draw(o.dest_fill_draw_call, o.dest_fill_array, program, mut app.state, fill_color, gl.TRIANGLE_FAN)
+            app.disable(gl.BLEND)
+            let line_color = o.dest_color.clone()
+            o.dest_line_draw_call = tile_draw(o.dest_line_draw_call, o.dest_line_array, program, mut app.state, line_color, gl.LINE_STRIP)
+        }
+    }
+}
+
+priv fn TileMarkerOverlay.draw_tile_highlight(mut o: TileMarkerOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, sample_height: fn(mut game.App, mut render.WebGLOsrsRenderer, f64, f64, i32) -> f64, eff_plane: i32, tile_x: i32, tile_y: i32, color_rgb: i32, fill_alpha: f64) needs { gl.Gl } {
+    o.update_quad_buffers(mut app, mut game_app, mut renderer, .Hover, sample_height, eff_plane, tile_x, tile_y)
+    let program = o.program.clone()
+    if fill_alpha > 0.0 {
+        o.scratch_fill_color = set_color_from_rgb(color_rgb, fill_alpha.to_f32())
+        app.enable(gl.BLEND)
+        let color = o.scratch_fill_color.clone()
+        o.hover_fill_draw_call = tile_draw(o.hover_fill_draw_call, o.hover_fill_array, program, mut app.state, color, gl.TRIANGLE_FAN)
+        app.disable(gl.BLEND)
+    }
+    o.scratch_line_color = set_color_from_rgb(color_rgb, 1.0)
+    let color = o.scratch_line_color.clone()
+    o.hover_line_draw_call = tile_draw(o.hover_line_draw_call, o.hover_line_array, program, mut app.state, color, gl.LINE_STRIP)
+}
+
+priv fn TileMarkerOverlay.draw_triangle_batches(mut o: TileMarkerOverlay, mut app: picogl.App, batches: [game.sailing.OverlayTriangleBatch]) needs { gl.Gl } {
+    app.enable(gl.BLEND)
+    let bi: u64 = 0
+    while bi < batches.len() {
+        let batch = batches[bi]
+        let count = batch.positions.len().to_i32() / 3
+        if count > 0 {
+            o.ensure_triangle_capacity(mut app, count)
+            let positions_f32: Vec<f32> = []
+            for p in batch.positions.view_of() {
+                positions_f32.push(p.to_f32())
+            }
+            o.triangle_positions = upload_vertex_data(o.triangle_positions, mut app.state, positions_f32)
+            o.triangle_color = js.Vec4.from_values(batch.rgba[0].to_f32(), batch.rgba[1].to_f32(), batch.rgba[2].to_f32(), batch.rgba[3].to_f32())
+            let program = o.program.clone()
+            let color = o.triangle_color.clone()
+            match o.triangle_draw_call {
+                .Some(dc0) => {
+                    match o.triangle_array {
+                        .Some(va) => {
+                            let dc = dc0.clone()
+                            dc.uniform_f32s("u_color", vec4_flat(color))
+                            dc.set_primitive(gl.TRIANGLES)
+                            dc.draw_ranges([picogl.DrawRange { offset: 0, count, instances: 0 }])
+                            dc.draw(mut app.state, mut program, va, true)
+                            o.triangle_draw_call = .Some(dc)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        bi += 1
+    }
+    app.disable(gl.BLEND)
+}
+
+priv fn TileMarkerOverlay.update_quad_buffers(mut o: TileMarkerOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, quad: TileQuad, sample_height: fn(mut game.App, mut render.WebGLOsrsRenderer, f64, f64, i32) -> f64, eff_plane: i32, tile_x: i32, tile_y: i32) needs { gl.Gl } {
+    o.update_corners(mut game_app, mut renderer, sample_height, eff_plane, tile_x, tile_y)
+    o.fill_line_data()
+    o.fill_fill_data()
+    match quad {
+        .Hover => {
+            o.hover_line_positions = upload_vertex_data(o.hover_line_positions, mut app.state, o.cached_line_data.clone())
+            o.hover_fill_positions = upload_vertex_data(o.hover_fill_positions, mut app.state, o.cached_fill_data.clone())
+        }
+        .Dest => {
+            o.dest_line_positions = upload_vertex_data(o.dest_line_positions, mut app.state, o.cached_line_data.clone())
+            o.dest_fill_positions = upload_vertex_data(o.dest_fill_positions, mut app.state, o.cached_fill_data.clone())
+        }
+    }
+}
+
+pub fn TileMarkerOverlay.update_corners(mut o: TileMarkerOverlay, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, sample_height: fn(mut game.App, mut render.WebGLOsrsRenderer, f64, f64, i32) -> f64, eff_plane: i32, tile_x: i32, tile_y: i32) {
+    o.corners[0] = tile_x.to_f32()
+    o.corners[1] = sample_height(mut game_app, mut renderer, tile_x.to_f64(), tile_y.to_f64(), eff_plane).to_f32()
+    o.corners[2] = tile_y.to_f32()
+    o.corners[3] = (tile_x + 1).to_f32()
+    o.corners[4] = sample_height(mut game_app, mut renderer, (tile_x + 1).to_f64(), tile_y.to_f64(), eff_plane).to_f32()
+    o.corners[5] = tile_y.to_f32()
+    o.corners[6] = (tile_x + 1).to_f32()
+    o.corners[7] = sample_height(mut game_app, mut renderer, (tile_x + 1).to_f64(), (tile_y + 1).to_f64(), eff_plane).to_f32()
+    o.corners[8] = (tile_y + 1).to_f32()
+    o.corners[9] = tile_x.to_f32()
+    o.corners[10] = sample_height(mut game_app, mut renderer, tile_x.to_f64(), (tile_y + 1).to_f64(), eff_plane).to_f32()
+    o.corners[11] = (tile_y + 1).to_f32()
+}
+
+priv fn TileMarkerOverlay.fill_line_data(mut o: TileMarkerOverlay) {
+    let i: i32 = 0
+    while i < 4 {
+        let u = (i * 3).to_u64()
+        o.cached_line_data[u] = o.corners[u]
+        o.cached_line_data[u + 1] = o.corners[u + 1] - 0.02
+        o.cached_line_data[u + 2] = o.corners[u + 2]
+        i += 1
+    }
+    o.cached_line_data[12] = o.corners[0]
+    o.cached_line_data[13] = o.corners[1] - 0.02
+    o.cached_line_data[14] = o.corners[2]
+}
+
+priv fn TileMarkerOverlay.fill_fill_data(mut o: TileMarkerOverlay) {
+    let i: i32 = 0
+    while i < 4 {
+        let u = (i * 3).to_u64()
+        o.cached_fill_data[u] = o.corners[u]
+        o.cached_fill_data[u + 1] = o.corners[u + 1] - 0.015
+        o.cached_fill_data[u + 2] = o.corners[u + 2]
+        i += 1
+    }
+}
+
+pub fn TileMarkerOverlay.dispose(mut o: TileMarkerOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    delete_vertex_buffer_field(o.hover_line_positions)
+    delete_vertex_buffer_field(o.hover_fill_positions)
+    delete_vertex_buffer_field(o.dest_line_positions)
+    delete_vertex_buffer_field(o.dest_fill_positions)
+    delete_vertex_buffer_field(o.current_line_positions)
+    delete_vertex_array_field(o.hover_line_array, mut app.state)
+    delete_vertex_array_field(o.hover_fill_array, mut app.state)
+    delete_vertex_array_field(o.dest_line_array, mut app.state)
+    delete_vertex_array_field(o.dest_fill_array, mut app.state)
+    delete_vertex_array_field(o.current_line_array, mut app.state)
+    delete_vertex_buffer_field(o.triangle_positions)
+    delete_vertex_array_field(o.triangle_array, mut app.state)
+    o.hover_line_positions = .None
+    o.hover_fill_positions = .None
+    o.dest_line_positions = .None
+    o.dest_fill_positions = .None
+    o.current_line_positions = .None
+    o.hover_line_array = .None
+    o.hover_fill_array = .None
+    o.dest_line_array = .None
+    o.dest_fill_array = .None
+    o.current_line_array = .None
+    o.triangle_positions = .None
+    o.triangle_array = .None
+    o.triangle_draw_call = .None
+    o.triangle_capacity = 0
+}

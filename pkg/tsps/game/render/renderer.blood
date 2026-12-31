@@ -1,0 +1,227 @@
+// game/render/Renderer.ts — the base renderer's frame scheduling: the
+// FPS limiter's fixed due-time pacing, hidden-tab handling and canvas
+// backing-store sizing. The page owns the actual RAF/timeout loop in this
+// port (host/ schedules frames and calls the shell's frame export), so
+// the scheduling DOM state (canvas element, ResizeObserver, animation
+// ids) is not ported: `frame_callback` below is the pure pacing decision
+// the original made inside its RAF handler, and `force_immediate_render`
+// its bookkeeping twin. The resize-listener set becomes direct calls:
+// when `frame_callback` reports a resize the caller runs its onResize.
+// The abstract render()/init()/cleanUp() hooks are the subclass's own
+// functions (the WebGL renderer's flattened struct in the renderer unit
+// carries this state by flattening, as its header describes).
+namespace game.render
+
+/// The pacing outcome of one scheduler callback.
+@derive(Copy, Eq, Show)
+pub enum FrameDecisionKind {
+    /// The frame was skipped (limiter debt, or hidden with background off).
+    Skipped,
+    /// Render now; `resized` says the backing store changed size.
+    Render,
+}
+
+/// What one frame_callback decided, with the new backing size when it
+/// resized and the frame delta (stats.get_delta_time before this frame's
+/// stats update, as the TS hands to render).
+@derive(Copy, Eq, Show)
+pub struct FrameDecision {
+    pub kind: FrameDecisionKind = .Skipped
+    pub resized: bool = false
+    pub delta_ms: f64 = 0.0
+    pub canvas_width: i32 = 0
+    pub canvas_height: i32 = 0,
+}
+
+/// The base renderer's scheduling state.
+pub struct Renderer {
+    pub running: bool = false
+    pub fps_limit: i32 = 120
+    /// When true, continue rendering even when the tab is hidden/backgrounded.
+    pub run_in_background: bool = true
+    pub stats: game.render.RenderStats = game.render.RenderStats.new()
+    /// Last backing-store size the canvas was set to (0 before the first resize).
+    pub canvas_width: i32 = 0
+    pub canvas_height: i32 = 0
+    priv use_timeout: bool = false
+    priv next_frame_time_ms: Option<f64> = .None
+    priv pacing_fps_limit: i32 = -1,
+}
+
+pub fn Renderer.new() -> Renderer {
+    Renderer {}
+}
+
+/// The effective FPS limit: non-finite or non-positive means uncapped (0).
+pub fn Renderer.get_effective_fps_limit(r: Renderer) -> i32 {
+    if !r.fps_limit.to_f64().is_finite() {
+        return 0
+    }
+    if r.fps_limit > 0 { r.fps_limit } else { 0 }
+}
+
+/// Starting the loop: clear the pacing schedule and pick the scheduler
+/// for the tab's current visibility (`hidden` is the page's report).
+pub fn Renderer.start(mut r: Renderer, hidden: bool) {
+    if r.running {
+        return
+    }
+    r.running = true
+    r.next_frame_time_ms = .None
+    r.pacing_fps_limit = -1
+    r.update_visibility_mode(hidden)
+}
+
+/// Stopping the loop: clear pacing state (the page cancels its timers).
+pub fn Renderer.stop(mut r: Renderer) {
+    r.running = false
+    r.next_frame_time_ms = .None
+    r.pacing_fps_limit = -1
+}
+
+/// Visibility changed (`hidden` from the page): re-pick RAF vs timeout.
+/// Returns true when the scheduler kind switched (the page restarts its loop).
+pub fn Renderer.on_visibility_change(mut r: Renderer, hidden: bool) -> bool {
+    if !r.running || !r.run_in_background {
+        return false
+    }
+    let was_timeout = r.use_timeout
+    r.update_visibility_mode(hidden)
+    was_timeout != r.use_timeout
+}
+
+pub fn Renderer.update_visibility_mode(mut r: Renderer, hidden: bool) {
+    r.use_timeout = r.run_in_background && hidden
+}
+
+/// Whether the timeout scheduler is the active one (hidden tab).
+pub fn Renderer.uses_timeout_scheduler(r: Renderer) -> bool {
+    r.use_timeout
+}
+
+/// Whether this frame is skipped because the tab is hidden and background
+/// rendering is off. `hidden` is the page's document.hidden report; when
+/// skipping, the last frame time advances to `time` so the next rendered
+/// frame's delta does not span the hidden stretch.
+pub fn Renderer.should_skip_frame(mut r: Renderer, time: f64, hidden: bool) -> bool {
+    if r.run_in_background {
+        return false
+    }
+    if hidden {
+        r.stats.last_frame_time = .Some(time)
+        return true
+    }
+    false
+}
+
+/// The backing-store size for a CSS size at a resolution scale: at least
+/// 1x1, rounded (the TS resizeCanvas measure).
+pub fn compute_canvas_size(css_w: f64, css_h: f64, resolution_scale: f64) -> (i32, i32) {
+    let scale = if resolution_scale.is_finite() && resolution_scale > 0.0 { resolution_scale } else { 1.0 }
+    let width = std.num.max(1, (css_w * scale).round().to_i32())
+    let height = std.num.max(1, (css_h * scale).round().to_i32())
+    (width, height)
+}
+
+/// One scheduler callback: the FPS-limiter pacing from the original's
+/// frameCallback, returning whether to render and whether the backing
+/// store resized (css size + resolution scale are the caller's measure;
+/// resolution_scale is get_canvas_resolution_scale(css_w, css_h) in TS).
+/// Skipped callbacks record limiter debt in the stats and do not resize.
+pub fn Renderer.frame_callback(mut r: Renderer, time: f64, via_timeout: bool, hidden: bool, css_w: f64, css_h: f64, resolution_scale: f64) -> FrameDecision needs { host.Clock } {
+    if r.should_skip_frame(time, hidden) {
+        return FrameDecision {}
+    }
+    let fps_limit = r.get_effective_fps_limit()
+    let budget_ms = if fps_limit > 0 { 1000.0 / fps_limit.to_f64() } else { 0.0 }
+    r.stats.note_frame_callback(time, via_timeout, budget_ms)
+    // Pace capped rendering against a fixed schedule of due times, also
+    // requiring a minimum elapsed time since the last render (see the TS
+    // comment: a debt accumulator drifts out of phase with the display;
+    // the due time avoids that aliasing, the elapsed floor keeps a
+    // slightly fast display on every second vsync, and the schedule snaps
+    // forward after a stall so there is never a catch-up burst).
+    if via_timeout {
+        r.next_frame_time_ms = .None
+    } else if fps_limit > 0 {
+        if r.pacing_fps_limit != fps_limit {
+            r.pacing_fps_limit = fps_limit
+            r.next_frame_time_ms = .None
+        }
+        let frame_budget_ms = budget_ms
+        let tolerance_ms = if frame_budget_ms * 0.1 < 2.0 { frame_budget_ms * 0.1 } else { 2.0 }
+        match r.next_frame_time_ms {
+            .Some(due_ms) => {
+                match r.stats.last_frame_time {
+                    .Some(last_ms) => {
+                        let elapsed_ms = time - last_ms
+                        if elapsed_ms < frame_budget_ms - tolerance_ms && time + tolerance_ms < due_ms {
+                            r.stats.note_limiter_skip(if due_ms - time > 0.0 { due_ms - time } else { 0.0 })
+                            return FrameDecision {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        match r.next_frame_time_ms {
+            .Some(due_ms) => {
+                let next = due_ms + frame_budget_ms
+                if next > time + frame_budget_ms {
+                    next = time + frame_budget_ms
+                }
+                if next <= time - frame_budget_ms {
+                    next = time + frame_budget_ms
+                }
+                r.next_frame_time_ms = .Some(next)
+            }
+            .None => {
+                r.next_frame_time_ms = .Some(time + frame_budget_ms)
+            }
+        }
+    } else {
+        r.next_frame_time_ms = .None
+        r.pacing_fps_limit = fps_limit
+    }
+    // Only a rendered frame needs the canvas size.
+    let (width, height) = compute_canvas_size(css_w, css_h, resolution_scale)
+    let resized = width != r.canvas_width || height != r.canvas_height
+    if resized {
+        r.canvas_width = width
+        r.canvas_height = height
+    }
+    let delta_ms = r.stats.get_delta_time(time)
+    r.stats.update(time)
+    FrameDecision { kind: .Render, resized: resized, delta_ms: delta_ms, canvas_width: width, canvas_height: height }
+}
+
+/// Bookkeeping for a forced immediate render (loading-screen progress),
+/// bypassing the FPS limiter: re-arms the pacing schedule, resizes, and
+/// updates the stats. Returns the decision like frame_callback (Render
+/// unless the loop is stopped, mirroring the TS early return).
+pub fn Renderer.force_immediate_render(mut r: Renderer, time: f64, css_w: f64, css_h: f64, resolution_scale: f64) -> FrameDecision needs { host.Clock } {
+    if !r.running {
+        return FrameDecision {}
+    }
+    let fps_limit = r.get_effective_fps_limit()
+    r.next_frame_time_ms = if fps_limit > 0 && !r.use_timeout {
+        .Some(time + 1000.0 / fps_limit.to_f64())
+    } else {
+        .None
+    }
+    let (width, height) = compute_canvas_size(css_w, css_h, resolution_scale)
+    let resized = width != r.canvas_width || height != r.canvas_height
+    if resized {
+        r.canvas_width = width
+        r.canvas_height = height
+    }
+    let delta_ms = r.stats.get_delta_time(time)
+    r.stats.update(time)
+    FrameDecision { kind: .Render, resized: resized, delta_ms: delta_ms, canvas_width: width, canvas_height: height }
+}
+
+/// The stats half of a frame end (the subclass renders in between).
+pub fn Renderer.note_frame_end(mut r: Renderer) needs { host.Clock } {
+    r.stats.on_frame_end()
+}

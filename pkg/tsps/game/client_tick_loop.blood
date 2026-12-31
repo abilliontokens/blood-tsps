@@ -1,0 +1,406 @@
+namespace game
+
+// The 20 ms client tick (game/OsrsClient.ts:7329-7590): the tick loop
+// that drives movement, widget transmits and timers, plus the minimap
+// floor/sprite accessors. The page calls game.App.tick every 5 ms while the
+// loop runs; the loop itself accumulates elapsed time into 20 ms ticks.
+
+const L_TICK_MS: f64 = 20.0
+const L_TICK_BACKLOG_MS: f64 = 2000.0
+const L_MAX_TICKS_PER_SLICE: i32 = 50
+const L_MAX_MINIMAP_URLS: i32 = 128
+const L_MAX_MINIMAP_URLS_MOBILE: i32 = 64
+
+/// Tick the login screen animation.
+pub fn App.tick_login(mut app: game.App) needs { host.Clock } {
+    app.login_renderer.tick()
+}
+
+pub fn App.start_client_tick_loop(mut app: game.App) needs { host.Clock, host.Cache, host.Log, host.Audio, host.Net, host.Storage, host.Random, host.Http, host.Jobs, host.Dom, gl.Gl, host.Timer } {
+    if app.client_tick_loop_running { return }
+    app.client_tick_loop_running = true
+    app.client_tick_last_now_ms = host.Clock.now_ms()
+    app.client_tick_accumulated_ms = 0.0
+
+    // Force one immediate tick to increment clientCycle before any widgets load.
+    // This ensures rebuildchatbox's dedup check (varcint1112 vs clientclock) won't
+    // false-match when chatbox_init and markChatTransmit happen within 20ms.
+    app.run_client_ticks(1)
+}
+
+pub fn App.stop_client_tick_loop(mut app: game.App) {
+    app.client_tick_loop_running = false
+    if app.continuous_movement.take() is .Some(movement) {
+        movement.reset(mut app.player_ecs)
+        app.continuous_movement = .Some(move movement)
+    }
+    app.client_tick_timer = 0
+    app.client_tick_last_now_ms = 0.0
+    app.client_tick_accumulated_ms = 0.0
+}
+
+/// One slice of the tick loop (the page's 5 ms timer): accumulate elapsed
+/// time (clamped to a bounded backlog, so background timer clamping does
+/// not stall the client cycle and long suspends do not burst), run the
+/// due 20 ms ticks, then poll the deferred work.
+pub fn App.step_client_tick_loop(mut app: game.App, now_ms: f64) needs { host.Cache, host.Log, host.Clock, host.Audio, host.Net, host.Storage, host.Dom, host.Http, host.Jobs, host.Images, host.Random, host.Timer, host.Canvas2d, gl.Gl } {
+    if !app.client_tick_loop_running { return }
+    app.drain_host_completions(now_ms)
+    let elapsed: f64 = std.num.max(0.0, now_ms - app.client_tick_last_now_ms)
+    app.client_tick_last_now_ms = now_ms
+    app.client_tick_accumulated_ms = std.num.min(L_TICK_BACKLOG_MS, app.client_tick_accumulated_ms + elapsed)
+
+    let ticks_available: i32 = (app.client_tick_accumulated_ms / L_TICK_MS).to_i32()
+    let ticks_to_run: i32 = std.num.max(0, std.num.min(ticks_available, L_MAX_TICKS_PER_SLICE))
+    if ticks_to_run > 0 {
+        // Consume only the portion we're going to run this slice. Any remaining backlog
+        // is handled gradually by the cap above (prevents long catch-up hitches).
+        app.client_tick_accumulated_ms = std.num.max(0.0, app.client_tick_accumulated_ms - ticks_to_run.to_f64() * L_TICK_MS)
+        app.run_client_ticks(ticks_to_run)
+    }
+
+    app.poll_widget_script_tasks(now_ms)
+    app.poll_login_assets()
+    app.poll_character_list_handshake()
+    app.poll_login_music(now_ms)
+    app.poll_loading_complete()
+    app.poll_sparse_prefetch(now_ms)
+    app.poll_world_switch_hop(now_ms)
+}
+
+/// The client cycle by the clock, with its fraction. Unlike the plain
+/// cycle it keeps going while cycles that are due wait for their timer,
+/// so what moves by it alone (a boat and the camera following it) doesn't
+/// pause.
+pub fn App.get_frame_cycle(mut app: game.App) -> f64 needs { host.Clock } {
+    let cycle: f64 = app.player_ecs.get_client_cycle().to_f64()
+    if !app.client_tick_loop_running || app.client_tick_last_now_ms <= 0.0 { return cycle }
+    let now: f64 = host.Clock.now_ms()
+    // The tick loop drops any backlog beyond this, so the clock does too.
+    let pending_ms: f64 = std.num.min(
+        L_TICK_BACKLOG_MS,
+        app.client_tick_accumulated_ms + std.num.max(0.0, now - app.client_tick_last_now_ms),
+    )
+    cycle + pending_ms / L_TICK_MS
+}
+
+pub fn App.run_client_ticks(mut app: game.App, ticks: i32) needs { host.Cache, host.Log, host.Clock, host.Audio, host.Net, host.Storage, host.Random, host.Http, host.Jobs, host.Dom, gl.Gl, host.Timer } {
+    if ticks <= 0 { return }
+    let t: i32 = 0
+    while t < ticks {
+        // Client.cycleCntr advances once per 20ms client tick.
+        app.transmit_cycles.cycle_cntr += 1
+
+        // midi manager tasks advance on the 20ms client tick.
+        if app.music_system.take() is .Some(music) {
+            music.tick(1)
+            app.music_system = .Some(move music)
+        }
+
+        // Keep per-cycle ordering consistent with the legacy client loop.
+        tick_player_movement_sync(mut app)
+        tick_continuous_movement(mut app)
+        app.player_ecs.update_client(1)
+        // Before the frame sounds below: positional sounds are heard from here.
+        app.update_sound_listener()
+        let active_ids = app.player_anim_controller.active_seq_ids()
+        let seq_lookup = game.PreloadedSeqLookup.for_app(mut app, active_ids.view_of())
+        app.player_anim_controller.tick(mut app.player_ecs, mut seq_lookup, 1)
+        app.npc_ecs.update_client(1)
+        game.world_map.WorldMapController.apply_pending_world_map_drag(mut app)
+        if game.world_map.WorldMapController.cycle(mut app) {
+            app.widget_manager.invalidate_all()
+        }
+
+        if app.is_logged_in() {
+            let messages: Vec<str> = app.friend_login_updates.drain(host.Clock.now_ms().to_i64())
+            if game.chat.friend_login_notices_shown(app.var_manager) {
+                for message in messages.view_of() {
+                    app.chat_history.add_message(5, message.clone(), "".clone(), "".clone(), false, false, app.now_ms, app.cycle_cntr())
+                }
+            }
+        }
+
+        // Widget transmit handlers and timers are processed on the client tick,
+        // not on the render frame. These queue CS2 events which are then processed below.
+        app.process_widget_transmits()
+        app.transmit_cycles.last_transmit_process_cycle = app.transmit_cycles.cycle_cntr
+        app.process_widget_timers()
+        app.process_script_events()
+        tick_custom_interfaces(mut app)
+        app.try_write_varcs()
+        // type-6 widget model animations are advanced using Client.graphicsCycle
+        // during drawWidgets(); keep them on the 20ms tick so frame timing is correct.
+        // Groups loaded since the last tick replay their held server
+        // properties now (the TS onGroupLoaded callback, drained per tick).
+        app.drain_widget_manager_events()
+        let seq_loader = app.seq_type_loader.base.base.clone()
+        app.widget_manager.tick_model_animations(1, mut seq_loader, app.cs1_context(), .Some(app.var_manager))
+        if app.client_action_tasks.confirm_hop_ticks_left > 0 {
+            app.client_action_tasks.confirm_hop_ticks_left -= 1
+        }
+        t += 1
+    }
+    // Input must reach the server while scene rendering is still loading or stalled.
+    network.packet.flush_packets(mut app)
+}
+
+fn tick_player_movement_sync(mut app: game.App) needs { host.Clock, host.Log, host.Cache } {
+    let sync = std.mem.replace(mut app.player_movement_sync, game.movement.PlayerMovementSync.new())
+    let ecs = std.mem.replace(mut app.player_ecs, game.ecs.PlayerEcs.new())
+    let npc_ecs = std.mem.replace(mut app.npc_ecs, game.ecs.NpcEcs.new())
+    sync.update_interaction_rotations(
+        mut ecs,
+        mut npc_ecs,
+        true,
+        { (entity_index, fine_x, fine_y) -> Option<(i32, i32)> =>
+            match app.renderer {
+                .Some(r) => match r.project_deck_to_world(entity_index, fine_x.to_f64(), fine_y.to_f64()) {
+                    .Some(point) => .Some((point.x.to_i32(), point.y.to_i32())),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+        { entity_index =>
+            match app.world_view_manager.get_world_entity(entity_index) {
+                .Some(entity) => if entity.has_position { .Some(entity.position.orientation.to_i32()) } else { .None },
+                .None => .None,
+            }
+        },
+        true,
+    )
+    app.player_movement_sync = move sync
+    app.player_ecs = move ecs
+    app.npc_ecs = move npc_ecs
+}
+
+fn tick_continuous_movement(mut app: game.App) needs { host.Clock, host.Net, host.Log, host.Cache } {
+    if app.continuous_movement.take() is .Some(movement) {
+        let ecs = std.mem.replace(mut app.player_ecs, game.ecs.PlayerEcs.new())
+        let preferred_world_view_id: i32 = match ecs.get_index_for_server_id(app.controlled_player_server_id) {
+            .Some(idx) => ecs.get_world_view_id(idx),
+            .None => -1,
+        }
+        let wvm = std.mem.replace(mut app.world_view_manager, game.worldview.WorldViewManager.new())
+        let renderer_opt: Option<render.WebGLOsrsRenderer> = match move app.renderer {
+            .Some(r) => {
+                app.renderer = .None
+                .Some(r)
+            },
+            .None => { app.renderer = .None; .None },
+        }
+        movement.tick(
+            mut ecs,
+            { input => app.send_movement_input(input) },
+            { (plane, x, y) -> i32 => collision_flag_opt(renderer_opt, wvm, preferred_world_view_id, plane, x, y) },
+            { (x, y, plane) -> i32 => game.utils.clamp_plane(plane) },
+            true,
+        )
+        app.player_ecs = move ecs
+        app.world_view_manager = move wvm
+        match move renderer_opt {
+            .Some(r) => {
+                app.renderer = match move app.renderer {
+                    .Some(existing) => {
+                        render.WebGLOsrsRenderer.release(move existing)
+                        .Some(move r)
+                    },
+                    .None => .Some(move r),
+                }
+            },
+            .None => {}
+        }
+        app.continuous_movement = .Some(move movement)
+    }
+}
+
+fn tick_custom_interfaces(mut app: game.App) needs { host.Clock } {
+    let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+    rt.tick_overlays(mut app)
+    app.custom_interfaces = move rt
+}
+
+/// The floor the minimap draws for a square; one that is not built yet is requested.
+pub fn App.get_minimap_floor(mut app: game.App, map_x: i32, map_y: i32, level: i32 = 0) -> Option<game.scene.MinimapFloor> needs { host.Jobs, host.Clock } {
+    // The same bounds as the picture keys: instance allocations can lie beyond them.
+    if map_x < 0 || map_y < 0 || map_x > 255 || map_y > 255 { return .None }
+    let floor: Option<game.scene.MinimapFloor> = app.minimap_floors.get(map_x, map_y, level)
+    if floor.is_none() {
+        match move app.renderer {
+            .Some(renderer) => {
+                app.renderer = .None
+                renderer.request_minimap_floor(mut app, map_x, map_y, level)
+                app.renderer = match move app.renderer {
+                    .Some(existing) => {
+                        render.WebGLOsrsRenderer.release(move existing)
+                        .Some(move renderer)
+                    },
+                    .None => .Some(move renderer),
+                }
+            },
+            .None => { app.renderer = .None },
+        }
+    }
+    floor
+}
+
+/// The map-scene sprites, or None while the cache is still downloading them.
+pub fn App.get_map_scene_sprites(mut app: game.App) -> Option<Vec<rs.sprite.IndexedSprite>> needs { host.Cache, host.Log, host.Clock } {
+    if app.map_scene_sprites.is_some() { return app.map_scene_sprites.clone() }
+    let now: f64 = host.Clock.now_ms()
+    if now < app.map_scenes_retry_at { return .None }
+    match try app.loader_factory.get_map_scenes() {
+        .Ok(scenes) => {
+            let sprites: Vec<rs.sprite.IndexedSprite> = []
+            for scene in scenes.view_of() {
+                if scene is .Some(sprite) { sprites.push(sprite.clone()) }
+            }
+            app.map_scene_sprites = .Some(sprites.clone())
+            .Some(sprites)
+        },
+        .Err(_) => {
+            app.map_scenes_retry_at = now + 1000.0
+            .None
+        },
+    }
+}
+
+/// A floor's picture key, for regions edited in the map editor on the
+/// world map. Kept under the original's name: the value is the key the
+/// widget texture cache looks the picture up by.
+pub fn App.get_minimap_image_url(mut app: game.App, map_x: i32, map_y: i32, level: i32 = 0) -> Option<str> needs { host.Clock, host.Jobs } {
+    // Instance allocations can lie beyond the cache's overworld bounds.
+    // Each coordinate occupies one byte in the minimap image key.
+    if map_x < 0 || map_y < 0 || map_x > 255 || map_y > 255 { return .None }
+    let map_id: i32 = app.get_minimap_image_key(map_x, map_y, level)
+    let url: Option<str> = app.minimap_image_urls.get_cloned(map_id)
+    if url is .Some(found) {
+        app.minimap_image_access.insert(map_id, host.Clock.now_ms().to_i32())
+        return .Some(found.clone())
+    }
+    match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            renderer.request_minimap_floor(mut app, map_x, map_y, level)
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move renderer)
+                },
+                .None => .Some(move renderer),
+            }
+        },
+        .None => { app.renderer = .None },
+    }
+    .None
+}
+
+pub fn App.set_minimap_image_url(mut app: game.App, map_x: i32, map_y: i32, url: Option<str>, level: i32 = 0) needs { host.Clock, host.Dom } {
+    let map_id: i32 = app.get_minimap_image_key(map_x, map_y, level)
+    if app.minimap_image_urls.contains(map_id) {
+        app.minimap_image_urls.remove(map_id)
+        app.minimap_image_access.remove(map_id)
+    }
+    let .Some(url) = url else { return }
+    app.minimap_image_urls.insert(map_id, url.clone())
+    app.minimap_image_access.insert(map_id, host.Clock.now_ms().to_i32())
+    app.prune_minimap_image_urls()
+}
+
+pub fn App.clear_minimap_image_urls(mut app: game.App) {
+    match move app.renderer {
+        .Some(renderer) => {
+            renderer.clear_minimap_sources()
+            app.renderer = .Some(move renderer)
+        },
+        .None => { app.renderer = .None },
+    }
+    app.minimap_image_urls.clear()
+    app.minimap_floors.clear()
+    app.minimap_image_access.clear()
+}
+
+pub fn App.prune_minimap_image_urls(mut app: game.App) needs { host.Dom } {
+    let limit: i32 = if common.utils.DeviceInfo.capture().is_touch_device() { L_MAX_MINIMAP_URLS_MOBILE } else { L_MAX_MINIMAP_URLS }
+    let excess: i64 = app.minimap_image_urls.len().to_i64() - limit.to_i64()
+    if excess <= 0 { return }
+    let ids: Vec<i32> = []
+    for (id, _) in app.minimap_image_urls.entries() {
+        ids.push(id)
+    }
+    // Least recently used first (access times are ms).
+    let i: u64 = 1
+    while i < ids.len() {
+        let j: u64 = i
+        while j > 0 {
+            let a: i32 = app.minimap_image_access.get_cloned(ids[j - 1]) ?? 0
+            let b: i32 = app.minimap_image_access.get_cloned(ids[j]) ?? 0
+            if a <= b { break }
+            let tmp: i32 = ids[j - 1]
+            ids[j - 1] = ids[j]
+            ids[j] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    let remove_count: u64 = excess.to_u64()
+    if remove_count > ids.len() { remove_count = ids.len() }
+    let k: u64 = 0
+    while k < remove_count {
+        app.minimap_image_urls.remove(ids[k])
+        app.minimap_image_access.remove(ids[k])
+        k += 1
+    }
+}
+
+/// Collision flags for movement prediction, read through view bindings
+/// (the capturing closures movement APIs take cannot move the renderer
+/// out of the app). Mirrors WebGLOsrsRenderer.get_collision_flag_at.
+/// `collision_flag_view_with_preferred` over an optional renderer, for
+/// the capturing movement closures (matching on the captured optional
+/// inside the closure would move the capture).
+pub fn collision_flag_opt(r_opt: Option<render.WebGLOsrsRenderer>, wvm: game.worldview.WorldViewManager, preferred_world_view_id: i32, level: i32, tile_x: i32, tile_y: i32) -> i32 {
+    match r_opt {
+        .Some(r) => collision_flag_view_with_preferred(r, wvm, preferred_world_view_id, level, tile_x, tile_y),
+        .None => 0,
+    }
+}
+
+pub fn collision_flag_view(r: render.WebGLOsrsRenderer, app: game.App, level: i32, tile_x: i32, tile_y: i32) -> i32 {
+    let preferred_world_view_id: i32 = match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(idx) => app.player_ecs.get_world_view_id(idx),
+        .None => -1,
+    }
+    collision_flag_view_with_preferred(r, app.world_view_manager, preferred_world_view_id, level, tile_x, tile_y)
+}
+
+/// `collision_flag_view` with the preferred world view and the world
+/// view manager hoisted by the caller (the capturing movement closures
+/// cannot borrow the app while the call mutably borrows its ECS).
+pub fn collision_flag_view_with_preferred(r: render.WebGLOsrsRenderer, wvm: game.worldview.WorldViewManager, preferred_world_view_id: i32, level: i32, tile_x: i32, tile_y: i32) -> i32 {
+    let map: Option<render.WebGLMapSquare> = if preferred_world_view_id >= 0 {
+        match wvm.get_world_view(preferred_world_view_id) {
+            .Some(view) => if view.contains_tile(tile_x, tile_y) {
+                wvm.get_overlay_map_square(preferred_world_view_id, r.map_manager)
+            } else { .None },
+            .None => .None,
+        }
+    } else { .None }
+    match map {
+        .Some(m) => collision_flag_on_map(m, level, tile_x, tile_y),
+        .None => match r.map_manager.get_map_for_world_tile(tile_x, tile_y) {
+            .Some(m) => collision_flag_on_map(m, level, tile_x, tile_y),
+            .None => common.OBJECT_ROUTE_BLOCKER,
+        },
+    }
+}
+
+fn collision_flag_on_map(map: render.WebGLMapSquare, level: i32, tile_x: i32, tile_y: i32) -> i32 {
+    let span: i32 = map.get_local_tile_span()
+    let local_x = tile_x - map.get_render_base_tile_x()
+    let local_y = tile_y - map.get_render_base_tile_y()
+    if local_x < 0 || local_y < 0 || local_x >= span || local_y >= span { return common.OBJECT_ROUTE_BLOCKER }
+    map.get_collision_flag(level, local_x, local_y)
+}
+

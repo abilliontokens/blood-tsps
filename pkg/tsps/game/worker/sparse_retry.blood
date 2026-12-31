@@ -1,0 +1,170 @@
+namespace game.worker
+
+/// Retry deadline for one sparse-cache build (the original's
+/// `RETRY_TIMEOUT_MS`): after this a build is reported incomplete rather
+/// than retried forever.
+pub const RETRY_TIMEOUT_MS: f64 = 15000.0
+
+/// Per-attempt group-wait bound (the original's `GROUP_WAIT_TIMEOUT_MS`).
+/// In this synchronous worker the wait itself is the page's fetch: the
+/// shell stashes the job, requests the group, and reruns it when the page
+/// reports the group arrived, so this bounds only the stall accounting.
+pub const GROUP_WAIT_TIMEOUT_MS: f64 = 3000.0
+
+/// Consecutive attempts with no newly downloaded group before giving up
+/// (the original's stall limit).
+pub const MAX_STALLED_ATTEMPTS: i32 = 8
+
+/// The outcome of one build attempt under sparse retry.
+pub enum SparseStep {
+    /// The attempt built completely.
+    Complete,
+    /// A group is still missing: the caller requests it and reruns the
+    /// attempt when the page reports it arrived.
+    WaitForGroup(i32, i32),
+    /// The retry budget is spent; the message names the missing groups.
+    Failed(str),
+}
+
+/// Bounds retries without discarding a completed pass; never publishes an
+/// incomplete build. The original's `runWithSparseRetry` loop becomes this
+/// state machine because a Blood worker job runs synchronously: one
+/// attempt is one job run, each missing group stashes the job in the
+/// worker shell, and the shell reruns it on `tsps_cache_ready`. The
+/// deadline, downloaded set and stall limit carry over unchanged.
+pub struct SparseRetry {
+    priv deadline_ms: f64 = 0.0,
+    priv started: bool = false,
+    priv stalled: i32 = 0,
+    priv missing: Vec<(i32, i32)> = [],
+    priv downloaded: std.Set<u64> = std.Set.new(),
+    priv downloaded_at_last_attempt: u64 = 0,
+}
+
+pub fn SparseRetry.new() -> SparseRetry {
+    SparseRetry {}
+}
+
+priv fn pack_group(index: i32, archive: i32) -> u64 {
+    (index.to_u32().to_u64() << 32u64) | archive.to_u32().to_u64()
+}
+
+priv fn group_name(index: i32, archive: i32) -> str {
+    "${index}:${archive}"
+}
+
+/// Starts the retry budget at `now_ms` (the first attempt).
+pub fn SparseRetry.begin(mut r: SparseRetry, now_ms: f64) {
+    r.deadline_ms = now_ms + RETRY_TIMEOUT_MS
+    r.started = true
+    r.stalled = 0
+    r.missing.clear()
+    r.downloaded.clear()
+    r.downloaded_at_last_attempt = 0
+}
+
+/// Records that a group arrived (the shell calls this on
+/// `tsps_cache_ready`): download progress for the stall accounting.
+pub fn SparseRetry.note_arrived(mut r: SparseRetry, index: i32, archive: i32) {
+    let _inserted: bool = r.downloaded.insert(pack_group(index, archive))
+}
+
+/// Records the outcome of one attempt. `blocking` is the group the attempt
+/// failed on (`None` when it built); a pass with no blocking group is
+/// complete. Missing groups that arrived since the last attempt count as
+/// progress and reset the stall counter.
+pub fn SparseRetry.on_attempt(mut r: SparseRetry, now_ms: f64, blocking: Option<(i32, i32)>) -> SparseStep needs { host.Cache, host.Log } {
+    match blocking {
+        .None => .Complete,
+        .Some(group) => {
+            if !r.started {
+                r.begin(now_ms)
+            }
+            r.missing.clear()
+            r.missing.push(group)
+            if now_ms >= r.deadline_ms {
+                return .Failed("Incomplete build: retry deadline reached after ${RETRY_TIMEOUT_MS.to_i64()}ms (${missing_names(r.clone())})")
+            }
+            let progress: bool = false
+            for g in r.missing.view_of() {
+                let packed: u64 = pack_group(g.0, g.1)
+                if !r.downloaded.contains(packed) && host.Cache.size(g.0, g.1) >= 0 {
+                    r.downloaded.insert(packed)
+                    progress = true
+                }
+            }
+            if progress {
+                r.stalled = 0
+            } else {
+                r.stalled += 1
+                if r.stalled >= MAX_STALLED_ATTEMPTS {
+                    return .Failed("Incomplete build: no download progress after ${r.stalled} attempts (${missing_names(r.clone())})")
+                }
+            }
+            host.Log.line("[js5] Group fetch failed, retrying task: ${group.0}/${group.1}")
+            .WaitForGroup(group.0, group.1)
+        }
+    }
+}
+
+priv fn missing_names(r: SparseRetry) -> str {
+    let names: str = ""
+    let first: bool = true
+    for g in r.missing.view_of() {
+        if first { first = false } else { names = "${names}, " }
+        names = "${names}${group_name(g.0, g.1)}"
+    }
+    names
+}
+
+/// Whether a stashed attempt may rerun now: its blocking group has arrived
+/// and the retry deadline has not passed.
+pub fn SparseRetry.can_retry(r: SparseRetry, now_ms: f64, index: i32, archive: i32) -> bool needs { host.Cache } {
+    if !r.started { return false }
+    if now_ms >= r.deadline_ms { return false }
+    host.Cache.size(index, archive) >= 0
+}
+
+/// The 250 ms no-progress delay the original sleeps between attempts,
+/// expressed as the earliest rerun time: a rerun triggered by an unrelated
+/// arrival before the delay just rechecks and stays stashed through
+/// `on_attempt` stall accounting on the next attempt.
+pub fn SparseRetry.next_retry_ms(r: SparseRetry, now_ms: f64) -> f64 {
+    if r.stalled == 0 { now_ms } else { now_ms + 250.0 }
+}
+
+/// Records an incomplete attempt: the build finished but swallowed
+/// loader misses mean some groups were absent (`MapLoadResult.Incomplete`
+/// or a changed `WorkerState.miss_count`). No single group is named, so
+/// the shell reruns on the next arrival of any group
+/// (`WaitForGroup(-1, -1)`); progress is measured by arrivals since the
+/// last attempt.
+pub fn SparseRetry.on_incomplete(mut r: SparseRetry, now_ms: f64) -> SparseStep needs { host.Log } {
+    if !r.started {
+        r.begin(now_ms)
+    }
+    r.missing.clear()
+    if now_ms >= r.deadline_ms {
+        return .Failed("Incomplete build: retry deadline reached after ${RETRY_TIMEOUT_MS.to_i64()}ms")
+    }
+    if r.downloaded.len() > r.downloaded_at_last_attempt {
+        r.stalled = 0
+    } else {
+        r.stalled += 1
+        if r.stalled >= MAX_STALLED_ATTEMPTS {
+            return .Failed("Incomplete build: no download progress after ${r.stalled} attempts")
+        }
+    }
+    r.downloaded_at_last_attempt = r.downloaded.len()
+    host.Log.line("[js5] Incomplete build, retrying task when a group lands")
+    .WaitForGroup(-1, -1)
+}
+
+pub fn SparseRetry.reset(mut r: SparseRetry) {
+    r.deadline_ms = 0.0
+    r.started = false
+    r.stalled = 0
+    r.missing.clear()
+    r.downloaded.clear()
+    r.downloaded_at_last_attempt = 0
+}

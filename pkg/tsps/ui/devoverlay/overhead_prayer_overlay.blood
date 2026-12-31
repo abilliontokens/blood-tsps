@@ -1,0 +1,653 @@
+namespace ui.devoverlay
+
+/// Cache access for the prayer overlay (the original's context object, as plain fields).
+pub struct OverheadPrayerContext {
+    pub cache_system: Option<rs.cache.CacheSystem> = .None
+    pub cache_info: Option<rs.cache.CacheInfo> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum HeadIconKind {
+    Pk,
+    Prayer,
+    Hint,
+}
+
+priv fn head_icon_archive_name(kind: HeadIconKind) -> str {
+    match kind {
+        .Pk => "headicons_pk",
+        .Prayer => "headicons_prayer",
+        .Hint => "headicons_hint",
+    }
+}
+
+priv fn indexed_sprites_equal(a: rs.sprite.IndexedSprite, b: rs.sprite.IndexedSprite) -> bool {
+    if a.sub_width != b.sub_width || a.sub_height != b.sub_height || a.width != b.width || a.height != b.height || a.x_offset != b.x_offset || a.y_offset != b.y_offset {
+        return false
+    }
+    if a.pixels.len() != b.pixels.len() || a.palette.len() != b.palette.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.pixels.len() {
+        if a.pixels[i] != b.pixels[i] { return false }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < a.palette.len() {
+        if a.palette[j] != b.palette[j] { return false }
+        j += 1
+    }
+    match a.alpha {
+        .Some(alpha_a) => {
+            match b.alpha {
+                .Some(alpha_b) => {
+                    if alpha_a.len() != alpha_b.len() { return false }
+                    let k: u64 = 0
+                    while k < alpha_a.len() {
+                        if alpha_a[k] != alpha_b[k] { return false }
+                        k += 1
+                    }
+                    true
+                }
+                .None => false,
+            }
+        }
+        .None => b.alpha.is_none(),
+    }
+}
+
+/// Renders PK skull and prayer icons above players in OSRS stacking order.
+/// Consumes the overlay: releases the shared actor-stack handle; the
+/// program, buffers and caches drop.
+pub fn OverheadPrayerOverlay.release(move o: OverheadPrayerOverlay) {
+    match move o.actor_stacks {
+        .Some(stacks) => {
+            Shared.release_mutex(move stacks)
+        }
+        .None => {}
+    }
+}
+
+pub struct OverheadPrayerOverlay {
+    priv program: picogl.Program
+    priv ctx: OverheadPrayerContext
+    priv positions: Option<picogl.VertexBuffer> = .None
+    priv uvs: Option<picogl.VertexBuffer> = .None
+    priv array: Option<picogl.VertexArray> = .None
+    priv draw_call: Option<picogl.DrawCall> = .None
+    priv sprite_index: Option<rs.cache.CacheIndex> = .None
+    priv icon_sprites_pk: std.Map<i32, SpriteTexture> = std.Map.new()
+    priv icon_sprites_prayer: std.Map<i32, SpriteTexture> = std.Map.new()
+    priv icon_sprites_hint: std.Map<i32, SpriteTexture> = std.Map.new()
+    priv failed_pk: std.Set<i32> = std.Set.new()
+    priv failed_prayer: std.Set<i32> = std.Set.new()
+    priv failed_hint: std.Set<i32> = std.Set.new()
+    priv npc_icon_sprites: std.Map<str, SpriteTexture> = std.Map.new()
+    priv custom_icon_sprites: Vec<(rs.sprite.IndexedSprite, SpriteTexture)> = []
+    priv failed_npc_keys: std.Set<str> = std.Set.new()
+    priv archive_pk: i32 = -1
+    priv archive_prayer: i32 = -1
+    priv archive_hint: i32 = -1
+    priv screen_size: Vec<f32> = [0.0, 0.0]
+    priv tint: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    priv center_world: Vec<f32> = [0.0, 0.0, 0.0]
+    priv quad_verts: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    priv quad_uvs: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]
+
+    priv last_now_ms: f64 = 0.0
+    priv actor_stacks: Option<Shared<Mutex<std.OrderedMap<i32, f64>>>> = .None
+    priv entries: Vec<OverheadPrayerEntry> = []
+    pub scale: f64 = 1.0
+}
+
+/// Consume the shared actor-stacks handle (the linear field a plain drop refuses).
+pub fn OverheadPrayerOverlay.release_stacks(move o: OverheadPrayerOverlay) {
+    let taken = move o.actor_stacks
+    match move taken {
+        .Some(shared) => { Shared.release_mutex(move shared) }
+        .None => {}
+    }
+}
+
+pub fn OverheadPrayerOverlay.new(program: picogl.Program, ctx: OverheadPrayerContext) -> OverheadPrayerOverlay {
+    OverheadPrayerOverlay { program: program.clone(), ctx: ctx.clone() }
+}
+
+priv fn overhead_prayer_destroy_textures(mut o: OverheadPrayerOverlay, mut app: picogl.App) needs { gl.Gl } {
+    let pk_keys: Vec<i32> = []
+    for (k, _v) in o.icon_sprites_pk.entries() { pk_keys.push(k) }
+    for k in pk_keys.view_of() {
+        match o.icon_sprites_pk.get_cloned(k) {
+            .Some(spr) => {
+                let tex = spr.tex
+                tex.delete(mut app.state)
+            }
+            .None => {},
+        }
+    }
+    o.icon_sprites_pk.clear()
+    o.failed_pk.clear()
+    let prayer_keys: Vec<i32> = []
+    for (k, _v) in o.icon_sprites_prayer.entries() { prayer_keys.push(k) }
+    for k in prayer_keys.view_of() {
+        match o.icon_sprites_prayer.get_cloned(k) {
+            .Some(spr) => {
+                let tex = spr.tex
+                tex.delete(mut app.state)
+            }
+            .None => {},
+        }
+    }
+    o.icon_sprites_prayer.clear()
+    o.failed_prayer.clear()
+    let hint_keys: Vec<i32> = []
+    for (k, _v) in o.icon_sprites_hint.entries() { hint_keys.push(k) }
+    for k in hint_keys.view_of() {
+        match o.icon_sprites_hint.get_cloned(k) {
+            .Some(spr) => {
+                let tex = spr.tex
+                tex.delete(mut app.state)
+            }
+            .None => {},
+        }
+    }
+    o.icon_sprites_hint.clear()
+    o.failed_hint.clear()
+    let npc_keys: Vec<str> = []
+    for (k, _v) in o.npc_icon_sprites.entries() { npc_keys.push(k.clone()) }
+    for k in npc_keys.view_of() {
+        match o.npc_icon_sprites.get_cloned(k.clone()) {
+            .Some(spr) => {
+                let tex = spr.tex
+                tex.delete(mut app.state)
+            }
+            .None => {},
+        }
+    }
+    o.npc_icon_sprites.clear()
+    o.failed_npc_keys.clear()
+    let ci: u64 = 0
+    while ci < o.custom_icon_sprites.len() {
+        let tex = o.custom_icon_sprites[ci].1.tex.clone()
+        tex.delete(mut app.state)
+        ci += 1
+    }
+    o.custom_icon_sprites.clear()
+}
+
+priv fn overhead_prayer_init(mut o: OverheadPrayerOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let zeros: Vec<f32> = []
+    while zeros.len() < 12 { zeros.push(0.0) }
+    let positions = app.create_vertex_buffer(gl.FLOAT, 2, .F32(move zeros), gl.DYNAMIC_DRAW)
+    let uvs = app.create_vertex_buffer(gl.FLOAT, 2, .F32(o.quad_uvs.clone()), gl.DYNAMIC_DRAW)
+    let array = app.create_vertex_array()
+    array.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+    array.vertex_attribute_buffer(mut app.state, 1, uvs, picogl.AttribOptions {})
+    let dc = app.create_draw_call(o.program, array, true)
+    dc.uniform_block(o.program, "SceneUniforms", scene_uniforms)
+    dc.uniform_f32s("u_screenSize", o.screen_size.clone())
+    dc.uniform_f32s("u_tint", o.tint.clone())
+    dc.set_primitive(gl.TRIANGLES)
+    o.positions = .Some(positions)
+    o.uvs = .Some(uvs)
+    o.array = .Some(array)
+    o.draw_call = .Some(dc)
+
+    overhead_prayer_destroy_textures(mut o, mut app)
+    overhead_prayer_init_assets_from_cache(mut o)
+}
+
+pub fn OverheadPrayerOverlay.init(mut o: OverheadPrayerOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    overhead_prayer_init(mut o, mut app, scene_uniforms)
+}
+
+priv fn overhead_prayer_init_assets_from_cache(mut o: OverheadPrayerOverlay) needs { host.Cache } {
+    let .Some(cs) = o.ctx.cache_system.clone() else { return }
+    match cs.get_index(rs.cache.IDX_DAT2_SPRITES) {
+        .Some(index) => {
+            let owned = index.to_owned()
+            o.sprite_index = .Some(owned)
+        }
+        .None => {},
+    }
+    // Load the same head-icon archives used by the official client.
+    match o.ctx.cache_info {
+        .Some(info) => {
+            match try rs.config.defaults.load_graphics_defaults(info, mut cs) {
+                .Ok(defaults) => {
+                    o.archive_pk = defaults.head_icons_pk
+                    o.archive_prayer = defaults.head_icons_prayer
+                    o.archive_hint = defaults.head_icons_hint
+                }
+                .Err(_) => {},
+            }
+        }
+        .None => {},
+    }
+    // Fallback for cache variants without populated graphics defaults.
+    match o.sprite_index {
+        .Some(index) => {
+            if o.archive_pk < 0 { o.archive_pk = index.get_archive_id("headicons_pk") }
+            if o.archive_prayer < 0 { o.archive_prayer = index.get_archive_id("headicons_prayer") }
+            if o.archive_hint < 0 { o.archive_hint = index.get_archive_id("headicons_hint") }
+        }
+        .None => {},
+    }
+}
+
+priv fn overhead_prayer_archive_id(o: OverheadPrayerOverlay, kind: HeadIconKind) -> i32 {
+    match kind {
+        .Pk => o.archive_pk,
+        .Prayer => o.archive_prayer,
+        .Hint => o.archive_hint,
+    }
+}
+
+priv fn overhead_prayer_cached(o: OverheadPrayerOverlay, kind: HeadIconKind, index: i32) -> Option<SpriteTexture> {
+    match kind {
+        .Pk => o.icon_sprites_pk.get_cloned(index),
+        .Prayer => o.icon_sprites_prayer.get_cloned(index),
+        .Hint => o.icon_sprites_hint.get_cloned(index),
+    }
+}
+
+priv fn overhead_prayer_failed(o: OverheadPrayerOverlay, kind: HeadIconKind, index: i32) -> bool {
+    match kind {
+        .Pk => o.failed_pk.contains(index),
+        .Prayer => o.failed_prayer.contains(index),
+        .Hint => o.failed_hint.contains(index),
+    }
+}
+
+priv fn overhead_prayer_mark_failed(mut o: OverheadPrayerOverlay, kind: HeadIconKind, index: i32) {
+    match kind {
+        .Pk => { let _ = o.failed_pk.insert(index) }
+        .Prayer => { let _ = o.failed_prayer.insert(index) }
+        .Hint => { let _ = o.failed_hint.insert(index) }
+    }
+}
+
+priv fn overhead_prayer_store(mut o: OverheadPrayerOverlay, kind: HeadIconKind, index: i32, move tex: SpriteTexture) {
+    match kind {
+        .Pk => { let _ = o.icon_sprites_pk.insert(index, move tex) }
+        .Prayer => { let _ = o.icon_sprites_prayer.insert(index, move tex) }
+        .Hint => { let _ = o.icon_sprites_hint.insert(index, move tex) }
+    }
+}
+
+priv fn overhead_prayer_load_sprites(index: rs.cache.CacheIndex, archive_id: i32) -> Option<Vec<rs.sprite.IndexedSprite>> needs { host.Cache } {
+    match try rs.sprite.SpriteLoader.load_into_indexed_sprites(index, archive_id) {
+        .Ok(sprites) => sprites,
+        .Err(_) => .None,
+    }
+}
+
+priv fn overhead_prayer_get_sprite(mut o: OverheadPrayerOverlay, mut app: picogl.App, kind: HeadIconKind, index: i32) -> Option<SpriteTexture> needs { gl.Gl, host.Cache, host.Canvas2d } {
+    if index < 0 { return .None }
+    match overhead_prayer_cached(o, kind, index) {
+        .Some(cached) => return .Some(cached),
+        .None => {},
+    }
+
+    if o.sprite_index.is_none() || overhead_prayer_archive_id(o, kind) < 0 {
+        // The overlay can be constructed before cache loading finishes; re-resolve here rather
+        // than permanently hiding every icon.
+        overhead_prayer_init_assets_from_cache(mut o)
+    }
+    let archive_id = overhead_prayer_archive_id(o, kind)
+    if o.sprite_index.is_none() || archive_id < 0 {
+        return .None
+    }
+
+    // Don't repeatedly parse a confirmed missing sprite frame.
+    if overhead_prayer_failed(o, kind, index) { return .None }
+
+    let sprites: Option<Vec<rs.sprite.IndexedSprite>> = match o.sprite_index {
+        .Some(index_ref) => overhead_prayer_load_sprites(index_ref, archive_id),
+        .None => .None,
+    }
+    let .Some(sprites) = sprites else {
+        overhead_prayer_mark_failed(mut o, kind, index)
+        return .None
+    }
+    if index.to_u64() >= sprites.len() {
+        overhead_prayer_mark_failed(mut o, kind, index)
+        return .None
+    }
+    let indexed = sprites[index.to_u64()].clone()
+    let sprite = overhead_prayer_create_texture_from_indexed_sprite(mut app, indexed)
+    overhead_prayer_store(mut o, kind, index, move sprite.clone())
+    .Some(sprite)
+}
+
+priv fn overhead_prayer_get_npc_sprite(mut o: OverheadPrayerOverlay, mut app: picogl.App, archive_id: i32, sprite_id: i32) -> Option<SpriteTexture> needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let key = "$archive_id:$sprite_id"
+    match o.npc_icon_sprites.get_cloned(key.clone()) {
+        .Some(cached) => return .Some(cached),
+        .None => {},
+    }
+    if o.failed_npc_keys.contains(key.clone()) || archive_id < 0 || sprite_id < 0 { return .None }
+
+    if o.sprite_index.is_none() { overhead_prayer_init_assets_from_cache(mut o) }
+    let sprites: Option<Vec<rs.sprite.IndexedSprite>> = match o.sprite_index {
+        .Some(index_ref) => overhead_prayer_load_sprites(index_ref, archive_id),
+        .None => .None,
+    }
+    let .Some(sprites) = sprites else {
+        o.failed_npc_keys.insert(key.clone())
+        return .None
+    }
+    if sprite_id.to_u64() >= sprites.len() {
+        o.failed_npc_keys.insert(key)
+        return .None
+    }
+    let indexed = sprites[sprite_id.to_u64()].clone()
+    let sprite = overhead_prayer_create_texture_from_indexed_sprite(mut app, indexed)
+    o.npc_icon_sprites.insert(key, sprite.clone())
+    .Some(sprite)
+}
+
+priv fn overhead_prayer_create_texture_from_indexed_sprite(mut app: picogl.App, spr: rs.sprite.IndexedSprite) -> SpriteTexture needs { gl.Gl } {
+    let width = if spr.sub_width < 1 { 1 } else { spr.sub_width }
+    let height = if spr.sub_height < 1 { 1 } else { spr.sub_height }
+    let pixels: Vec<u8> = []
+    let palette: Vec<i32> = if spr.palette.len() > 0 { spr.palette.clone() } else { [-1] }
+    let total = (width * height).to_u64()
+    let i: u64 = 0
+    while i < total {
+        let idx: u8 = if i < spr.pixels.len() { spr.pixels[i] } else { 0 }
+        let color: i32 = if idx.to_u64() < palette.len() { palette[idx.to_u64()] } else { 0 }
+        pixels.push(((color >> 16) & 0xff).to_u8())
+        pixels.push(((color >> 8) & 0xff).to_u8())
+        pixels.push((color & 0xff).to_u8())
+        // Index 0 is transparent in OSRS indexed sprites.
+        let a: u8 = if idx == 0 {
+            0
+        } else {
+            match spr.alpha {
+                .Some(alpha) => if i < alpha.len() { alpha[i] } else { 0xff },
+                .None => 0xff,
+            }
+        }
+        pixels.push(a)
+        i += 1
+    }
+    let tex = app.create_texture_2d(.U8(move pixels), width, height, picogl.TextureOptions {
+        internal_format: .Some(gl.RGBA8),
+        type_: .Some(gl.UNSIGNED_BYTE),
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST),
+        wrap_s: .Some(gl.CLAMP_TO_EDGE),
+        wrap_t: .Some(gl.CLAMP_TO_EDGE),
+    })
+    SpriteTexture { tex, w: width, h: height }
+}
+
+priv fn overhead_prayer_get_custom_sprite(mut o: OverheadPrayerOverlay, mut app: picogl.App, icon: rs.sprite.IndexedSprite) -> SpriteTexture needs { gl.Gl } {
+    let i: u64 = 0
+    while i < o.custom_icon_sprites.len() {
+        if indexed_sprites_equal(o.custom_icon_sprites[i].0.clone(), icon.clone()) {
+            return o.custom_icon_sprites[i].1.clone()
+        }
+        i += 1
+    }
+    let sprite = overhead_prayer_create_texture_from_indexed_sprite(mut app, icon.clone())
+    o.custom_icon_sprites.push((icon.clone(), sprite.clone()))
+    sprite
+}
+
+priv fn overhead_prayer_update(mut o: OverheadPrayerOverlay, args: OverlayUpdateArgs) {
+
+    o.last_now_ms = args.time
+    // OverlayManager updates overlays multiple times per frame. Preserve the scene-pass payload
+    // when a later update omits it.
+    match args.state.overhead_prayers {
+        .Some(entries) => o.entries = entries.clone(),
+        .None => {},
+    }
+    match args.state.actor_2d_stacks {
+        .Some(shared) => {
+            match move o.actor_stacks {
+                .Some(old) => {
+                    Shared.release_mutex(move old)
+                    o.actor_stacks = .Some(shared.share())
+                }
+                .None => { o.actor_stacks = .Some(shared.share()) }
+            }
+        }
+        .None => {},
+    }
+}
+
+pub fn OverheadPrayerOverlay.update(mut o: OverheadPrayerOverlay, args: OverlayUpdateArgs) {
+    overhead_prayer_update(mut o, args)
+}
+
+priv fn overhead_prayer_write_quad(mut o: OverheadPrayerOverlay, x: f64, y: f64, w: f64, h: f64) {
+    o.quad_verts[0] = x.to_f32()
+    o.quad_verts[1] = y.to_f32()
+    o.quad_verts[2] = x.to_f32()
+    o.quad_verts[3] = (y + h).to_f32()
+    o.quad_verts[4] = (x + w).to_f32()
+    o.quad_verts[5] = (y + h).to_f32()
+    o.quad_verts[6] = x.to_f32()
+    o.quad_verts[7] = y.to_f32()
+    o.quad_verts[8] = (x + w).to_f32()
+    o.quad_verts[9] = (y + h).to_f32()
+    o.quad_verts[10] = (x + w).to_f32()
+    o.quad_verts[11] = y.to_f32()
+}
+
+priv fn overhead_prayer_reset_full_uvs(mut o: OverheadPrayerOverlay) {
+    o.quad_uvs[0] = 0.0
+    o.quad_uvs[1] = 0.0
+    o.quad_uvs[2] = 0.0
+    o.quad_uvs[3] = 1.0
+    o.quad_uvs[4] = 1.0
+    o.quad_uvs[5] = 1.0
+    o.quad_uvs[6] = 0.0
+    o.quad_uvs[7] = 0.0
+    o.quad_uvs[8] = 1.0
+    o.quad_uvs[9] = 1.0
+    o.quad_uvs[10] = 1.0
+    o.quad_uvs[11] = 0.0
+}
+
+priv fn overhead_prayer_draw(mut o: OverheadPrayerOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    if phase != .PostPresent { return }
+    if o.draw_call.is_none() || o.positions.is_none() || o.uvs.is_none() { return }
+    let helpers = renderer.get_overlay_helpers(mut game_app)
+    if o.entries.len() == 0 { return }
+
+    o.screen_size[0] = app.width.to_f32()
+    o.screen_size[1] = app.height.to_f32()
+    app.enable(gl.BLEND)
+    app.disable(gl.DEPTH_TEST)
+
+    let get_min_height = helpers.get_min_tile_height_in_radius
+    let ei: u64 = 0
+    while ei < o.entries.len() {
+        let entry = o.entries[ei].clone()
+        // Icons only render on the viewer's floor: a flag upstairs is not marked down here.
+        let sprites: Vec<SpriteTexture> = []
+        match overhead_prayer_get_sprite(mut o, mut app, .Pk, entry.head_icon_pk) {
+            .Some(s) => sprites.push(s),
+            .None => {},
+        }
+        match overhead_prayer_get_sprite(mut o, mut app, .Prayer, entry.head_icon_prayer) {
+            .Some(s) => sprites.push(s),
+            .None => {},
+        }
+        let hint_on = match entry.head_icon_hint {
+            .Some(on) => on && game.is_hint_arrow_blink_on(o.last_now_ms),
+            .None => false,
+        }
+        if hint_on {
+            match overhead_prayer_get_sprite(mut o, mut app, .Hint, 0) {
+                .Some(s) => sprites.push(s),
+                .None => {},
+            }
+        }
+        match entry.npc_head_icons {
+            .Some(icons) => {
+                let ii: u64 = 0
+                while ii < icons.len() {
+                    match overhead_prayer_get_npc_sprite(mut o, mut app, icons[ii].archive_id, icons[ii].sprite_id) {
+                        .Some(s) => sprites.push(s),
+                        .None => {},
+                    }
+                    ii += 1
+                }
+            }
+            .None => {},
+        }
+        match entry.custom_head_icons {
+            .Some(icons) => {
+                let ii: u64 = 0
+                while ii < icons.len() {
+                    sprites.push(overhead_prayer_get_custom_sprite(mut o, mut app, icons[ii].clone()))
+                    ii += 1
+                }
+            }
+            .None => {},
+        }
+
+        if sprites.len() > 0 {
+            let plane = entry.plane
+            let footprint = match entry.footprint_radius {
+                .Some(r) => r,
+                .None => 0.0,
+            }
+            let height = get_min_height(mut game_app, mut renderer, entry.world_x, entry.world_z, plane, footprint)
+            o.center_world[0] = entry.world_x.to_f32()
+            o.center_world[1] = (height - entry.height_offset_tiles).to_f32()
+            o.center_world[2] = entry.world_z.to_f32()
+
+            let scale = if o.scale.is_finite() && o.scale > 0.0 { o.scale } else { 1.0 }
+            // Continue the per-actor element offset above any text/health bars; an untouched
+            // offset advances by 7 before icons are placed. OSRS draws the skull first and then
+            // stacks the prayer icon above it.
+            let stack_offset: Option<f64> = match entry.group_key {
+                .Some(key) => {
+                    match o.actor_stacks {
+                        .Some(shared) => {
+                            let shared = shared.share()
+                            let got: Option<f64> = shared.with_mutex() { mut m => m.get_cloned(key) }
+                            Shared.release_mutex(move shared)
+                            got
+                        },
+                        .None => .None,
+                    }
+                }
+                .None => .None,
+            }
+            let var18 = match stack_offset {
+                .Some(off) => off,
+                .None => -2.0 * scale,
+            }
+            if stack_offset.is_none() {
+                var18 += 7.0 * scale
+            }
+            let si: u64 = 0
+            while si < sprites.len() {
+                let sprite = sprites[si].clone()
+                var18 += 25.0 * scale
+                overhead_prayer_write_quad(mut o, -12.0 * scale, -var18, js.to_int32((sprite.w.to_f64() * scale).round()).to_f64().max(1.0), js.to_int32((sprite.h.to_f64() * scale).round()).to_f64().max(1.0))
+                overhead_prayer_reset_full_uvs(mut o)
+
+                o.tint[0] = 1.0
+                o.tint[1] = 1.0
+                o.tint[2] = 1.0
+                o.tint[3] = 1.0
+
+                let verts = o.quad_verts.clone()
+                match o.positions {
+                    .Some(vb) => {
+                        let buf = vb.clone()
+                        buf.data(mut app.state, 0, .F32(move verts))
+                    }
+                    .None => {},
+                }
+                let uvs = o.quad_uvs.clone()
+                match o.uvs {
+                    .Some(vb) => {
+                        let buf = vb.clone()
+                        buf.data(mut app.state, 0, .F32(move uvs))
+                    }
+                    .None => {},
+                }
+                match o.draw_call.take() {
+                    .Some(dc) => {
+                        let dc = dc
+                        dc.uniform_f32s("u_screenSize", o.screen_size.clone())
+                        dc.uniform_f32s("u_centerWorld", o.center_world.clone())
+                        dc.uniform_f32s("u_tint", o.tint.clone())
+                        dc.texture(o.program, "u_sprite", sprite.tex.clone())
+                        match o.array {
+                            .Some(va) => dc.draw(mut app.state, mut o.program, va, true),
+                            .None => {},
+                        }
+                        o.draw_call = .Some(dc)
+                    }
+                    .None => {},
+                }
+                si += 1
+            }
+            match entry.group_key {
+                .Some(key) => {
+                    match o.actor_stacks {
+                        .Some(shared) => {
+                            let shared = shared.share()
+                            shared.with_mutex() { mut m => m.insert(key, var18) }
+                            Shared.release_mutex(move shared)
+                        },
+                        .None => {},
+                    }
+                }
+                .None => {},
+            }
+        }
+        ei += 1
+    }
+}
+
+pub fn OverheadPrayerOverlay.draw(mut o: OverheadPrayerOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    overhead_prayer_draw(mut o, mut app, mut game_app, mut renderer, phase, clip)
+}
+
+priv fn overhead_prayer_dispose(mut o: OverheadPrayerOverlay, mut app: picogl.App) needs { gl.Gl } {
+    overhead_prayer_destroy_textures(mut o, mut app)
+    match o.positions {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.delete()
+        }
+        .None => {},
+    }
+    match o.uvs {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.delete()
+        }
+        .None => {},
+    }
+    match o.array {
+        .Some(va) => { let arr = va.clone(); arr.delete(mut app.state) },
+        .None => {},
+    }
+    o.positions = .None
+    o.uvs = .None
+    o.array = .None
+    o.draw_call = .None
+}
+
+pub fn OverheadPrayerOverlay.dispose(mut o: OverheadPrayerOverlay, mut app: picogl.App) needs { gl.Gl } {
+    overhead_prayer_dispose(mut o, mut app)
+}
+
+impl Overlay for OverheadPrayerOverlay {
+    fn update(mut o: OverheadPrayerOverlay, args: OverlayUpdateArgs) {
+        overhead_prayer_update(mut o, args)
+    }
+}

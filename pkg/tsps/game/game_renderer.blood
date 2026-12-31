@@ -1,0 +1,556 @@
+// game/GameRenderer.ts (core) — the abstract renderer base behaviour:
+// camera shake, minimap floor sources/requests, skybox model, FPS limit,
+// multiloc varp reloads, instance state, and the loc/spot/hitsplat hooks
+// subclasses override. Methods live on render.WebGLOsrsRenderer (the one
+// unified renderer type, whose struct already flattens the base fields);
+// input handling lives in game_renderer_input.blood.
+//
+// Dropped with their features: the HD power-saving/streaming policy (HD is
+// gone; the off-branch clears the streaming policy), plugin camera-key /
+// mouse / scroll / gamepad handlers, the frame recorder (common/debug),
+// and leva getControls (always {} in the base).
+namespace game
+
+/// Optional details of a LOC change (moves, rotations, shape changes).
+pub struct LocChangeOptions {
+    pub old_tile: Option<(i32, i32)> = .None
+    pub new_tile: Option<(i32, i32)> = .None
+    pub old_rotation: Option<i32> = .None
+    pub new_rotation: Option<i32> = .None
+    pub new_shape: Option<i32> = .None
+}
+
+/// A server REGION replacement: new terrain/object data for one 64x64 region.
+pub struct RegionReplacementEvent {
+    pub region_id: i32
+    pub allow_reload: bool
+    pub terrain_data: Vec<u8>
+    pub object_data: Option<Vec<u8>> = .None
+}
+
+/// A spot animation on an NPC (e.g. ice barrage or a whip special on its target).
+pub struct NpcSpotAnimationEvent {
+    pub npc_server_id: i32
+    pub spot_id: i32
+    pub height: i32
+    pub start_cycle: i32
+    pub slot: Option<i32> = .None
+}
+
+/// A spot animation anchored to a tile.
+pub struct WorldSpotAnimationEvent {
+    pub spot_id: i32
+    pub tile_x: i32
+    pub tile_y: i32
+    pub level: Option<i32> = .None
+    pub height: Option<i32> = .None
+    pub start_cycle: i32
+    /// Repeats until killed (a client graphic, e.g. a loot beam), rather
+    /// than playing once. (TS field `loop`.)
+    pub looped: bool = false
+}
+
+/// One camera-shake computation (computeCameraShakeOffsets' result).
+pub struct CameraShakeOffsets {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+    pub yaw: i32 = 0
+    pub pitch: i32 = 0
+    pub active: bool = false
+}
+
+/// The camera state apply_camera_shake perturbed, for restore_camera_shake
+/// (the TS restore closure).
+pub struct CameraShakeSaved {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f64
+}
+
+/// A minimap floor job in flight (queue_minimap result routing).
+pub struct MinimapFloorJob {
+    pub map_id: i32
+    pub map_x: i32
+    pub map_y: i32
+    pub level: i32
+    pub plane_key: i32
+}
+
+/// The renderer's screen brightness (gamma exponent) from the stored setting.
+pub fn render.WebGLOsrsRenderer.init_brightness(mut r: render.WebGLOsrsRenderer) needs { host.Storage } {
+    r.brightness = ui.gamma_from_screen_brightness(ui.load_screen_brightness())
+}
+
+// --- Minimap floors ---
+
+pub fn render.WebGLOsrsRenderer.register_minimap_source(mut r: render.WebGLOsrsRenderer, mut app: game.App, data: render.loader.SdMapData) needs { host.Clock, host.Dom } {
+    let map_id = rs.map.get_map_square_id(data.map_x, data.map_y)
+    if data.far_only {
+        r.minimap_sources.remove(map_id)
+        return
+    }
+    let input = match data.minimap_input.clone() {
+        .Some(i) => i,
+        .None => return,
+    }
+    if data.door_only || data.loc_only || input.instance.is_some() || input.override_render_pos.is_some() { return }
+    r.minimap_sources.insert(map_id, input)
+    let level: i32 = 0
+    while level < 4 {
+        app.set_minimap_image_url(data.map_x, data.map_y, .None, level)
+        level += 1
+    }
+    app.minimap_floors.remove(data.map_x, data.map_y)
+}
+
+/// Drop one square's minimap source and floor requests (the TS
+/// mapRemovedListener's per-square purge in the GameRenderer ctor).
+pub fn render.WebGLOsrsRenderer.purge_minimap_source(mut r: render.WebGLOsrsRenderer, map_x: i32, map_y: i32) {
+    r.minimap_sources.remove(rs.map.get_map_square_id(map_x, map_y))
+    let level: i32 = 0
+    while level < 4 {
+        r.minimap_requests.remove(rs.map.get_map_plane_id(map_x, map_y, level))
+        level += 1
+    }
+}
+
+pub fn render.WebGLOsrsRenderer.clear_minimap_sources(mut r: render.WebGLOsrsRenderer) {
+    r.minimap_sources.clear()
+    r.minimap_requests.clear()
+    r.minimap_floor_jobs.clear()
+}
+
+/// Builds a floor the square was not loaded with, and its picture for the
+/// world map. (Async in TS: the worker job's completion lands in
+/// on_minimap_floor_done, routed from game.App.job_done.)
+pub fn render.WebGLOsrsRenderer.request_minimap_floor(mut r: render.WebGLOsrsRenderer, mut app: game.App, map_x: i32, map_y: i32, level: i32) needs { host.Jobs, host.Clock } {
+    if level < 0 || level >= 4 { return }
+    let map_id = rs.map.get_map_square_id(map_x, map_y)
+    let source = match r.minimap_sources.get_cloned(map_id) {
+        .Some(s) => s,
+        .None => return,
+    }
+    let key = rs.map.get_map_plane_id(map_x, map_y, level)
+    let now_ms = host.Clock.now_ms()
+    match r.minimap_requests.get_cloned(key) {
+        .Some(pending) => {
+            if pending.source.map_x == source.map_x && pending.source.map_y == source.map_y && pending.retry_at > now_ms { return }
+        }
+        .None => {}
+    }
+    let job_id = match move app.worker_pool {
+        .Some(pool) => {
+            let pool = pool
+            let id: i32 = pool.queue_minimap(source.clone(), level)
+            app.worker_pool = .Some(move pool)
+            id
+        },
+        .None => {
+            app.worker_pool = .None
+            return
+        },
+    }
+    r.minimap_requests.insert(key, render.MinimapRequestState { source: source, retry_at: f64.INFINITY })
+    r.minimap_floor_jobs.insert(job_id, MinimapFloorJob {
+        map_id: map_id,
+        map_x: map_x,
+        map_y: map_y,
+        level: level,
+        plane_key: key,
+    })
+}
+
+/// Completion of a minimap floor job; also finishes the early-scene jobs
+/// (prepare_teleport). Returns true when the job was this renderer's.
+pub fn render.WebGLOsrsRenderer.on_job_done(mut r: render.WebGLOsrsRenderer, mut app: game.App, job: i32, ok: bool, blob_id: i32, header: [u8]) -> bool needs { host.Jobs, host.Clock, host.Log, host.Dom } {
+    match r.minimap_floor_jobs.remove(job) {
+        .Some(info) => {
+            r.finish_minimap_floor_job(mut app, info, job)
+            return true
+        }
+        .None => {}
+    }
+    if ok {
+        match try render.loader.SdMapData.decode(header, blob_id) {
+            .Ok(data) => {
+                r.early_scene.complete(job, blob_id, data)
+                return true
+            }
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn render.WebGLOsrsRenderer.finish_minimap_floor_job(mut r: render.WebGLOsrsRenderer, mut app: game.App, info: MinimapFloorJob, job: i32) needs { host.Jobs, host.Clock, host.Log, host.Dom } {
+    let pool = match move app.worker_pool {
+        .Some(p) => p,
+        .None => {
+            app.worker_pool = .None
+            return
+        }
+    }
+    let result = pool.take_minimap(job)
+    app.worker_pool = .Some(pool)
+    match result {
+        .Some(.Ok(data)) => {
+            // The store's install takes the square build; the worker's
+            // minimap result installs its floors directly (bridged by the
+            // minimap floor store port).
+            app.minimap_floors.install_minimap_data(data)
+            app.set_minimap_image_url(info.map_x, info.map_y, .None, info.level)
+        }
+        .Some(.Err(msg)) => {
+            host.Log.line("[minimap] floor ${info.level} load failed for ${info.map_x},${info.map_y}: $msg")
+        }
+        .None => {}
+    }
+    match move r.minimap_requests.get_cloned(info.plane_key) {
+        .Some(pending) => {
+            if pending.source.map_x == info.map_x && pending.source.map_y == info.map_y {
+                pending.retry_at = host.Clock.now_ms() + 1000.0
+                r.minimap_requests.insert(info.plane_key, move pending)
+            }
+        }
+        .None => {}
+    }
+}
+
+// --- Skybox ---
+
+/// cam_skybox: the cache model drawn as the sky, or -1. Only an explicit
+/// -1 clears it.
+pub fn render.WebGLOsrsRenderer.set_skybox(mut r: render.WebGLOsrsRenderer, model: i32) {
+    r.skybox_model = if model >= 0 { model } else { -1 }
+}
+
+// --- Camera shake ---
+
+pub fn render.WebGLOsrsRenderer.set_camera_shake_slot(mut r: render.WebGLOsrsRenderer, slot: i32, random_amplitude: i32, wave_amplitude: i32, wave_speed: i32, phase: i32) {
+    let idx = slot
+    if idx < 0 || idx >= 5 { return }
+    let i = idx.to_u64()
+    r.camera_shake_enabled[i] = true
+    r.camera_shake_random_amplitude[i] = random_amplitude
+    r.camera_shake_wave_amplitude[i] = wave_amplitude
+    r.camera_shake_wave_speed[i] = wave_speed
+    r.camera_shake_wave_phase[i] = phase
+    r.camera_shake_last_client_cycle = -1
+}
+
+pub fn render.WebGLOsrsRenderer.clear_camera_shake_slot(mut r: render.WebGLOsrsRenderer, slot: i32) {
+    let idx = slot
+    if idx < 0 || idx >= 5 { return }
+    let i = idx.to_u64()
+    r.camera_shake_enabled[i] = false
+    r.camera_shake_random_amplitude[i] = 0
+    r.camera_shake_wave_amplitude[i] = 0
+    r.camera_shake_wave_speed[i] = 0
+    r.camera_shake_wave_phase[i] = 0
+}
+
+pub fn render.WebGLOsrsRenderer.clear_camera_shake(mut r: render.WebGLOsrsRenderer) {
+    let i: i32 = 0
+    while i < 5 {
+        r.clear_camera_shake_slot(i)
+        i += 1
+    }
+    r.camera_shake_last_client_cycle = -1
+}
+
+@overflow(wrap)
+pub fn render.WebGLOsrsRenderer.compute_camera_shake_offsets(mut r: render.WebGLOsrsRenderer, client_cycle: i32) -> CameraShakeOffsets needs { host.Random } {
+    if r.camera_shake_last_client_cycle < 0 {
+        r.camera_shake_last_client_cycle = client_cycle
+    }
+    let cycles_elapsed = client_cycle - r.camera_shake_last_client_cycle
+    if cycles_elapsed < 0 || cycles_elapsed > 200 {
+        cycles_elapsed = 1
+    }
+    if cycles_elapsed > 0 {
+        r.camera_shake_last_client_cycle = client_cycle
+    }
+    let out = CameraShakeOffsets {}
+    let i: u64 = 0
+    while i < 5 {
+        if r.camera_shake_enabled[i] {
+            out.active = true
+            if cycles_elapsed > 0 {
+                r.camera_shake_wave_phase[i] = r.camera_shake_wave_phase[i] + cycles_elapsed
+            }
+            let random_amp = r.camera_shake_random_amplitude[i]
+            let wave_amp = r.camera_shake_wave_amplitude[i]
+            let wave_speed = r.camera_shake_wave_speed[i]
+            let random_term = host.Random.next_f64() * ((random_amp * 2 + 1).to_f64()) - random_amp.to_f64()
+            let wave_term = (r.camera_shake_wave_phase[i].to_f64() * wave_speed.to_f64() / 100.0).sin() * wave_amp.to_f64()
+            let value = js.to_int32(random_term + wave_term)
+            match i {
+                0 => { out.x += value }
+                1 => { out.y += value }
+                2 => { out.z += value }
+                3 => { out.yaw += value }
+                _ => { out.pitch += value }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Temporary draw perturbation; the scripted movement targets are untouched.
+/// Returns the saved camera state for restore_camera_shake, or None.
+pub fn render.WebGLOsrsRenderer.apply_camera_shake(mut r: render.WebGLOsrsRenderer, mut app: game.App, client_cycle: i32) -> Option<CameraShakeSaved> needs { host.Random } {
+    if app.camera_shake_disabled { return .None }
+    let shake = r.compute_camera_shake_offsets(client_cycle)
+    if !shake.active { return .None }
+    let saved = CameraShakeSaved {
+        x: app.camera.pos.v[0].to_f64(),
+        y: app.camera.pos.v[1].to_f64(),
+        z: app.camera.pos.v[2].to_f64(),
+        yaw: app.camera.yaw,
+    }
+    app.camera.pos.v[0] = (saved.x + shake.x.to_f64() / 128.0).to_f32()
+    app.camera.pos.v[1] = (saved.y + shake.y.to_f64() / 128.0).to_f32()
+    app.camera.pos.v[2] = (saved.z + shake.z.to_f64() / 128.0).to_f32()
+    app.camera.yaw = ((saved.yaw + shake.yaw.to_f64()).to_i32() & 2047).to_f64()
+    if shake.pitch != 0 {
+        let pitch = common.utils.clamp(app.camera.get_scene_pitch_angle() + shake.pitch.to_f64(), 128.0, 383.0)
+        app.camera.set_render_pitch_override(.Some(pitch))
+    }
+    .Some(saved)
+}
+
+pub fn render.WebGLOsrsRenderer.restore_camera_shake(mut r: render.WebGLOsrsRenderer, mut app: game.App, saved: CameraShakeSaved) {
+    app.camera.pos.v[0] = saved.x.to_f32()
+    app.camera.pos.v[1] = saved.y.to_f32()
+    app.camera.pos.v[2] = saved.z.to_f32()
+    app.camera.yaw = saved.yaw
+    app.camera.set_render_pitch_override(.None)
+}
+
+// --- Lifecycle (game/render/Renderer.ts base + GameRenderer overrides) ---
+
+pub fn render.WebGLOsrsRenderer.start(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Net, host.Storage, host.Log, host.Cache, host.Audio, host.Clock, host.Random, host.Http, host.Jobs, host.Dom, gl.Gl, host.Timer } {
+    app.start_client_tick_loop()
+    r.running = true
+}
+
+pub fn render.WebGLOsrsRenderer.stop(mut r: render.WebGLOsrsRenderer, mut app: game.App) {
+    r.running = false
+    app.stop_client_tick_loop()
+}
+
+pub fn render.WebGLOsrsRenderer.set_ui_hidden(mut r: render.WebGLOsrsRenderer, hidden: bool) {
+    r.ui_hidden = hidden == true
+}
+
+/// Start workers from the first real player position, before interface
+/// rendering blocks a frame.
+pub fn render.WebGLOsrsRenderer.prepare_initial_scene(mut r: render.WebGLOsrsRenderer, mut app: game.App, tile_x: i32, tile_y: i32) needs { host.Cache, host.Log, host.Clock, host.Dom, host.Storage } {
+    if !app.client_state.scene_position_ready || app.client_state.in_instance || r.map_manager.get_grid_revision() != 0 { return }
+    let distance = r.resolve_effective_render_distance_tiles(mut app, r.stats.frame_count)
+    r.sync_hd_map_streaming_policy(mut app)
+    let radius = std.num.max(app.map_radius, ((distance + 32).to_f64() / 64.0).ceil().to_i32())
+    let padding = render.resolve_map_loading_padding(app.expanded_map_loading, game.get_scenery_padding(distance).to_f64())
+    let camera = app.camera.clone()
+    r.map_manager.update(tile_x.to_f64() + 0.5, tile_y.to_f64() + 0.5, camera, r.stats.frame_count, radius, false, .Some((app.client_state.base_x, app.client_state.base_y)), .Some(js.to_int32(padding)), .Some(distance), .None, .None)
+}
+
+/// The server started a teleport of this player to the tile: build its
+/// squares before they land.
+pub fn render.WebGLOsrsRenderer.prepare_teleport(mut r: render.WebGLOsrsRenderer, mut app: game.App, tile_x: i32, tile_y: i32, level: i32) needs { host.Jobs, host.Clock, host.Dom, host.Storage } {
+    let device_info = common.utils.DeviceInfo.capture()
+    let policy = game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, device_info)
+    if !policy.prepare_teleports || app.loaded_cache.is_none() || !app.is_logged_in() { return }
+    let range = r.resolve_effective_render_distance_tiles(mut app, r.stats.frame_count).to_f64()
+    let squares = r.map_manager.squares_to_prepare(tile_x.to_f64() + 0.5, tile_y.to_f64() + 0.5, range)
+    let inputs: Vec<render.loader.SdMapLoaderInput> = []
+    let job_ids: Vec<i32> = []
+    for (map_x, map_y) in squares.view_of() {
+        let input = r.early_square_input(mut app, map_x, map_y, level)
+        let job_id: i32 = match move app.worker_pool {
+            .Some(pool) => {
+                let pool = pool
+                let id: i32 = pool.queue_load(input.clone())
+                app.worker_pool = .Some(pool)
+                id
+            }
+            .None => {
+                app.worker_pool = .None
+                return
+            }
+        }
+        inputs.push(input)
+        job_ids.push(job_id)
+    }
+    r.early_scene.start(inputs, job_ids, host.Clock.now_ms())
+}
+
+/// The effective FPS limit. The preset supplies the default cap; the
+/// renderer/target FPS control is an upper cap on every platform (the
+/// hidden-tab cap still wins at 30 unless configured otherwise). The
+/// HD/GPU-plugin branches are dropped with those features.
+pub fn render.WebGLOsrsRenderer.get_effective_fps_limit(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { host.Clock, host.Dom, host.Storage } {
+    let device_info = common.utils.DeviceInfo.capture()
+    let policy = game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, device_info)
+    let limit = match policy.fps_limit {
+        .Some(l) => l,
+        .None => r.fps_limit,
+    }
+    let target = app.target_fps
+    if target > 0 {
+        limit = if limit > 0 { std.num.min(limit, target) } else { target }
+    }
+    if app.hidden || r.is_hd_power_saving(host.Clock.now_ms()) {
+        // Max background FPS (device option 26). Unset keeps the 30 cap.
+        let hidden_cap = app.background_fps_limit ?? 30
+        if hidden_cap > 0 {
+            limit = if limit > 0 { std.num.min(limit, hidden_cap) } else { hidden_cap }
+        }
+    }
+    if limit > 0 { limit } else { 0 }
+}
+
+/// HD power saving came from the dropped HD plugin: never saving.
+pub fn render.WebGLOsrsRenderer.is_hd_power_saving(r: render.WebGLOsrsRenderer, now_ms: f64) -> bool {
+    false
+}
+
+/// A held view or browser power cap should not change the chosen world quality.
+pub fn render.WebGLOsrsRenderer.should_pause_adaptive_quality(r: render.WebGLOsrsRenderer, now_ms: f64) -> bool {
+    r.is_hd_power_saving(now_ms) || !r.map_manager.is_scene_ready(r.stats.frame_count, false)
+}
+
+/// Sync the map streaming policy. With HD dropped this is the off-branch:
+/// no policy is installed (MapManager's defaults stream freely).
+pub fn render.WebGLOsrsRenderer.sync_hd_map_streaming_policy(mut r: render.WebGLOsrsRenderer, mut app: game.App) {
+    r.map_manager.set_streaming_policy(.None)
+}
+
+// --- Multiloc varp reloads ---
+
+/// A varp (or a varbit on it) changed. A multiloc's look is baked into its
+/// square's build, so the loaded squares holding a multiloc that reads this
+/// varp are rebuilt; changes made together (one server tick's varbits)
+/// rebuild each square once. The rebuild runs at frame end (the TS
+/// queueMicrotask).
+pub fn render.WebGLOsrsRenderer.on_varp_change(mut r: render.WebGLOsrsRenderer, mut app: game.App, varp_id: i32) {
+    if r.changed_varps.len() == 0 {
+        r.multi_loc_reload_pending = true
+    }
+    let _ = r.changed_varps.insert(varp_id)
+}
+
+pub fn render.WebGLOsrsRenderer.reload_multi_loc_squares(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Jobs, host.Timer, host.Dom, gl.Gl } {
+    let changed = r.changed_varps.clone()
+    r.changed_varps = std.Set.new()
+    r.multi_loc_reload_pending = false
+    // Builds read the workers' copy of the vars, squares loaded later too.
+    app.update_vars()
+    if app.varbit_loader.is_none() { return }
+    let squares = r.map_manager.map_squares.clone()
+    for (map_id, map) in squares.entries() {
+        let tile_loc_ids = render.loc.TileLocIds { levels: map.tile_loc_ids_by_level.clone(), present: true }
+        let varbit_loader = match app.varbit_loader.clone() {
+            .Some(l) => l,
+            .None => continue,
+        }
+        let varbit_loader = varbit_loader
+        let varps_result = try render.loc.multi_loc_varps(tile_loc_ids.clone(), mut app.loc_type_loader, mut varbit_loader)
+        app.varbit_loader = .Some(varbit_loader)
+        let varps = match varps_result {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let group = group_of_changed(varps, changed.clone())
+        let group = match group {
+            .Some(g) => g,
+            .None => continue,
+        }
+        let vm_copy = app.var_manager.duplicate()
+        let variants_result = try render.loc.multi_loc_variants(tile_loc_ids, mut app.loc_type_loader, vm_copy)
+        rs.config.vartype.VarManager.release(move vm_copy)
+        let variants = match variants_result {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let built = r.multi_loc_builds.get_cloned(map_id)
+        let rebuild = match built {
+            .Some(b) => {
+                if b.variants == variants && (b.ids == map.tile_loc_ids_by_level || b.pending) {
+                    // Still the old arrays: the rebuild asked for is in flight.
+                    let updated = render.MultiLocBuild {
+                        ids: map.tile_loc_ids_by_level.clone(),
+                        variants: variants.clone(),
+                        pending: b.pending && b.ids == map.tile_loc_ids_by_level,
+                    }
+                    r.multi_loc_builds.insert(map_id, updated)
+                    false
+                } else {
+                    true
+                }
+            }
+            .None => true,
+        }
+        if !rebuild { continue }
+        r.multi_loc_builds.insert(map_id, render.MultiLocBuild {
+            ids: map.tile_loc_ids_by_level.clone(),
+            variants: variants,
+            pending: true,
+        })
+        // A boat's deck is built from its template chunks, not loaded as a
+        // map square: a plain reload would build an empty one in its place.
+        let deck_id: Option<i32> = if r.map_manager.world_entity_map_ids.contains(map_id) {
+            match app.world_view_manager.get_world_view_by_overlay_map_id(map_id) {
+                .Some(view) => .Some(view.id),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        match deck_id {
+            .Some(id) => r.schedule_world_entity_loc_rebuild(id),
+            .None => r.reload_multi_loc_square(mut app, map.map_x, map.map_y, group),
+        }
+    }
+}
+
+fn group_of_changed(varps: std.OrderedMap<i32, render.loc.MultiLocReloadGroup>, changed: std.Set<i32>) -> Option<render.loc.MultiLocReloadGroup> {
+    let found: Option<render.loc.MultiLocReloadGroup> = .None
+    for (varp, group) in varps.entries() {
+        if changed.contains(varp) {
+            match group {
+                render.loc.MultiLocReloadGroup.Full => return .Some(.Full),
+                render.loc.MultiLocReloadGroup.Loc => { found = .Some(.Loc) }
+            }
+        }
+    }
+    found
+}
+
+// --- Frame hooks ---
+
+/// Actors are drawn where they are this far into the current client cycle,
+/// as the native client moves them every frame; everything read during the
+/// frame agrees. Outside the frame the positions are the cycle's again.
+pub fn render.WebGLOsrsRenderer.on_render_start(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Clock } {
+    let fraction = game.ecs.client_cycle_fraction(network.server_connection.timing.get_client_cycle_float(mut app))
+    app.player_ecs.set_render_fraction(fraction)
+    app.npc_ecs.set_render_fraction(fraction)
+}
+
+pub fn render.WebGLOsrsRenderer.on_render_end(mut r: render.WebGLOsrsRenderer, mut app: game.App) {
+    app.player_ecs.set_render_fraction(1.0)
+    app.npc_ecs.set_render_fraction(1.0)
+}
+
+pub fn render.WebGLOsrsRenderer.on_frame_end(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Dom, host.Jobs, host.Timer, gl.Gl } {
+    r.stats.on_frame_end()
+    if r.multi_loc_reload_pending {
+        r.reload_multi_loc_squares(mut app)
+    }
+    app.input_manager.on_frame_end()
+    app.camera.on_frame_end()
+}

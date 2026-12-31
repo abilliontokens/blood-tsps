@@ -1,0 +1,669 @@
+// Port of ui/devoverlay/HealthBarOverlay.ts. Renders RuneScape-style health
+// bars in screen space using the same billboard shader as the hitsplat
+// overlay, anchored to a world position in two passes (background + fill).
+namespace ui.devoverlay
+
+/// How the overlay reaches the cache (the original's HealthBarContext, with
+/// the getter callbacks as plain fields).
+pub struct HealthBarContext {
+    pub cache_system: Option<rs.cache.CacheSystem> = .None,
+    pub cache_info: Option<rs.cache.CacheInfo> = .None
+}
+
+priv struct SpriteTexture {
+    pub tex: picogl.Texture,
+    pub w: i32,
+    pub h: i32
+}
+
+fn sprite_texture_options() -> picogl.TextureOptions {
+    picogl.TextureOptions {
+        internal_format: .Some(gl.RGBA8),
+        type_: .Some(gl.UNSIGNED_BYTE),
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST),
+        wrap_s: .Some(gl.CLAMP_TO_EDGE),
+        wrap_t: .Some(gl.CLAMP_TO_EDGE),
+    }
+}
+
+fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+/// Truncating ratio in i64, so server-supplied health values cannot overflow
+/// the multiply (the original computes in f64 and truncates).
+fn ratio_fill(usable: i32, value: i32, bar_width: i32) -> i32 {
+    if bar_width == 0 { return 0 }
+    ((usable.to_i64() * value.to_i64()) / bar_width.to_i64()).to_i32()
+}
+
+fn sort_i32s(move values: Vec<i32>) -> Vec<i32> {
+    let n = values.len()
+    let i: u64 = 1
+    while i < n {
+        let k: u64 = i
+        while k > 0 && values[k] < values[k - 1u64] {
+            let tmp = values[k]
+            values[k] = values[k - 1u64]
+            values[k - 1u64] = tmp
+            k -= 1u64
+        }
+        i += 1
+    }
+    values
+}
+
+/// The health bar overlay. UI/render scale × visual size multiplier is `scale`.
+/// Consumes the overlay: releases the shared actor-stack handle; the
+/// program, buffers and caches drop.
+pub fn HealthBarOverlay.release(move o: HealthBarOverlay) {
+    match move o.actor_stacks {
+        .Some(stacks) => {
+            Shared.release_mutex(move stacks)
+        }
+        .None => {}
+    }
+}
+
+pub struct HealthBarOverlay {
+    pub program: picogl.Program,
+    pub ctx: HealthBarContext,
+    priv positions: Option<picogl.VertexBuffer> = .None,
+    priv uvs: Option<picogl.VertexBuffer> = .None,
+    priv array: Option<picogl.VertexArray> = .None,
+    priv draw_call: Option<picogl.DrawCall> = .None,
+    priv sprite_index: Option<rs.cache.CacheIndex> = .None,
+    priv defs: Option<std.Map<i32, rs.config.healthbar.HealthBarDefinition>> = .None,
+    priv default_def_id: i32 = 0,
+    priv sprite_textures: Vec<(i32, SpriteTexture)> = [],
+    priv fallback_texture: Option<SpriteTexture> = .None,
+    priv screen_size: Vec<f32> = [0.0, 0.0],
+    priv tint: Vec<f32> = [1.0, 1.0, 1.0, 1.0],
+    priv quad_verts: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    priv quad_uvs: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0],
+    priv entries: Vec<HealthBarEntry> = [],
+    priv game_cycle: i32 = 0,
+    priv actor_stacks: Option<Shared<Mutex<std.OrderedMap<i32, f64>>>> = .None,
+    /// UI/render scale × visual size multiplier.
+    pub scale: f64 = 1.0
+}
+
+pub fn HealthBarOverlay.new(program: picogl.Program, ctx: HealthBarContext) -> HealthBarOverlay {
+    HealthBarOverlay { program: program.clone(), ctx: ctx.clone() }
+}
+
+fn destroy_textures(mut o: HealthBarOverlay, mut app: picogl.App) needs { gl.Gl } {
+    let textures: Vec<(i32, SpriteTexture)> = []
+    for pair in o.sprite_textures.view_of() {
+        textures.push(pair.clone())
+    }
+    o.sprite_textures.clear()
+    for pair in textures.view_of() {
+        let sprite: SpriteTexture = pair.1.clone()
+        sprite.tex.delete(mut app.state)
+    }
+    match o.fallback_texture.clone() {
+        .Some(sprite) => sprite.tex.delete(mut app.state),
+        .None => {},
+    }
+    o.fallback_texture = .None
+}
+
+fn create_texture_from_indexed_sprite(mut app: picogl.App, spr: rs.sprite.IndexedSprite) -> SpriteTexture needs { gl.Gl } {
+    let width = max_i32(1, spr.sub_width)
+    let height = max_i32(1, spr.sub_height)
+    let count = (width.to_i64() * height.to_i64()).to_u64()
+    let pixels: Vec<u8> = Vec.filled(count * 4u64, 0u8)
+    let i: u64 = 0
+    while i < count {
+        let idx: u64 = if i < spr.pixels.len() { spr.pixels[i].to_u64() } else { 0u64 }
+        let color: i32 = if spr.palette.is_empty() {
+            if idx == 0u64 { -1 } else { 0 }
+        } else if idx < spr.palette.len() {
+            spr.palette[idx]
+        } else {
+            0
+        }
+        let r = ((color >> 16) & 0xff).to_u8()
+        let g = ((color >> 8) & 0xff).to_u8()
+        let b = (color & 0xff).to_u8()
+        let a: u8 = if color == 0 { 0u8 } else { 0xffu8 }
+        let di = i * 4u64
+        pixels[di] = r
+        pixels[di + 1u64] = g
+        pixels[di + 2u64] = b
+        pixels[di + 3u64] = a
+        i += 1
+    }
+    let tex = app.create_texture_2d(.U8(pixels), width, height, sprite_texture_options())
+    SpriteTexture { tex, w: width, h: height }
+}
+
+fn ensure_fallback_texture(mut o: HealthBarOverlay, mut app: picogl.App) -> SpriteTexture needs { gl.Gl } {
+    match o.fallback_texture.clone() {
+        .Some(sprite) => return sprite,
+        .None => {},
+    }
+    let tex = app.create_texture_2d(.U8([255u8, 255u8, 255u8, 255u8]), 1, 1, sprite_texture_options())
+    let sprite = SpriteTexture { tex, w: 1, h: 1 }
+    o.fallback_texture = .Some(sprite.clone())
+    sprite
+}
+
+fn texture_from_sprite(mut o: HealthBarOverlay, mut app: picogl.App, id: Option<i32>) -> Option<SpriteTexture> needs { gl.Gl, host.Cache } {
+    let sprite_id: i32 = match id {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if sprite_id < 0 { return .None }
+    for pair in o.sprite_textures.view_of() {
+        if pair.0 == sprite_id { return .Some(pair.1.clone()) }
+    }
+    let .Some(sprite_index) = o.sprite_index.clone() else { return .None }
+    match try rs.sprite.SpriteLoader.load_into_indexed_sprite(sprite_index, sprite_id) {
+        .Ok(maybe_sprite) => match maybe_sprite {
+            .Some(indexed) => {
+                let sprite = create_texture_from_indexed_sprite(mut app, indexed)
+                o.sprite_textures.push((sprite_id, sprite.clone()))
+                .Some(sprite)
+            },
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+fn init_assets_from_cache(mut o: HealthBarOverlay) needs { host.Cache, host.Clock, host.Log } {
+    let cache_system: Option<rs.cache.CacheSystem> = o.ctx.cache_system.clone()
+    match cache_system {
+        .Some(cs) => {
+            if cs.index_exists(rs.cache.IDX_DAT2_CONFIGS) {
+                match cs.get_index(rs.cache.IDX_DAT2_CONFIGS) {
+                    .Some(config_index) => {
+                        if config_index.archive_exists(rs.cache.CFG_OSRS_HEALTH_BAR) {
+                            match o.ctx.cache_info.clone() {
+                                .Some(cache_info) => {
+                                    match try config_index.get_archive(rs.cache.CFG_OSRS_HEALTH_BAR, []) {
+                                        .Ok(archive) => {
+                                            let ids = sort_i32s(move archive.file_ids.clone())
+                                            let loader = rs.config.healthbar.ArchiveHealthBarDefinitionLoader.new(cache_info, archive)
+                                            let defs: std.Map<i32, rs.config.healthbar.HealthBarDefinition> = std.Map.new()
+                                            for id in ids.view_of() {
+                                                match try loader.load_cloned(id) {
+                                                    .Ok(def) => { defs.insert(id, def) },
+                                                    .Err(_) => {},
+                                                }
+                                            }
+                                            if defs.len() > 0 {
+                                                o.default_def_id = if ids.is_empty() { 0 } else { ids[0] }
+                                                o.defs = .Some(defs)
+                                            }
+                                        },
+                                        .Err(_) => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            match cs.get_index(rs.cache.IDX_DAT2_SPRITES) {
+                .Some(index) => { o.sprite_index = .Some(index.to_owned()) },
+                .None => { o.sprite_index = .None },
+            }
+        },
+        .None => {},
+    }
+}
+
+/// The definition to use for `id` (the entry's own when loaded, else the
+/// first loaded definition), owned.
+pub fn HealthBarOverlay.get_definition(o: HealthBarOverlay, id: Option<i32>) -> Option<rs.config.healthbar.HealthBarDefinition> {
+    let defs = match o.defs.clone() {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    if defs.len() == 0 { return .None }
+    let target_id: i32 = match id {
+        .Some(v) => {
+            if defs.contains(v) { v } else { o.default_def_id }
+        },
+        .None => o.default_def_id,
+    }
+    match defs.get_view(target_id) {
+        .Some(def) => .Some(def.to_owned()),
+        .None => .None,
+    }
+}
+
+fn write_quad(mut o: HealthBarOverlay, x: f64, y: f64, w: f64, h: f64) {
+    o.quad_verts[0] = x.to_f32()
+    o.quad_verts[1] = y.to_f32()
+    o.quad_verts[2] = x.to_f32()
+    o.quad_verts[3] = (y + h).to_f32()
+    o.quad_verts[4] = (x + w).to_f32()
+    o.quad_verts[5] = (y + h).to_f32()
+    o.quad_verts[6] = x.to_f32()
+    o.quad_verts[7] = y.to_f32()
+    o.quad_verts[8] = (x + w).to_f32()
+    o.quad_verts[9] = (y + h).to_f32()
+    o.quad_verts[10] = (x + w).to_f32()
+    o.quad_verts[11] = y.to_f32()
+}
+
+fn reset_full_uvs(mut o: HealthBarOverlay) {
+    o.quad_uvs[0] = 0.0
+    o.quad_uvs[1] = 0.0
+    o.quad_uvs[2] = 0.0
+    o.quad_uvs[3] = 1.0
+    o.quad_uvs[4] = 1.0
+    o.quad_uvs[5] = 1.0
+    o.quad_uvs[6] = 0.0
+    o.quad_uvs[7] = 0.0
+    o.quad_uvs[8] = 1.0
+    o.quad_uvs[9] = 1.0
+    o.quad_uvs[10] = 1.0
+    o.quad_uvs[11] = 0.0
+}
+
+fn update_fill_uvs(mut o: HealthBarOverlay, u_max: f64, v_max: f64) {
+    let u = if u_max < 0.0 { 0.0 } else if u_max > 1.0 { 1.0 } else { u_max }
+    let v = if v_max < 0.0 { 0.0 } else if v_max > 1.0 { 1.0 } else { v_max }
+    o.quad_uvs[0] = 0.0
+    o.quad_uvs[1] = 0.0
+    o.quad_uvs[2] = 0.0
+    o.quad_uvs[3] = v.to_f32()
+    o.quad_uvs[4] = u.to_f32()
+    o.quad_uvs[5] = v.to_f32()
+    o.quad_uvs[6] = 0.0
+    o.quad_uvs[7] = 0.0
+    o.quad_uvs[8] = u.to_f32()
+    o.quad_uvs[9] = v.to_f32()
+    o.quad_uvs[10] = u.to_f32()
+    o.quad_uvs[11] = 0.0
+}
+
+fn draw_quad(mut positions: picogl.VertexBuffer, mut uvs: picogl.VertexBuffer, mut app: picogl.App, mut dc: picogl.DrawCall, program: picogl.Program, va: picogl.VertexArray, center: [f32], screen_size: Vec<f32>, tint: Vec<f32>, tex: picogl.Texture, quad_verts: Vec<f32>, quad_uvs: Vec<f32>) needs { gl.Gl } {
+    positions.data(mut app.state, 0, .F32(quad_verts.clone()))
+    uvs.data(mut app.state, 0, .F32(quad_uvs.clone()))
+    dc.uniform_f32s("u_screenSize", screen_size.clone())
+    dc.uniform_f32s("u_centerWorld", center.to_vec())
+    dc.uniform_f32s("u_tint", tint.clone())
+    dc.texture(program.clone(), "u_sprite", tex.clone())
+    let prog: picogl.Program = program.clone()
+    dc.draw(mut app.state, mut prog, va.clone(), true)
+}
+
+/// Create the GL buffers and load cache assets. Inherent, not a trait method:
+/// Blood 0.0.28 trait methods cannot carry `needs`; AnyOverlay.init dispatches here.
+pub fn HealthBarOverlay.init(mut o: HealthBarOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d, host.Log, host.Clock } {
+        let zeros: Vec<f32> = Vec.filled(12u64, 0.0)
+        o.positions = .Some(app.create_vertex_buffer(gl.FLOAT, 2, .F32(zeros), gl.STATIC_DRAW))
+        o.uvs = .Some(app.create_vertex_buffer(gl.FLOAT, 2, .F32(o.quad_uvs.clone()), gl.STATIC_DRAW))
+        let va: picogl.VertexArray = app.create_vertex_array()
+        match o.positions.clone() {
+            .Some(positions) => {
+                let va2 = va.clone()
+                va2.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+                o.array = .Some(va2)
+            },
+            .None => { o.array = .Some(va) },
+        }
+        match o.uvs.clone() {
+            .Some(uvs) => {
+                let va3 = match o.array.clone() {
+                    .Some(existing) => existing,
+                    .None => app.create_vertex_array(),
+                }
+                va3.vertex_attribute_buffer(mut app.state, 1, uvs, picogl.AttribOptions {})
+                o.array = .Some(va3)
+            },
+            .None => {},
+        }
+        let array_for_call: picogl.VertexArray = match o.array.clone() {
+            .Some(existing) => existing,
+            .None => app.create_vertex_array(),
+        }
+        let dc = app.create_draw_call(o.program.clone(), array_for_call.clone(), true)
+        dc.uniform_block(o.program.clone(), "SceneUniforms", scene_uniforms.clone())
+        dc.uniform_f32s("u_screenSize", o.screen_size.clone())
+        dc.uniform_f32s("u_tint", o.tint.clone())
+        dc.set_primitive(gl.TRIANGLES)
+        o.draw_call = .Some(dc)
+        destroy_textures(mut o, mut app)
+        init_assets_from_cache(mut o)
+    }
+
+impl ui.devoverlay.Overlay for HealthBarOverlay {
+    fn update(mut o: HealthBarOverlay, args: OverlayUpdateArgs) {
+        // The manager updates overlays twice per frame; preserve the
+        // scene-pass payload when the later update omits it.
+        match args.state.health_bars {
+            .Some(entries) => { o.entries = entries.clone() },
+            .None => {},
+        }
+        match args.state.game_cycle {
+            .Some(cycle) => { o.game_cycle = cycle },
+            .None => {},
+        }
+        match args.state.actor_2d_stacks {
+            .Some(shared) => {
+                match move o.actor_stacks {
+                    .Some(old) => {
+                        Shared.release_mutex(move old)
+                        o.actor_stacks = .Some(shared.share())
+                    }
+                    .None => { o.actor_stacks = .Some(shared.share()) }
+                }
+            },
+            .None => {},
+        }
+    }
+
+}
+
+/// Draw the bars for the post-present phase (inherent: trait methods cannot carry `needs`).
+pub fn HealthBarOverlay.draw(mut o: HealthBarOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, _clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        if phase != .PostPresent { return }
+        let .Some(positions) = o.positions.clone() else { return }
+        let .Some(uvs) = o.uvs.clone() else { return }
+        let .Some(array0) = o.array.clone() else { return }
+        let .Some(draw_call0) = o.draw_call.clone() else { return }
+        let entries: Vec<HealthBarEntry> = o.entries.clone()
+        if entries.is_empty() { return }
+        let helpers = renderer.get_overlay_helpers(mut game_app)
+        let get_min_tile_height = helpers.get_min_tile_height_in_radius
+
+        o.screen_size[0] = app.width.to_f32()
+        o.screen_size[1] = app.height.to_f32()
+        app.enable(gl.BLEND)
+        app.disable(gl.DEPTH_TEST)
+
+        // The shared stack state when provided (read and advanced in place
+        // through the mutex, so the other overlays stack on the same running
+        // offsets); the fallback starts empty each draw, like the original's
+        // cleared own map.
+        let fallback_stacks: std.OrderedMap<i32, f64> = std.OrderedMap.new()
+        let game_cycle = o.game_cycle
+        let visual_scale: f64 = if o.scale.is_finite() && o.scale > 0.0 { o.scale } else { 1.0 }
+
+        for entry in entries.view_of() {
+            let plane = entry.plane
+            let radius = match entry.footprint_radius {
+                .Some(r) => r,
+                .None => 0.0,
+            }
+            let height = get_min_tile_height(mut game_app, mut renderer, entry.world_x, entry.world_z, plane, radius)
+            let head_offset: f64 = match entry.height_offset_tiles {
+                .Some(h) => h,
+                .None => 0.5,
+            }
+            let center: [f32] = [entry.world_x.to_f32(), (height - head_offset).to_f32(), entry.world_z.to_f32()]
+            let definition = o.get_definition(entry.def_id)
+            let def_back: Option<i32> = match definition.clone() {
+                .Some(d) => .Some(d.back_sprite_id),
+                .None => .None,
+            }
+            let def_front: Option<i32> = match definition.clone() {
+                .Some(d) => .Some(d.front_sprite_id),
+                .None => .None,
+            }
+            let back = texture_from_sprite(mut o, mut app, def_back)
+            let front = texture_from_sprite(mut o, mut app, def_front)
+            let group_key: Option<i32> = entry.group_key
+            let var18: f64 = -2.0
+            match group_key {
+                .Some(k) => {
+                    match o.actor_stacks {
+                        .Some(shared) => {
+                            let shared = shared.share()
+                            let got: Option<f64> = shared.with_mutex() { mut m => m.get_cloned(k) }
+                            Shared.release_mutex(move shared)
+                            match got {
+                                .Some(v) => { var18 = v },
+                                .None => {},
+                            }
+                        },
+                        .None => {
+                            match fallback_stacks.get_view(k) {
+                                .Some(v) => { var18 = v.clone() },
+                                .None => {},
+                            }
+                        },
+                    }
+                },
+                .None => {},
+            }
+
+            let bar_width = max_i32(1, match definition.clone() {
+                .Some(d) => d.width,
+                .None => 30,
+            })
+            let display_duration = match definition.clone() {
+                .Some(d) => d.int5,
+                .None => 70,
+            }
+            let fade_out_start_cycle = match definition.clone() {
+                .Some(d) => d.int3,
+                .None => -1,
+            }
+            let secondary_saturation = match definition.clone() {
+                .Some(d) => d.step_increment,
+                .None => 1,
+            }
+            let elapsed = game_cycle - entry.cycle
+            if elapsed < 0 { continue }
+            let remaining = display_duration + entry.cycle_offset - elapsed
+            if remaining <= 0 { continue }
+
+            let pad: i32 = 0
+            let usable: i32 = match (back.clone(), front.clone()) {
+                (.Some(_b), .Some(f)) => {
+                    let padding = match definition.clone() {
+                        .Some(d) => d.width_padding,
+                        .None => 0,
+                    }
+                    if padding * 2 < f.w { pad = padding }
+                    f.w - pad * 2
+                },
+                _ => bar_width,
+            }
+
+            let alpha256: i32 = 255
+            let target = ratio_fill(usable, entry.health2, bar_width)
+            let fill: i32 = 0
+            if entry.cycle_offset > elapsed {
+                let step: i32 = if secondary_saturation == 0 {
+                    0
+                } else {
+                    secondary_saturation * (elapsed / secondary_saturation)
+                }
+                let start = ratio_fill(usable, entry.health, bar_width)
+                fill = ((step.to_i64() * (target.to_i64() - start.to_i64())) / entry.cycle_offset.to_i64()).to_i32() + start
+            } else {
+                fill = target
+                if fade_out_start_cycle >= 0 {
+                    let denom = (display_duration - fade_out_start_cycle).to_i64()
+                    if denom == 0 {
+                        alpha256 = 2147483647
+                    } else {
+                        alpha256 = ((remaining.to_i64() << 8) / denom).to_i32()
+                    }
+                }
+            }
+            if entry.health2 > 0 && fill < 1 { fill = 1 }
+            let alpha: f32 = if alpha256 >= 0 && alpha256 < 255 {
+                (alpha256.to_f64() / 255.0).to_f32()
+            } else {
+                1.0
+            }
+
+            match (back.clone(), front.clone()) {
+                (.Some(back_tex), .Some(front_tex)) => {
+                    if fill == usable {
+                        fill += pad * 2
+                    } else {
+                        fill += pad
+                    }
+                    let back_w = back_tex.w.to_f64() * visual_scale
+                    let back_h = back_tex.h.to_f64() * visual_scale
+                    let pad_s = pad.to_f64() * visual_scale
+                    let usable_s = usable.to_f64() * visual_scale
+                    let fill_s = fill.to_f64() * visual_scale
+                    var18 += back_h
+                    let y = -var18
+                    let x = -(usable_s * 0.5) - pad_s
+
+                    write_quad(mut o, x, y, back_w, back_h)
+                    reset_full_uvs(mut o)
+                    o.tint[0] = 1.0
+                    o.tint[1] = 1.0
+                    o.tint[2] = 1.0
+                    o.tint[3] = alpha
+                    draw_quad(
+                        mut positions.clone(),
+                        mut uvs.clone(),
+                        mut app,
+                        mut draw_call0.clone(),
+                        o.program.clone(),
+                        array0.clone(),
+                        center,
+                        o.screen_size.clone(),
+                        o.tint.clone(),
+                        back_tex.tex.clone(),
+                        o.quad_verts.clone(),
+                        o.quad_uvs.clone(),
+                    )
+
+                    if fill_s > 0.0 {
+                        let clip_h = (if front_tex.h < back_tex.h { front_tex.h } else { back_tex.h }).to_f64() * visual_scale
+                        write_quad(mut o, x, y, fill_s, clip_h)
+                        update_fill_uvs(mut o, fill.to_f64() / front_tex.w.to_f64(), clip_h / (front_tex.h.to_f64() * visual_scale))
+                        draw_quad(
+                            mut positions.clone(),
+                            mut uvs.clone(),
+                            mut app,
+                            mut draw_call0.clone(),
+                            o.program.clone(),
+                            array0.clone(),
+                            center,
+                            o.screen_size.clone(),
+                            o.tint.clone(),
+                            front_tex.tex.clone(),
+                            o.quad_verts.clone(),
+                            o.quad_uvs.clone(),
+                        )
+                    }
+                    reset_full_uvs(mut o)
+                    var18 += 2.0 * visual_scale
+                },
+                _ => {
+                    // Sprite-less bars draw an opaque 5px green fill with red remainder.
+                    let clamped_fill = min_i32(usable, max_i32(0, fill))
+                    let bar_h = 5.0 * visual_scale
+                    let usable_s = usable.to_f64() * visual_scale
+                    let fill_s = clamped_fill.to_f64() * visual_scale
+                    var18 += bar_h
+                    let y = -var18
+                    let x = -(usable_s * 0.5)
+                    let fallback = ensure_fallback_texture(mut o, mut app)
+                    reset_full_uvs(mut o)
+                    if fill_s > 0.0 {
+                        write_quad(mut o, x, y, fill_s, bar_h)
+                        o.tint[0] = 0.0
+                        o.tint[1] = 1.0
+                        o.tint[2] = 0.0
+                        o.tint[3] = 1.0
+                        draw_quad(
+                            mut positions.clone(),
+                            mut uvs.clone(),
+                            mut app,
+                            mut draw_call0.clone(),
+                            o.program.clone(),
+                            array0.clone(),
+                            center,
+                            o.screen_size.clone(),
+                            o.tint.clone(),
+                            fallback.tex.clone(),
+                            o.quad_verts.clone(),
+                            o.quad_uvs.clone(),
+                        )
+                    }
+                    if fill_s < usable_s {
+                        write_quad(mut o, x + fill_s, y, usable_s - fill_s, bar_h)
+                        o.tint[0] = 1.0
+                        o.tint[1] = 0.0
+                        o.tint[2] = 0.0
+                        o.tint[3] = 1.0
+                        draw_quad(
+                            mut positions.clone(),
+                            mut uvs.clone(),
+                            mut app,
+                            mut draw_call0.clone(),
+                            o.program.clone(),
+                            array0.clone(),
+                            center,
+                            o.screen_size.clone(),
+                            o.tint.clone(),
+                            fallback.tex.clone(),
+                            o.quad_verts.clone(),
+                            o.quad_uvs.clone(),
+                        )
+                    }
+                    var18 += 2.0 * visual_scale
+                },
+            }
+
+            match group_key {
+                .Some(k) => {
+                    let v = js.to_int32(var18).to_f64()
+                    match o.actor_stacks {
+                        .Some(shared) => {
+                            let shared = shared.share()
+                            shared.with_mutex() { mut m => m.insert(k, v) }
+                            Shared.release_mutex(move shared)
+                        },
+                        .None => { fallback_stacks.insert(k, v) },
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
+/// Consume the shared actor-stacks handle (the linear field a plain drop refuses).
+pub fn HealthBarOverlay.release_stacks(move o: HealthBarOverlay) {
+    let taken = move o.actor_stacks
+    match move taken {
+        .Some(shared) => { Shared.release_mutex(move shared) }
+        .None => {}
+    }
+}
+
+/// Delete the GL objects and textures (inherent, as draw).
+pub fn HealthBarOverlay.dispose(mut o: HealthBarOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        destroy_textures(mut o, mut app)
+        match o.positions.clone() {
+            .Some(vb) => vb.delete(),
+            .None => {},
+        }
+        match o.uvs.clone() {
+            .Some(vb) => vb.delete(),
+            .None => {},
+        }
+        match o.array.clone() {
+            .Some(va) => va.delete(mut app.state),
+            .None => {},
+        }
+        o.positions = .None
+        o.uvs = .None
+        o.array = .None
+        o.draw_call = .None
+}

@@ -1,0 +1,236 @@
+namespace network.server_connection.connection
+
+// Connection setup (`connection/init.ts`): reset per-connection content,
+// open the `host.Net` socket, and wire the open/message/close/error
+// completions. The pagehide teardown lives in the shell (it owns the DOM
+// listener); `handle_pagehide` is the state half of it.
+//
+// The TS custom-registry clears have no game.App-level form yet (the registries
+// live inside the loaders): the loader caches are cleared here, and the
+// worker custom-content reset is reported as a needed pool method.
+
+fn clear_seq_frame_loader(mut app: game.App) {
+    match move app.seq_frame_loader {
+        .Some(loader) => {
+            let loader = loader
+            loader.clear_cache()
+            app.seq_frame_loader = .Some(move loader)
+        }
+        .None => {
+            app.seq_frame_loader = .None
+        }
+    }
+}
+
+fn reset_connection_content(mut app: game.App) needs { host.Jobs } {
+    common.gamemode.clear_world_overlays(mut app)
+    app.obj_type_loader.clear_cache()
+    app.obj_model_loader.clear_cache()
+    app.npc_type_loader.clear_cache()
+    app.loc_type_loader.clear_cache()
+    app.seq_type_loader.clear_cache()
+    clear_seq_frame_loader(mut app)
+    app.spot_anim_type_loader.clear_cache()
+    match move app.worker_pool {
+        .Some(pool) => {
+            let pool = pool
+            let _: i32 = pool.set_sampled_content()
+            app.worker_pool = .Some(move pool)
+        }
+        .None => {
+            app.worker_pool = .None
+        }
+    }
+}
+
+/// Open a new game connection to `url` (no-op while one is live).
+pub fn init_server_connection(mut app: game.App, url: str) needs { host.Net, host.Log, host.Clock, host.Dom, host.Jobs } {
+    app.server_conn.last_url = url.clone()
+    if app.server_conn.conn_id != 0 {
+        return
+    }
+    reset_connection_content(mut app)
+    app.server_conn.player_sync_context = .Some(Box.new(game.sync.PlayerSyncContext.new()))
+    app.server_conn.player_update_decoder = .Some(Box.new(game.sync.PlayerUpdateDecoder.new()))
+    let conn: i32 = app.server_conn.next_conn_id
+    app.server_conn.next_conn_id += 1
+    app.server_conn.conn_id = conn
+    app.server_conn.socket_open = false
+    app.server_conn.last_welcome = .None
+    network.server_connection.protocol_compatibility.reset_protocol_compatibility(mut app)
+    game.plugins.characters.CharactersPlugin.reset_connection(mut app.login_state)
+    app.server_conn.pending_login = .None
+    let device = common.utils.DeviceInfo.capture()
+    app.server_conn.client_type = if device.is_mobile_mode() { 1 } else { 0 }
+    match app.server_conn.web_rtc_config.clone() {
+        .Some(cfg) => {
+            // The TS constructs `WebRtcGameSocket(state.webRtcConfig)`: the
+            // world id is the URL, the signal URL and ICE servers ride along.
+            let url_bytes: [u8] = cfg.world_id.clone()
+            let signal_bytes: [u8] = cfg.signal_url.clone()
+            let ice_text: str = ice_servers_json(cfg.ice_servers.clone())
+            let ice_bytes: [u8] = ice_text
+            host.Net.open(conn, url_bytes, signal_bytes, ice_bytes, host.NET_TRANSPORT_WEBRTC)
+        }
+        .None => {
+            let url_bytes: [u8] = url.clone()
+            let empty: [u8] = []
+            host.Net.open(conn, url_bytes, empty, empty, host.NET_TRANSPORT_WEBSOCKET)
+        }
+    }
+}
+
+/// The socket reported open: reset reconnect state, start the welcome
+/// timer, wire the packet writer, greet, and re-login or handshake.
+pub fn handle_socket_opened(mut app: game.App, conn: i32) needs { host.Net, host.Log, host.Clock } {
+    if conn == 0 || conn != app.server_conn.conn_id {
+        return
+    }
+    let was_reconnecting: bool = app.server_conn.is_reconnecting
+    app.server_conn.has_reconnect_timer = false
+    app.server_conn.reconnect_delay_ms = network.server_connection.constants.RECONNECT_DELAY_INITIAL_MS
+    app.server_conn.reconnect_attempts = 0
+    app.server_conn.is_reconnecting = false
+    network.server_connection.connection.clear_login_connect_retry_timer(mut app)
+    app.server_conn.suppress_reconnect = false
+    network.server_connection.protocol_compatibility.start_welcome_timer(mut app)
+    network.packet.set_packet_socket(mut app, conn)
+    network.packet.set_packet_socket_open(mut app, true)
+    app.server_conn.socket_open = true
+    let version: Option<str> = network.server_connection.constants.get_env("REACT_APP_VERSION")
+    send(mut app, .Hello { client: "osrs-typescript", version: version })
+    let has_credentials: bool = app.server_conn.session_username.is_some() && app.server_conn.session_password.is_some()
+    if was_reconnecting && has_credentials {
+        let username: str = match app.server_conn.session_username.clone() {
+            .Some(s) => s,
+            .None => ""
+        }
+        let password: str = match app.server_conn.session_password.clone() {
+            .Some(s) => s,
+            .None => ""
+        }
+        let flags: i32 = app.server_conn.session_login_flags | if app.server_conn.has_logged_in { network.server_connection.constants.LOGIN_FLAG_RECONNECT } else { 0 }
+        send(mut app, .Login { username: username, password: password, revision: app.server_conn.session_revision, flags: flags })
+    } else if app.server_conn.auto_send_handshake {
+        send(mut app, .Handshake { name: .Some("Player"), appearance: .None, client_type: .Some(app.server_conn.client_type) })
+    }
+    host.Log.line("[ws] connected to ${app.server_conn.last_url}")
+}
+
+/// The socket reported an error (the close event carries the verdict).
+pub fn handle_socket_error(mut app: game.App, conn: i32) needs { host.Log } {
+    if conn == 0 || conn != app.server_conn.conn_id {
+        return
+    }
+    host.Log.line("[ws] error")
+}
+
+/// One socket message batch: keepalive, decode, greeting-prefix handling
+/// on a stalled stream, then dispatch each message.
+pub fn handle_socket_message(mut app: game.App, conn: i32, bytes: [u8]) needs { host.Net, host.Log, host.Clock, host.Cache, host.Http, host.Audio, host.Dom, host.Images, host.Jobs, host.Storage, host.Canvas2d, gl.Gl, host.Random, host.Timer } {
+    if conn == 0 || conn != app.server_conn.conn_id {
+        return
+    }
+    let now: f64 = host.Clock.now_ms()
+    if now - app.server_conn.last_keepalive_at_ms >= network.server_connection.constants.KEEPALIVE_INTERVAL_MS.to_f64() {
+        app.server_conn.last_keepalive_at_ms = now
+        send(mut app, .Ping { time: js.to_int32(now) })
+    }
+    let result: network.packet.BatchDecodeResult = network.packet.decode_batched_server_packets(bytes)
+    if result.stalled {
+        for msg in result.messages.view_of() {
+            let m = msg.clone()
+            if !network.server_connection.protocol_compatibility.receive_protocol_greeting(mut app, m.clone()) {
+                return
+            }
+            if m is .Welcome(_) {
+                break
+            }
+        }
+        host.Log.line("[ws] server packet stream stalled; forcing reconnect to resync")
+        host.Net.close(conn, 4002)
+        return
+    }
+    if result.messages.len() == 0 {
+        host.Log.line("[ws] Failed to decode binary packet(s)")
+        return
+    }
+    for msg in result.messages.view_of() {
+        if network.server_connection.protocol_compatibility.is_protocol_rejected(mut app) {
+            return
+        }
+        network.server_connection.handlers.dispatch.process_server_message(mut app, msg.clone())
+    }
+}
+
+/// The page is really going away (not the back/forward cache): suppress
+/// reconnect and close cleanly. The shell owns the `pagehide` listener.
+pub fn handle_pagehide(mut app: game.App, persisted: bool) needs { host.Net } {
+    if persisted {
+        return
+    }
+    app.server_conn.suppress_reconnect = true
+    if app.server_conn.conn_id != 0 {
+        let conn: i32 = app.server_conn.conn_id
+        host.Net.close(conn, 1000)
+    }
+}
+
+/// Drain the page-reported net/http completions queued on `game.App` and tick
+/// the connection timers. Call once per client tick from `game.App.tick`;
+/// entries belonging to other subsystems stay queued for their owners.
+pub fn tick_server_conn(mut app: game.App, now_ms: f64) needs { host.Net, host.Log, host.Clock, host.Cache, host.Http, host.Audio, host.Dom, host.Images, host.Jobs, host.Storage, host.Canvas2d, gl.Gl, host.Random, host.Timer } {
+    let opened: Vec<i32> = app.net.open.clone()
+    app.net.open = []
+    for conn in opened.view_of() {
+        if conn == app.server_conn.conn_id {
+            handle_socket_opened(mut app, conn)
+        } else if game.login.renderer.complete_server_probe_conn(mut app.login_renderer, conn, true) {
+        } else {
+            network.server_connection.handle_forget_opened(mut app, conn)
+        }
+    }
+    let messages: Vec<(i32, Vec<u8>)> = app.net.messages.clone()
+    app.net.messages = []
+    for (conn, bytes) in messages.view_of() {
+        if conn == app.server_conn.conn_id {
+            handle_socket_message(mut app, conn, bytes.view_of())
+        } else {
+            network.server_connection.handle_forget_message(mut app, conn, bytes.view_of())
+        }
+    }
+    let closed: Vec<(i32, i32)> = app.net.closed.clone()
+    app.net.closed = []
+    for (conn, code) in closed.view_of() {
+        if conn == app.server_conn.conn_id {
+            let clean: bool = code == 1000 || code == 1001
+            handle_socket_closed(mut app, conn, code, "", clean)
+        } else if game.login.renderer.complete_server_probe_conn(mut app.login_renderer, conn, false) {
+        } else {
+            network.server_connection.handle_forget_closed(mut app, conn)
+        }
+    }
+    let http_done: Vec<(i32, i32, Vec<u8>)> = app.http.done.clone()
+    let remaining: Vec<(i32, i32, Vec<u8>)> = []
+    for (req, status, body) in http_done.view_of() {
+        if app.server_conn.http_pending.contains(req) {
+            network.server_connection.complete_http_request(mut app, req, status, body.view_of())
+        } else if network.server_connection.domain.complete_item_prices(mut app, req, status, body.view_of()) {
+            // TS re-runs deferred examines when the price loads finish
+            // (examinePrice.ts pending.then); flush re-queues while still
+            // pending, so this is safe after either table lands.
+            app.flush_pending_examine_prices()
+        } else if custom.complete_asset_pack(mut app.plugin_assets, req, status, body.view_of()) {
+            network.server_connection.handlers.inbound_ui.retry_pending_packed(mut app)
+        } else if app.server_sprites.complete_sprite_fetch(mut app.sprite_overrides, req, status, body.view_of()) {
+        } else {
+            remaining.push((req, status, body.clone()))
+        }
+    }
+    app.http.done = remaining
+    tick_reconnect(mut app, now_ms)
+    network.server_connection.tick_login_retry(mut app, now_ms)
+    network.server_connection.tick_forget_login(mut app, now_ms)
+    network.server_connection.outgoing.tick_path_requests(mut app)
+    network.server_connection.protocol_compatibility.tick_protocol_welcome(mut app, now_ms)
+}

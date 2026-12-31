@@ -1,0 +1,235 @@
+namespace game
+
+// OsrsClient.resetWorld / dispose: clear all world and session state on
+// disconnect/logout and release every client resource at teardown.
+//
+// Dropped with their features: the map-editor body class removal, the
+// RuneLite plugin-manager deactivation, and the serverSubscription closure
+// registry (Blood subscriptions are direct game.App calls; the i32 handles are
+// zeroed here and the host releases whatever sits behind them, including
+// the js5 sweep's pending persistence flush).
+
+/// Reset all world/game state - used on disconnect/logout to prevent memory
+/// leaks. Clears all players, NPCs, widgets, ground items, and other game
+/// entities. With `full_reset`, also clears chat history, vars, and transmit
+/// cycles (for full logout to the login screen).
+pub fn App.reset_world(mut app: game.App, full_reset: bool = false) needs { host.Audio, host.Cache, host.Log, host.Dom, host.Clock, host.Timer, host.Net, host.Storage, host.Http, host.Jobs, host.Random, gl.Gl } {
+    match move app.continuous_movement {
+        .Some(movement) => {
+            movement.reset(mut app.player_ecs)
+            app.continuous_movement = .Some(move movement)
+        },
+        .None => { app.continuous_movement = .None }
+    }
+    if full_reset {
+        app.model_highlight_manager.reset()
+        app.entity_overlay_manager.reset()
+        app.highlighted_agility_course = .None
+        app.client_owned_ops.reset()
+    }
+    match move app.mobile_chat_keyboard {
+        .Some(keyboard) => {
+            keyboard.hide(mut app.var_manager)
+            app.mobile_chat_keyboard = .Some(move keyboard)
+        },
+        .None => { app.mobile_chat_keyboard = .None }
+    }
+    host.Log.line("[OsrsClient] Resetting world state (fullReset=$full_reset)...")
+
+    // Clear all players, then all NPCs (the ECS unmap callback's head-icon
+    // cleanup for every mapped NPC happens here, before the reset).
+    app.player_ecs.reset()
+    for ecs_id in app.npc_ecs.get_all_active_ids().view_of() {
+        let server_id = app.npc_ecs.get_server_id(ecs_id)
+        if server_id > 0 { let _ = app.npc_head_icons.remove(server_id) }
+    }
+    app.npc_ecs.reset()
+    // The reset's unmaps drop every mapped NPC's spot animations (their
+    // head icons were removed above, as the callback would).
+    app.flush_npc_unmapped()
+    app.npc_update_decoder.reset()
+    app.last_npc_decode_base = .None
+    app.npc_instances.clear_local()
+
+    // Clear widgets and session mounts.
+    widgets.WidgetManager.clear(mut app)
+    let ci_runtime = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+    ci_runtime.reset_session(mut app)
+    let ci_fresh = std.mem.replace(mut app.custom_interfaces, ci_runtime)
+    let _ = move ci_fresh
+    app.server_sub_interfaces.clear()
+    app.logout_tab_mount = .None
+    app.forget_chatbox_question()
+    app.forget_sent_inventories()
+
+    // Clear ground items.
+    match move app.removed_logs {
+        .Some(logs) => {
+            logs.clear()
+            app.removed_logs = .Some(move logs)
+        },
+        .None => { app.removed_logs = .None },
+    }
+    app.burning_log_meshes.clear()
+    app.ground_items.clear()
+    game.PlayerAnimController.reset(mut app.player_anim_controller, mut app.player_ecs)
+
+    // Clear map data, world entities, projectiles and graphics.
+    app.active_world_entity_ids.clear()
+    app.replaced_world_entities.clear()
+    match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            renderer.clear_all_world_entities(mut app)
+            renderer.clear_maps()
+            match renderer.projectile_manager.take() {
+                .Some(projectile_manager) => {
+                    projectile_manager.clear()
+                    renderer.projectile_manager = .Some(move projectile_manager)
+                },
+                .None => {},
+            }
+            match renderer.gfx_manager.take() {
+                .Some(gfx_manager) => {
+                    renderer.gfx_manager = .Some(move gfx_manager)
+                },
+                .None => {},
+            }
+            match app.music_system.take() {
+                .Some(music) => {
+                    music.stop()
+                    app.music_system = .Some(move music)
+                },
+                .None => {},
+            }
+            match app.sound_effect_system.take() {
+                .Some(sound) => {
+                    sound.stop_all_ambient_sounds()
+                    app.sound_effect_system = .Some(move sound)
+                },
+                .None => {},
+            }
+            renderer.clear_session_caches(mut app)
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move renderer)
+                },
+                .None => .Some(move renderer),
+            }
+        },
+        .None => {
+            app.renderer = .None
+            match app.music_system.take() {
+                .Some(music) => {
+                    music.stop()
+                    app.music_system = .Some(move music)
+                },
+                .None => {},
+            }
+            match app.sound_effect_system.take() {
+                .Some(sound) => {
+                    sound.stop_all_ambient_sounds()
+                    app.sound_effect_system = .Some(move sound)
+                },
+                .None => {},
+            }
+        },
+    }
+
+    // Reset controlled player identity and clear menus / client state.
+    app.controlled_player_server_id = -1
+    app.last_player_sync_local_index = -1
+    app.local_player_is_admin = false
+    app.menu_state.reset()
+    app.client_state.reset()
+
+    // Full reset only: persistent session state goes back to login defaults.
+    if full_reset {
+        app.friend_login_updates.clear()
+        app.chat_history.clear()
+        // Live sets walk again before every logout; a dropped connection
+        // doesn't get that far.
+        app.interaction_modes.clear()
+        app.npc_ops_visibility.clear()
+        app.ground_obj_ops_visibility.clear()
+        // Clear the last account's varps and transient varcs, keeping
+        // persistent client preferences loaded: the next login only sends
+        // its non-zero varps, so anything left over would show as that
+        // account's (a home teleport cooldown, say). Camera zoom bounds are
+        // reseeded by the login root bootstrap script.
+        app.var_manager.reset_for_logout()
+        app.settings_tap_to_drop = false
+        app.client_state.shift_click_drop = false
+        // Reset transmit cycles (var/stat/inv change tracking).
+        app.transmit_cycles = game.TransmitCycles.new()
+    }
+
+    host.Log.line("[OsrsClient] World state reset complete")
+}
+
+/// Dispose of all resources held by the client (HMR/fast refresh: no audio
+/// or subscription leaks).
+@overflow(wrap)
+pub fn App.dispose(mut app: game.App) needs { host.Audio, host.Cache, host.Jobs, host.Log, host.Storage, host.Dom, host.Clock, host.Timer, gl.Gl, host.Net, host.Random, host.Http } {
+    host.Log.line("[OsrsClient] Disposing...")
+    // The server-content plugin shuts down with the client: nothing held.
+    content.server_content_stop(mut app)
+    match move app.renderer {
+        .Some(renderer) => {
+            renderer.running = false
+            app.renderer = .Some(move renderer)
+        },
+        .None => { app.renderer = .None },
+    }
+    app.script_retry_generation += 1
+    app.pending_script_retries = std.Set.new()
+    app.server_subscriptions.clear()
+    app.unsubscribe_widget_events = 0
+    app.unsubscribe_npc_info = 0
+    app.unsubscribe_npc_specific_effects = 0
+    app.unsubscribe_combat = 0
+    app.unsubscribe_player_sync = 0
+    app.unsubscribe_spot = 0
+    app.unsubscribe_sound = 0
+    app.unsubscribe_play_song = 0
+    app.unsubscribe_play_jingle = 0
+    app.unsubscribe_spell_results = 0
+    app.unsubscribe_path_debug = 0
+    app.unsubscribe_ground_items = 0
+    app.unsubscribe_chat_messages = 0
+    app.unsubscribe_friends_chat = 0
+    app.unsubscribe_clans = 0
+    app.unsubscribe_skills = 0
+    app.unsubscribe_run_energy = 0
+    app.unsubscribe_notifications = 0
+    app.cancel_pending_login_music_start()
+    app.dispose_varc_persistence()
+    app.js5 = 0
+    app.js5_coordinator = 0
+    app.js5_sweep_timer = 0
+    app.unsubscribe_dat2_chunks = 0
+
+    app.reset_world(true)
+    app.var_manager.clear()
+
+    match app.music_system.take() {
+        .Some(music) => {
+            music.dispose()
+            app.music_system = .Some(move music)
+        },
+        .None => {},
+    }
+    match app.sound_effect_system.take() {
+        .Some(sound) => {
+            sound.dispose()
+            app.sound_effect_system = .Some(move sound)
+        },
+        .None => {},
+    }
+
+    app.clear_minimap_image_urls()
+    app.clear_world_map_images()
+
+    host.Log.line("[OsrsClient] Disposed")
+}

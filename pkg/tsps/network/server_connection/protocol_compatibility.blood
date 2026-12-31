@@ -1,0 +1,188 @@
+// network/serverConnection/protocolCompatibility.ts — the wire
+// protocol greeting: a world must announce a compatible protocol
+// version (or, failing that, at least send a valid welcome) before
+// any login bytes leave the client. The TS module-level greeting,
+// notice and listener set live on the connection state
+// (app.server_conn); notice listeners become direct field reads.
+
+namespace network.server_connection.protocol_compatibility
+
+/// Wire contract, not a source/cache/build revision. Keep in step with
+/// the server's net/protocol/WireProtocolVersion.ts; bump only for
+/// incompatible wire changes.
+pub const WIRE_PROTOCOL_VERSION: i32 = 1
+pub const WIRE_PROTOCOL_CHANNEL: str = "protocol:version"
+pub const WELCOME_TIMEOUT_MS: i32 = 10000
+
+/// A protocol notice shown to the player ("warning" or "error").
+pub struct ProtocolNotice {
+    pub kind: str = ""
+    pub message: str = ""
+}
+
+/// What one connection's greeting told us so far.
+pub struct ProtocolGreeting {
+    pub version: Option<i32> = .None
+    pub complete: bool = false
+    pub mismatch: bool = false
+}
+
+pub fn ProtocolGreeting.new() -> ProtocolGreeting {
+    ProtocolGreeting {}
+}
+
+fn is_valid_welcome(p: network.packet.WelcomePayload) -> bool {
+    p.tick_ms > 0
+}
+
+/// Fold one decoded message into the greeting (the TS
+/// `ProtocolGreeting.receive`).
+pub fn ProtocolGreeting.receive(mut g: ProtocolGreeting, msg: network.packet.DecodedServerMessage) {
+    if g.complete || g.mismatch {
+        return
+    }
+    match msg.clone() {
+        .Welcome(p) => {
+            if is_valid_welcome(p) {
+                g.complete = true
+            }
+        },
+        .PluginMessage(p) => {
+            if p.channel == WIRE_PROTOCOL_CHANNEL {
+                match p.data.get_view("version") {
+                    .Some(v) => {
+                        match v.as_i64() {
+                            .Some(version) => {
+                                if version > 0 {
+                                    g.version = .Some(version.to_i32())
+                                    g.mismatch = version != WIRE_PROTOCOL_VERSION.to_i64()
+                                }
+                            },
+                            .None => {}
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+fn greeting_of(app: game.App) -> ProtocolGreeting {
+    match app.server_conn.protocol_greeting.clone() {
+        .Some(b) => b.get(),
+        .None => ProtocolGreeting.new()
+    }
+}
+
+fn store_greeting(mut app: game.App, g: ProtocolGreeting) {
+    let owned: ProtocolGreeting = ProtocolGreeting { version: g.version, complete: g.complete, mismatch: g.mismatch }
+    app.server_conn.protocol_greeting = .Some(std.Box.new(move owned))
+}
+
+fn set_notice(mut app: game.App, move notice: Option<ProtocolNotice>) {
+    app.server_conn.protocol_notice = notice
+}
+
+/// Whether this connection's world announced an incompatible protocol.
+pub fn is_protocol_rejected(mut app: game.App) -> bool {
+    greeting_of(app).mismatch
+}
+
+/// Cancel the welcome deadline, if armed.
+pub fn clear_welcome_timer(mut app: game.App) {
+    app.server_conn.has_welcome_timer = false
+}
+
+/// Arm the welcome deadline (called when a socket starts connecting).
+pub fn start_welcome_timer(mut app: game.App) needs { host.Clock } {
+    app.server_conn.has_welcome_timer = true
+    app.server_conn.welcome_deadline_ms = host.Clock.now_ms() + WELCOME_TIMEOUT_MS.to_f64()
+}
+
+/// Reset greeting and notice for a fresh connection.
+pub fn reset_protocol_compatibility(mut app: game.App) {
+    clear_welcome_timer(mut app)
+    store_greeting(mut app, ProtocolGreeting.new())
+    set_notice(mut app, .None)
+}
+
+fn fail_greeting(mut app: game.App, message: str, code: i32) needs { host.Net, host.Log } {
+    clear_welcome_timer(mut app)
+    network.server_connection.connection.clear_login_connect_retry_timer(mut app)
+    app.server_conn.has_reconnect_timer = false
+    app.server_conn.login_connect_attempt_id += 1
+    app.server_conn.pending_login = .None
+    app.server_conn.session_username = .None
+    app.server_conn.session_password = .None
+    app.server_conn.session_login_flags = 0
+    app.server_conn.has_logged_in = false
+    app.server_conn.is_reconnecting = false
+    set_notice(mut app, .Some(ProtocolNotice { kind: "error", message: message.clone() }))
+    host.Log.line("[tsps] protocol greeting failed code=$code $message")
+    if app.server_conn.socket_open {
+        let conn: i32 = app.server_conn.conn_id
+        host.Net.close(conn, code)
+    }
+}
+
+/// Tick the welcome deadline (called from the connection tick with
+/// the page clock): a world that sent no valid welcome in time fails
+/// the greeting.
+pub fn tick_protocol_welcome(mut app: game.App, now_ms: f64) needs { host.Net, host.Log } {
+    if !app.server_conn.has_welcome_timer {
+        return
+    }
+    if now_ms < app.server_conn.welcome_deadline_ms {
+        return
+    }
+    app.server_conn.has_welcome_timer = false
+    if !greeting_of(app).complete {
+        fail_greeting(mut app, "This world did not send its login greeting. Please try again or choose another world.", 4004)
+    }
+}
+
+/// Runs before login extensions and before any queued credential is
+/// encoded. Returns false when the message must be swallowed (an
+/// invalid welcome, or a protocol mismatch).
+pub fn receive_protocol_greeting(mut app: game.App, msg: network.packet.DecodedServerMessage) -> bool needs { host.Net, host.Log } {
+    match msg.clone() {
+        .Welcome(p) => {
+            if !is_valid_welcome(p) {
+                return false
+            }
+        },
+        _ => {}
+    }
+    let g: ProtocolGreeting = greeting_of(app)
+    g.receive(msg.clone())
+    store_greeting(mut app, g)
+    if g.mismatch {
+        let already_error: bool = match app.server_conn.protocol_notice.clone() {
+            .Some(n) => n.kind == "error",
+            .None => false
+        }
+        if !already_error {
+            let version: i32 = match g.version {
+                .Some(v) => v,
+                .None => 0
+            }
+            fail_greeting(mut app, "This client uses protocol $WIRE_PROTOCOL_VERSION; this world uses protocol $version. Refresh the client or update the world before logging in.", 4003)
+        }
+        return false
+    }
+    match msg.clone() {
+        .Welcome(_) => {
+            clear_welcome_timer(mut app)
+            if g.version.is_none() {
+                set_notice(mut app, .Some(ProtocolNotice {
+                    kind: "warning",
+                    message: "This world has not announced a supported protocol version. Compatibility is unknown; you can still play."
+                }))
+            }
+        },
+        _ => {}
+    }
+    true
+}

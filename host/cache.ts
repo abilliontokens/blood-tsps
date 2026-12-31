@@ -2,15 +2,16 @@
 // `Caches.ts` downloads/loads the latest cache (sparse dat2 over HTTP Range
 // when possible, full download otherwise), `SparseMemoryStore` serves groups
 // and reports misses, and `Js5RangeClient` fetches missing spans. Blood only
-// ever sees `size` / `read` / `request`; a group the page has not fetched yet
+// ever sees `size` / `read` / `request` / `start_sparse_prefetch`; a group the page has not fetched yet
 // is size -1, and `cache_ready` tells Blood to retry.
-import { fetchCacheList, loadCacheFilesAuto } from "./game/Caches";
+import { fetchCacheList, loadCacheFilesAuto, startSparsePrefetch } from "./game/Caches";
 import { Js5RangeClient } from "./rs/cache/js5/Js5RangeClient";
 import { PresenceBitset } from "./rs/cache/js5/PresenceBitset";
 import { MemoryStore } from "./rs/cache/store/MemoryStore";
 import { SparseDat2 } from "./rs/cache/store/SparseDat2";
 import { SparseMemoryStore } from "./rs/cache/store/SparseMemoryStore";
 import { bytes, type WasmEnv } from "./bridge";
+import type { CacheInfo } from "./rs/cache/CacheInfo";
 
 /** Everything a worker needs to rebuild the same store (see `worker.ts`). */
 export interface CacheSnapshot {
@@ -38,6 +39,7 @@ export interface CacheImports {
     cache_size: (index: number, archive: number) => number;
     cache_read: (index: number, archive: number, outPtr: number, outLen: number) => void;
     cache_request: (index: number, archive: number) => void;
+    cache_start_sparse_prefetch: () => void;
 }
 
 export function cacheImportsForStore(
@@ -45,6 +47,7 @@ export function cacheImportsForStore(
     store: MemoryStore,
     sparse: SparseMemoryStore | undefined,
     requestMissing: (index: number, archive: number) => void,
+    startPrefetch: () => void = () => {},
 ): CacheImports {
     return {
         cache_size: (index: number, archive: number): number => {
@@ -60,6 +63,7 @@ export function cacheImportsForStore(
             }
         },
         cache_request: (index: number, archive: number) => requestMissing(index, archive),
+        cache_start_sparse_prefetch: () => startPrefetch(),
     };
 }
 
@@ -73,6 +77,8 @@ export function storeFromSnapshot(snapshot: CacheSnapshot): SparseMemoryStore {
 export interface CacheHost {
     imports: CacheImports;
     store: MemoryStore;
+    /** The downloaded cache's info (OsrsClientApp's LoadedCache.info), handed to Blood in the start config. */
+    info: CacheInfo;
     snapshot: () => CacheSnapshot | undefined;
     requestGroup: (index: number, archive: number) => void;
 }
@@ -110,8 +116,9 @@ export async function createCacheHost(
     };
 
     return {
-        imports: cacheImportsForStore(env, store, sparse, requestGroup),
+        imports: cacheImportsForStore(env, store, sparse, requestGroup, () => startSparsePrefetch(loaded)),
         store,
+        info: loaded.info,
         requestGroup,
         snapshot: () => {
             if (!sparse || !loaded.sparse) return undefined;

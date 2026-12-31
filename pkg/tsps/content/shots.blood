@@ -1,0 +1,279 @@
+// content/Shots.ts: shots at and by actors on raised decks: until one
+// leaves it stays with who shoots it, and until it lands its end stays
+// with who is hit. The shot-changing plugin hook is gone, so a shot here
+// is the launch as sent; a raised-deck lift still applies where a deck
+// exists (none ships, so in practice every lift is 0 today).
+namespace content
+
+const TILE: f64 = 128.0
+/// One step of a projectile's slope.
+const SLOPE: f64 = 0.02454369260617026
+
+/// Where a launched shot still follows its actors: the shooter (when it
+/// had not left yet) and the target (when it stood on a raised deck).
+pub struct ShotMoving {
+    pub start_actor: Option<ActorRef>,
+    pub start_height: f64,
+    pub target: Option<common.projectiles.ProjectileActorRef>,
+    pub end_height: i32
+}
+
+/// The moving shots, keyed by projectile id (the original's per-manager
+/// WeakMap; there is one projectile manager).
+pub struct Shots {
+    pub moving: std.OrderedMap<i32, ShotMoving> = std.OrderedMap.new()
+}
+
+/// What `prepare_shot` returns: the shot to launch, and what to register
+/// in `Shots` once it has its id (the original's `launched(id)` callback).
+pub struct PreparedShot {
+    pub shot: common.projectiles.ProjectileLaunch,
+    pub pending: Option<ShotMoving>
+}
+
+/// That actor in this client, when it is there.
+fn ref_of(app: game.App, actor: Option<common.projectiles.ProjectileActorRef>) -> Option<ActorRef> {
+    let .Some(actor) = actor else { return .None }
+    match actor {
+        .Player(server_id) => {
+            match app.player_ecs.get_index_for_server_id(server_id) {
+                .Some(index) => .Some(ActorRef { kind: .Player, index }),
+                .None => .None,
+            }
+        },
+        .Npc(server_id) => {
+            match app.npc_ecs.get_ecs_id_for_server(server_id) {
+                .Some(index) => .Some(ActorRef { kind: .Npc, index }),
+                .None => .None,
+            }
+        },
+    }
+}
+
+/// How far above the ground somebody is who is on a raised deck, in
+/// 1/128 tile.
+fn lift(app: game.App, actor: Option<common.projectiles.ProjectileActorRef>) -> i32 {
+    match aboard_raised(app, ref_of(app, actor)) {
+        .Some(aboard) => ((aboard.at.over + aboard.lift) * TILE).round().to_i32(),
+        .None => 0,
+    }
+}
+
+/// The slope that takes a shot from this place to its end the shortest way.
+fn straight(from: Place, x: f64, y: f64, z: f64) -> f64 {
+    let dx = x - from.x * TILE
+    let dy = y - from.z * TILE
+    (-from.up * TILE - z).atan2((dx * dx + dy * dy).sqrt()) / SLOPE
+}
+
+/// Ground height at a world point through the renderer's projectile
+/// manager (0 when no renderer/manager exists yet).
+fn ground_height_at(mut app: game.App, x: f64, y: f64, plane: i32) -> f64 {
+    match move app.renderer {
+        .Some(r) => {
+            app.renderer = .None
+            let out: f64 = match move r.projectile_manager {
+                .Some(mgr) => {
+                    r.projectile_manager = .None
+                    let value: f64 = mgr.get_ground_height(mut app, mut r, x, y, plane)
+                    match move r.projectile_manager {
+                        .Some(placeholder) => {
+                            r.projectile_manager = .Some(move placeholder)
+                            render.projectiles.ProjectileManager.release(move mgr)
+                        }
+                        .None => {
+                            r.projectile_manager = .Some(move mgr)
+                        }
+                    }
+                    value
+                }
+                .None => {
+                    r.projectile_manager = .None
+                    0.0
+                },
+            }
+            match move app.renderer {
+                .Some(placeholder) => {
+                    app.renderer = .Some(move placeholder)
+                    render.WebGLOsrsRenderer.release(move r)
+                }
+                .None => {
+                    app.renderer = .Some(move r)
+                }
+            }
+            out
+        }
+        .None => {
+            app.renderer = .None
+            0.0
+        },
+    }
+}
+
+/// The shot as it has to leave now. `register_launched` is for after that,
+/// with its number.
+pub fn prepare_shot(mut app: game.App, launch: common.projectiles.ProjectileLaunch) -> PreparedShot {
+    let own = ref_of(app, launch.source.actor)
+    let shot = launch.clone()
+    let target = shot.target.actor.clone()
+    let end_height = shot.end_height
+    let up = lift(app, target.clone())
+    shot.end_height += up
+    let start_height: f64 = launch.source_height.to_f64() / TILE
+    // The default start, as the destructuring default in the original: the
+    // shooter's place now. A plugin-provided start (with `straight`) is gone.
+    let from: Option<ShotStartPlace> = match place_of(app, own, start_height) {
+        .Some(place) => .Some(ShotStartPlace { place, straight: false }),
+        .None => .None,
+    }
+    match from {
+        .Some(start) => {
+            // From here on this file says where it leaves, and not who fires it.
+            let place = start.place
+            shot.source.actor = .None
+            shot.source.tile_x = (place.x - 0.5).to_i32()
+            shot.source.tile_y = (place.z - 0.5).to_i32()
+            shot.source_height = (ground_height_at(mut app, place.x * TILE, place.z * TILE, shot.source.plane) + place.up * TILE).round().to_i32()
+            if start.straight {
+                let end: Option<render.projectiles.EndpointPosition> = match move app.renderer {
+                    .Some(r) => {
+                        app.renderer = .None
+                        let out: Option<render.projectiles.EndpointPosition> = match move r.projectile_manager {
+                            .Some(mgr) => {
+                                r.projectile_manager = .None
+                                let value: Option<render.projectiles.EndpointPosition> = .Some(mgr.resolve_endpoint_position(mut app, mut r, shot.target.clone()))
+                                match move r.projectile_manager {
+                                    .Some(placeholder) => {
+                                        r.projectile_manager = .Some(move placeholder)
+                                        render.projectiles.ProjectileManager.release(move mgr)
+                                    }
+                                    .None => {
+                                        r.projectile_manager = .Some(move mgr)
+                                    }
+                                }
+                                value
+                            }
+                            .None => {
+                                r.projectile_manager = .None
+                                .None
+                            },
+                        }
+                        match move app.renderer {
+                            .Some(placeholder) => {
+                                app.renderer = .Some(move placeholder)
+                                render.WebGLOsrsRenderer.release(move r)
+                            }
+                            .None => {
+                                app.renderer = .Some(move r)
+                            }
+                        }
+                        out
+                    }
+                    .None => {
+                        app.renderer = .None
+                        .None
+                    },
+                }
+                match end {
+                    .Some(end) => {
+                        shot.slope = straight(place, end.x, end.y, end.ground - shot.end_height.to_f64())
+                    }
+                    .None => {}
+                }
+            }
+        },
+        .None => {},
+    }
+    if from.is_none() && up == 0 {
+        return PreparedShot { shot, pending: .None }
+    }
+    let pending = ShotMoving {
+        start_actor: if from.is_some() { own } else { .None },
+        start_height,
+        target: if up != 0 { target } else { .None },
+        end_height,
+    }
+    PreparedShot { shot, pending: .Some(pending) }
+}
+
+/// Registers a launched shot's follow state under its projectile id.
+pub fn register_launched(mut state: Shots, move pending: ShotMoving, id: i32) {
+    state.moving.insert(id, move pending)
+}
+
+/// Once for each step of the shots.
+pub fn move_shots(mut app: game.App, mut state: Shots) {
+    for id in state.moving.keys() {
+        let row = match state.moving.get_cloned(id) {
+            .Some(row) => row,
+            .None => continue,
+        }
+        let projectile_opt: Option<render.projectiles.Projectile> = match move app.renderer {
+            .Some(r) => {
+                let found: Option<render.projectiles.Projectile> = match r.projectile_manager.clone() {
+                    .Some(mgr) => mgr.projectiles.get_cloned(id),
+                    .None => .None,
+                }
+                app.renderer = .Some(r)
+                found
+            },
+            .None => {
+                app.renderer = .None
+                .None
+            },
+        }
+        let projectile = match projectile_opt {
+            .Some(projectile) => projectile,
+            .None => {
+                state.moving.remove(id)
+                continue
+            },
+        }
+        // After somebody lands or falls off, the end is at their feet again.
+        if row.target.is_some() {
+            projectile.destination_height = row.end_height + lift(app, row.target.clone())
+        }
+        let from: Option<ShotStartPlace> = match row.start_actor {
+            .Some(actor) => {
+                if projectile.has_started() {
+                    .None
+                } else {
+                    match place_of(app, .Some(actor), row.start_height) {
+                        .Some(place) => .Some(ShotStartPlace { place, straight: false }),
+                        .None => .None,
+                    }
+                }
+            },
+            .None => .None,
+        }
+        match from {
+            .Some(start) => {
+                let place = start.place
+                projectile.set_source(place.x * TILE, place.z * TILE, -place.up * TILE)
+                projectile.source_height_units = (ground_height_at(mut app, place.x * TILE, place.z * TILE, projectile.plane) + place.up * TILE).round().to_i32()
+                if start.straight {
+                    let target = projectile.get_target()
+                    projectile.slope = straight(place, target.x, target.y, target.z)
+                }
+            },
+            .None => {},
+        }
+        match move app.renderer {
+            .Some(r) => {
+                match move r.projectile_manager {
+                    .Some(mgr) => {
+                        mgr.projectiles.insert(id, move projectile)
+                        r.projectile_manager = .Some(move mgr)
+                    }
+                    .None => {
+                        r.projectile_manager = .None
+                    }
+                }
+                app.renderer = .Some(move r)
+            }
+            .None => {
+                app.renderer = .None
+            }
+        }
+    }
+}

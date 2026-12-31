@@ -1,0 +1,440 @@
+// Chat history storage for CS2 chat operations: messages by type, queryable by
+// scripts. Port of rs/cs2/ChatHistory.ts.
+//
+// OSRS chat message types: 0 = Game/Server messages, 2 = Public chat,
+// 3 = Private messages (received), 4 = Trade chat, 5 = Filtered (friends
+// list), 6 = Private messages (sent), 7 = Clan chat, etc.
+//
+// The original's per-message hash/link bookkeeping (WeakMaps keyed by object
+// identity) becomes uid-keyed maps here: messages are values, so identity is
+// the uid. Its `beforeInsertListeners` set and `onMessageAdded` callback do
+// not port as closures: no production code registers an insert listener, and
+// the added callback's one job (marking the chat transmit cycle) is served by
+// `added_version`, which rises on every add for the client tick to watch.
+namespace rs.cs2.chat_history
+
+/// Max messages retained per type (older ones are trimmed on insert).
+const MAX_MESSAGES_PER_TYPE: u64 = 100
+
+/// One stored chat line.
+pub struct ChatMessage {
+    pub uid: i32 = 0,
+    pub typ: i32 = 0,
+    pub from: str = "",
+    pub prefix: str = "",
+    pub text: str = "",
+    /// Arrival time in ms since the epoch, for the chat timestamp setting.
+    pub timestamp: i64 = 0,
+    pub rune_lite_format_message: Option<str> = .None,
+    /// Client clock when the message arrived (OSRS Message.cycle); scripts age messages by it.
+    pub cycle: i32 = 0,
+    /// True if sender is on friend list.
+    pub is_from_friend: bool = false,
+    /// True if sender is on ignore list.
+    pub is_from_ignored: bool = false
+}
+
+/// The full data of one history line, as the CHAT_GETHISTORY* ops push it:
+/// [count/uid, cycle, sender, prefix, text, friendStatus, timestamp].
+pub struct ChatFullMessage {
+    pub count: i32 = 0,
+    pub cycle: i32 = 0,
+    pub sender: str = "",
+    pub prefix: str = "",
+    pub text: str = "",
+    /// 0 = neither friend nor ignored, 1 = friend, 2 = ignored.
+    pub friend_status: i32 = 0,
+    pub timestamp: i64 = 0
+}
+
+/// Chat timestamp modes of setting 119 "Chat timestamps" (varbit 12384, chat_settimestamps).
+pub const CHAT_TIMESTAMPS_OFF: i32 = 0
+pub const CHAT_TIMESTAMPS_SERVER_TIME: i32 = 1
+pub const CHAT_TIMESTAMPS_LOCAL_TIME: i32 = 2
+
+/// The timestamp string the chatbox scripts prefix to a line (proc 4742 affixes it when
+/// chat_gettimestamps != 0): "[HH:MM:SS]" in UTC for server time, at `tz_offset_ms` from UTC
+/// for local time, and "" when timestamps are off.
+pub fn format_chat_timestamp(timestamp_ms: i64, mode: i32, tz_offset_ms: i64) -> str {
+    if mode != CHAT_TIMESTAMPS_SERVER_TIME && mode != CHAT_TIMESTAMPS_LOCAL_TIME { return "" }
+    let shifted: i64 = if mode == CHAT_TIMESTAMPS_LOCAL_TIME {
+        timestamp_ms.wrapping_add(tz_offset_ms)
+    } else {
+        timestamp_ms
+    }
+    let secs: i64 = floor_div(shifted, 1000)
+    let day_secs: i64 = secs - floor_div(secs, 86400) * 86400
+    let hours: i64 = day_secs / 3600
+    let minutes: i64 = (day_secs - hours * 3600) / 60
+    let seconds: i64 = day_secs - hours * 3600 - minutes * 60
+    "[${two_digits(hours)}:${two_digits(minutes)}:${two_digits(seconds)}]"
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a - q * b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+fn two_digits(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+/// Whether another player's overhead chat is hidden by the chat message filter
+/// (chat_setmessagefilter): with a filter set, only messages containing it are shown overhead.
+/// The filter is stored lower-case and trimmed; the local player's own text is never hidden.
+pub fn is_overhead_chat_filtered(filter: Option<str>, text: str, is_local_player: bool) -> bool {
+    if is_local_player { return false }
+    match filter {
+        .Some(f) => {
+            if f.len() == 0 { return false }
+            !std.text.contains(std.text.lower(text), f)
+        },
+        .None => false
+    }
+}
+
+/// Maps a server message-type name to its numeric OSRS type (unknown names are game messages).
+pub fn message_type_from_name(type_name: str) -> i32 {
+    match std.text.lower(type_name) {
+        "public" => 2,
+        "private" => 3,
+        "trade" => 4,
+        "clan" => 7,
+        _ => 0
+    }
+}
+
+/// The chat history (the original's `ChatHistoryStore`, held on game.App as `chat_history`).
+pub struct ChatHistoryStore {
+    messages_by_type: std.OrderedMap<i32, Vec<ChatMessage>> = std.OrderedMap.new(),
+    messages_by_uid: std.Map<i32, ChatMessage> = std.Map.new(),
+    /// hash -> uid currently holding that hash slot.
+    messages_by_hash: std.Map<i64, i32> = std.Map.new(),
+    /// uid -> its put hash; absence means not linked into `order`.
+    hash_of: std.Map<i32, i64> = std.Map.new(),
+    /// Link order (first..last message), as uids.
+    order: Vec<i32> = [],
+    next_uid: i32 = 1,
+    sorted_messages: Vec<ChatMessage> = [],
+    sorted_valid: bool = false,
+    /// Rises on every inserted message; the client tick marks the chat
+    /// transmit cycle when it changes (the original's onMessageAdded).
+    pub added_version: i32 = 0
+}
+
+pub fn ChatHistoryStore.new() -> ChatHistoryStore { ChatHistoryStore {} }
+
+/// Adds a message of a numeric type; returns its uid. Line 0 queries later
+/// read newest-first. `now_ms`/`cycle` are the page clock and the client
+/// clock (the original reads Date.now() and the transmit cycle itself).
+@overflow(wrap)
+pub fn ChatHistoryStore.add_message(mut s: ChatHistoryStore, typ: i32, text: str, from: str, prefix: str, is_from_friend: bool, is_from_ignored: bool, now_ms: f64, cycle: i32) -> i32 {
+    let uid: i32 = s.next_uid
+    s.next_uid += 1
+    let msg = ChatMessage {
+        uid,
+        typ,
+        from: from.clone(),
+        prefix: prefix.clone(),
+        text: text.clone(),
+        timestamp: now_ms.to_i64(),
+        cycle,
+        is_from_friend,
+        is_from_ignored
+    }
+    let list: Vec<ChatMessage> = match s.messages_by_type.get_cloned(typ) {
+        .Some(l) => l,
+        .None => []
+    }
+    list.push(msg.clone())
+    s.messages_by_uid.insert(uid, msg.clone())
+    s.put_message_hash(msg, uid.to_i64())
+    while list.len() > MAX_MESSAGES_PER_TYPE {
+        let removed: ChatMessage = list.remove(0) catch { _ => ChatMessage {} }
+        if removed.uid != 0 {
+            match s.messages_by_uid.remove(removed.uid) { _ => {} }
+            s.remove_message_hash(removed.uid)
+        }
+    }
+    s.messages_by_type.insert(typ, move list)
+    s.sorted_valid = false
+    s.added_version += 1
+    uid
+}
+
+/// Adds a message named by its server type string ("game", "public", ...).
+pub fn ChatHistoryStore.add_named_message(mut s: ChatHistoryStore, type_name: str, text: str, now_ms: f64, cycle: i32) -> i32 {
+    let typ: i32 = message_type_from_name(type_name)
+    s.add_message(typ, text, "", "", false, false, now_ms, cycle)
+}
+
+/// Message count for a type.
+pub fn ChatHistoryStore.get_length(s: ChatHistoryStore, typ: i32) -> i32 {
+    match s.messages_by_type.get_cloned(typ) {
+        .Some(l) => l.len().to_i32(),
+        .None => 0
+    }
+}
+
+fn line_message(s: ChatHistoryStore, typ: i32, line: i32) -> Option<ChatMessage> {
+    let list: Vec<ChatMessage> = match s.messages_by_type.get_cloned(typ) {
+        .Some(l) => l,
+        .None => return .None
+    }
+    if line < 0 || line.to_u64() >= list.len() { return .None }
+    // Line 0 = newest = last in the list.
+    .Some(list[list.len() - 1 - line.to_u64()].clone())
+}
+
+fn display_text(msg: ChatMessage) -> str {
+    match msg.rune_lite_format_message {
+        .Some(t) => t.clone(),
+        .None => msg.text.clone()
+    }
+}
+
+/// Message text by type and line index (line 0 is the newest).
+pub fn ChatHistoryStore.get_by_type_and_line(s: ChatHistoryStore, typ: i32, line: i32) -> str {
+    match line_message(s, typ, line) {
+        .Some(msg) => display_text(msg),
+        .None => ""
+    }
+}
+
+/// Full message data by type and line index, or nothing out of range.
+pub fn ChatHistoryStore.get_full_by_type_and_line(s: ChatHistoryStore, typ: i32, line: i32) -> Option<ChatFullMessage> {
+    match line_message(s, typ, line) {
+        .Some(msg) => .Some(ChatFullMessage {
+            count: msg.uid,
+            cycle: msg.cycle,
+            sender: msg.from.clone(),
+            prefix: msg.prefix.clone(),
+            text: display_text(msg),
+            friend_status: if msg.is_from_friend { 1 } else if msg.is_from_ignored { 2 } else { 0 },
+            timestamp: msg.timestamp
+        }),
+        .None => .None
+    }
+}
+
+/// Extended message info by type and line index:
+/// [uid, 0, from, prefix, text, 0, "", timestamp]; all-empty out of range.
+pub fn ChatHistoryStore.get_ex_by_type_and_line(s: ChatHistoryStore, typ: i32, line: i32) -> (i32, i32, str, str, str, i32, str, i64) {
+    match line_message(s, typ, line) {
+        .Some(msg) => (msg.uid, 0, msg.from.clone(), msg.prefix.clone(), display_text(msg), 0, "", msg.timestamp),
+        .None => (0, 0, "", "", "", 0, "", 0i64)
+    }
+}
+
+/// The message with this uid, when it is still stored.
+pub fn ChatHistoryStore.get_by_uid(s: ChatHistoryStore, uid: i32) -> Option<ChatMessage> {
+    s.messages_by_uid.lookup(uid)
+}
+
+/// The message currently holding this hash slot, when any.
+pub fn ChatHistoryStore.get_message_by_hash(s: ChatHistoryStore, hash: i64) -> Option<ChatMessage> {
+    match s.messages_by_hash.lookup(hash) {
+        .Some(uid) => s.get_by_uid(uid),
+        .None => .None
+    }
+}
+
+/// The hash a message was put under (its uid when never re-put).
+pub fn ChatHistoryStore.get_message_hash(s: ChatHistoryStore, message: ChatMessage) -> i64 {
+    match s.hash_of.lookup(message.uid) {
+        .Some(h) => h,
+        .None => message.uid.to_i64()
+    }
+}
+
+fn order_index(s: ChatHistoryStore, uid: i32) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.order.len() {
+        if s.order[i] == uid { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The next message in link order after this one.
+pub fn ChatHistoryStore.get_message_next(s: ChatHistoryStore, message: ChatMessage) -> Option<ChatMessage> {
+    match order_index(s, message.uid) {
+        .Some(i) => {
+            if i + 1 < s.order.len() { s.get_by_uid(s.order[i + 1]) } else { .None }
+        },
+        .None => .None
+    }
+}
+
+/// The previous message in link order before this one.
+pub fn ChatHistoryStore.get_message_previous(s: ChatHistoryStore, message: ChatMessage) -> Option<ChatMessage> {
+    match order_index(s, message.uid) {
+        .Some(i) => {
+            if i > 0 { s.get_by_uid(s.order[i - 1]) } else { .None }
+        },
+        .None => .None
+    }
+}
+
+/// Every stored message, in link order.
+pub fn ChatHistoryStore.get_all_message_nodes(s: ChatHistoryStore) -> Vec<ChatMessage> {
+    let out: Vec<ChatMessage> = []
+    for uid in s.order.view_of() {
+        match s.get_by_uid(uid) {
+            .Some(msg) => out.push(msg),
+            .None => {}
+        }
+    }
+    out
+}
+
+/// The message types that have lines, in first-use order.
+pub fn ChatHistoryStore.get_message_types(s: ChatHistoryStore) -> Vec<i32> {
+    s.messages_by_type.keys()
+}
+
+/// The messages of one type, newest first.
+pub fn ChatHistoryStore.get_messages_of_type(s: ChatHistoryStore, typ: i32) -> Vec<ChatMessage> {
+    let out: Vec<ChatMessage> = []
+    match s.messages_by_type.get_cloned(typ) {
+        .Some(list) => {
+            let i: u64 = list.len()
+            while i > 0 {
+                out.push(list[i - 1].clone())
+                i -= 1
+            }
+        },
+        .None => {}
+    }
+    out
+}
+
+/// Links a message under a hash at the end of the link order (re-putting a
+/// linked message moves it to the end under its new hash).
+pub fn ChatHistoryStore.put_message_hash(mut s: ChatHistoryStore, message: ChatMessage, hash: i64) {
+    s.remove_message_hash(message.uid)
+    s.messages_by_hash.insert(hash, message.uid)
+    s.hash_of.insert(message.uid, hash)
+    s.order.push(message.uid)
+}
+
+fn ChatHistoryStore.remove_message_hash(mut s: ChatHistoryStore, uid: i32) {
+    let hash: i64 = match s.hash_of.lookup(uid) {
+        .Some(h) => h,
+        .None => return
+    }
+    if s.messages_by_hash.lookup(hash) == .Some(uid) {
+        // Hand the slot to the nearest earlier message put under the same hash.
+        let promoted: Option<i32> = .None
+        match order_index(s, uid) {
+            .Some(at) => {
+                let i: u64 = at
+                while i > 0 && promoted.is_none() {
+                    let cand: i32 = s.order[i - 1]
+                    if s.hash_of.lookup(cand) == .Some(hash) { promoted = .Some(cand) }
+                    i -= 1
+                }
+            },
+            .None => {}
+        }
+        match promoted {
+            .Some(p) => { s.messages_by_hash.insert(hash, p) },
+            .None => { match s.messages_by_hash.remove(hash) { _ => {} } }
+        }
+    }
+    match order_index(s, uid) {
+        .Some(at) => {
+            let _removed: i32 = s.order.remove(at) catch { _ => 0 }
+        },
+        .None => {}
+    }
+    match s.hash_of.remove(uid) { _ => {} }
+}
+
+/// Removes one message from its type list and from the link order.
+pub fn ChatHistoryStore.remove_message(mut s: ChatHistoryStore, message: ChatMessage) {
+    match s.messages_by_type.get_cloned(message.typ) {
+        .Some(list) => {
+            let kept: Vec<ChatMessage> = []
+            for m in list.view_of() {
+                if m.uid != message.uid { kept.push(m.clone()) }
+            }
+            s.messages_by_type.insert(message.typ, move kept)
+        },
+        .None => {}
+    }
+    match s.messages_by_uid.remove(message.uid) { _ => {} }
+    s.remove_message_hash(message.uid)
+    s.sorted_valid = false
+}
+
+fn rebuild_sorted(mut s: ChatHistoryStore) {
+    if s.sorted_valid { return }
+    let uids: Vec<i32> = s.messages_by_uid.keys()
+    uids.sort()
+    let out: Vec<ChatMessage> = []
+    for uid in uids.view_of() {
+        match s.messages_by_uid.lookup(uid) {
+            .Some(msg) => out.push(msg),
+            .None => {}
+        }
+    }
+    s.sorted_messages = move out
+    s.sorted_valid = true
+}
+
+fn sorted_index(s: ChatHistoryStore, uid: i32) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.sorted_messages.len() {
+        if s.sorted_messages[i].uid == uid { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The next uid after this one across all types (uid order), or -1.
+pub fn ChatHistoryStore.get_next_uid(mut s: ChatHistoryStore, _typ: i32, current_uid: i32) -> i32 {
+    rebuild_sorted(mut s)
+    match sorted_index(s, current_uid) {
+        .Some(i) => {
+            if i + 1 < s.sorted_messages.len() { s.sorted_messages[i + 1].uid } else { -1 }
+        },
+        .None => -1
+    }
+}
+
+/// The previous uid before this one across all types (uid order), or -1.
+pub fn ChatHistoryStore.get_prev_uid(mut s: ChatHistoryStore, _typ: i32, current_uid: i32) -> i32 {
+    rebuild_sorted(mut s)
+    match sorted_index(s, current_uid) {
+        .Some(i) => {
+            if i > 0 { s.sorted_messages[i - 1].uid } else { -1 }
+        },
+        .None => -1
+    }
+}
+
+/// Forgets every message (the uid counter keeps rising, as in the original).
+pub fn ChatHistoryStore.clear(mut s: ChatHistoryStore) {
+    s.messages_by_type.clear()
+    s.messages_by_uid.clear()
+    s.messages_by_hash.clear()
+    s.hash_of.clear()
+    s.order.clear()
+    s.sorted_messages.clear()
+    s.sorted_valid = false
+}
+
+/// The most recently added message still stored (highest uid), when any.
+pub fn ChatHistoryStore.get_latest_message(s: ChatHistoryStore) -> Option<ChatMessage> {
+    let best: Option<ChatMessage> = .None
+    let best_uid: i32 = 0
+    for msg in s.messages_by_uid.values().view_of() {
+        if msg.uid > best_uid {
+            best = .Some(msg.clone())
+            best_uid = msg.uid
+        }
+    }
+    best
+}

@@ -1,0 +1,904 @@
+namespace game.widgets.input
+
+fn listener_present(listener: Option<Vec<widgets.ScriptArg>>) -> bool {
+    match listener {
+        .Some(args) => args.len() > 0,
+        .None => false,
+    }
+}
+
+fn first_text(move a: Option<str>, move b: Option<str>) -> Option<str> {
+    match a {
+        .Some(text) => if text.is_empty() { b } else { .Some(text) },
+        .None => b,
+    }
+}
+
+fn scaled_press_mouse(mouse: f64, origin: i32, scale: f64) -> i32 {
+    if scale == 0.0 { return 0 }
+    js.to_int32((mouse - origin.to_f64()) / scale)
+}
+
+/// Whether a widget offers a menu op of its own: an op with text,
+/// shown by its flags or onOp.
+pub fn offers_menu_op(mut app: game.App, uid: i32) -> bool {
+    let .Some(w) = app.widget_manager.get_widget_by_uid(uid) else { return false }
+    let actions: Vec<Option<str>> = w.actions.clone()
+    if actions.is_empty() { return false }
+    let has_on_op: bool = w.has_event_handler(widgets.WidgetEventType.OnOp)
+        || listener_present(w.on_op.clone())
+    let flags: i32 = app.widget_manager.get_widget_flags_by_uid(uid)
+    let op_mask: i32 = app.widget_manager.get_widget_op_mask_by_uid(uid)
+    let index: i32 = 0
+    while index.to_u64() < actions.len() {
+        let action: Option<str> = actions[index.to_u64()].clone()
+        if widgets.menu.sanitize_text(action, mut app.text_templates).is_some()
+            && widgets.should_show_menu_option(flags, index, has_on_op, op_mask) {
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+/// Runs the onClick script, if it has one, of a widget under the press.
+fn run_press_script(mut app: game.App, uid: i32) needs { host.Net, host.Storage, host.Log, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    let .Some(w) = app.widget_manager.get_widget_by_uid(uid) else { return }
+    let has_handler: bool = w.has_event_handler(widgets.WidgetEventType.OnClick)
+    let listener: Option<Vec<widgets.ScriptArg>> = w.on_click.clone()
+    if !has_handler && !listener_present(listener.clone()) { return }
+    let scale_x: f64 = w.abs_scale_x ?? 1.0
+    let scale_y: f64 = w.abs_scale_y ?? 1.0
+    let ctx: rs.cs2.ScriptEvent = rs.cs2.ScriptEvent {
+        mouse_x: scaled_press_mouse(
+            app.widget_interaction.drag_click_x,
+            w.abs_x ?? w.x,
+            scale_x,
+        ),
+        mouse_y: scaled_press_mouse(
+            app.widget_interaction.drag_click_y,
+            w.abs_y ?? w.y,
+            scale_y,
+        ),
+        op_index: 1,
+    }
+    if has_handler {
+        let _ = game.widgets.invoke_widget_handler(
+            mut app,
+            uid,
+            widgets.WidgetEventType.OnClick,
+            ctx,
+        )
+    } else {
+        match listener {
+            .Some(args) => if !args.is_empty() {
+                app.execute_script_listener(uid, game.widgets.script_listener_values(args).view_of(), ctx)
+            },
+            .None => {}
+        }
+    }
+}
+
+/// A press on a handle that a script made draggable also reaches the
+/// widgets under it, bottom first, as in OSRS.
+fn press_beneath_handle(mut app: game.App, beneath: Vec<i32>) needs { host.Net, host.Storage, host.Log, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    let area_uid_opt: Option<i32> = app.widget_interaction.clicked_widget_parent
+    let from_x: i32 = 0
+    let from_y: i32 = 0
+    match area_uid_opt {
+        .Some(area_uid) => match app.widget_manager.get_widget_by_uid(area_uid) {
+            .Some(area) => {
+                from_x = area.x
+                from_y = area.y
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+    for below_uid in beneath.view_of() {
+        run_press_script(mut app, below_uid)
+    }
+    let .Some(area_uid) = area_uid_opt else { return }
+    let .Some(area) = app.widget_manager.get_widget_by_uid(area_uid) else { return }
+    if area.abs_x.is_none() || area.abs_y.is_none() { return }
+    // The drag can start before the interface is drawn again, so the
+    // area's place on the canvas follows now.
+    widgets.WidgetManager.ensure_layout_app(mut app, area_uid)
+    let scales: (f64, f64) =
+        game.widgets.WidgetInteractionController.get_ui_render_scale(mut app)
+    let .Some(area_after) = app.widget_manager.get_widget_by_uid(area_uid) else { return }
+    let shift_x: i32 = js.to_int32(
+        ((area_after.x - from_x).to_f64() * scales.0).round(),
+    )
+    let shift_y: i32 = js.to_int32(
+        ((area_after.y - from_y).to_f64() * scales.1).round(),
+    )
+    match app.widget_manager.widget_mut(area_uid) {
+        .Some(area_widget) => {
+            area_widget.abs_x = .Some((area_after.abs_x ?? 0) + shift_x)
+            area_widget.abs_y = .Some((area_after.abs_y ?? 0) + shift_y)
+        }
+        .None => {}
+    }
+}
+
+pub fn process_widget_click_input(
+    mut app: game.App,
+    frame: WidgetInputFrame,
+    resolver: PrimaryWidgetActionResolver,
+    is_new_click: bool,
+) needs { host.Cache, host.Clock, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    if !is_new_click { return }
+    // New click - reset drag state
+    app.widget_interaction.widget_drag_duration = 0
+    app.widget_interaction.drag_click_cycle = app.transmit_cycles.cycle_cntr
+    app.widget_interaction.is_dragging_widget = false
+    app.widget_interaction.drag_click_x = app.input_manager.left_click_x
+    app.widget_interaction.drag_click_y = app.input_manager.left_click_y
+    app.widget_interaction.clicked_widget_parent = .None
+    app.widget_interaction.dragged_on_widget = .None
+    app.widget_interaction.last_drag_hit_x = -1
+    app.widget_interaction.last_drag_hit_y = -1
+    app.widget_input.state.cached_hover_hits = .None
+    app.input_manager.press_widget_hits = []
+    if app.widget_interaction.clicked_widget.is_some() { return }
+    app.widget_interaction.drag_pass_through_widget = .None
+    // A tap arrives with no hover before it: name what the press is
+    // over first, so a layer that only shows under the pointer can be
+    // pressed.
+    let click_x: f64 = app.input_manager.left_click_x
+    let click_y: f64 = app.input_manager.left_click_y
+    if click_x >= 0.0 {
+        let px: i32 = js.to_int32(click_x)
+        let py: i32 = js.to_int32(click_y)
+        let hidden_uids: std.Set<i32> = std.Set.new()
+        let unclipped_uids: std.Set<i32> = std.Set.new()
+        for drawn_uid in app.widget_manager.if1_mouse_over.drawn_uids().view_of() {
+            if app.widget_manager.is_effectively_hidden(drawn_uid) {
+                hidden_uids.insert(drawn_uid)
+            }
+            if !app.widget_manager.is_clipped_at(drawn_uid, px, py) {
+                unclipped_uids.insert(drawn_uid)
+            }
+        }
+        let mouse_over = app.widget_manager.if1_mouse_over.clone()
+        let invalidated = mouse_over.update(
+            mut app.widget_manager,
+            .Some((px, py)),
+            hidden_uids,
+            unclipped_uids,
+        )
+        app.widget_manager.if1_mouse_over = mouse_over
+        for invalidated_uid in invalidated.view_of() {
+            app.widget_manager.invalidate_widget_render(invalidated_uid, "")
+        }
+    }
+    let click_hits: Vec<i32> = collect_from_all_roots(mut app, frame, click_x, click_y)
+    app.input_manager.press_widget_hits = click_hits.clone()
+    if game.widgets.WidgetInteractionController.handle_trade_request_chat_click(
+        mut app,
+        click_hits,
+    ) {
+        return
+    }
+    // A custom window's search box: a left-click on it focuses it and
+    // a click anywhere else blurs it. What was clicked is the top
+    // widget offering an op.
+    let top_hit: Option<i32> = top_offering_hit(mut app, click_hits.clone())
+    match top_hit {
+        .Some(top_uid) => {
+            let focus_group: i32 = match app.widget_manager.get_widget_by_uid(top_uid) {
+                .Some(w) => w.group_id,
+                .None => js.ushr(top_uid, 16),
+            }
+            let focus_child: i32 = match app.widget_manager.get_widget_by_uid(top_uid) {
+                .Some(w) => if w.file_id >= 0 {
+                    w.file_id
+                } else if w.child_index >= 0 {
+                    w.child_index
+                } else {
+                    top_uid & 65535
+                },
+                .None => top_uid & 65535,
+            }
+            let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+            rt.handle_widget_focus(mut app, focus_group, focus_child)
+            app.custom_interfaces = move rt
+        }
+        .None => {
+            let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+            rt.handle_widget_focus(mut app, -1, -1)
+            app.custom_interfaces = move rt
+        }
+    }
+    let i: i32 = click_hits.len().to_i32() - 1
+    while i >= 0 {
+        let w_uid: i32 = click_hits[i.to_u64()]
+        if process_click_hit(mut app, resolver, click_hits.clone(), i) {
+            break
+        }
+        i -= 1
+    }
+}
+
+fn top_offering_hit(mut app: game.App, hits: Vec<i32>) -> Option<i32> {
+    let i: i32 = hits.len().to_i32() - 1
+    while i >= 0 {
+        let uid: i32 = hits[i.to_u64()]
+        if offers_menu_op(mut app, uid) { return .Some(uid) }
+        i -= 1
+    }
+    if hits.is_empty() { .None } else { .Some(hits[hits.len() - 1]) }
+}
+
+fn beneath_has_op_or_drag(mut app: game.App, hits: Vec<i32>, below_count: i32) -> bool {
+    let j: i32 = 0
+    while j < below_count {
+        let below_uid: i32 = hits[j.to_u64()]
+        if offers_menu_op(mut app, below_uid)
+            || game.widgets.WidgetInteractionController.is_widget_draggable(app, below_uid) {
+            return true
+        }
+        j += 1
+    }
+    false
+}
+
+fn op_beneath_handle(mut app: game.App, hits: Vec<i32>, below_count: i32) -> Option<i32> {
+    let j: i32 = below_count - 1
+    while j >= 0 {
+        let below_uid: i32 = hits[j.to_u64()]
+        if offers_menu_op(mut app, below_uid) { return .Some(below_uid) }
+        j -= 1
+    }
+    .None
+}
+
+/// One hit of the press walk (topmost first). Returns true when the
+/// press is consumed and the walk stops.
+fn process_click_hit(
+    mut app: game.App,
+    resolver: PrimaryWidgetActionResolver,
+    click_hits: Vec<i32>,
+    i: i32,
+) -> bool needs { host.Cache, host.Clock, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let w_uid: i32 = click_hits[i.to_u64()]
+    let chat_click_through: bool =
+        game.widgets.interaction.is_chatbox_click_through_active(app)
+    if chat_click_through
+        && game.widgets.interaction.is_chat_message_area_widget(app, w_uid) {
+        return false
+    }
+    let .Some(w) = app.widget_manager.get_widget_by_uid(w_uid) else { return false }
+    // Snapshot the fields the walk below reads.
+    let hit_group_id: i32 = w.group_id
+    let hit_file_id: i32 = w.file_id
+    let hit_child_index: i32 = w.child_index
+    let hit_item_id: i32 = w.item_id
+    let hit_is_draggable_flag: bool = w.is_draggable
+    let hit_name: Option<str> = w.name.clone()
+    let hit_op_base: Option<str> = w.op_base.clone()
+    let hit_data_text: Option<str> = w.data_text.clone()
+    let hit_target_verb: Option<str> = w.target_verb.clone()
+    let hit_spell_action_name: Option<str> = w.spell_action_name.clone()
+    let hit_sprite_id: i32 = w.sprite_id
+    let hit_button_type: i32 = w.button_type
+    let hit_is_if3: Option<bool> = w.is_if3
+    let hit_id: Option<i32> = w.id
+    let hit_actions: Vec<Option<str>> = w.actions.clone()
+    let eh_on_click: bool = w.has_event_handler(widgets.WidgetEventType.OnClick)
+    let eh_on_repeat: bool = w.has_event_handler(widgets.WidgetEventType.OnClickRepeat)
+    let eh_on_hold: bool = w.has_event_handler(widgets.WidgetEventType.OnHold)
+    let eh_on_release: bool = w.has_event_handler(widgets.WidgetEventType.OnRelease)
+    let eh_on_op_hit: bool = w.has_event_handler(widgets.WidgetEventType.OnOp)
+    let legacy_on_click: bool = listener_present(w.on_click.clone())
+    let legacy_on_repeat: bool = listener_present(w.on_click_repeat.clone())
+    let legacy_on_hold: bool = listener_present(w.on_hold.clone())
+    let legacy_on_release: bool = listener_present(w.on_release.clone())
+    let legacy_on_op_hit: bool = listener_present(w.on_op.clone())
+    let has_inventory_item: bool = hit_group_id == 149 && hit_item_id >= 0
+    // Check for actual handlers, not just empty arrays. An op is
+    // offered only with its transmit flag or an onOp handler, as the
+    // right-click menu does.
+    let action_uid: i32 = game.widgets.resolve_action_widget(mut app, w_uid)
+    let op_flags: i32 = app.widget_manager.get_widget_flags_by_uid(action_uid)
+    let op_mask: i32 = app.widget_manager.get_widget_op_mask_by_uid(action_uid)
+    let action_has_on_op: bool = match app.widget_manager.get_widget_by_uid(action_uid) {
+        .Some(action_widget) => action_widget
+            .has_event_handler(widgets.WidgetEventType.OnOp)
+            || listener_present(action_widget.on_op.clone()),
+        .None => false,
+    }
+    let action_actions: Vec<Option<str>> = match app.widget_manager.get_widget_by_uid(action_uid) {
+        .Some(action_widget) => action_widget.actions.clone(),
+        .None => [],
+    }
+    let has_action_list: bool = !action_actions.is_empty()
+    let has_actions: bool = false
+    let action_index: i32 = 0
+    while action_index.to_u64() < action_actions.len() {
+        let action: Option<str> = action_actions[action_index.to_u64()].clone()
+        if widgets.menu.sanitize_text(action, mut app.text_templates).is_some()
+            && widgets.should_show_menu_option(
+                op_flags,
+                action_index,
+                action_has_on_op,
+                op_mask,
+            ) {
+            has_actions = true
+        }
+        action_index += 1
+    }
+    let ops_cleared: bool = has_action_list && !has_actions
+    let is_pause_button_widget: bool = widgets.menu.is_pause_button_widget(
+        w,
+        app.widget_manager.get_widget_flags_by_uid(w_uid),
+    )
+    // Widgets can be clickable purely via IF_SETEVENTS transmit flags
+    // (bits 1-10 for op1..op10), even with no actions[] or scripts.
+    let flags: i32 = app.widget_manager.get_widget_flags_by_uid(w_uid)
+    let has_transmit_ops: bool = (flags & 2046) != 0
+    // Spell widgets are actionable when target mask is non-zero and a
+    // spell action name exists.
+    let target_mask_bits: i32 = js.ushr(flags, 11) & 63
+    let spell_name_source: Option<str> = first_text(
+        hit_spell_action_name.clone(),
+        hit_target_verb.clone(),
+    )
+    let has_spell_action: bool = target_mask_bits > 0
+        && widgets.menu.sanitize_text(spell_name_source, mut app.text_templates).is_some()
+    let is_dynamic_widget: bool = hit_file_id == -1
+    let can_drag: bool = game.widgets.WidgetInteractionController.is_widget_draggable(
+        app,
+        w_uid,
+    )
+    let has_handlers: bool = eh_on_click
+        || eh_on_repeat
+        || eh_on_hold
+        || eh_on_release
+        || eh_on_op_hit
+        || legacy_on_click
+        || legacy_on_repeat
+        || legacy_on_hold
+        || legacy_on_release
+        || legacy_on_op_hit
+        || has_actions
+        || has_inventory_item
+        // OSRS: any widget can be a drag source if it has a drag
+        // listener or implicit drag
+        || can_drag
+        || is_pause_button_widget
+        // Transmit-only hit targets must not steal clicks from
+        // scripted dynamic rows.
+        || (!is_dynamic_widget && has_transmit_ops && !ops_cleared)
+        || has_spell_action
+    if !has_handlers { return false }
+    // A widget that is only draggable (an interface's invisible
+    // resize handles) offers no menu op, so a left-click runs the top
+    // menu entry beneath it, as OSRS does.
+    let drag_only: bool = can_drag
+        && !has_actions
+        && !action_has_on_op
+        && !has_inventory_item
+        && !is_pause_button_widget
+        && !has_spell_action
+        && !(!is_dynamic_widget && has_transmit_ops && !ops_cleared)
+        && !(eh_on_click || eh_on_repeat || eh_on_hold || eh_on_release
+            || legacy_on_click || legacy_on_repeat || legacy_on_hold
+            || legacy_on_release)
+    let op_beneath: Option<i32> = if drag_only {
+        op_beneath_handle(mut app, click_hits.clone(), i)
+    } else {
+        .None
+    }
+    match op_beneath {
+        .Some(below_uid) => {
+            // An item a cache script made draggable keeps the press
+            // so it can be dragged; a release without a drag runs the
+            // op beneath.
+            if hit_is_draggable_flag && hit_item_id >= 0 {
+                app.widget_interaction.drag_pass_through_widget = .Some(below_uid)
+            } else {
+                return false
+            }
+        }
+        .None => {}
+    }
+    // OSRS fires onClick on the widgets under the mouse and runs the
+    // top menu entry: a widget with a press script but no op of its
+    // own runs its onClick and lets the click reach the widget beneath
+    // that offers the op.
+    let click_only: bool = (eh_on_click || legacy_on_click)
+        && !has_actions
+        && !has_inventory_item
+        && !is_pause_button_widget
+        && !has_spell_action
+        && !(!is_dynamic_widget && has_transmit_ops && !ops_cleared)
+    if click_only && beneath_has_op_or_drag(mut app, click_hits.clone(), i) {
+        run_press_script(mut app, w_uid)
+        app.widget_interaction.pressed_widget = .Some(w_uid)
+        app.widget_manager.invalidate_all()
+        return false
+    }
+    // With an item or spell selected, a component that is not its
+    // target runs none of its ops: OSRS still fires its press script,
+    // and the click only ends the selection.
+    let sel: widgets.menu.MenuSelectionState = build_menu_selection_state(app)
+    if widgets.menu.is_selection_active(sel.clone()) {
+        let has_targets: bool = match app.widget_manager.get_widget_by_uid(w_uid) {
+            .Some(current) => widgets.menu.get_selection_target_entries(current, sel.clone(), mut app.text_templates).is_some(),
+            .None => false,
+        }
+        if !has_targets {
+            run_press_script(mut app, w_uid)
+            game.widgets.SpellSelectionController.clear_selected_spell(mut app)
+            app.client_state.clear_item_selection()
+            app.input_manager.click_mode3 = game.CLICK_MODE_NONE
+            app.widget_manager.invalidate_all()
+            return true
+        }
+    }
+    // The press is taken by this widget.
+    app.widget_interaction.clicked_widget = .Some(w_uid)
+    app.widget_interaction.clicked_widget_parent =
+        game.widgets.WidgetInteractionController.resolve_clicked_widget_parent(app, w_uid)
+    let click_origin_x: i32 = match app.widget_manager.get_widget_by_uid(w_uid) {
+        .Some(current) => current.abs_x ?? current.x,
+        .None => 0,
+    }
+    let click_origin_y: i32 = match app.widget_manager.get_widget_by_uid(w_uid) {
+        .Some(current) => current.abs_y ?? current.y,
+        .None => 0,
+    }
+    app.widget_interaction.clicked_widget_x =
+        app.input_manager.left_click_x - click_origin_x.to_f64()
+    app.widget_interaction.clicked_widget_y =
+        app.input_manager.left_click_y - click_origin_y.to_f64()
+    // Scripts can close/unload this widget before the later world
+    // input pass. Consume this frame's press now; keep the held
+    // button and saved coordinates for widget drag/release.
+    app.input_manager.click_mode3 = game.CLICK_MODE_NONE
+    // Mark the clicked widget dirty immediately so the held-click
+    // translucency is visible on the same frame.
+    app.widget_manager.invalidate_widget_render(w_uid, "")
+    // Check for spell targeting BEFORE CS2 handlers run.
+    let click_group_id: i32 = hit_group_id
+    let click_child_id: i32 = hit_file_id
+    let is_spellbook_widget: bool = click_group_id == 218 && click_child_id > 0
+    // Any other static button with a verb and targets. One with an op1
+    // keeps that as its left-click, as OSRS does.
+    let first_action_empty: bool = if hit_actions.is_empty() {
+        true
+    } else {
+        match hit_actions[0].clone() {
+            .Some(first) => first.is_empty(),
+            .None => true,
+        }
+    }
+    let verb_present: bool = match hit_target_verb.clone() {
+        .Some(text) => !text.is_empty(),
+        .None => false,
+    }
+    let is_target_button: bool = hit_child_index < 0
+        && first_action_empty
+        && verb_present
+        && game.widgets.SpellSelectionController.get_widget_target_mask(app, w_uid) > 0
+    if is_spellbook_widget || is_target_button {
+        if finish_spell_press(
+            mut app,
+            w_uid,
+            click_group_id,
+            click_child_id,
+            hit_name.clone(),
+            hit_op_base.clone(),
+            hit_data_text.clone(),
+            hit_target_verb.clone(),
+            hit_spell_action_name.clone(),
+            hit_sprite_id,
+        ) {
+            return true
+        }
+    }
+    // Pause button widgets send RESUME_PAUSEBUTTON and do not go
+    // through generic widget action dispatch.
+    if is_pause_button_widget {
+        if app.widget_manager.can_send_resume_pause_button(w_uid) {
+            let widget_uid: i32 = hit_id ?? w_uid
+            let child_index: i32 = if hit_child_index >= 0 {
+                hit_child_index
+            } else if hit_file_id >= 0 {
+                hit_file_id
+            } else {
+                widget_uid & 65535
+            }
+            network.server_connection.outgoing.widgets.send_resume_pause_button(
+                mut app,
+                widget_uid,
+                child_index,
+            )
+            app.widget_manager.meslayer_continue_widget_uid = w_uid
+            app.widget_manager.invalidate_widget_render(w_uid, "")
+        }
+        app.widget_interaction.clicked_widget_handled = true
+        return true
+    }
+    // For draggable widgets, DON'T fire onClick on mousedown. Wait
+    // until mouseup to determine if it was a click or a drag.
+    if game.widgets.WidgetInteractionController.is_widget_draggable(app, w_uid) {
+        if hit_is_draggable_flag {
+            let beneath: Vec<i32> = []
+            let j: i32 = 0
+            while j < i {
+                beneath.push(click_hits[j.to_u64()])
+                j += 1
+            }
+            press_beneath_handle(mut app, beneath)
+        }
+        return true
+    }
+    finish_primary_press(
+        mut app,
+        resolver,
+        w_uid,
+        action_uid,
+        has_actions,
+        hit_is_if3,
+        hit_button_type,
+    )
+}
+
+/// Spellbook/target-button press handling. Returns true when the
+/// press was consumed (cast sent or targeting entered/cleared).
+fn finish_spell_press(
+    mut app: game.App,
+    w_uid: i32,
+    click_group_id: i32,
+    click_child_id: i32,
+    name: Option<str>,
+    op_base: Option<str>,
+    data_text: Option<str>,
+    target_verb: Option<str>,
+    spell_action_name: Option<str>,
+    sprite_id: i32,
+) -> bool needs { host.Clock, host.Log, host.Net, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let verb: str = match first_text(target_verb.clone(), spell_action_name.clone()) {
+        .Some(text) => text,
+        .None => "",
+    }
+    let target_mask: i32 =
+        game.widgets.SpellSelectionController.get_widget_target_mask(app, w_uid)
+    let needs_target: bool = game.widgets.spell_click_needs_target(app, w_uid, target_mask)
+    let has_name_source: bool = first_text(name.clone(), op_base.clone()).is_some() || sprite_id >= 0
+    if !needs_target && !verb.is_empty() && has_name_source {
+        // No-target spell (e.g., teleport) - send directly to server.
+        let target_name: str = match first_text(name.clone(), op_base.clone()) {
+            .Some(text) => text,
+            .None => "",
+        }
+        network.server_connection.outgoing.widgets.send_widget_action(
+            mut app,
+            game.widgets.WidgetActionClientPayload {
+                widget_id: w_uid,
+                group_id: click_group_id,
+                child_id: click_child_id,
+                option: .Some("Cast"),
+                target: .Some(target_name),
+                op_id: .Some(1),
+            },
+        )
+        return true
+    }
+    if verb.is_empty() && needs_target {
+        verb = "null"
+    }
+    if verb.is_empty() || !needs_target { return false }
+    // A static spell component has no child slot (-1), as the menu's
+    // target entry passes it.
+    let selection: game.widgets.SpellSelectionState = game.widgets.SpellSelectionController
+        .resolve_spell_selection_from_widget(
+            mut app,
+            w_uid,
+            w_uid,
+            game.widgets.spell_widget_child_slot(app, w_uid),
+            -1,
+        )
+    // Clicking the currently selected spell deselects it.
+    if app.client_state.is_spell_selected
+        && app.client_state.selected_spell_widget == selection.widget_id {
+        game.widgets.SpellSelectionController.clear_selected_spell(mut app)
+        return true
+    }
+    app.client_state.clear_item_selection()
+    app.client_state.is_spell_selected = true
+    app.client_state.selected_spell_widget = selection.widget_id
+    app.client_state.selected_spell_child_index = selection.child_index
+    app.client_state.selected_spell_item_id = selection.item_id
+    app.client_state.selected_spell_action_name = verb.clone()
+    app.client_state.selected_spell_name =
+        first_text(op_base.clone(), first_text(data_text.clone(), name.clone())) ?? ""
+    app.client_state.spell_target_entered_frame = host.Clock.now_ms().to_i32()
+    app.client_state.selected_spell_target_mask = target_mask
+    game.widgets.SpellSelectionController.set_selected_spell(
+        mut app,
+        .Some(game.widgets.SelectedSpellInfo {
+            spell_id: selection.child_index,
+            spell_name: app.client_state.selected_spell_name.clone(),
+            spell_level: .Some(1),
+            runes: [],
+            source_widget_uid: w_uid,
+        }),
+        w_uid,
+    )
+    // Stop processing this click after entering spell targeting mode.
+    true
+}
+
+/// The non-draggable primary press: resolve the menu action before any
+/// handlers run (handlers can mutate widget ops), then run onClick/
+/// onOp and transmit. Returns true (the press is always consumed).
+fn finish_primary_press(
+    mut app: game.App,
+    resolver: PrimaryWidgetActionResolver,
+    w_uid: i32,
+    action_uid: i32,
+    has_actions: bool,
+    hit_is_if3: Option<bool>,
+    hit_button_type: i32,
+) -> bool needs { host.Cache, host.Clock, host.Log, host.Net, host.Http, host.Storage, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let primary: PrimaryWidgetAction = resolver.resolve(mut app, w_uid)
+    // OSRS opens the menu instead of running the top entry when that
+    // entry is a low-priority op, or in one-button mode.
+    if primary.opens_menu {
+        let menu_x: f64 = app.widget_interaction.drag_click_x
+        let menu_y: f64 = app.widget_interaction.drag_click_y
+        app.widget_interaction.clicked_widget = .None
+        app.widget_interaction.clicked_widget_parent = .None
+        app.input_manager.click_mode3 = game.CLICK_MODE_NONE
+        app.open_widget_menu_at(menu_x, menu_y)
+        return true
+    }
+    // A legacy toggle or select button shows its new state at once.
+    apply_if1_button_varp_for_widget(mut app, w_uid)
+    // Local custom-interface controls use the same path as menu
+    // actions.
+    let custom_group: i32 = match app.widget_manager.get_widget_by_uid(w_uid) {
+        .Some(w) => w.group_id,
+        .None => js.ushr(w_uid, 16),
+    }
+    let custom_child: i32 = match app.widget_manager.get_widget_by_uid(w_uid) {
+        .Some(w) => if w.file_id >= 0 { w.file_id } else { w_uid & 65535 },
+        .None => w_uid & 65535,
+    }
+    let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+    let handled: bool = rt.handle_widget_click(mut app, custom_group, custom_child, primary.op_index ?? 1)
+    app.custom_interfaces = move rt
+    if handled {
+        app.widget_interaction.clicked_widget_handled = true
+        return true
+    }
+    // A ::items / ::npcs result row: send the pick ourselves.
+    let pick: Option<str> = match app.widget_manager.get_widget_by_uid(w_uid) {
+        .Some(w) => app.spawn_search.spawn_search_pick(w, primary.op_index ?? 1),
+        .None => .None,
+    }
+    match pick {
+        .Some(pick) => {
+            network.server_connection.outgoing.bank.send_resume_name_dialog(mut app, pick)
+            app.widget_interaction.clicked_widget_handled = true
+            return true
+        }
+        .None => {}
+    }
+    let primary_group: i32 = custom_group
+    let primary_child: i32 = match app.widget_manager.get_widget_by_uid(w_uid) {
+        .Some(w) => if w.file_id >= 0 {
+            w.file_id
+        } else {
+            w.child_index
+        },
+        .None => w_uid & 65535,
+    }
+    let primary_event: game.widgets.WidgetActionEvent = game.widgets.WidgetActionEvent {
+        widget_uid: w_uid,
+        option: .Some(primary.option.clone()),
+        target: .Some(primary.target.clone()),
+        source: .Primary,
+        cursor_x: .Some(app.widget_interaction.clicked_widget_x),
+        cursor_y: .Some(app.widget_interaction.clicked_widget_y),
+        slot: primary.slot,
+        item_id: primary.item_id,
+        op_index: primary.op_index,
+        op_sub_index: primary.op_sub_index,
+    }
+    if primary_group == 219 {
+        match game.widgets.build_widget_action_payload(mut app, primary_event.clone()) {
+            .Some(payload) => match payload.slot {
+                .Some(slot) => {
+                    payload.slot = .Some(slot + 1)
+                    network.server_connection.outgoing.widgets.send_widget_action_message(
+                        mut app,
+                        payload,
+                    )
+                    app.widget_interaction.clicked_widget_handled = true
+                    return true
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    match game.widgets.build_widget_action_payload(mut app, primary_event.clone()) {
+        .Some(payload) => if game.widgets.is_combat_skill_widget_action(payload.clone()) {
+            network.server_connection.outgoing.widgets.send_widget_action_message(mut app, payload)
+            app.widget_interaction.clicked_widget_handled = true
+            return true
+        },
+        .None => {}
+    }
+    if game.widgets.handle_trade_widget_action(
+        mut app,
+        w_uid,
+        .Some(primary.option.clone()),
+        primary.slot,
+        primary.item_id,
+        primary_group,
+        primary_child,
+    ) {
+        app.widget_interaction.clicked_widget_handled = true
+        return true
+    }
+    // Non-draggable widgets: fire onClick immediately on press.
+    let meslayer_before: i32 = app.widget_manager.meslayer_continue_widget_uid
+    let (scale_x, scale_y): (f64, f64) = match app.widget_manager.get_widget_by_uid(w_uid) {
+        .Some(w) => (w.abs_scale_x ?? 1.0, w.abs_scale_y ?? 1.0),
+        .None => (1.0, 1.0),
+    }
+    let click_ctx: rs.cs2.ScriptEvent = rs.cs2.ScriptEvent {
+        mouse_x: js.to_int32(app.widget_interaction.clicked_widget_x / scale_x),
+        mouse_y: js.to_int32(app.widget_interaction.clicked_widget_y / scale_y),
+        op_index: primary.op_index ?? 1,
+        op_sub_index: primary.op_sub_index ?? 0,
+        target_name: primary.target.clone(),
+    }
+    // Snapshot the action widget's handlers (the calls mutate them).
+    let action_snapshot: (bool, bool, Option<Vec<widgets.ScriptArg>>, Option<Vec<widgets.ScriptArg>>) =
+        match app.widget_manager.get_widget_by_uid(action_uid) {
+            .Some(action_widget) => (
+                action_widget.has_event_handler(widgets.WidgetEventType.OnClick),
+                action_widget.has_event_handler(widgets.WidgetEventType.OnOp),
+                action_widget.on_click.clone(),
+                action_widget.on_op.clone(),
+            ),
+            .None => (false, false, .None, .None),
+        }
+    let handled: bool = false
+    let invoked_any: bool = false
+    // Try onClick first.
+    if action_snapshot.0 {
+        invoked_any = true
+        handled = game.widgets.invoke_widget_handler(
+            mut app,
+            action_uid,
+            widgets.WidgetEventType.OnClick,
+            click_ctx.clone(),
+        )
+    }
+    // OSRS: a left-click fires onClick and also runs the top menu
+    // entry (onOp) when the widget offers an op.
+    if (!handled || has_actions) && action_snapshot.1 {
+        invoked_any = true
+        handled = game.widgets.invoke_widget_handler(
+            mut app,
+            action_uid,
+            widgets.WidgetEventType.OnOp,
+            click_ctx.clone(),
+        ) || handled
+    }
+    // Try legacy handlers (same rule).
+    let ran_cache_click: bool = false
+    match action_snapshot.2.clone() {
+        .Some(listener) => if !handled && !listener.is_empty() {
+            invoked_any = true
+            app.execute_script_listener(
+                action_uid,
+                game.widgets.script_listener_values(listener).view_of(),
+                click_ctx.clone(),
+            )
+            handled = true
+            ran_cache_click = true
+        },
+        .None => {}
+    }
+    match action_snapshot.3.clone() {
+        .Some(listener) => if (!handled || (ran_cache_click && has_actions))
+            && !listener.is_empty() {
+            invoked_any = true
+            app.execute_script_listener(
+                action_uid,
+                game.widgets.script_listener_values(listener).view_of(),
+                click_ctx.clone(),
+            )
+            handled = true
+        },
+        .None => {}
+    }
+    // CS2 handlers can mutate widgets. Ensure a repaint.
+    if invoked_any {
+        app.widget_manager.invalidate_all()
+    }
+    // If click handlers resumed a pause button, skip generic send.
+    let meslayer_now: i32 = app.widget_manager.meslayer_continue_widget_uid
+    if meslayer_before == -1 && meslayer_now != -1 {
+        app.widget_interaction.clicked_widget_handled = true
+        return true
+    }
+    if handled {
+        app.widget_interaction.clicked_widget_handled = true
+    }
+    // Only transmit when the transmit flag is set for the action.
+    match game.widgets.build_widget_action_payload(mut app, primary_event.clone()) {
+        .Some(payload) => {
+            let group_id: i32 = js.ushr(payload.widget_id, 16) & 65535
+            let child_id: i32 = payload.widget_id & 65535
+            // A legacy close button closes the modal (IF_CLOSE); it
+            // is never sent as a button click.
+            let legacy_close: bool = hit_is_if3 == .Some(false) && hit_button_type == 3
+            if legacy_close || (group_id == 182 && child_id == 3) {
+                game.widgets.WidgetActionRouter.handle_widget_action(
+                    mut app,
+                    game.widgets.WidgetActionEvent {
+                        widget_uid: w_uid,
+                        option: .Some(primary.option.clone()),
+                        target: .Some(primary.target.clone()),
+                        source: .Primary,
+                        cursor_x: .Some(app.widget_interaction.clicked_widget_x),
+                        cursor_y: .Some(app.widget_interaction.clicked_widget_y),
+                        slot: primary.slot,
+                        item_id: primary.item_id,
+                        op_index: primary.op_index,
+                    },
+                )
+                return true
+            }
+            if group_id == 679 {
+                if game.widgets.PlayerDesignController.handle_widget_action(mut app, child_id) {
+                    return true
+                }
+            }
+            let flag_uid: i32 = game.widgets.resolve_transmit_flag_widget(mut app, w_uid, payload)
+            let flags: i32 = game.widgets.transmit_flags_of(app, flag_uid)
+            let op_mask: i32 = game.widgets.transmit_op_mask_of(app, flag_uid)
+            // A click with no op of its own goes out as op 1, so it
+            // needs op 1's transmit bit like any other op.
+            let op_id: i32 = payload.op_id ?? 1
+            let action_index: i32 = if op_id > 0 { op_id - 1 } else { -1 }
+            if action_index >= 0
+                && !widgets.should_transmit_action(flags, action_index, op_mask) {
+                return true
+            }
+            // A row of a server-declared clickable list sends the row
+            // it shows, as the menu path does.
+            let custom_row: Option<Option<i32>> = app.custom_interfaces.row_id_at(group_id, child_id)
+            match custom_row {
+                .Some(.None) => return true,
+                .Some(.Some(row_id)) => payload.slot = .Some(row_id),
+                .None => {}
+            }
+            network.server_connection.outgoing.widgets.send_widget_action(mut app, payload)
+            match custom_row {
+                .Some(.Some(row_id)) => {
+                    let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+                    rt.handle_row_op(mut app, row_id, op_id)
+                    app.custom_interfaces = move rt
+                }
+                _ => {
+                    let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+                    rt.handle_widget_op(mut app, group_id, child_id)
+                    app.custom_interfaces = move rt
+                }
+            }
+        }
+        .None => {}
+    }
+    true
+}

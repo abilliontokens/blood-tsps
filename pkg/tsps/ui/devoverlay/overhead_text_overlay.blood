@@ -1,0 +1,1404 @@
+// Port of ui/devoverlay/OverheadTextOverlay.ts. Floating overhead chat text:
+// each entry is projected to screen space, rasterised (with its native black
+// shadow) onto a cached texture, de-overlapped against earlier entries, and
+// drawn as a textured quad with the texel-AA shader. Effects 1-5 (wave,
+// wave2, shake, scroll, slide) and colour ids 0-20 follow the original.
+//
+// The stored update args become fields (`update` keeps the entries and
+// actor stacks for `draw`; the scene helpers are rebuilt from the renderer
+// at draw time). Fonts come from the cache system held here;
+// the HSL palette for the rainbow colour comes from the Palette held here
+// (the original reads the module-global HSL_RGB_MAP). Textures are uploaded
+// from host Canvas2d canvases the font draws into. Font measure/draw calls
+// take the game.App's owned TextTemplateState field explicitly.
+namespace ui.devoverlay
+
+const OVERHEAD_SCREEN_VERT_SRC: str = """
+    #version 300 es
+    precision highp float;
+    layout(location=0) in vec2 a_position;
+    layout(location=1) in vec2 a_texCoord;
+    uniform vec2 u_resolution;
+    out vec2 v_uv;
+    void main(){
+        vec2 zeroToOne = floor(a_position + 0.5) / u_resolution;
+        vec2 zeroToTwo = zeroToOne * 2.0;
+        vec2 clip = zeroToTwo - 1.0;
+        gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+        v_uv = a_texCoord;
+    }
+"""
+
+priv fn overhead_screen_frag_src() -> str {
+    """
+    #version 300 es
+    precision mediump float;
+    in highp vec2 v_uv;
+    uniform sampler2D u_sprite;
+    uniform vec4 u_tint;
+    out vec4 fragColor;
+    ${ui.devoverlay.TEXEL_AA_GLSL}
+    void main(){
+        vec4 texel = texelAa(u_sprite, v_uv);
+        fragColor = vec4(texel.rgb * u_tint.rgb, texel.a * u_tint.a);
+    }
+    """
+}
+
+const ICON_SPACING: i32 = 2
+const H_PADDING: i32 = 2
+const V_PADDING: i32 = 2
+/// The furthest wave, wave2 and shake move a letter (shake starts at 7), as
+/// extra texture room on each side.
+const LETTER_MOTION_PADDING: i32 = 7
+
+/// One parsed piece of overhead text: a head icon or a run of text.
+pub enum OverheadSegment {
+    Icon(i32),
+    Text(str)
+}
+
+/// A rasterised overhead text texture and its padding.
+pub struct OVERHEAD_CACHED_TEXTURE {
+    pub tex: picogl.Texture,
+    pub w: i32,
+    pub h: i32,
+    /// Pixels between the texture's edges and the resting text.
+    pub pad_x: i32,
+    pub pad_y: i32,
+    pub disposable: bool
+}
+
+/// A head-icon canvas and its size.
+pub struct IconCanvas {
+    pub canvas: u32,
+    pub w: i32,
+    pub h: i32
+}
+
+/// The resolved colours/offsets for one entry this frame.
+pub struct OverheadStyle {
+    pub colour: i32,
+    pub dynamic: bool,
+    pub per_char_colours: Option<Vec<i32>> = .None,
+    pub x_offsets: Option<Vec<i32>> = .None,
+    pub y_offsets: Option<Vec<i32>> = .None
+}
+
+/// One entry's settled layout for the overlap pass and the quad draw.
+pub struct OverheadLayout {
+    pub effect: i32,
+    pub cycles_remaining: i32,
+    pub tex: OVERHEAD_CACHED_TEXTURE,
+    pub alpha: f64,
+    pub center_x: i32,
+    pub baseline: f64,
+    pub half_width: i32,
+    pub ascent: i32
+}
+
+priv fn overhead_font_ascent(font: view rs.font.BitmapFont) -> i32 {
+    if font.max_ascent != 0 {
+        font.max_ascent
+    } else if font.ascent != 0 {
+        font.ascent
+    } else {
+        12
+    }
+}
+
+priv fn overhead_hex_color(colour: i32) -> str {
+    let v = js.to_uint32(colour.to_f64()) & 0xffffffu32
+    let digits = js.int_to_string_radix(v.to_i32(), 16)
+    let out: str = "#"
+    let zeros: i32 = 6 - digits.len().to_i32()
+    let i: i32 = 0
+    while i < zeros {
+        out.push_scalar(48u32)
+        i += 1
+    }
+    out.push(digits)
+    out
+}
+
+priv fn overhead_byte_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn overhead_is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn overhead_match_ci(bytes: [u8], at: u64, needle: [u8]) -> bool {
+    if at + needle.len() > bytes.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < needle.len() {
+        if overhead_byte_lower(bytes[at + i]) != needle[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Matches `<name=...>` colour/shadow tags at `at`; `name` is lowercase
+/// without the angle brackets. Returns the index just past `>`.
+priv fn overhead_match_color_tag(bytes: [u8], at: u64, name: [u8]) -> Option<u64> {
+    let total = bytes.len()
+    let p: u64 = at + 1
+    let i: u64 = 0
+    while i < name.len() {
+        if p >= total || overhead_byte_lower(bytes[p]) != name[i] {
+            return .None
+        }
+        p += 1
+        i += 1
+    }
+    if p >= total || bytes[p] != 61u8 {
+        return .None
+    }
+    p += 1
+    if p < total && bytes[p] == 35u8 {
+        p += 1
+        let count: u64 = 0
+        while p < total && overhead_is_hex(bytes[p]) {
+            p += 1
+            count += 1
+        }
+        if count == 6 && p < total && bytes[p] == 62u8 {
+            return .Some(p + 1)
+        }
+        return .None
+    }
+    let count: u64 = 0
+    while p < total && overhead_is_hex(bytes[p]) {
+        p += 1
+        count += 1
+    }
+    if count >= 1 && count <= 6 && p < total && bytes[p] == 62u8 {
+        return .Some(p + 1)
+    }
+    .None
+}
+
+priv fn overhead_match_close_tag(bytes: [u8], at: u64, name: [u8]) -> Option<u64> {
+    let total = bytes.len()
+    let p: u64 = at + 1
+    if p >= total || bytes[p] != 47u8 {
+        return .None
+    }
+    p += 1
+    let i: u64 = 0
+    while i < name.len() {
+        if p >= total || overhead_byte_lower(bytes[p]) != name[i] {
+            return .None
+        }
+        p += 1
+        i += 1
+    }
+    if p < total && bytes[p] == 62u8 {
+        return .Some(p + 1)
+    }
+    .None
+}
+
+/// If a formatting tag starts at `at` (bytes[at] == '<'), returns the index
+/// just past its '>'.
+priv fn overhead_strip_tag_at(bytes: [u8], at: u64) -> Option<u64> {
+    if overhead_match_ci(bytes, at, b"<u>") {
+        return .Some(at + 3)
+    }
+    if overhead_match_ci(bytes, at, b"<str>") {
+        return .Some(at + 5)
+    }
+    match overhead_match_close_tag(bytes, at, b"col") {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    match overhead_match_close_tag(bytes, at, b"color") {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    match overhead_match_close_tag(bytes, at, b"shad") {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    match overhead_match_close_tag(bytes, at, b"u") {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    match overhead_match_close_tag(bytes, at, b"str") {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    match overhead_match_color_tag(bytes, at, b"col") {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    match overhead_match_color_tag(bytes, at, b"color") {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    match overhead_match_color_tag(bytes, at, b"shad") {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    // <img=\d+>
+    if overhead_match_ci(bytes, at, b"<img=") {
+        let total = bytes.len()
+        let p: u64 = at + 5
+        let count: u64 = 0
+        while p < total && bytes[p] >= 48u8 && bytes[p] <= 57u8 {
+            p += 1
+            count += 1
+        }
+        if count >= 1 && p < total && bytes[p] == 62u8 {
+            return .Some(p + 1)
+        }
+    }
+    .None
+}
+
+/// Drops overhead formatting tags (colours, shadows, images, u/str) and
+/// turns non-breaking spaces into spaces, as the original's regex chain.
+priv fn overhead_strip_formatting(value: str) -> str {
+    let bytes: [u8] = value
+    let total = bytes.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < total {
+        let b = bytes[i]
+        if b == 60u8 {
+            match overhead_strip_tag_at(bytes, i) {
+                .Some(end) => {
+                    i = end
+                    continue
+                }
+                .None => {}
+            }
+        }
+        if b == 0xc2u8 && i + 1 < total && bytes[i + 1] == 0xa0u8 {
+            out.push(32u8)
+            i += 2
+            continue
+        }
+        // Copy one UTF-8 scalar (lead byte determines its length).
+        let char_len: u64 = if b < 0x80u8 {
+            1
+        } else if b >= 0xc0u8 && b < 0xe0u8 {
+            2
+        } else if b >= 0xe0u8 && b < 0xf0u8 {
+            3
+        } else if b >= 0xf0u8 && b < 0xf8u8 {
+            4
+        } else {
+            1
+        }
+        let n: u64 = i + char_len
+        if n > total {
+            n = total
+        }
+        let j: u64 = i
+        while j < n {
+            out.push(bytes[j])
+            j += 1
+        }
+        i = n
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Finds the next `<img=digits>` tag at or after `from`; returns (tag start,
+/// index past '>', digit start, digit end).
+priv fn overhead_find_img(bytes: [u8], from: u64) -> Option<(u64, u64, u64, u64)> {
+    let total = bytes.len()
+    let i: u64 = from
+    while i + 5 <= total {
+        if overhead_match_ci(bytes, i, b"<img=") {
+            let digit_start: u64 = i + 5
+            let p: u64 = digit_start
+            while p < total && bytes[p] >= 48u8 && bytes[p] <= 57u8 {
+                p += 1
+            }
+            if p > digit_start && p < total && bytes[p] == 62u8 {
+                return .Some((i, p + 1, digit_start, p))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn overhead_map_palette_to_length(palette: [i32], length: i32) -> Option<Vec<i32>> {
+    if length <= 0 {
+        return .None
+    }
+    if palette.len() == 0 {
+        return .None
+    }
+    if palette.len() == length.to_u64() {
+        return .Some(palette.to_vec())
+    }
+    let out: Vec<i32> = []
+    let ratio = palette.len().to_f64() / length.to_f64()
+    let last = (palette.len() - 1).to_i32()
+    let i: i32 = 0
+    while i < length {
+        let idx = js.to_int32((i.to_f64() * ratio).floor())
+        if idx > last {
+            idx = last
+        }
+        if idx < 0 {
+            idx = 0
+        }
+        out.push(palette[idx.to_u64()] & 0xffffff)
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn overhead_cycles_remaining(entry: view OverheadTextEntry) -> i32 {
+    let duration = if entry.duration > 0.0 { entry.duration } else { 150.0 }
+    let remaining = entry.remaining
+    if remaining < 0.0 { remaining = 0.0 }
+    if remaining > duration { remaining = duration }
+    let scaled = js.to_int32((remaining / duration * 150.0).round())
+    if scaled < 0 { 0 } else if scaled > 150 { 150 } else { scaled }
+}
+
+priv fn overhead_glow_colour(id: i32, entry: view OverheadTextEntry) -> i32 {
+    let progress = 150 - overhead_cycles_remaining(entry)
+    if progress < 0 { progress = 0 }
+    if progress > 149 { progress = 149 }
+    match id {
+        9 => {
+            if progress < 50 {
+                (0xff0000 + progress * 0x500) & 0xffffff
+            } else if progress < 100 {
+                (0xffff00 - (progress - 50) * 0x50000) & 0xffffff
+            } else {
+                (0x00ff00 + (progress - 100) * 0x5) & 0xffffff
+            }
+        }
+        10 => {
+            if progress < 50 {
+                (0xff0000 + progress * 0x5) & 0xffffff
+            } else if progress < 100 {
+                (0xff00ff - (progress - 50) * 0x50000) & 0xffffff
+            } else {
+                (0x0000ff + (progress - 100) * 0x50000 - (progress - 100) * 0x5) & 0xffffff
+            }
+        }
+        _ => {
+            if progress < 50 {
+                (0xffffff - progress * 0x50005) & 0xffffff
+            } else if progress < 100 {
+                (0x00ff00 + (progress - 50) * 0x50005) & 0xffffff
+            } else {
+                (0xffffff - (progress - 100) * 0x50000) & 0xffffff
+            }
+        }
+    }
+}
+
+pub fn overhead_resolve_style(entry: view OverheadTextEntry, segments: [OverheadSegment], time: f64, palette: view rs.util.Palette) -> OverheadStyle {
+    let viewport_draw_count = js.to_int32((time / 20.0).floor())
+    let progress = 150 - overhead_cycles_remaining(entry)
+
+    let raw_text: str = ""
+    let len: i32 = 0
+    let si: u64 = 0
+    while si < segments.len() {
+        match segments[si] {
+            .Text(t) => {
+                raw_text.push(t)
+                len += t.len().to_i32()
+            }
+            .Icon(_) => {}
+        }
+        si += 1
+    }
+
+    let id = match entry.color_id {
+        .Some(v) => v,
+        .None => -1
+    }
+    let effect = entry.effect
+
+    let colour: i32 = (js.to_uint32(entry.color.to_f64()) & 0xffffffu32).to_i32()
+    let dynamic_colour: bool = false
+    if id >= 0 {
+        if id <= 5 {
+            colour = common.chat.colour_id_to_hex(.Some(id)) & 0xffffff
+        } else {
+            let toggle = (viewport_draw_count % 20) < 10
+            if id == 6 {
+                colour = if toggle { 0xff0000 } else { 0xffff00 }
+                dynamic_colour = true
+            } else if id == 7 {
+                colour = if toggle { 0x0000ff } else { 0x00ffff }
+                dynamic_colour = true
+            } else if id == 8 {
+                colour = if toggle { 0x00b000 } else { 0x80ff80 }
+                dynamic_colour = true
+            } else if id == 9 || id == 10 || id == 11 {
+                colour = overhead_glow_colour(id, entry) & 0xffffff
+                dynamic_colour = true
+            } else {
+                colour = common.chat.colour_id_to_hex(.Some(0)) & 0xffffff
+            }
+        }
+    } else if colour == 0 {
+        colour = common.chat.colour_id_to_hex(.Some(0)) & 0xffffff
+    }
+
+    let per_char_colours: Option<Vec<i32>> = .None
+    if len > 0 && id == 12 {
+        let out: Vec<i32> = []
+        let i: i32 = 0
+        while i < len {
+            let var19 = js.to_int32((i.to_f64() / len.to_f64() * 64.0).floor())
+            let var20 = ((var19 << 10) | 896 | 64) & 0xffff
+            out.push(palette.rgb_at(var20) & 0xffffff)
+            i += 1
+        }
+        per_char_colours = .Some(out)
+    } else if len > 0 && id >= 13 && id <= 20 {
+        match entry.pattern {
+            .Some(p) => {
+                per_char_colours = overhead_map_palette_to_length(p, len)
+            }
+            .None => {}
+        }
+    }
+
+    let x_offsets: Option<Vec<i32>> = .None
+    let y_offsets: Option<Vec<i32>> = .None
+    let dynamic_offsets: bool = false
+    if len > 0 {
+        if effect == 1 {
+            let out: Vec<i32> = []
+            let i: i32 = 0
+            while i < len {
+                out.push(js.to_int32((i.to_f64() / 2.0 + viewport_draw_count.to_f64() / 5.0).sin() * 5.0))
+                i += 1
+            }
+            y_offsets = .Some(out)
+            dynamic_offsets = true
+        } else if effect == 2 {
+            let xs: Vec<i32> = []
+            let ys: Vec<i32> = []
+            let i: i32 = 0
+            while i < len {
+                xs.push(js.to_int32((i.to_f64() / 5.0 + viewport_draw_count.to_f64() / 5.0).sin() * 5.0))
+                ys.push(js.to_int32((i.to_f64() / 3.0 + viewport_draw_count.to_f64() / 5.0).sin() * 5.0))
+                i += 1
+            }
+            x_offsets = .Some(xs)
+            y_offsets = .Some(ys)
+            dynamic_offsets = true
+        } else if effect == 3 {
+            let amplitude: f64 = 7.0 - progress.to_f64() / 8.0
+            let amplitude = if amplitude < 0.0 { 0.0 } else { amplitude }
+            let out: Vec<i32> = []
+            let i: i32 = 0
+            while i < len {
+                out.push(js.to_int32((i.to_f64() / 1.5 + viewport_draw_count.to_f64()).sin() * amplitude))
+                i += 1
+            }
+            y_offsets = .Some(out)
+            dynamic_offsets = true
+        }
+    }
+
+    let dynamic = dynamic_colour || dynamic_offsets || per_char_colours is .Some(_)
+    OverheadStyle { colour, dynamic, per_char_colours, x_offsets, y_offsets }
+}
+
+priv fn overhead_sprite_to_canvas(sprite: view rs.sprite.IndexedSprite) -> u32 needs { host.Canvas2d } {
+    let width = if sprite.width != 0 { sprite.width } else { sprite.sub_width }
+    let height = if sprite.height != 0 { sprite.height } else { sprite.sub_height }
+    let canvas_w = if width > 1 { width } else { 1 }
+    let canvas_h = if height > 1 { height } else { 1 }
+    let canvas = host.Canvas2d.create(canvas_w, canvas_h)
+    let rgba: Vec<u8> = Vec.filled((canvas_w * canvas_h * 4).to_u64(), 0u8)
+    let y: i32 = 0
+    while y < sprite.sub_height {
+        let x: i32 = 0
+        while x < sprite.sub_width {
+            let src_index = (x + y * sprite.sub_width).to_u64()
+            if src_index < sprite.pixels.len() {
+                let pal_index = (sprite.pixels[src_index] & 0xff).to_u64()
+                if pal_index != 0 {
+                    let dx = x + sprite.x_offset
+                    let dy = y + sprite.y_offset
+                    if dx >= 0 && dy >= 0 && dx < canvas_w && dy < canvas_h {
+                        let rgb: i32 = if pal_index < sprite.palette.len() { sprite.palette[pal_index] } else { 0 }
+                        let di = ((dx + dy * canvas_w) * 4).to_u64()
+                        rgba[di] = ((rgb >> 16) & 0xff).to_u8()
+                        rgba[di + 1] = ((rgb >> 8) & 0xff).to_u8()
+                        rgba[di + 2] = (rgb & 0xff).to_u8()
+                        rgba[di + 3] = 255u8
+                    }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    host.Canvas2d.put_image_data(canvas, canvas_w, canvas_h, rgba, 0, 0)
+    canvas
+}
+
+/// The overhead text overlay.
+pub struct OverheadTextOverlay {
+    pub font_id: i32 = ui.FONT_BOLD_12,
+    pub scale: f64 = 1.0,
+    pub cache_system: rs.cache.CacheSystem,
+    pub palette: rs.util.Palette,
+    pub fonts: std.Map<i32, rs.font.BitmapFont> = std.Map.new(),
+    pub font: Option<rs.font.BitmapFont> = .None,
+    pub sprite_index: Option<rs.cache.CacheIndex> = .None,
+    pub mod_icon_archive_id: i32 = -1,
+    pub screen_program: Option<picogl.Program> = .None,
+    pub positions: Option<picogl.VertexBuffer> = .None,
+    pub uvs: Option<picogl.VertexBuffer> = .None,
+    pub array: Option<picogl.VertexArray> = .None,
+    pub draw_call: Option<picogl.DrawCall> = .None,
+    pub screen_size: [f32; 2] = [0.0, 0.0],
+    pub tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0],
+    pub quad_verts: Vec<f32> = Vec.filled(12, 0.0),
+    pub quad_uvs: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0],
+    pub text_cache: std.OrderedMap<str, OVERHEAD_CACHED_TEXTURE> = std.OrderedMap.new(),
+    pub icon_cache: std.Map<i32, IconCanvas> = std.Map.new(),
+    pub segments_cache: std.OrderedMap<str, Vec<OverheadSegment>> = std.OrderedMap.new(),
+    pub last_time: f64 = 0.0,
+    pub last_entries: Vec<OverheadTextEntry> = [],
+    pub last_stacks: Option<Shared<Mutex<std.OrderedMap<i32, f64>>>> = .None,
+    /// Reused layout scratch for the per-frame de-overlap pass.
+    pub layout_scratch: Vec<OverheadLayout> = []
+}
+
+/// Consume the shared actor-stacks handle (the linear field a plain drop refuses).
+pub fn OverheadTextOverlay.release_stacks(move o: OverheadTextOverlay) {
+    let taken = move o.last_stacks
+    match move taken {
+        .Some(shared) => { Shared.release_mutex(move shared) }
+        .None => {}
+    }
+}
+
+/// Consumes the overlay: releases the shared actor-stack handle; the
+/// cache system, fonts and caches drop.
+pub fn OverheadTextOverlay.release(move o: OverheadTextOverlay) {
+    match move o.last_stacks {
+        .Some(stacks) => {
+            Shared.release_mutex(move stacks)
+        }
+        .None => {}
+    }
+}
+
+pub fn OverheadTextOverlay.new(cache_system: rs.cache.CacheSystem, palette: rs.util.Palette) -> OverheadTextOverlay {
+    OverheadTextOverlay { cache_system: cache_system.clone(), palette: palette.clone() }
+}
+
+/// Creates the screen-space quad program and buffers, and loads the default
+/// font and sprite index.
+pub fn OverheadTextOverlay.init(mut o: OverheadTextOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let positions = app.create_vertex_buffer(gl.FLOAT, 2, .F32(Vec.filled(12, 0.0)), gl.STATIC_DRAW)
+    let uvs = app.create_vertex_buffer(gl.FLOAT, 2, .F32(o.quad_uvs.clone()), gl.STATIC_DRAW)
+    let array = app.create_vertex_array()
+    array.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+    array.vertex_attribute_buffer(mut app.state, 1, uvs, picogl.AttribOptions {})
+    o.positions = .Some(positions)
+    o.uvs = .Some(uvs)
+    o.array = .Some(array.clone())
+
+    let program = app.create_program(OVERHEAD_SCREEN_VERT_SRC, overhead_screen_frag_src(), [
+        picogl.AttribLocation { name: "a_position", index: 0 },
+        picogl.AttribLocation { name: "a_texCoord", index: 1 }
+    ])
+    let dc = app.create_draw_call(program, array.clone(), true)
+    dc.uniform_f32s("u_resolution", [o.screen_size[0], o.screen_size[1]])
+    dc.uniform_f32s("u_tint", [o.tint[0], o.tint[1], o.tint[2], o.tint[3]])
+    dc.set_primitive(gl.TRIANGLES)
+    o.draw_call = .Some(dc)
+    o.screen_program = .Some(program)
+
+    o.ensure_font()
+    o.ensure_sprite_index()
+}
+
+/// Keeps the frame's entries, helpers and actor stacks for `draw`.
+pub fn OverheadTextOverlay.update(mut o: OverheadTextOverlay, args: OverlayUpdateArgs) {
+    o.last_time = args.time
+    match args.state.overhead_texts {
+        .Some(entries) => {
+            o.last_entries = entries.clone()
+        }
+        .None => {
+            o.last_entries = []
+        }
+    }
+    match move o.last_stacks {
+        .Some(old) => { Shared.release_mutex(move old) }
+        .None => {}
+    }
+    match args.state.actor_2d_stacks {
+        .Some(shared) => { o.last_stacks = .Some(shared.share()) },
+        .None => { o.last_stacks = .None },
+    }
+}
+
+/// The vertical offset (in unscaled pixels) the slide effect (5) adds at
+/// `progress` of 150: in from above over 25 cycles, out below after 125.
+pub fn OverheadTextOverlay.compute_effect_offset(effect: i32, progress: i32) -> i32 {
+    if effect != 5 {
+        return 0
+    }
+    let p = progress
+    if p < 25 { return p - 25 }
+    if p > 125 { return p - 125 }
+    0
+}
+
+/// The rows the slide shows its text through: from one pixel over the font's
+/// ascent to five under the baseline. They stay put while the text moves.
+pub fn OverheadTextOverlay.slide_clip(o: view OverheadTextOverlay, baseline: f64, scale: f64) -> (i32, i32) {
+    let ascent: i32 = match o.font {
+        .Some(f) => {
+            if f.ascent != 0 {
+                f.ascent
+            } else if f.max_ascent != 0 {
+                f.max_ascent
+            } else {
+                12
+            }
+        }
+        .None => 12
+    }
+    let y = js.to_int32((baseline - (ascent.to_f64() + 1.0) * scale).round())
+    let bottom = js.to_int32((baseline + 5.0 * scale).round())
+    (y, bottom - y)
+}
+
+/// Draws the current overhead texts into the frame texture.
+pub fn OverheadTextOverlay.draw(mut o: OverheadTextOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, clip: Option<ClipRect>) needs { host.Cache, host.Canvas2d, gl.Gl } {
+    if phase != .ToFrameTexture {
+        return
+    }
+    if o.draw_call is .None || o.positions is .None || o.uvs is .None {
+        return
+    }
+    let entries = std.mem.take(mut o.last_entries)
+    if entries.len() == 0 {
+        o.last_entries = move entries
+        return
+    }
+    o.draw_entries(mut app, mut game_app, mut renderer, entries.view_of(), clip)
+    o.last_entries = move entries
+}
+
+priv fn OverheadTextOverlay.draw_entries(mut o: OverheadTextOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, entries: [OverheadTextEntry], clip: Option<ClipRect>) needs { host.Cache, host.Canvas2d, gl.Gl } {
+    let helpers = renderer.get_overlay_helpers(mut game_app)
+    let project = match helpers.world_to_screen {
+        .Some(f) => f,
+        .None => return
+    }
+    let min_tile_height = helpers.get_min_tile_height_in_radius
+
+    o.screen_size[0] = app.width.to_f32()
+    o.screen_size[1] = app.height.to_f32()
+    app.enable(gl.BLEND)
+    app.disable(gl.DEPTH_TEST)
+    // Text effects narrow the scene clip, never replace it.
+    let clip_rect = match clip {
+        .Some(c) => c,
+        .None => ClipRect { x: 0, y: 0, w: app.width, h: app.height }
+    }
+    app.enable(gl.SCISSOR_TEST)
+    app.scissor(clip_rect.x, clip_rect.y, clip_rect.w, clip_rect.h)
+
+    let scale = if o.scale.is_finite() && o.scale > 0.0 { o.scale } else { 1.0 }
+    o.ensure_font()
+
+    // First pass: project anchors, claim the per-actor element offset, and
+    // collect layout metrics for the overlap pass. Textures are drawn at
+    // `scale` (device pixel ratio), so every pixel offset that relates to
+    // the texture uses the same scale.
+    let layouts: Vec<OverheadLayout> = std.mem.take(mut o.layout_scratch)
+    layouts.clear()
+    let ei: u64 = 0
+    while ei < entries.len() {
+        let entry = entries[ei]
+        let plane = entry.plane
+        let footprint = match entry.footprint_radius {
+            .Some(r) => r,
+            .None => 0.0
+        }
+        let height = min_tile_height(mut game_app, mut renderer, entry.world_x, entry.world_z, plane, footprint)
+        let tex = match o.get_text_texture(mut app, entry, mut game_app.text_templates, mut game_app.gamemode_content_store) {
+            .Some(t) => t,
+            .None => {
+                ei += 1
+                continue
+            }
+        }
+        let entry_font = o.font_for(entry.font_id)
+        let font_ascent = match entry_font {
+            .Some(f) => overhead_font_ascent(f),
+            .None => 12
+        }
+        let alpha = std.f64.max(0.0, std.f64.min(1.0, entry.life))
+        if alpha <= 0.0 {
+            ei += 1
+            continue
+        }
+        let screen_pos = match project(mut game_app, mut renderer, entry.world_x, height - entry.height_offset_tiles, entry.world_z) {
+            .Some(s) => s,
+            .None => {
+                ei += 1
+                continue
+            }
+        }
+        if screen_pos.len() < 2 {
+            ei += 1
+            continue
+        }
+        let group_key = entry.group_key
+        let stack_val: Option<f64> = match group_key {
+            .Some(k) => match o.last_stacks {
+                .Some(shared) => {
+                    let shared = shared.share()
+                    let got: Option<f64> = shared.with_mutex() { mut m => m.get_cloned(k) }
+                    Shared.release_mutex(move shared)
+                    got
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let var18: f64 = match stack_val { .Some(v) => v, .None => -2.0 }
+        let center_x = js.to_int32(screen_pos[0].to_f64().round())
+        let baseline = screen_pos[1].to_f64().round() - var18
+        match group_key {
+            .Some(k) => {
+                match o.last_stacks {
+                    .Some(shared) => {
+                        let shared = shared.share()
+                        let add = var18 + (12.0 * scale).round()
+                        shared.with_mutex() { mut m => m.insert(k, add) }
+                        Shared.release_mutex(move shared)
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        let text_w = tex.w - tex.pad_x * 2
+        let text_w = if text_w < 0 { 0 } else { text_w }
+        layouts.push(OverheadLayout {
+            effect: entry.effect,
+            cycles_remaining: overhead_cycles_remaining(entry),
+            tex,
+            alpha,
+            center_x,
+            baseline,
+            half_width: js.to_int32((text_w.to_f64() * scale / 2.0).floor()),
+            ascent: js.to_int32((font_ascent.to_f64() * scale).round())
+        })
+        ei += 1
+    }
+
+    // Push overlapping texts above earlier ones, comparing against already
+    // settled positions.
+    let li: u64 = 0
+    while li < layouts.len() {
+        let cur_ascent = layouts[li].ascent.to_f64()
+        let cur_cx = layouts[li].center_x
+        let cur_hw = layouts[li].half_width
+        let y: f64 = layouts[li].baseline
+        let moved: bool = true
+        while moved {
+            moved = false
+            let lj: u64 = 0
+            while lj < li {
+                let other_baseline = layouts[lj].baseline
+                let other_ascent = layouts[lj].ascent.to_f64()
+                let other_cx = layouts[lj].center_x
+                let other_hw = layouts[lj].half_width
+                if y + 2.0 > other_baseline - other_ascent
+                    && y - cur_ascent < other_baseline + 2.0
+                    && cur_cx - cur_hw < other_cx + other_hw
+                    && cur_cx + cur_hw > other_cx - other_hw
+                    && other_baseline - other_ascent < y {
+                    y = other_baseline - other_ascent
+                    moved = true
+                }
+                lj += 1
+            }
+        }
+        layouts[li].baseline = y
+        li += 1
+    }
+
+    let li: u64 = 0
+    while li < layouts.len() {
+        let layout = layouts[li].clone()
+        let tex = layout.tex.clone()
+        let alpha = layout.alpha
+        let center_x = layout.center_x
+        let width_px = js.to_int32((tex.w.to_f64() * scale).round())
+        let width_px = if width_px < 1 { 1 } else { width_px }
+        let height_px = js.to_int32((tex.h.to_f64() * scale).round())
+        let height_px = if height_px < 1 { 1 } else { height_px }
+        let progress = 150 - layout.cycles_remaining
+        let offset_y = js.to_int32((OverheadTextOverlay.compute_effect_offset(layout.effect, progress).to_f64() * scale).round())
+
+        let left = center_x - js.to_int32((width_px.to_f64() / 2.0).round())
+        // The texture's internal baseline sits at padY + ascent from its top.
+        let top = js.to_int32(layout.baseline - (tex.pad_y.to_f64() * scale).round() - layout.ascent.to_f64() + offset_y.to_f64())
+
+        if layout.effect == 4 {
+            let text_w = tex.w - tex.pad_x * 2
+            let text_w = (if text_w < 0 { 0 } else { text_w }).to_f64() * scale
+            let scroll_half = 50.0 * scale
+            let scroll = progress.to_f64() * (text_w + scroll_half * 2.0) / 150.0
+            let draw_x = center_x.to_f64() + scroll_half - scroll
+            left = js.to_int32((draw_x - tex.pad_x.to_f64() * scale).round())
+            let sc_left = js.to_int32((center_x.to_f64() - scroll_half).round())
+            let sc_width = js.to_int32((scroll_half * 2.0).round())
+            o.apply_effect_scissor(mut app, clip_rect, sc_left, top, sc_width, height_px)
+        } else if layout.effect == 5 {
+            let sc_left = left
+            let clip_rows = o.slide_clip(layout.baseline, scale)
+            o.apply_effect_scissor(mut app, clip_rect, sc_left, clip_rows.0, width_px, clip_rows.1)
+        }
+
+        o.quad_verts[0] = left.to_f32()
+        o.quad_verts[1] = top.to_f32()
+        o.quad_verts[2] = left.to_f32()
+        o.quad_verts[3] = (top + height_px).to_f32()
+        o.quad_verts[4] = (left + width_px).to_f32()
+        o.quad_verts[5] = (top + height_px).to_f32()
+        o.quad_verts[6] = left.to_f32()
+        o.quad_verts[7] = top.to_f32()
+        o.quad_verts[8] = (left + width_px).to_f32()
+        o.quad_verts[9] = (top + height_px).to_f32()
+        o.quad_verts[10] = (left + width_px).to_f32()
+        o.quad_verts[11] = top.to_f32()
+
+        match o.positions {
+            .Some(vb) => {
+                let buf = vb.clone()
+                buf.data(mut app.state, 0, .F32(o.quad_verts.clone()))
+                o.positions = .Some(buf)
+            }
+            .None => return
+        }
+        match o.uvs {
+            .Some(vb) => {
+                let buf = vb.clone()
+                buf.data(mut app.state, 0, .F32(o.quad_uvs.clone()))
+                o.uvs = .Some(buf)
+            }
+            .None => return
+        }
+
+        o.tint[3] = alpha.to_f32()
+        match o.screen_program {
+            .Some(p) => {
+                match o.draw_call {
+                    .Some(dc0) => {
+                        match o.array {
+                            .Some(va) => {
+                                let dc = dc0.clone()
+                                let prog = p.clone()
+                                dc.uniform_f32s("u_resolution", [o.screen_size[0], o.screen_size[1]])
+                                dc.uniform_f32s("u_tint", [o.tint[0], o.tint[1], o.tint[2], o.tint[3]])
+                                dc.texture(prog, "u_sprite", tex.tex)
+                                dc.draw(mut app.state, mut prog, va, true)
+                                o.draw_call = .Some(dc)
+                            }
+                            .None => return
+                        }
+                    }
+                    .None => return
+                }
+            }
+            .None => return
+        }
+
+        if layout.effect == 4 || layout.effect == 5 {
+            app.scissor(clip_rect.x, clip_rect.y, clip_rect.w, clip_rect.h)
+        }
+
+        if tex.disposable {
+            let t = tex.tex.clone()
+            t.delete(mut app.state)
+        }
+        li += 1
+    }
+
+    o.layout_scratch = move layouts
+    if clip is .None {
+        app.disable(gl.SCISSOR_TEST)
+    }
+}
+
+/// Narrows the scissor to the effect's window, intersected with the scene
+/// clip (scissor rows count up from the bottom of the frame).
+priv fn OverheadTextOverlay.apply_effect_scissor(mut o: OverheadTextOverlay, mut app: picogl.App, clip_rect: ClipRect, sc_left: i32, sc_top: i32, sc_width: i32, sc_height: i32) needs { gl.Gl } {
+    if sc_width <= 0 || sc_height <= 0 {
+        return
+    }
+    let sc_bottom = js.to_int32((app.height.to_f64() - (sc_top + sc_height).to_f64()).round())
+    app.enable(gl.SCISSOR_TEST)
+    let x = if sc_left > clip_rect.x { sc_left } else { clip_rect.x }
+    let y = if sc_bottom > clip_rect.y { sc_bottom } else { clip_rect.y }
+    let right = sc_left + sc_width
+    let clip_right = clip_rect.x + clip_rect.w
+    let w = (if right < clip_right { right } else { clip_right }) - x
+    let bottom = sc_bottom + sc_height
+    let clip_bottom = clip_rect.y + clip_rect.h
+    let h = (if bottom < clip_bottom { bottom } else { clip_bottom }) - y
+    app.scissor(x, y, if w < 0 { 0 } else { w }, if h < 0 { 0 } else { h })
+}
+
+pub fn OverheadTextOverlay.dispose(mut o: OverheadTextOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    match o.positions {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.delete()
+        }
+        .None => {}
+    }
+    match o.uvs {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.delete()
+        }
+        .None => {}
+    }
+    match o.array {
+        .Some(va) => {
+            let arr = va.clone()
+            arr.delete(mut app.state)
+        }
+        .None => {}
+    }
+    let cached_texts = o.text_cache.values()
+    let i: u64 = 0
+    while i < cached_texts.len() {
+        let t = cached_texts[i].tex.clone()
+        t.delete(mut app.state)
+        i += 1
+    }
+    o.text_cache.clear()
+    o.icon_cache.clear()
+    o.segments_cache.clear()
+    o.font = .None
+    o.fonts.clear()
+    o.sprite_index = .None
+    match o.screen_program {
+        .Some(p) => {
+            let prog = p.clone()
+            prog.delete(mut app.state)
+        }
+        .None => {}
+    }
+    o.screen_program = .None
+    o.positions = .None
+    o.uvs = .None
+    o.array = .None
+    o.draw_call = .None
+}
+
+priv fn OverheadTextOverlay.get_text_texture(mut o: OverheadTextOverlay, mut app: picogl.App, entry: view OverheadTextEntry, mut templates: rs.font.TextTemplateState, mut store: common.gamemode.GamemodeContentStore) -> Option<OVERHEAD_CACHED_TEXTURE> needs { host.Cache, host.Canvas2d, gl.Gl } {
+    o.ensure_font()
+    let segments = o.parse_segments(entry.text, entry.mod_icon)
+    let palette = o.palette.clone()
+    let style = overhead_resolve_style(entry, segments.view_of(), o.last_time, palette)
+    let font_opt = o.font_for(entry.font_id)
+    let key: Option<str> = if style.dynamic {
+        .None
+    } else {
+        let font_id_for_key = match font_opt {
+            .Some(_) => match entry.font_id {
+                .Some(id) => id,
+                .None => o.font_id
+            },
+            .None => o.font_id
+        }
+        .Some(o.build_cache_key(style.colour, segments.view_of(), font_id_for_key, store))
+    }
+    match key {
+        .Some(k) => {
+            match o.text_cache.get_cloned(k.clone()) {
+                .Some(cached) => return .Some(cached),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let font = match font_opt {
+        .Some(f) => f,
+        .None => return .None
+    }
+
+    let measure = o.measure_segments(font, segments.view_of(), mut templates, mut store)
+    if measure.0 <= 0 || measure.1 <= 0 {
+        return .None
+    }
+    let pad_x = H_PADDING + (if style.x_offsets is .Some(_) { LETTER_MOTION_PADDING } else { 0 })
+    let pad_y = V_PADDING + (if style.y_offsets is .Some(_) { LETTER_MOTION_PADDING } else { 0 })
+    let canvas_w = measure.0 + (pad_x - H_PADDING) * 2
+    let canvas_h = measure.1 + (pad_y - V_PADDING) * 2
+
+    // The host canvas is reclaimed by the page; the service has no destroy.
+    let canvas = host.Canvas2d.create(if canvas_w > 1 { canvas_w } else { 1 }, if canvas_h > 1 { canvas_h } else { 1 })
+    host.Canvas2d.clear_rect(canvas, 0.0, 0.0, canvas_w.to_f64(), canvas_h.to_f64())
+    let baseline = pad_y + overhead_font_ascent(font)
+    let pen_x: i32 = pad_x
+    let base_hex = overhead_hex_color(style.colour)
+
+    let char_index: i32 = 0
+    let si: u64 = 0
+    while si < segments.len() {
+        let seg = segments[si].clone()
+        match seg {
+            .Icon(icon_index) => {
+                match o.get_icon_canvas(icon_index, mut store) {
+                    .Some(icon) => {
+                        host.Canvas2d.draw_image(canvas, icon.canvas, 0.0, 0.0, icon.w.to_f64(), icon.h.to_f64(), pen_x.to_f64(), (baseline - icon.h).to_f64(), icon.w.to_f64(), icon.h.to_f64())
+                        pen_x += icon.w
+                        if si + 1 < segments.len() {
+                            pen_x += ICON_SPACING
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Text(text) => {
+                if text.len() > 0 {
+                    let has_per_char = style.per_char_colours is .Some(_) || style.x_offsets is .Some(_) || style.y_offsets is .Some(_)
+                    if !has_per_char {
+                        // Overhead text carries the native black shadow in every effect.
+                        font.draw_with_shadow(canvas, text, pen_x.to_f64(), baseline.to_f64(), base_hex, mut templates)
+                        pen_x += font.measure(text, mut templates)
+                        char_index += text.len().to_i32()
+                    } else {
+                        for ch in text.chars() {
+                            let ch_str = std.text.from_scalar(ch)
+                            let x_off = match style.x_offsets {
+                                .Some(arr) => if char_index.to_u64() < arr.len() { arr[char_index.to_u64()] } else { 0 },
+                                .None => 0
+                            }
+                            let y_off = match style.y_offsets {
+                                .Some(arr) => if char_index.to_u64() < arr.len() { arr[char_index.to_u64()] } else { 0 },
+                                .None => 0
+                            }
+                            let colour = match style.per_char_colours {
+                                .Some(arr) => if char_index.to_u64() < arr.len() { arr[char_index.to_u64()] } else { style.colour },
+                                .None => style.colour
+                            }
+                            let hex = overhead_hex_color(colour)
+                            font.draw_with_shadow(canvas, ch_str, (pen_x + x_off).to_f64(), (baseline + y_off).to_f64(), hex, mut templates)
+                            pen_x += font.measure_plain(ch_str)
+                            char_index += 1
+                        }
+                    }
+                }
+            }
+        }
+        si += 1
+    }
+
+    let rgba: Vec<u8> = Vec.filled((canvas_w * canvas_h * 4).to_u64(), 0u8)
+    host.Canvas2d.get_image_data(canvas, 0, 0, canvas_w, canvas_h, mut rgba)
+    let tex = app.create_texture_2d(.U8(rgba), canvas_w, canvas_h, picogl.TextureOptions {
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST)
+    })
+    let cached = OVERHEAD_CACHED_TEXTURE { tex, w: canvas_w, h: canvas_h, pad_x, pad_y, disposable: style.dynamic }
+    match key {
+        .Some(k) => {
+            o.text_cache.insert(k, cached.clone())
+        }
+        .None => {}
+    }
+    .Some(cached)
+}
+
+/// Parses entry text into icon/text segments: a leading mod icon when given,
+/// `<img=N>` tags as icons, formatting tags stripped, and escaped brackets
+/// read once the tags are (a typed `<` draws as itself). Results are cached
+/// by (mod icon, text), evicting the oldest hundred past 500 entries.
+pub fn OverheadTextOverlay.parse_segments(mut o: OverheadTextOverlay, text: str, mod_icon: Option<i32>) -> Vec<OverheadSegment> {
+    let mod_icon_key = match mod_icon {
+        .Some(m) => m,
+        .None => -1
+    }
+    let cache_key = "${mod_icon_key}|${text}"
+    match o.segments_cache.get_cloned(cache_key.clone()) {
+        .Some(cached) => return cached,
+        .None => {}
+    }
+
+    let segments: Vec<OverheadSegment> = []
+    match mod_icon {
+        .Some(m) => {
+            if m >= 0 {
+                segments.push(.Icon(m))
+            }
+        }
+        .None => {}
+    }
+
+    let bytes: [u8] = text
+    let total = bytes.len()
+    let pos: u64 = 0
+    let searching: bool = true
+    while searching {
+        match overhead_find_img(bytes, pos) {
+            .Some(found) => {
+                let (start, end_after, digit_start, digit_end) = found
+                if start > pos {
+                    let slice = text[pos..start].clone()
+                    let cleaned = overhead_strip_formatting(slice)
+                    let pieces = rs.chat.split_escaped_brackets_osrs(cleaned)
+                    for piece in pieces {
+                        segments.push(.Text(piece.clone()))
+                    }
+                }
+                let icon_idx: i64 = 0
+                let d: u64 = digit_start
+                while d < digit_end {
+                    icon_idx = icon_idx * 10 + (bytes[d] - 48u8).to_i64()
+                    d += 1
+                }
+                segments.push(.Icon(icon_idx.to_i32()))
+                pos = end_after
+            }
+            .None => {
+                searching = false
+            }
+        }
+    }
+    if pos < total || segments.len() == 0 {
+        let tail = text[pos..].clone()
+        let cleaned = overhead_strip_formatting(tail)
+        for piece in rs.chat.split_escaped_brackets_osrs(cleaned) {
+            segments.push(.Text(piece.clone()))
+        }
+    }
+
+    let kept: Vec<OverheadSegment> = []
+    let i: u64 = 0
+    while i < segments.len() {
+        let seg = segments[i].clone()
+        let keep = match seg {
+            .Icon(idx) => idx >= 0,
+            .Text(t) => t.len() > 0
+        }
+        if keep {
+            kept.push(seg)
+        }
+        i += 1
+    }
+
+    if o.segments_cache.len() > 500 {
+        let ents = o.segments_cache.entries()
+        let n: u64 = 100
+        if n > ents.len() {
+            n = ents.len()
+        }
+        let i: u64 = 0
+        while i < n {
+            o.segments_cache.remove(ents[i].0.clone())
+            i += 1
+        }
+    }
+    o.segments_cache.insert(cache_key, kept.clone())
+    kept
+}
+
+priv fn OverheadTextOverlay.build_cache_key(o: view OverheadTextOverlay, color: i32, segments: [OverheadSegment], font_id: i32, store: common.gamemode.GamemodeContentStore) -> str {
+    let key: str = "${js.to_uint32(color.to_f64())}|f${font_id}|m${store.get_custom_mod_icons_revision()}"
+    let i: u64 = 0
+    while i < segments.len() {
+        match segments[i] {
+            .Icon(idx) => {
+                key.push("|icon:")
+                key.push(js.int_to_string_radix(idx, 10))
+            }
+            .Text(t) => {
+                key.push("|text:")
+                key.push(t)
+            }
+        }
+        i += 1
+    }
+    key
+}
+
+priv fn OverheadTextOverlay.measure_segments(mut o: OverheadTextOverlay, font: view rs.font.BitmapFont, segments: [OverheadSegment], mut templates: rs.font.TextTemplateState, mut store: common.gamemode.GamemodeContentStore) -> (i32, i32) needs { host.Cache, host.Canvas2d } {
+    let width: f64 = (H_PADDING * 2).to_f64()
+    let max_icon_height: i32 = 0
+    let i: u64 = 0
+    while i < segments.len() {
+        match segments[i] {
+            .Icon(icon_index) => {
+                match o.get_icon_canvas(icon_index, mut store) {
+                    .Some(icon) => {
+                        width += icon.w.to_f64()
+                        if icon.h > max_icon_height {
+                            max_icon_height = icon.h
+                        }
+                        if i + 1 < segments.len() {
+                            width += ICON_SPACING.to_f64()
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Text(t) => {
+                width += font.measure(t, mut templates).to_f64()
+            }
+        }
+        i += 1
+    }
+    let ascent = overhead_font_ascent(font)
+    let descent = if font.max_descent != 0 { font.max_descent } else { 2 }
+    let line_height = ascent + descent
+    let tallest = if line_height > max_icon_height { line_height } else { max_icon_height }
+    let height = V_PADDING * 2 + tallest
+    (if width.ceil().to_i32() < 1 { 1 } else { width.ceil().to_i32() }, if height < 1 { 1 } else { height })
+}
+
+priv fn OverheadTextOverlay.get_icon_canvas(mut o: OverheadTextOverlay, icon_index: i32, mut store: common.gamemode.GamemodeContentStore) -> Option<IconCanvas> needs { host.Cache, host.Canvas2d } {
+    if icon_index < 0 {
+        return .None
+    }
+    match store.get_custom_mod_icon_canvas(icon_index) {
+        .Some(canvas) => {
+            return .Some(IconCanvas { canvas, w: host.Canvas2d.width(canvas), h: host.Canvas2d.height(canvas) })
+        }
+        .None => {}
+    }
+    match o.icon_cache.lookup(icon_index) {
+        .Some(icon) => return .Some(icon),
+        .None => {}
+    }
+    o.ensure_sprite_index()
+    let index_opt = o.sprite_index.clone()
+    match index_opt {
+        .Some(index) => {
+            if o.mod_icon_archive_id < 0 {
+                return .None
+            }
+            match try rs.sprite.SpriteLoader.load_into_indexed_sprites(index, o.mod_icon_archive_id) {
+                .Ok(.Some(sprites)) => {
+                    if icon_index.to_u64() >= sprites.len() {
+                        return .None
+                    }
+                    let sprite = sprites[icon_index.to_u64()].clone()
+                    let canvas = overhead_sprite_to_canvas(sprite)
+                    let icon = IconCanvas { canvas, w: host.Canvas2d.width(canvas), h: host.Canvas2d.height(canvas) }
+                    o.icon_cache.insert(icon_index, icon.clone())
+                    .Some(icon)
+                }
+                .Ok(.None) => .None,
+                .Err(_) => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn OverheadTextOverlay.ensure_font(mut o: OverheadTextOverlay) needs { host.Cache } {
+    if o.font is .Some(_) {
+        return
+    }
+    let wanted = o.font_id
+    let first = o.font_for(.Some(wanted))
+    match first {
+        .Some(f) => {
+            o.font = .Some(f)
+            return
+        }
+        .None => {}
+    }
+    match o.font_for(.Some(ui.FONT_BOLD_12)) {
+        .Some(f) => {
+            o.font = .Some(f)
+            if o.fonts.lookup(wanted) is .None {
+                o.font_id = ui.FONT_BOLD_12
+            }
+            return
+        }
+        .None => {}
+    }
+    match o.font_for(.Some(ui.FONT_PLAIN_11)) {
+        .Some(f) => {
+            o.font = .Some(f)
+            if o.fonts.lookup(wanted) is .None {
+                o.font_id = ui.FONT_PLAIN_11
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn OverheadTextOverlay.font_for(mut o: OverheadTextOverlay, id: Option<i32>) -> Option<rs.font.BitmapFont> needs { host.Cache } {
+    let want = match id {
+        .Some(v) => if v > 0 { v } else { o.font_id },
+        .None => o.font_id
+    }
+    match o.fonts.lookup(want) {
+        .Some(f) => return .Some(f),
+        .None => {}
+    }
+    let cache_system = o.cache_system.clone()
+    match rs.font.BitmapFont.try_load(cache_system, want) {
+        .Some(font) => {
+            o.fonts.insert(want, font.clone())
+            .Some(font)
+        }
+        .None => {
+            let default_id = o.font_id
+            if want == default_id {
+                .None
+            } else {
+                o.font_for(.Some(default_id))
+            }
+        }
+    }
+}
+
+priv fn OverheadTextOverlay.ensure_sprite_index(mut o: OverheadTextOverlay) {
+    if o.sprite_index is .Some(_) && o.mod_icon_archive_id >= 0 {
+        return
+    }
+    match o.cache_system.get_index(rs.cache.IDX_DAT2_SPRITES) {
+        .Some(index) => {
+            let owned: rs.cache.CacheIndex = index.to_owned()
+            o.sprite_index = .Some(owned)
+        }
+        .None => {
+            o.sprite_index = .None
+        }
+    }
+    let index_now = o.sprite_index.clone()
+    match index_now {
+        .Some(index) => {
+            if o.mod_icon_archive_id < 0 {
+                o.mod_icon_archive_id = index.get_archive_id("mod_icons")
+            }
+        }
+        .None => {}
+    }
+}

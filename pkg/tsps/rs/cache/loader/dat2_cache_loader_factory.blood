@@ -1,0 +1,1387 @@
+namespace rs.cache.loader
+
+/// Failures from factory construction and loader getters: cache-boundary
+/// failures, archived-bundle validation failures (the original throws), an
+/// unsupported cache type (legacy/dat/classic are dropped), and message
+/// failures (the original's `Error`s).
+@derive(Eq, Show)
+pub enum FactoryError {
+    Cache(rs.cache.CacheError),
+    Archived(rs.config.ArchivedError),
+    UnsupportedCacheType { cache_type: rs.cache.CacheType },
+    NotInitialized,
+    Message(str)
+}
+
+priv const CFG_RS2_BAS: i32 = 32
+priv const CFG_RS2_MAP_SCENES: i32 = 34
+priv const CFG_RS2_MAP_FUNCTIONS: i32 = 36
+priv const IDX_RS2_LOCS: i32 = 16
+priv const IDX_RS2_NPCS: i32 = 18
+priv const IDX_RS2_OBJS: i32 = 19
+priv const IDX_RS2_SEQS: i32 = 20
+priv const IDX_RS2_SPOT_ANIMS: i32 = 21
+priv const IDX_RS2_VARBITS: i32 = 22
+
+fn factory_fail(message: str) -> FactoryError {
+    .Message(message.clone())
+}
+
+// === Factory-local archived loaders (enum/varbit) ===
+// The 1.config-entity unit ships per-kind archived loaders for npc/loc/obj
+// only; enum/varbit archived support lives here with the factory that
+// composes it (no reference fields exist for these kinds), and the seq
+// one lives in custom.animations next to CustomTypesSeqLoader. Decoding
+// uses the tolerant definition decoder where the original is strict.
+
+/// The loader returned for varbits: archived (config archive) or index.
+pub enum FactoryVarBitTypeLoader {
+    Archived(ArchivedVarBitTypeLoader),
+    Index(rs.config.vartype.bit.IndexVarBitTypeLoader)
+}
+
+/// Archived varbit loader: carried varbit files before the native archive.
+pub struct ArchivedVarBitTypeLoader {
+    pub base: rs.config.vartype.bit.ArchiveVarBitTypeLoader,
+    priv sources: std.OrderedMap<i32, rs.config.ArchivedTypeSource>,
+    priv cache: std.OrderedMap<i32, rs.config.vartype.bit.VarBitType>,
+    priv last_generation: i32 = -1,
+    priv archived_count: i32 = 0
+}
+
+pub fn ArchivedVarBitTypeLoader.new(move base: rs.config.vartype.bit.ArchiveVarBitTypeLoader) -> ArchivedVarBitTypeLoader {
+    ArchivedVarBitTypeLoader { base, sources: std.OrderedMap.new(), cache: std.OrderedMap.new() }
+}
+
+pub fn ArchivedVarBitTypeLoader.sync_from(mut l: ArchivedVarBitTypeLoader, registry: rs.config.ArchivedDefinitionRegistry) {
+    let generation: i32 = registry.generation()
+    if l.last_generation == generation {
+        return
+    }
+    l.sources.clear()
+    l.cache.clear()
+    for id in registry.file_ids(.Varbit) {
+        match registry.get_file_source(.Varbit, id) {
+            .Some(source) => {
+                l.sources.insert(id, source)
+            },
+            .None => {},
+        }
+    }
+    l.archived_count = l.base.get_count()
+    for id in l.sources.keys() {
+        if id + 1 > l.archived_count {
+            l.archived_count = id + 1
+        }
+    }
+    l.last_generation = generation
+}
+
+pub fn ArchivedVarBitTypeLoader.load_cloned(mut l: ArchivedVarBitTypeLoader, id: i32) -> rs.config.vartype.bit.VarBitType needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match l.sources.get_view(id) {
+        .Some(source) => {
+            match l.cache.get_view(id) {
+                .Some(cached) => return cached.to_owned(),
+                .None => {},
+            }
+            let source = source.clone()
+            let buf = rs.io.ByteBuffer.of(source.data.view_of())
+            let value: rs.config.vartype.bit.VarBitType = match try rs.config.decode_definition<rs.config.vartype.bit.VarBitType>(id, source.cache_info.clone(), mut buf) {
+                .Ok(value) => value,
+                .Err(e) => fail .Data(e),
+            }
+            l.cache.insert(id, value.clone())
+            value
+        },
+        .None => l.base.load_cloned(id)?,
+    }
+}
+
+pub fn ArchivedVarBitTypeLoader.get_count(l: ArchivedVarBitTypeLoader) -> i32 {
+    let base_count: i32 = l.base.get_count()
+    if l.archived_count > base_count { l.archived_count } else { base_count }
+}
+
+pub fn ArchivedVarBitTypeLoader.clear_cache(mut l: ArchivedVarBitTypeLoader) {
+    l.cache.clear()
+    l.base.clear_cache()
+}
+
+pub fn FactoryVarBitTypeLoader.load_cloned(mut l: FactoryVarBitTypeLoader, id: i32) -> rs.config.vartype.bit.VarBitType needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match move l {
+        .Archived(loader) => {
+            let loader = loader
+            let result = try loader.load_cloned(id)
+            l = .Archived(loader)
+            match result {
+                .Ok(varbit) => varbit,
+                .Err(e) => fail e,
+            }
+        },
+        .Index(loader) => {
+            let loader = loader
+            let result = try loader.load_cloned(id)
+            l = .Index(loader)
+            match result {
+                .Ok(varbit) => varbit,
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn FactoryVarBitTypeLoader.get_count(l: FactoryVarBitTypeLoader) -> i32 {
+    match l {
+        .Archived(loader) => loader.get_count(),
+        .Index(loader) => loader.get_count(),
+    }
+}
+
+pub fn FactoryVarBitTypeLoader.clear_cache(mut l: FactoryVarBitTypeLoader) {
+    match move l {
+        .Archived(loader) => {
+            let loader = loader
+            loader.clear_cache()
+            l = .Archived(loader)
+        },
+        .Index(loader) => {
+            let loader = loader
+            loader.clear_cache()
+            l = .Index(loader)
+        },
+    }
+}
+
+/// Archived enum loader: carried enum files before the deferred native
+/// loader.
+pub struct ArchivedEnumTypeLoader {
+    pub base: rs.config.enumtype.DeferredArchiveEnumTypeLoader,
+    priv sources: std.OrderedMap<i32, rs.config.ArchivedTypeSource>,
+    priv cache: std.OrderedMap<i32, rs.config.enumtype.EnumType>,
+    priv last_generation: i32 = -1,
+    priv archived_count: i32 = 0
+}
+
+pub fn ArchivedEnumTypeLoader.new(move base: rs.config.enumtype.DeferredArchiveEnumTypeLoader) -> ArchivedEnumTypeLoader {
+    ArchivedEnumTypeLoader { base, sources: std.OrderedMap.new(), cache: std.OrderedMap.new() }
+}
+
+pub fn ArchivedEnumTypeLoader.sync_from(mut l: ArchivedEnumTypeLoader, registry: rs.config.ArchivedDefinitionRegistry) {
+    let generation: i32 = registry.generation()
+    if l.last_generation == generation {
+        return
+    }
+    l.sources.clear()
+    l.cache.clear()
+    for id in registry.file_ids(.Enum) {
+        match registry.get_file_source(.Enum, id) {
+            .Some(source) => {
+                l.sources.insert(id, source)
+            },
+            .None => {},
+        }
+    }
+    l.archived_count = l.base.get_count()
+    for id in l.sources.keys() {
+        if id + 1 > l.archived_count {
+            l.archived_count = id + 1
+        }
+    }
+    l.last_generation = generation
+}
+
+pub fn ArchivedEnumTypeLoader.load_cloned(mut l: ArchivedEnumTypeLoader, id: i32) -> rs.config.enumtype.EnumType needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match l.sources.get_view(id) {
+        .Some(source) => {
+            match l.cache.get_view(id) {
+                .Some(cached) => return cached.to_owned(),
+                .None => {},
+            }
+            let source = source.clone()
+            let buf = rs.io.ByteBuffer.of(source.data.view_of())
+            let value: rs.config.enumtype.EnumType = match try rs.config.decode_definition<rs.config.enumtype.EnumType>(id, source.cache_info.clone(), mut buf) {
+                .Ok(value) => value,
+                .Err(e) => fail .Data(e),
+            }
+            l.cache.insert(id, value.clone())
+            value
+        },
+        .None => l.base.load(id)?,
+    }
+}
+
+pub fn ArchivedEnumTypeLoader.get_count(l: ArchivedEnumTypeLoader) -> i32 {
+    let base_count: i32 = l.base.get_count()
+    if l.archived_count > base_count { l.archived_count } else { base_count }
+}
+
+pub fn ArchivedEnumTypeLoader.clear_cache(mut l: ArchivedEnumTypeLoader) {
+    l.cache.clear()
+    l.base.clear_cache()
+}
+
+/// The loader returned for locs: the standard enum loader, or (oldschool
+/// archived path) the custom-definition overlay loader.
+/// A copy of this loader for a second owner.
+pub fn FactoryLocTypeLoader.duplicate(l: FactoryLocTypeLoader) -> FactoryLocTypeLoader {
+    match l {
+        .Standard(s) => .Standard(s.clone()),
+        .Custom(c) => .Custom(c.duplicate()),
+    }
+}
+
+pub enum FactoryLocTypeLoader {
+    Standard(rs.config.loctype.LocTypeLoader),
+    Custom(custom.definitions.CustomLocDefinitionLoader)
+}
+
+pub fn FactoryLocTypeLoader.load_cloned(mut l: FactoryLocTypeLoader, id: i32) -> rs.config.loctype.LocType needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match move l {
+        .Standard(loader) => {
+            let loader = loader
+            let result = try loader.load_cloned(id)
+            l = .Standard(loader)
+            match result {
+                .Ok(loc_type) => loc_type,
+                .Err(e) => fail e,
+            }
+        },
+        .Custom(loader) => {
+            let loader = loader
+            let result = try loader.load_cloned(id)
+            l = .Custom(loader)
+            match result {
+                .Ok(loc_type) => loc_type,
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn FactoryLocTypeLoader.get_count(mut l: FactoryLocTypeLoader) -> i32 {
+    match move l {
+        .Standard(loader) => {
+            let loader = loader
+            let count: i32 = loader.get_count()
+            l = .Standard(loader)
+            count
+        },
+        .Custom(loader) => {
+            let loader = loader
+            let count: i32 = loader.get_count()
+            l = .Custom(loader)
+            count
+        },
+    }
+}
+
+/// Consumes the loader: clears the inner loader's caches.
+pub fn FactoryLocTypeLoader.release(move l: FactoryLocTypeLoader) {
+    match move l {
+        .Standard(loader) => {
+            let loader = loader
+            loader.clear_cache()
+        }
+        .Custom(loader) => {
+            let loader = loader
+            loader.clear_cache()
+            custom.definitions.CustomDefinitionStore.release(move loader.store)
+        }
+    }
+}
+
+pub fn FactoryLocTypeLoader.clear_cache(mut l: FactoryLocTypeLoader) {
+    match move l {
+        .Standard(loader) => {
+            let loader = loader
+            loader.clear_cache()
+            l = .Standard(loader)
+        },
+        .Custom(loader) => {
+            let loader = loader
+            loader.clear_cache()
+            l = .Custom(loader)
+        },
+    }
+}
+
+/// The loader returned for spotanims: custom-types (archive) or index.
+pub enum FactorySpotAnimTypeLoader {
+    Custom(custom.animations.CustomTypesSpotAnimLoader),
+    Index(rs.config.spotanimtype.IndexSpotAnimTypeLoader)
+}
+
+/// Consumes the loader, dropping whichever backing loader it holds.
+/// For callers replacing `app.spot_anim_type_loader` wholesale.
+pub fn FactorySpotAnimTypeLoader.release(move l: FactorySpotAnimTypeLoader) {
+    match move l {
+        .Custom(_) => {},
+        .Index(_) => {},
+    }
+}
+
+pub fn FactorySpotAnimTypeLoader.load_cloned(mut l: FactorySpotAnimTypeLoader, anims: custom.animations.CustomAnimationRegistry, id: i32) -> rs.config.spotanimtype.SpotAnimType needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match move l {
+        .Custom(loader) => {
+            let loader = loader
+            let result = try loader.load_cloned(anims, id)
+            l = .Custom(loader)
+            match result {
+                .Ok(spotanim) => spotanim,
+                .Err(e) => fail e,
+            }
+        },
+        .Index(loader) => {
+            let loader = loader
+            let result = try loader.load_cloned(id)
+            l = .Index(loader)
+            match result {
+                .Ok(spotanim) => spotanim,
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn FactorySpotAnimTypeLoader.get_count(l: FactorySpotAnimTypeLoader) -> i32 {
+    match l {
+        .Custom(loader) => loader.get_count(),
+        .Index(loader) => loader.get_count(),
+    }
+}
+
+pub fn FactorySpotAnimTypeLoader.clear_cache(mut l: FactorySpotAnimTypeLoader) {
+    match move l {
+        .Custom(loader) => {
+            let loader = loader
+            loader.clear_cache()
+            l = .Custom(loader)
+        },
+        .Index(loader) => {
+            let loader = loader
+            loader.clear_cache()
+            l = .Index(loader)
+        },
+    }
+}
+
+// Bastypes use the unified `rs.config.bastype.BasTypeLoader` enum
+// (archive on RS2 rev 530+ caches, dummy blanks elsewhere).
+
+priv struct ArchivedLoaders {
+    priv view: custom.archives.DefinitionArchiveView,
+    priv npc: custom.definitions.CustomNpcDefinitionLoader,
+    priv loc: custom.definitions.CustomLocDefinitionLoader,
+    priv obj: custom.definitions.CustomObjDefinitionLoader,
+    priv seq: custom.animations.ArchivedSeqTypeLoader,
+    priv npc_archive: rs.cache.Archive,
+    priv loc_archive: rs.cache.Archive,
+    priv obj_archive: rs.cache.Archive,
+    priv seq_archive: rs.cache.Archive,
+    priv npc_count: i32,
+    priv loc_count: i32,
+    priv obj_count: i32,
+    priv native_seq_count: i32
+}
+
+fn archive_file_data(move archive: rs.cache.Archive, id: i32) -> Option<Vec<u8>> {
+    let archive = archive
+    match archive.get_file(id) {
+        .Some(file) => .Some(file.data.clone()),
+        .None => .None,
+    }
+}
+
+pub fn ArchivedLoaders.count_for(l: ArchivedLoaders, kind: rs.config.ArchivedDefinitionKind) -> i32 {
+    match kind {
+        .Npc => l.npc_count,
+        .Loc => l.loc_count,
+        .Obj => l.obj_count,
+        .Seq => l.native_seq_count,
+    }
+}
+
+fn push_current_snapshot(mut out: Vec<rs.config.CurrentDefinition>, kind: rs.config.ArchivedDefinitionKind, id: i32, mut l: ArchivedLoaders) -> () needs { host.Cache, host.Log, host.Clock } {
+    if id < 0 || id >= l.count_for(kind) {
+        return
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].kind == kind && out[i].id == id {
+            return
+        }
+        i += 1
+    }
+    let name: str = match kind {
+        .Seq => "",
+        .Npc => match try l.npc.base.load_cloned(id) {
+            .Ok(t) => t.name.clone(),
+            .Err(_) => "",
+        },
+        .Loc => match try l.loc.base.load_cloned(id) {
+            .Ok(t) => t.name.clone(),
+            .Err(_) => "",
+        },
+        .Obj => match try l.obj.base.load(id) {
+            .Ok(t) => t.name.clone(),
+            .Err(_) => "",
+        },
+    }
+    let data: Option<Vec<u8>> = match kind {
+        .Npc => archive_file_data(l.npc_archive.clone(), id),
+        .Loc => archive_file_data(l.loc_archive.clone(), id),
+        .Obj => archive_file_data(l.obj_archive.clone(), id),
+        .Seq => archive_file_data(l.seq_archive.clone(), id),
+    }
+    out.push(rs.config.CurrentDefinition { kind, id, name, data })
+}
+
+pub fn ArchivedLoaders.current_snapshots(mut l: ArchivedLoaders, bundles: Vec<rs.config.ArchivedDefinitionBundle>) -> Vec<rs.config.CurrentDefinition> needs { host.Cache, host.Log, host.Clock } {
+    let out: Vec<rs.config.CurrentDefinition> = []
+    for bundle in bundles.view_of() {
+        for row in bundle.definitions.view_of() {
+            push_current_snapshot(mut out, row.kind, row.id, mut l)
+        }
+        for row in bundle.natives.view_of() {
+            push_current_snapshot(mut out, row.kind, row.id, mut l)
+        }
+    }
+    out
+}
+
+pub fn ArchivedLoaders.sync(mut l: ArchivedLoaders, store: custom.archives.ArchivedDefinitionStore) -> () needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    let generation: i32 = store.generation()
+    if l.view.seen_generation() == generation {
+        return
+    }
+    let bundles: Vec<rs.config.ArchivedDefinitionBundle> = store.get_definition_archives()
+    let snapshots: Vec<rs.config.CurrentDefinition> = l.current_snapshots(bundles.clone())
+    match try l.view.sync(store, snapshots) {
+        .Ok(()) => {},
+        .Err(e) => fail .Archived(e),
+    }
+    l.npc.base.sync_from(l.view.registry.clone())
+    l.loc.base.sync_from(l.view.registry.clone())
+    match move l.obj.base.base {
+        .Archived(loader) => {
+            let loader = loader
+            loader.sync_from(l.view.registry.clone())
+            l.obj.base.base = .Archived(loader)
+        },
+        other => {
+            l.obj.base.base = other
+        },
+    }
+    l.seq.sync_from(l.view.registry.clone())
+}
+
+/// The dat2 cache loader factory (`Dat2CacheLoaderFactory` in the
+/// original): builds every typed loader from the opened cache indexes,
+/// with the server-sent custom registries held as shared handles. Legacy
+/// and dat factories are dropped; non-dat2 caches fail in
+/// `get_cache_loader_factory`. Getters construct once and return clones
+/// (custom wrappers are rebuilt per call around cloned bases and shared
+/// registry handles), syncing archived sources on every call.
+pub struct Dat2CacheLoaderFactory {
+    pub cache_info: rs.cache.CacheInfo,
+    pub cache_type: rs.cache.CacheType,
+    pub cache_system: rs.cache.CacheSystem,
+    pub definition_archives: custom.archives.ArchivedDefinitionStore,
+    pub custom_definitions: custom.definitions.CustomDefinitionStore,
+    pub custom_items: custom.items.CustomItemRegistry,
+    pub custom_models: custom.items.CustomModelRegistry,
+    pub custom_animations: custom.animations.CustomAnimationRegistry,
+    pub sampled_animations: custom.animations.SampledAnimationRegistry,
+    pub gear_visuals: custom.items.GearVisualRegistry,
+    pub npc_overrides: custom.npcs.NpcModelOverrideRegistry,
+    priv archived_loaders: Option<ArchivedLoaders>,
+    priv underlay_type_loader: Option<rs.config.floortype.ArchiveUnderlayFloorTypeLoader>,
+    priv overlay_type_loader: Option<rs.config.floortype.ArchiveOverlayFloorTypeLoader>,
+    priv varbit_archived_loader: Option<ArchivedVarBitTypeLoader>,
+    priv varbit_index_loader: Option<rs.config.vartype.bit.IndexVarBitTypeLoader>,
+    priv varc_int_type_loader: Option<rs.config.vartype.VarcIntTypeLoader>,
+    priv loc_standard_loader: Option<rs.config.loctype.LocTypeLoader>,
+    priv npc_standard_loader: Option<rs.config.npctype.NpcTypeLoader>,
+    priv obj_postprocessed_loader: Option<rs.config.objtype.PostProcessedObjTypeLoader>,
+    priv seq_base_loader: Option<rs.config.seqtype.SeqTypeLoader>,
+    priv spot_custom_loader: Option<custom.animations.CustomTypesSpotAnimLoader>,
+    priv spot_index_loader: Option<rs.config.spotanimtype.IndexSpotAnimTypeLoader>,
+    priv bas_archive_loader: Option<rs.config.bastype.ArchiveBasTypeLoader>,
+    priv param_type_loader: Option<rs.config.paramtype.ArchiveParamTypeLoader>,
+    priv idk_type_loader: Option<rs.config.idktype.ArchiveIdkTypeLoader>,
+    priv inv_type_loader: Option<rs.config.invtype.DeferredArchiveInvTypeLoader>,
+    priv enum_type_loader: Option<ArchivedEnumTypeLoader>,
+    priv struct_type_loader: Option<rs.config.structtype.ArchiveStructTypeLoader>,
+    priv texture_loader: Option<rs.texture.TextureLoader>,
+    priv world_entity_type_loader: Option<rs.config.worldentitytype.ArchiveWorldEntityTypeLoader>,
+    priv map_file_loader: Option<rs.map.MapFileLoader>,
+    priv map_scenes: Option<Vec<Option<rs.sprite.IndexedSprite>>>
+}
+
+pub fn Dat2CacheLoaderFactory.new(cache_info: rs.cache.CacheInfo, cache_type: rs.cache.CacheType, cache_system: rs.cache.CacheSystem) -> Dat2CacheLoaderFactory {
+    Dat2CacheLoaderFactory {
+        cache_info: cache_info.clone(),
+        cache_type,
+        cache_system: cache_system.clone(),
+        definition_archives: custom.archives.ArchivedDefinitionStore.new(),
+        custom_definitions: custom.definitions.CustomDefinitionStore.new(),
+        custom_items: custom.items.CustomItemRegistry.new(),
+        custom_models: custom.items.CustomModelRegistry.new(),
+        custom_animations: custom.animations.CustomAnimationRegistry.new(),
+        sampled_animations: custom.animations.SampledAnimationRegistry.new(),
+        gear_visuals: custom.items.GearVisualRegistry.new(),
+        npc_overrides: custom.npcs.NpcModelOverrideRegistry.new(),
+        archived_loaders: .None,
+        underlay_type_loader: .None,
+        overlay_type_loader: .None,
+        varbit_archived_loader: .None,
+        varbit_index_loader: .None,
+        varc_int_type_loader: .None,
+        loc_standard_loader: .None,
+        npc_standard_loader: .None,
+        obj_postprocessed_loader: .None,
+        seq_base_loader: .None,
+        spot_custom_loader: .None,
+        spot_index_loader: .None,
+        bas_archive_loader: .None,
+        param_type_loader: .None,
+        idk_type_loader: .None,
+        inv_type_loader: .None,
+        enum_type_loader: .None,
+        struct_type_loader: .None,
+        texture_loader: .None,
+        world_entity_type_loader: .None,
+        map_file_loader: .None,
+        map_scenes: .None,
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.is_index_configs(f: Dat2CacheLoaderFactory) -> bool {
+    f.cache_info.game == .Runescape && f.cache_info.revision >= 488
+}
+
+pub fn Dat2CacheLoaderFactory.is_old_school(f: Dat2CacheLoaderFactory) -> bool {
+    f.cache_info.game == .Oldschool
+}
+
+pub fn Dat2CacheLoaderFactory.index_by_id(f: Dat2CacheLoaderFactory, id: i32) -> rs.cache.CacheIndex fails { FactoryError } {
+    match try f.cache_system.expect_index(id) {
+        .Ok(index) => index.to_owned(),
+        .Err(e) => fail .Cache(e),
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.config_index(f: Dat2CacheLoaderFactory) -> rs.cache.CacheIndex fails { FactoryError } {
+    f.index_by_id(rs.cache.IDX_DAT2_CONFIGS)?
+}
+
+pub fn Dat2CacheLoaderFactory.config_archive(f: Dat2CacheLoaderFactory, archive_id: i32) -> rs.cache.Archive needs { host.Cache } fails { FactoryError } {
+    let configs = f.config_index()?
+    match try configs.get_archive(archive_id, []) {
+        .Ok(archive) => archive,
+        .Err(e) => fail .Cache(e),
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.build_archived_loaders(f: Dat2CacheLoaderFactory) -> ArchivedLoaders needs { host.Cache } fails { FactoryError } {
+    let configs = f.config_index()?
+    let npc_archive = match try configs.get_archive(rs.cache.CFG_DAT2_NPCS, []) {
+        .Ok(a) => a,
+        .Err(e) => fail .Cache(e),
+    }
+    let loc_archive = match try configs.get_archive(rs.cache.CFG_DAT2_LOCS, []) {
+        .Ok(a) => a,
+        .Err(e) => fail .Cache(e),
+    }
+    let obj_archive = match try configs.get_archive(rs.cache.CFG_DAT2_OBJS, []) {
+        .Ok(a) => a,
+        .Err(e) => fail .Cache(e),
+    }
+    let seq_archive = match try configs.get_archive(rs.cache.CFG_DAT2_SEQS, []) {
+        .Ok(a) => a,
+        .Err(e) => fail .Cache(e),
+    }
+    let native_npc = rs.config.npctype.ArchiveNpcTypeLoader.new(f.cache_info.clone(), npc_archive.clone())
+    let native_loc = rs.config.loctype.ArchiveLocTypeLoader.new(f.cache_info.clone(), loc_archive.clone())
+    let native_obj = rs.config.objtype.ArchiveObjTypeLoader.new(f.cache_info.clone(), obj_archive.clone())
+    let native_seq = rs.config.seqtype.ArchiveSeqTypeLoader.new(f.cache_info.clone(), seq_archive.clone())
+    let npc_count: i32 = native_npc.get_count()
+    let loc_count: i32 = native_loc.get_count()
+    let obj_count: i32 = native_obj.get_count()
+    let native_seq_count: i32 = native_seq.get_count()
+    let archived_obj = rs.config.ArchivedObjTypeLoader.new(move native_obj)
+    let postprocessed = rs.config.objtype.PostProcessedObjTypeLoader.new(rs.config.objtype.ObjTypeLoader.Archived(archived_obj))
+    let context = rs.config.ArchivedDefinitionContext {
+        cache_info: f.cache_info.clone(),
+        npc_count,
+        loc_count,
+        obj_count,
+        seq_count: .Some(native_seq_count),
+    }
+    let view: custom.archives.DefinitionArchiveView = match try custom.archives.DefinitionArchiveView.new(move context) {
+        .Ok(view) => view,
+        .Err(e) => fail .Archived(e),
+    }
+    ArchivedLoaders {
+        view,
+        npc: custom.definitions.CustomNpcDefinitionLoader.new(
+            rs.config.ArchivedNpcTypeLoader.new(move native_npc),
+            f.custom_definitions.share(),
+        ),
+        loc: custom.definitions.CustomLocDefinitionLoader.new(
+            rs.config.ArchivedLocTypeLoader.new(move native_loc),
+            f.custom_definitions.share(),
+        ),
+        obj: custom.definitions.CustomObjDefinitionLoader.new(
+            move postprocessed,
+            f.custom_definitions.share(),
+        ),
+        seq: custom.animations.ArchivedSeqTypeLoader.new(move native_seq),
+        npc_archive,
+        loc_archive,
+        obj_archive,
+        seq_archive,
+        npc_count,
+        loc_count,
+        obj_count,
+        native_seq_count,
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.sync_archived(mut f: Dat2CacheLoaderFactory) -> () needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    if !f.is_old_school() {
+        return
+    }
+    if f.archived_loaders.is_none() {
+        let loaders = f.build_archived_loaders()?
+        let old_archived_loaders = move f.archived_loaders
+        f.archived_loaders = .Some(loaders)
+        match move old_archived_loaders {
+            .Some(stale) => release_archived_loaders(move stale),
+            .None => {}
+        }
+    }
+    let old_archived = move f.archived_loaders
+    match old_archived {
+        .Some(loaders) => {
+            let loaders = loaders
+            let archives: custom.archives.ArchivedDefinitionStore = f.definition_archives.share()
+            let result = try loaders.sync(archives)
+            custom.archives.ArchivedDefinitionStore.release(move archives)
+            f.archived_loaders = .Some(loaders)
+            match result {
+                .Ok(()) => {},
+                .Err(e) => fail e,
+            }
+        },
+        .None => {
+            f.archived_loaders = .None
+            fail factory_fail("archived loaders unavailable")
+        },
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_archived_file(mut f: Dat2CacheLoaderFactory, kind: rs.config.ArchivedFileKind, id: i32) -> Option<Vec<u8>> needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    if !f.definition_archives.has_definition_archives() || !f.is_old_school() {
+        return .None
+    }
+    f.sync_archived()?
+    match f.archived_loaders {
+        .Some(loaders) => loaders.view.registry.get_file(kind, id),
+        .None => .None,
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_archived_db_rows(mut f: Dat2CacheLoaderFactory) -> Option<rs.config.ArchivedDefinitionRegistry> needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    if !f.definition_archives.has_definition_archives() || !f.is_old_school() {
+        return .None
+    }
+    f.sync_archived()?
+    match f.archived_loaders {
+        .Some(loaders) => {
+            if loaders.view.registry.file_ids(.Dbrow).is_empty() {
+                .None
+            } else {
+                .Some(loaders.view.registry.clone())
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_underlay_type_loader(mut f: Dat2CacheLoaderFactory) -> rs.config.floortype.ArchiveUnderlayFloorTypeLoader needs { host.Cache } fails { FactoryError } {
+    match f.underlay_type_loader.clone() {
+        .Some(loader) => loader,
+        .None => {
+            let archive = f.config_archive(rs.cache.CFG_DAT2_UNDERLAYS)?
+            let loader = rs.config.floortype.ArchiveUnderlayFloorTypeLoader.new(f.cache_info.clone(), archive)
+            f.underlay_type_loader = .Some(loader.clone())
+            loader
+        },
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_overlay_type_loader(mut f: Dat2CacheLoaderFactory) -> rs.config.floortype.ArchiveOverlayFloorTypeLoader needs { host.Cache } fails { FactoryError } {
+    match f.overlay_type_loader.clone() {
+        .Some(loader) => loader,
+        .None => {
+            let archive = f.config_archive(rs.cache.CFG_DAT2_OVERLAYS)?
+            let loader = rs.config.floortype.ArchiveOverlayFloorTypeLoader.new(f.cache_info.clone(), archive)
+            f.overlay_type_loader = .Some(loader.clone())
+            loader
+        },
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_varc_int_type_loader(mut f: Dat2CacheLoaderFactory) -> rs.config.vartype.VarcIntTypeLoader needs { host.Cache } fails { FactoryError } {
+    match f.varc_int_type_loader.clone() {
+        .Some(loader) => loader,
+        .None => {
+            let archive = f.config_archive(rs.cache.CFG_DAT2_VAR_CLIENT)?
+            let loader: rs.config.vartype.VarcIntTypeLoader = .Archive(rs.config.vartype.ArchiveVarcIntTypeLoader.new(f.cache_info.clone(), archive))
+            f.varc_int_type_loader = .Some(loader.clone())
+            loader
+        },
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_param_type_loader(mut f: Dat2CacheLoaderFactory) -> rs.config.paramtype.ArchiveParamTypeLoader needs { host.Cache } fails { FactoryError } {
+    match f.param_type_loader.clone() {
+        .Some(loader) => loader,
+        .None => {
+            let archive = f.config_archive(rs.cache.CFG_DAT2_PARAMS)?
+            let loader = rs.config.paramtype.ArchiveParamTypeLoader.new(f.cache_info.clone(), archive)
+            f.param_type_loader = .Some(loader.clone())
+            loader
+        },
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_idk_type_loader(mut f: Dat2CacheLoaderFactory) -> rs.config.idktype.ArchiveIdkTypeLoader needs { host.Cache } fails { FactoryError } {
+    match f.idk_type_loader.clone() {
+        .Some(loader) => loader,
+        .None => {
+            let archive = f.config_archive(rs.cache.CFG_DAT2_IDENTKITS)?
+            let loader = rs.config.idktype.ArchiveIdkTypeLoader.new(f.cache_info.clone(), archive)
+            f.idk_type_loader = .Some(loader.clone())
+            loader
+        },
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_var_bit_type_loader(mut f: Dat2CacheLoaderFactory) -> FactoryVarBitTypeLoader needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    if f.is_index_configs() {
+        match f.varbit_index_loader.clone() {
+            .Some(loader) => return .Index(loader),
+            .None => {},
+        }
+        let index = f.index_by_id(IDX_RS2_VARBITS)?
+        let loader = rs.config.vartype.bit.IndexVarBitTypeLoader.new(f.cache_info.clone(), index)
+        f.varbit_index_loader = .Some(loader.clone())
+        return .Index(loader)
+    }
+    f.sync_archived()?
+    match f.varbit_archived_loader.clone() {
+        .Some(loader) => {
+            let loader = loader
+            match f.archived_loaders {
+                .Some(loaders) => {
+                    loader.sync_from(loaders.view.registry.clone())
+                },
+                .None => {},
+            }
+            f.varbit_archived_loader = .Some(loader.clone())
+            .Archived(loader)
+        },
+        .None => {
+            let archive = f.config_archive(rs.cache.CFG_DAT2_VARBITS)?
+            let native = rs.config.vartype.bit.ArchiveVarBitTypeLoader.new(f.cache_info.clone(), archive)
+            let loader = ArchivedVarBitTypeLoader.new(move native)
+            match f.archived_loaders {
+                .Some(loaders) => {
+                    loader.sync_from(loaders.view.registry.clone())
+                },
+                .None => {},
+            }
+            f.varbit_archived_loader = .Some(loader.clone())
+            .Archived(loader)
+        },
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_loc_type_loader(mut f: Dat2CacheLoaderFactory) -> FactoryLocTypeLoader needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    if f.is_old_school() {
+        f.sync_archived()?
+        match f.archived_loaders {
+            .Some(loaders) => {
+                return .Custom(custom.definitions.CustomLocDefinitionLoader.new(
+                    loaders.loc.base.clone(),
+                    f.custom_definitions.share(),
+                ))
+            },
+            .None => fail factory_fail("archived loc loader unavailable"),
+        }
+    }
+    match f.loc_standard_loader.clone() {
+        .Some(loader) => return .Standard(loader),
+        .None => {},
+    }
+    let loader: rs.config.loctype.LocTypeLoader = if f.is_index_configs() {
+        let index = f.index_by_id(IDX_RS2_LOCS)?
+        .Index(rs.config.loctype.IndexLocTypeLoader.new(f.cache_info.clone(), index))
+    } else {
+        let archive = f.config_archive(rs.cache.CFG_DAT2_LOCS)?
+        .Archive(rs.config.loctype.ArchiveLocTypeLoader.new(f.cache_info.clone(), archive))
+    }
+    f.loc_standard_loader = .Some(loader.clone())
+    .Standard(loader)
+}
+
+pub fn Dat2CacheLoaderFactory.get_npc_type_loader(mut f: Dat2CacheLoaderFactory) -> custom.npcs.CustomNpcTypeLoader needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    if f.is_old_school() {
+        f.sync_archived()?
+        match f.archived_loaders {
+            .Some(loaders) => {
+                return custom.npcs.CustomNpcTypeLoader.new(
+                    .CustomDefinition(custom.definitions.CustomNpcDefinitionLoader.new(
+                        loaders.npc.base.clone(),
+                        f.custom_definitions.share(),
+                    )),
+                    f.npc_overrides.share(),
+                )
+            },
+            .None => fail factory_fail("archived npc loader unavailable"),
+        }
+    }
+    match f.npc_standard_loader.clone() {
+        .Some(loader) => {
+            return custom.npcs.CustomNpcTypeLoader.new(.Standard(loader), f.npc_overrides.share())
+        },
+        .None => {},
+    }
+    let loader: rs.config.npctype.NpcTypeLoader = if f.is_index_configs() {
+        let index = f.index_by_id(IDX_RS2_NPCS)?
+        .Index(rs.config.npctype.IndexNpcTypeLoader.new(f.cache_info.clone(), index))
+    } else {
+        let archive = f.config_archive(rs.cache.CFG_DAT2_NPCS)?
+        .Archive(rs.config.npctype.ArchiveNpcTypeLoader.new(f.cache_info.clone(), archive))
+    }
+    f.npc_standard_loader = .Some(loader.clone())
+    custom.npcs.CustomNpcTypeLoader.new(.Standard(loader), f.npc_overrides.share())
+}
+
+pub fn Dat2CacheLoaderFactory.get_obj_type_loader(mut f: Dat2CacheLoaderFactory) -> custom.items.CustomObjTypeLoader needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    if f.is_old_school() {
+        f.sync_archived()?
+        match f.archived_loaders {
+            .Some(loaders) => {
+                return custom.items.CustomObjTypeLoader.new(
+                    .CustomDefinition(custom.definitions.CustomObjDefinitionLoader.new(
+                        loaders.obj.base.clone(),
+                        f.custom_definitions.share(),
+                    )),
+                    f.cache_info.clone(),
+                    f.custom_items.share(),
+                )
+            },
+            .None => fail factory_fail("archived obj loader unavailable"),
+        }
+    }
+    match f.obj_postprocessed_loader.clone() {
+        .Some(loader) => {
+            return custom.items.CustomObjTypeLoader.new(
+                .PostProcessed(loader),
+                f.cache_info.clone(),
+                f.custom_items.share(),
+            )
+        },
+        .None => {},
+    }
+    let base: rs.config.objtype.ObjTypeLoader = if f.is_index_configs() {
+        let index = f.index_by_id(IDX_RS2_OBJS)?
+        .Index(rs.config.objtype.IndexObjTypeLoader.new(f.cache_info.clone(), index))
+    } else {
+        let archive = f.config_archive(rs.cache.CFG_DAT2_OBJS)?
+        .Archive(rs.config.objtype.ArchiveObjTypeLoader.new(f.cache_info.clone(), archive))
+    }
+    let loader = rs.config.objtype.PostProcessedObjTypeLoader.new(base)
+    f.obj_postprocessed_loader = .Some(loader.clone())
+    custom.items.CustomObjTypeLoader.new(
+        .PostProcessed(loader),
+        f.cache_info.clone(),
+        f.custom_items.share(),
+    )
+}
+
+pub fn Dat2CacheLoaderFactory.get_seq_type_loader(mut f: Dat2CacheLoaderFactory) -> custom.animations.CustomSeqTypeLoader needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    if f.is_old_school() {
+        f.sync_archived()?
+        match f.archived_loaders {
+            .Some(loaders) => {
+                let base = custom.animations.CustomTypesSeqLoader.new(
+                    .Archived(loaders.seq.clone()),
+                    f.cache_info.clone(),
+                )
+                let loader = custom.animations.CustomSeqTypeLoader.with_custom_source(
+                    move base,
+                    f.cache_info.clone(),
+                    loaders.native_seq_count,
+                )
+                let ids: Vec<i32> = loaders.view.registry.get_source_ids(.Seq)
+                for fid in loaders.seq_archive.file_ids.view_of() {
+                    if fid >= loaders.native_seq_count && !ids.contains(fid) {
+                        ids.push(fid)
+                    }
+                }
+                loader.set_archived_seq_ids(move ids, loaders.native_seq_count)
+                return loader
+            },
+            .None => fail factory_fail("archived seq loader unavailable"),
+        }
+    }
+    match f.seq_base_loader.clone() {
+        .Some(base) => {
+            let types = custom.animations.CustomTypesSeqLoader.new(move base, f.cache_info.clone())
+            return custom.animations.CustomSeqTypeLoader.new(move types, f.cache_info.clone())
+        },
+        .None => {},
+    }
+    let base: rs.config.seqtype.SeqTypeLoader = if f.is_index_configs() {
+        let index = f.index_by_id(IDX_RS2_SEQS)?
+        .Index(rs.config.seqtype.IndexSeqTypeLoader.new(f.cache_info.clone(), index))
+    } else {
+        let archive = f.config_archive(rs.cache.CFG_DAT2_SEQS)?
+        .Archive(rs.config.seqtype.ArchiveSeqTypeLoader.new(f.cache_info.clone(), archive))
+    }
+    f.seq_base_loader = .Some(base.clone())
+    let types = custom.animations.CustomTypesSeqLoader.new(move base, f.cache_info.clone())
+    custom.animations.CustomSeqTypeLoader.new(move types, f.cache_info.clone())
+}
+
+pub fn Dat2CacheLoaderFactory.get_spot_anim_type_loader(mut f: Dat2CacheLoaderFactory) -> FactorySpotAnimTypeLoader needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    if f.is_index_configs() {
+        match f.spot_index_loader.clone() {
+            .Some(loader) => return .Index(loader),
+            .None => {},
+        }
+        let index = f.index_by_id(IDX_RS2_SPOT_ANIMS)?
+        let loader = rs.config.spotanimtype.IndexSpotAnimTypeLoader.new(f.cache_info.clone(), index)
+        f.spot_index_loader = .Some(loader.clone())
+        return .Index(loader)
+    }
+    match f.spot_custom_loader.clone() {
+        .Some(loader) => return .Custom(loader),
+        .None => {},
+    }
+    let archive = f.config_archive(rs.cache.CFG_DAT2_SPOT_ANIMS)?
+    let native = rs.config.spotanimtype.ArchiveSpotAnimTypeLoader.new(f.cache_info.clone(), archive)
+    let loader = custom.animations.CustomTypesSpotAnimLoader.new(move native, f.cache_info.clone())
+    f.spot_custom_loader = .Some(loader.clone())
+    .Custom(loader)
+}
+
+pub fn Dat2CacheLoaderFactory.get_bas_type_loader(mut f: Dat2CacheLoaderFactory) -> rs.config.bastype.BasTypeLoader needs { host.Cache, host.Log } fails { FactoryError } {
+    if f.cache_info.game == .Runescape && f.cache_info.revision >= 530 {
+        match f.bas_archive_loader.clone() {
+            .Some(loader) => return .Archive(loader),
+            .None => {},
+        }
+        match try f.config_archive(CFG_RS2_BAS) {
+            .Ok(archive) => {
+                let loader = rs.config.bastype.ArchiveBasTypeLoader.new(f.cache_info.clone(), archive)
+                f.bas_archive_loader = .Some(loader.clone())
+                return .Archive(loader)
+            },
+            .Err(e) => {
+                host.Log.line("Failed to load bastype archive: $e")
+            },
+        }
+    }
+    .Dummy(rs.config.bastype.DummyBasTypeLoader.new(f.cache_info.clone()))
+}
+
+pub fn Dat2CacheLoaderFactory.get_inv_type_loader(mut f: Dat2CacheLoaderFactory) -> Option<rs.config.invtype.DeferredArchiveInvTypeLoader> needs { host.Cache } fails { FactoryError } {
+    let configs = f.config_index()?
+    if !configs.archive_exists(rs.cache.CFG_DAT2_INV) {
+        return .None
+    }
+    let loader: rs.config.invtype.DeferredArchiveInvTypeLoader = match f.inv_type_loader.clone() {
+        .Some(loader) => loader,
+        .None => rs.config.invtype.DeferredArchiveInvTypeLoader.new(f.cache_info.clone()),
+    }
+    if !loader.ready {
+        match try configs.get_archive(rs.cache.CFG_DAT2_INV, []) {
+            .Ok(archive) => {
+                rs.config.invtype.DeferredArchiveInvTypeLoader.set_archive(mut loader, archive.clone())
+            },
+            .Err(.GroupMissing { index, archive }) => {
+                host.Cache.request(index, archive)
+            },
+            .Err(e) => fail .Cache(e),
+        }
+    }
+    f.inv_type_loader = .Some(loader.clone())
+    .Some(loader)
+}
+
+pub fn Dat2CacheLoaderFactory.get_enum_type_loader(mut f: Dat2CacheLoaderFactory) -> Option<ArchivedEnumTypeLoader> needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    let configs = f.config_index()?
+    if !configs.archive_exists(rs.cache.CFG_DAT2_ENUMS) {
+        return .None
+    }
+    f.sync_archived()?
+    let loader: ArchivedEnumTypeLoader = match f.enum_type_loader.clone() {
+        .Some(loader) => loader,
+        .None => ArchivedEnumTypeLoader.new(
+            rs.config.enumtype.DeferredArchiveEnumTypeLoader.new(f.cache_info.clone()),
+        ),
+    }
+    match f.archived_loaders {
+        .Some(loaders) => {
+            loader.sync_from(loaders.view.registry.clone())
+        },
+        .None => {},
+    }
+    if !loader.base.ready {
+        match try configs.get_archive(rs.cache.CFG_DAT2_ENUMS, []) {
+            .Ok(archive) => {
+                loader.base.set_archive(archive.clone())
+            },
+            .Err(.GroupMissing { index, archive }) => {
+                host.Cache.request(index, archive)
+            },
+            .Err(e) => fail .Cache(e),
+        }
+    }
+    f.enum_type_loader = .Some(loader.clone())
+    .Some(loader)
+}
+
+pub fn Dat2CacheLoaderFactory.get_struct_type_loader(mut f: Dat2CacheLoaderFactory) -> Option<rs.config.structtype.ArchiveStructTypeLoader> needs { host.Cache, host.Log } fails { FactoryError } {
+    if !f.is_old_school() {
+        return .None
+    }
+    match f.struct_type_loader.clone() {
+        .Some(loader) => return .Some(loader),
+        .None => {},
+    }
+    match try f.config_archive(rs.cache.CFG_OSRS_STRUCT) {
+        .Ok(archive) => {
+            let loader = rs.config.structtype.ArchiveStructTypeLoader.new(f.cache_info.clone(), archive)
+            f.struct_type_loader = .Some(loader.clone())
+            .Some(loader)
+        },
+        .Err(e) => {
+            host.Log.line("Failed to load struct archive: $e")
+            .None
+        },
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_world_entity_type_loader(mut f: Dat2CacheLoaderFactory) -> Option<rs.config.worldentitytype.ArchiveWorldEntityTypeLoader> needs { host.Cache, host.Log } fails { FactoryError } {
+    match f.world_entity_type_loader.clone() {
+        .Some(loader) => return .Some(loader),
+        .None => {},
+    }
+    match try f.config_archive(rs.cache.CFG_OSRS_WORLD_ENTITY) {
+        .Ok(archive) => {
+            let loader = rs.config.worldentitytype.ArchiveWorldEntityTypeLoader.new(f.cache_info.clone(), archive)
+            f.world_entity_type_loader = .Some(loader.clone())
+            .Some(loader)
+        },
+        .Err(_) => .None,
+    }
+}
+
+fn clone_texture_loader(loader: rs.texture.TextureLoader) -> rs.texture.TextureLoader {
+    match loader {
+        .Sprite(s) => .Sprite(rs.texture.SpriteTextureLoader.new(s.sprite_index.clone(), s.texture_ids.clone(), s.definitions.clone())),
+        .Gear(g) => .Gear(Box.new(custom.items.GearTextureLoader.new(clone_texture_loader(g.view().base), g.view().gear.share()))),
+    }
+}
+
+/// Gives a texture loader back, releasing any gear-visual handle inside
+/// it (the linear counterpart of `clone_texture_loader` above).
+fn release_texture_loader(move loader: rs.texture.TextureLoader) {
+    match loader {
+        .Sprite(_) => {},
+        .Gear(g) => {
+            let gl = g.into_inner()
+            custom.items.GearVisualRegistry.release(move gl.gear)
+            release_texture_loader(move gl.base)
+        },
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_texture_loader(mut f: Dat2CacheLoaderFactory) -> rs.texture.TextureLoader needs { host.Cache } fails { FactoryError } {
+    let cached: Option<rs.texture.TextureLoader> = match f.texture_loader {
+        .Some(loader) => .Some(clone_texture_loader(loader)),
+        .None => .None,
+    }
+    match cached {
+        .Some(loader) => loader,
+        .None => {
+            let texture_index = f.index_by_id(rs.cache.IDX_DAT2_TEXTURES)?
+            let sprite_index = f.index_by_id(rs.cache.IDX_DAT2_SPRITES)?
+            let is_simplified = f.is_old_school() && f.cache_info.revision >= 233
+            let sprite_loader: rs.texture.SpriteTextureLoader = match try rs.texture.SpriteTextureLoader.load(texture_index, sprite_index, is_simplified) {
+                .Ok(loader) => loader,
+                .Err(e) => fail .Cache(e),
+            }
+            let gear_loader = custom.items.GearTextureLoader.new(.Sprite(sprite_loader), f.gear_visuals.share())
+            let loader: rs.texture.TextureLoader = .Gear(Box.new(gear_loader))
+            let old_loader = move f.texture_loader
+            f.texture_loader = .Some(clone_texture_loader(loader))
+            match old_loader {
+                .Some(old) => release_texture_loader(move old),
+                .None => {},
+            }
+            loader
+        },
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_model_loader(mut f: Dat2CacheLoaderFactory) -> rs.model.ModelLoader needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    f.sync_archived()?
+    let model_index = f.index_by_id(rs.cache.IDX_DAT2_MODELS)?
+    let carried: std.Map<i32, Vec<u8>> = std.Map.new()
+    if f.definition_archives.has_definition_archives() && f.is_old_school() {
+        match f.archived_loaders {
+            .Some(loaders) => {
+                for id in loaders.view.registry.file_ids(.Model) {
+                    match loaders.view.registry.get_file(.Model, id) {
+                        .Some(bytes) => {
+                            carried.insert(id, bytes)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    rs.model.ModelLoader.with_carried(model_index, carried)
+}
+
+pub fn Dat2CacheLoaderFactory.new_seq_base_loader(f: Dat2CacheLoaderFactory) -> rs.model.seq.IndexSeqBaseLoader needs { host.Cache } fails { FactoryError } {
+    let index = f.index_by_id(rs.cache.IDX_DAT2_SKELETONS)?
+    rs.model.seq.IndexSeqBaseLoader.with_custom(f.cache_info.clone(), index, f.custom_animations.share())
+}
+
+pub fn Dat2CacheLoaderFactory.get_seq_base_loader(f: Dat2CacheLoaderFactory) -> rs.model.seq.SeqBaseLoader needs { host.Cache } fails { FactoryError } {
+    .Index(f.new_seq_base_loader()?)
+}
+
+pub fn Dat2CacheLoaderFactory.get_seq_frame_loader(mut f: Dat2CacheLoaderFactory) -> rs.model.seq.SeqFrameLoader needs { host.Cache } fails { FactoryError } {
+    let index = f.index_by_id(rs.cache.IDX_DAT2_ANIMATIONS)?
+    let base = f.new_seq_base_loader()?
+    let loader = rs.model.seq.Dat2SeqFrameLoader.with_custom(f.cache_info.clone(), index, base, f.custom_animations.share())
+    .Dat2(loader)
+}
+
+pub fn Dat2CacheLoaderFactory.get_skeletal_seq_loader(mut f: Dat2CacheLoaderFactory) -> Option<rs.model.skeletal.SkeletalSeqLoader> needs { host.Cache } fails { FactoryError } {
+    let index_id: i32 = if f.is_old_school() && f.cache_info.revision >= 229 {
+        rs.cache.IDX_OSRS_ANIM_KEY_FRAMES
+    } else {
+        rs.cache.IDX_DAT2_ANIMATIONS
+    }
+    let index = f.index_by_id(index_id)?
+    let base = f.new_seq_base_loader()?
+    let loader = rs.model.skeletal.IndexSkeletalSeqLoader.with_custom(index, base, f.custom_animations.share())
+    .Some(.Index(loader))
+}
+
+pub fn Dat2CacheLoaderFactory.get_map_file_loader(mut f: Dat2CacheLoaderFactory) -> rs.map.MapFileLoader needs { host.Cache } fails { FactoryError } {
+    match f.map_file_loader.clone() {
+        .Some(loader) => loader,
+        .None => {
+            let map_index = f.index_by_id(rs.cache.IDX_DAT2_MAPS)?
+            let map_file_index = rs.map.MapFileIndex.Dat2(rs.map.Dat2MapIndex.new(map_index.clone()))
+            let loader = rs.map.MapFileLoader.new(map_index, map_file_index)
+            f.map_file_loader = .Some(loader.clone())
+            loader
+        },
+    }
+}
+
+/// Loads map-element sprites by element id (holes stay `None`, as the
+/// original's sparse array).
+pub fn load_map_element_sprites(sprite_index: rs.cache.CacheIndex, mut loader: rs.config.meltype.ArchiveMapElementTypeLoader) -> Vec<Option<rs.sprite.IndexedSprite>> needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    let count: i32 = loader.get_count()
+    let sprites: Vec<Option<rs.sprite.IndexedSprite>> = Vec.filled(count.to_u64(), .None)
+    let i: i32 = 0
+    while i < count {
+        let element = match try loader.load_cloned(i) {
+            .Ok(element) => element,
+            .Err(e) => fail .Cache(e),
+        }
+        if element.sprite_id != -1 {
+            match try rs.sprite.SpriteLoader.load_into_indexed_sprite(sprite_index.clone(), element.sprite_id) {
+                .Ok(.Some(sprite)) => {
+                    sprites[i.to_u64()] = .Some(sprite)
+                },
+                .Ok(.None) => {},
+                .Err(e) => fail .Cache(e),
+            }
+        }
+        i += 1
+    }
+    sprites
+}
+
+pub fn Dat2CacheLoaderFactory.load_map_element_sprites(f: Dat2CacheLoaderFactory, sprite_index: rs.cache.CacheIndex, mut loader: rs.config.meltype.ArchiveMapElementTypeLoader) -> Vec<Option<rs.sprite.IndexedSprite>> needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    load_map_element_sprites(sprite_index, mut loader)?
+}
+
+pub fn Dat2CacheLoaderFactory.get_map_scenes(mut f: Dat2CacheLoaderFactory) -> Vec<Option<rs.sprite.IndexedSprite>> needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    match f.map_scenes.clone() {
+        .Some(scenes) => return scenes,
+        .None => {},
+    }
+    let configs = f.config_index()?
+    let sprite_index = f.index_by_id(rs.cache.IDX_DAT2_SPRITES)?
+    if f.cache_info.game == .Runescape && configs.archive_exists(CFG_RS2_MAP_SCENES) {
+        let archive = match try configs.get_archive(CFG_RS2_MAP_SCENES, []) {
+            .Ok(a) => a,
+            .Err(e) => fail .Cache(e),
+        }
+        let loader = rs.config.mapscenetype.MapSceneTypeLoader.new(f.cache_info.clone(), archive.clone())
+        let sprites: Vec<Option<rs.sprite.IndexedSprite>> = Vec.filled(archive.last_file_id.to_u64(), .None)
+        for id in archive.file_ids.view_of() {
+            let scene = match try loader.load_cloned(id) {
+                .Ok(scene) => scene,
+                .Err(e) => fail .Cache(e),
+            }
+            if scene.sprite_id != -1 {
+                match try rs.sprite.SpriteLoader.load_into_indexed_sprite(sprite_index.clone(), scene.sprite_id) {
+                    .Ok(.Some(sprite)) => {
+                        let u = id.to_u64()
+                        if u < sprites.len() {
+                            sprites[u] = .Some(sprite)
+                        }
+                    },
+                    .Ok(.None) => {},
+                    .Err(e) => fail .Cache(e),
+                }
+            }
+        }
+        f.map_scenes = .Some(sprites.clone())
+        return sprites
+    }
+    let defaults: rs.config.defaults.GraphicsDefaults = match try rs.config.defaults.load_graphics_defaults(f.cache_info.clone(), mut f.cache_system) {
+        .Ok(d) => d,
+        .Err(e) => fail .Cache(e),
+    }
+    if defaults.map_scenes == -1 {
+        let empty: Vec<Option<rs.sprite.IndexedSprite>> = []
+        f.map_scenes = .Some(empty.clone())
+        return empty
+    }
+    match try rs.sprite.SpriteLoader.load_into_indexed_sprites(sprite_index, defaults.map_scenes) {
+        .Ok(.Some(sprites)) => {
+            let out: Vec<Option<rs.sprite.IndexedSprite>> = []
+            for sprite in sprites.view_of() {
+                out.push(.Some(sprite.clone()))
+            }
+            f.map_scenes = .Some(out.clone())
+            out
+        },
+        .Ok(.None) => fail factory_fail("Failed to load map scenes"),
+        .Err(e) => fail .Cache(e),
+    }
+}
+
+pub fn Dat2CacheLoaderFactory.get_map_functions(mut f: Dat2CacheLoaderFactory) -> Vec<Option<rs.sprite.IndexedSprite>> needs { host.Cache, host.Log, host.Clock } fails { FactoryError } {
+    let configs = f.config_index()?
+    let sprite_index = f.index_by_id(rs.cache.IDX_DAT2_SPRITES)?
+    if f.is_old_school() && configs.archive_exists(rs.cache.CFG_OSRS_MAP_FUNCTIONS) {
+        let archive = match try configs.get_archive(rs.cache.CFG_OSRS_MAP_FUNCTIONS, []) {
+            .Ok(a) => a,
+            .Err(e) => fail .Cache(e),
+        }
+        let loader = rs.config.meltype.ArchiveMapElementTypeLoader.new(f.cache_info.clone(), archive)
+        return load_map_element_sprites(sprite_index, mut loader)?
+    }
+    if f.cache_info.game == .Runescape && configs.archive_exists(CFG_RS2_MAP_FUNCTIONS) {
+        let archive = match try configs.get_archive(CFG_RS2_MAP_FUNCTIONS, []) {
+            .Ok(a) => a,
+            .Err(e) => fail .Cache(e),
+        }
+        let loader = rs.config.meltype.ArchiveMapElementTypeLoader.new(f.cache_info.clone(), archive)
+        return load_map_element_sprites(sprite_index, mut loader)?
+    }
+    let defaults: rs.config.defaults.GraphicsDefaults = match try rs.config.defaults.load_graphics_defaults(f.cache_info.clone(), mut f.cache_system) {
+        .Ok(d) => d,
+        .Err(e) => fail .Cache(e),
+    }
+    if defaults.map_functions == -1 {
+        return []
+    }
+    match try rs.sprite.SpriteLoader.load_into_indexed_sprites(sprite_index, defaults.map_functions) {
+        .Ok(.Some(sprites)) => {
+            let out: Vec<Option<rs.sprite.IndexedSprite>> = []
+            for sprite in sprites.view_of() {
+                out.push(.Some(sprite.clone()))
+            }
+            out
+        },
+        .Ok(.None) => fail factory_fail("Failed to load map functions"),
+        .Err(e) => fail .Cache(e),
+    }
+}
+
+/// The cache loader factory for a cache (`getCacheLoaderFactory` in the
+/// original): only dat2 is loaded by this port, so legacy/dat/classic
+/// caches fail `UnsupportedCacheType`.
+pub fn get_cache_loader_factory(cache_info: rs.cache.CacheInfo, cache_system: rs.cache.CacheSystem) -> Dat2CacheLoaderFactory fails { FactoryError } {
+    let cache_type = rs.cache.detect_cache_type(cache_info.clone())
+    match cache_type {
+        .Dat2 => Dat2CacheLoaderFactory.new(cache_info, cache_type, cache_system),
+        _ => fail .UnsupportedCacheType { cache_type },
+    }
+}
+
+/// Consumes the factory: releases every registry handle and the
+/// texture loader it holds; the cached loaders drop with it.
+pub fn Dat2CacheLoaderFactory.release(move f: Dat2CacheLoaderFactory) {
+    custom.archives.ArchivedDefinitionStore.release(move f.definition_archives)
+    custom.definitions.CustomDefinitionStore.release(move f.custom_definitions)
+    custom.items.CustomItemRegistry.release(move f.custom_items)
+    custom.items.CustomModelRegistry.release(move f.custom_models)
+    custom.animations.CustomAnimationRegistry.release(move f.custom_animations)
+    custom.animations.SampledAnimationRegistry.release(move f.sampled_animations)
+    custom.items.GearVisualRegistry.release(move f.gear_visuals)
+    custom.npcs.NpcModelOverrideRegistry.release(move f.npc_overrides)
+    match move f.texture_loader {
+        .Some(loader) => rs.texture.TextureLoader.release(move loader),
+        .None => {}
+    }
+    match move f.archived_loaders {
+        .Some(loaders) => release_archived_loaders(move loaders),
+        .None => {}
+    }
+}
+
+/// Consumes the archived loaders: releases the definition stores they
+/// hold; the views, bases and archives drop with them.
+priv fn release_archived_loaders(move l: ArchivedLoaders) {
+    let ArchivedLoaders {
+        view,
+        npc,
+        loc,
+        obj,
+        seq,
+        npc_archive,
+        loc_archive,
+        obj_archive,
+        seq_archive,
+        npc_count,
+        loc_count,
+        obj_count,
+        native_seq_count,
+    } = move l
+    custom.definitions.CustomDefinitionStore.release(move npc.store)
+    custom.definitions.CustomDefinitionStore.release(move loc.store)
+    custom.definitions.CustomDefinitionStore.release(move obj.store)
+}
+

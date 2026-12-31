@@ -1,0 +1,501 @@
+// Port of ui/devoverlay/InteractHighlightOverlay.ts. Draws a soft outline
+// halo around highlighted models: the targets' triangles are rasterised into
+// a screen-size mask, then a three-ring blur of the mask is composited over
+// the scene, outside the mask only.
+//
+// The original's context object supplies targets through a `getTargets()`
+// closure each frame. The port holds the current targets on the overlay
+// (`set_targets`, called by the renderer before `draw`) since capturing
+// closures cannot be stored; `draw_targets` is the same draw with the targets
+// passed in. The trait-shaped `draw` uses the stored ones.
+namespace ui.devoverlay
+
+/// One highlighted model to outline: its world triangles, its outline colour
+/// (0xRRGGBB), and optional alpha, world-entity bobbing transform and outline
+/// radius in mask texels.
+pub struct InteractHighlightDrawTarget {
+    pub triangle_points: Vec<(f32, f32, f32)> = [],
+    pub color: i32,
+    pub alpha: Option<f64> = .None,
+    pub world_entity_transform: Option<Vec<f32>> = .None,
+    pub outline_radius: Option<f64> = .None
+}
+
+const TRI_POINTS_PER_UPLOAD: i32 = 131070
+const DEFAULT_ALPHA: f64 = 0.95
+const DEFAULT_OUTLINE_RADIUS: f64 = 1.9
+
+const MASK_VERT_SRC: str = """
+    #version 300 es
+    layout(std140, column_major) uniform;
+    precision highp float;
+    uniform SceneUniforms {
+        mat4 u_viewProjMatrix;
+        mat4 u_viewMatrix;
+        mat4 u_projectionMatrix;
+        vec4 u_skyColor;
+        vec4 u_sceneHslOverride;
+        vec2 u_cameraPos;
+        vec2 u_playerPos;
+        float u_renderDistance;
+        float u_fogDepth;
+        float u_currentTime;
+        float u_brightness;
+        float u_colorBanding;
+        float u_isNewTextureAnim;
+    };
+    uniform mat4 u_worldEntityTransform;
+    layout(location=0) in vec3 a_position;
+    void main() {
+        vec4 pos = u_worldEntityTransform * (u_viewMatrix * vec4(a_position, 1.0));
+        gl_Position = u_projectionMatrix * pos;
+    }
+"""
+
+const MASK_FRAG_SRC: str = """
+    #version 300 es
+    precision mediump float;
+    out vec4 fragColor;
+    void main() {
+        fragColor = vec4(1.0);
+    }
+"""
+
+const COMPOSE_VERT_SRC: str = """
+    #version 300 es
+    layout(location=0) in vec2 a_position;
+    out vec2 v_uv;
+    void main() {
+        gl_Position = vec4(a_position, 0.0, 1.0);
+        v_uv = a_position * 0.5 + 0.5;
+    }
+"""
+
+const COMPOSE_FRAG_SRC: str = """
+    #version 300 es
+    precision mediump float;
+    in vec2 v_uv;
+    uniform sampler2D u_mask;
+    uniform vec2 u_texelSize;
+    uniform vec4 u_color;
+    uniform float u_outlineRadius;
+    out vec4 fragColor;
+    float ringAverage(vec2 stepPx) {
+        float sum = 0.0;
+        sum += texture(u_mask, v_uv + vec2(-stepPx.x, -stepPx.y)).a;
+        sum += texture(u_mask, v_uv + vec2(0.0, -stepPx.y)).a;
+        sum += texture(u_mask, v_uv + vec2(stepPx.x, -stepPx.y)).a;
+        sum += texture(u_mask, v_uv + vec2(-stepPx.x, 0.0)).a;
+        sum += texture(u_mask, v_uv + vec2(stepPx.x, 0.0)).a;
+        sum += texture(u_mask, v_uv + vec2(-stepPx.x, stepPx.y)).a;
+        sum += texture(u_mask, v_uv + vec2(0.0, stepPx.y)).a;
+        sum += texture(u_mask, v_uv + vec2(stepPx.x, stepPx.y)).a;
+        return sum * 0.125;
+    }
+    void main() {
+        float center = texture(u_mask, v_uv).a;
+        vec2 stepA = u_texelSize * u_outlineRadius;
+        vec2 stepB = u_texelSize * (u_outlineRadius * 2.0);
+        vec2 stepC = u_texelSize * (u_outlineRadius * 3.0);
+        float ringA = ringAverage(stepA);
+        float ringB = ringAverage(stepB);
+        float ringC = ringAverage(stepC);
+        float blur = ringA * 0.42 + ringB * 0.36 + ringC * 0.22;
+        float outside = max(1.0 - center, 0.0);
+        float edge = blur * outside;
+        edge = smoothstep(0.005, 0.34, edge);
+        if (edge <= 0.001) {
+            discard;
+        }
+        fragColor = vec4(u_color.rgb, u_color.a * edge);
+    }
+"""
+
+priv const IDENTITY_MAT4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0
+]
+
+priv fn interact_clamp01(value: f64) -> f64 {
+    if !value.is_finite() {
+        return 0.0
+    }
+    if value <= 0.0 { return 0.0 }
+    if value >= 1.0 { return 1.0 }
+    value
+}
+
+/// The interact-highlight overlay: mask and compose programs, the mask
+/// framebuffer, the triangle batch buffer, and the current targets.
+pub struct InteractHighlightOverlay {
+    pub scene_uniforms: Option<picogl.UniformBuffer> = .None,
+    pub mask_program: Option<picogl.Program> = .None,
+    pub compose_program: Option<picogl.Program> = .None,
+    pub mask_texture: Option<picogl.Texture> = .None,
+    pub mask_framebuffer: Option<picogl.Framebuffer> = .None,
+    pub mask_width: i32 = 0,
+    pub mask_height: i32 = 0,
+    pub tri_positions: Option<picogl.VertexBuffer> = .None,
+    pub tri_array: Option<picogl.VertexArray> = .None,
+    pub tri_draw_call: Option<picogl.DrawCall> = .None,
+    pub quad_positions: Option<picogl.VertexBuffer> = .None,
+    pub quad_array: Option<picogl.VertexArray> = .None,
+    pub quad_draw_call: Option<picogl.DrawCall> = .None,
+    pub tri_verts: Vec<f32> = empty_tri_verts(),
+    pub color: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    pub texel_size: [f32; 2] = [0.0, 0.0],
+    pub targets: Vec<InteractHighlightDrawTarget> = []
+}
+
+/// The zeroed upload scratch for one triangle batch (xyz per point).
+fn empty_tri_verts() -> Vec<f32> {
+    Vec.filled((TRI_POINTS_PER_UPLOAD * 3).to_u64(), 0.0f32)
+}
+
+pub fn InteractHighlightOverlay.new() -> InteractHighlightOverlay {
+    InteractHighlightOverlay {}
+}
+
+/// Replaces the targets the next draw will outline.
+pub fn InteractHighlightOverlay.set_targets(mut o: InteractHighlightOverlay, move targets: Vec<InteractHighlightDrawTarget>) {
+    o.targets = move targets
+}
+
+/// Creates the mask and compose programs and their buffers.
+pub fn InteractHighlightOverlay.init(mut o: InteractHighlightOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    o.scene_uniforms = .Some(scene_uniforms.clone())
+
+    let mask_program = app.create_program(MASK_VERT_SRC, MASK_FRAG_SRC, [
+        picogl.AttribLocation { name: "a_position", index: 0 }
+    ])
+    let compose_program = app.create_program(COMPOSE_VERT_SRC, COMPOSE_FRAG_SRC, [
+        picogl.AttribLocation { name: "a_position", index: 0 }
+    ])
+    o.mask_program = .Some(mask_program.clone())
+    o.compose_program = .Some(compose_program.clone())
+
+    let tri_positions = app.create_vertex_buffer(gl.FLOAT, 3, .F32(o.tri_verts.clone()), gl.STATIC_DRAW)
+    let tri_array = app.create_vertex_array()
+    tri_array.vertex_attribute_buffer(mut app.state, 0, tri_positions, picogl.AttribOptions {})
+    tri_array.num_elements = 0.0
+    let tri_draw_call = app.create_draw_call(mask_program.clone(), tri_array, true)
+    tri_draw_call.set_primitive(gl.TRIANGLES)
+    match o.scene_uniforms {
+        .Some(su) => {
+            let dc = tri_draw_call
+            dc.uniform_block(mask_program.clone(), "SceneUniforms", su)
+            o.tri_draw_call = .Some(dc)
+        }
+        .None => {
+            o.tri_draw_call = .Some(tri_draw_call)
+        }
+    }
+    o.tri_positions = .Some(tri_positions)
+    o.tri_array = .Some(tri_array)
+
+    let quad_verts: Vec<f32> = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+    let quad_positions = app.create_vertex_buffer(gl.FLOAT, 2, .F32(quad_verts), gl.STATIC_DRAW)
+    let quad_array = app.create_vertex_array()
+    quad_array.vertex_attribute_buffer(mut app.state, 0, quad_positions, picogl.AttribOptions {})
+    quad_array.num_elements = 6.0
+    let quad_draw_call = app.create_draw_call(compose_program, quad_array, true)
+    quad_draw_call.uniform_f32s("u_texelSize", [o.texel_size[0], o.texel_size[1]])
+    quad_draw_call.uniform_f32s("u_color", [o.color[0], o.color[1], o.color[2], o.color[3]])
+    quad_draw_call.uniform_f32("u_outlineRadius", DEFAULT_OUTLINE_RADIUS.to_f32())
+    o.quad_positions = .Some(quad_positions)
+    o.quad_array = .Some(quad_array)
+    o.quad_draw_call = .Some(quad_draw_call)
+}
+
+pub fn InteractHighlightOverlay.update(mut o: InteractHighlightOverlay, args: OverlayUpdateArgs) {
+}
+
+/// Draws the stored targets (see the file header).
+pub fn InteractHighlightOverlay.draw(mut o: InteractHighlightOverlay, mut app: picogl.App, mut _game_app: game.App, mut _renderer: render.WebGLOsrsRenderer, phase: RenderPhase, clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    if phase != .PostPresent {
+        return
+    }
+    let taken = std.mem.take(mut o.targets)
+    o.draw_targets(mut app, taken.view_of())
+    o.targets = move taken
+}
+
+/// Draws the outline halo for `targets` over the presented scene.
+pub fn InteractHighlightOverlay.draw_targets(mut o: InteractHighlightOverlay, mut app: picogl.App, targets: [InteractHighlightDrawTarget]) needs { gl.Gl } {
+    if o.tri_positions is .None || o.tri_array is .None || o.tri_draw_call is .None || o.quad_draw_call is .None || o.quad_array is .None {
+        return
+    }
+    if targets.len() == 0 {
+        match o.tri_positions {
+            .Some(vb) => {
+                let buf = vb.clone()
+                buf.num_items = 0.0
+                o.tri_positions = .Some(buf)
+            }
+            .None => {}
+        }
+        match o.tri_array {
+            .Some(va) => {
+                let arr = va.clone()
+                arr.num_elements = 0.0
+                o.tri_array = .Some(arr)
+            }
+            .None => {}
+        }
+        return
+    }
+
+    o.ensure_mask_target(mut app)
+    if o.mask_texture is .None || o.mask_framebuffer is .None || o.mask_width <= 0 || o.mask_height <= 0 {
+        return
+    }
+    o.texel_size[0] = (1.0 / o.mask_width.to_f64()).to_f32()
+    o.texel_size[1] = (1.0 / o.mask_height.to_f64()).to_f32()
+
+    app.disable(gl.DEPTH_TEST)
+    app.disable(gl.CULL_FACE)
+
+    let ti: u64 = 0
+    while ti < targets.len() {
+        let target = targets[ti]
+        let points = target.triangle_points.view_of()
+        if points.len() >= 3 {
+            o.draw_one_target(mut app, target, points)
+        }
+        ti += 1
+    }
+    app.disable(gl.BLEND)
+}
+
+priv fn InteractHighlightOverlay.draw_one_target(mut o: InteractHighlightOverlay, mut app: picogl.App, target: view InteractHighlightDrawTarget, points: [(f32, f32, f32)]) needs { gl.Gl } {
+    match o.tri_draw_call {
+        .Some(dc0) => {
+            let transform: Vec<f32> = match target.world_entity_transform {
+                .Some(t) => t.clone(),
+                .None => IDENTITY_MAT4.to_vec()
+            }
+            let dc = dc0.clone()
+            dc.uniform_matrix("u_worldEntityTransform", transform)
+            o.tri_draw_call = .Some(dc)
+        }
+        .None => return
+    }
+
+    match o.mask_framebuffer {
+        .Some(fb) => app.draw_framebuffer(fb),
+        .None => return
+    }
+    app.viewport(0, 0, o.mask_width, o.mask_height)
+    app.disable(gl.BLEND)
+    app.clear_color(0.0, 0.0, 0.0, 0.0)
+    app.clear_mask(gl.COLOR_BUFFER_BIT)
+    app.clear()
+
+    let total = points.len().to_i32()
+    let start: i32 = 0
+    while start + 2 < total {
+        let tri_count = o.write_triangle_verts(points, start)
+        let upload: Vec<f32> = o.tri_verts[0..(tri_count * 3).to_u64()].to_vec()
+        match o.tri_positions {
+            .Some(vb) => {
+                let buf = vb.clone()
+                buf.data(mut app.state, 0, .F32(upload))
+                o.tri_positions = .Some(buf)
+            }
+            .None => return
+        }
+        match o.tri_array {
+            .Some(va) => {
+                let arr = va.clone()
+                arr.num_elements = tri_count.to_f64()
+                o.tri_array = .Some(arr)
+            }
+            .None => return
+        }
+        match o.mask_program {
+            .Some(mp) => {
+                match o.tri_draw_call {
+                    .Some(dc0) => {
+                        match o.tri_array {
+                            .Some(va) => {
+                                let dc = dc0.clone()
+                                let prog = mp.clone()
+                                dc.draw(mut app.state, mut prog, va, true)
+                                o.tri_draw_call = .Some(dc)
+                            }
+                            .None => return
+                        }
+                    }
+                    .None => return
+                }
+            }
+            .None => return
+        }
+        start += TRI_POINTS_PER_UPLOAD
+    }
+
+    let color = js.to_uint32(target.color.to_f64())
+    o.color[0] = ((color >> 16u32) & 0xffu32).to_f32() / 255.0
+    o.color[1] = ((color >> 8u32) & 0xffu32).to_f32() / 255.0
+    o.color[2] = (color & 0xffu32).to_f32() / 255.0
+    let alpha = match target.alpha {
+        .Some(a) => interact_clamp01(if a.is_finite() { a } else { DEFAULT_ALPHA }),
+        .None => DEFAULT_ALPHA
+    }
+    o.color[3] = alpha.to_f32()
+
+    let outline_radius = match target.outline_radius {
+        .Some(r) => r,
+        .None => DEFAULT_OUTLINE_RADIUS
+    }
+    match o.compose_program {
+        .Some(cp) => {
+            match o.quad_draw_call {
+                .Some(dc0) => {
+                    match o.quad_array {
+                        .Some(va) => {
+                            match o.mask_texture {
+                                .Some(tex) => {
+                                    let dc = dc0.clone()
+                                    let prog = cp.clone()
+                                    dc.uniform_f32("u_outlineRadius", outline_radius.to_f32())
+                                    app.default_draw_framebuffer()
+                                    app.viewport(0, 0, o.mask_width, o.mask_height)
+                                    app.enable(gl.BLEND)
+                                    app.blend_func(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+                                    dc.texture(prog, "u_mask", tex)
+                                    dc.uniform_f32s("u_texelSize", [o.texel_size[0], o.texel_size[1]])
+                                    dc.uniform_f32s("u_color", [o.color[0], o.color[1], o.color[2], o.color[3]])
+                                    dc.draw(mut app.state, mut prog, va, true)
+                                    o.quad_draw_call = .Some(dc)
+                                }
+                                .None => return
+                            }
+                        }
+                        .None => return
+                    }
+                }
+                .None => return
+            }
+        }
+        .None => return
+    }
+}
+
+/// (Re)creates the mask texture and framebuffer at the app's size.
+pub fn InteractHighlightOverlay.ensure_mask_target(mut o: InteractHighlightOverlay, mut app: picogl.App) needs { gl.Gl } {
+    let w = app.width
+    let h = app.height
+    if w <= 0 || h <= 0 {
+        return
+    }
+    if o.mask_texture is .Some(_) && o.mask_framebuffer is .Some(_) && o.mask_width == w && o.mask_height == h {
+        return
+    }
+    match o.mask_framebuffer {
+        .Some(fb) => {
+            let f = fb.clone()
+            f.delete(mut app.state)
+        }
+        .None => {}
+    }
+    match o.mask_texture {
+        .Some(t) => {
+            let tex = t.clone()
+            tex.delete(mut app.state)
+        }
+        .None => {}
+    }
+    o.mask_framebuffer = .None
+    o.mask_texture = .None
+
+    let texture = app.create_texture_2d_empty(w, h, picogl.TextureOptions {
+        internal_format: .Some(gl.RGBA8),
+        min_filter: .Some(gl.LINEAR),
+        mag_filter: .Some(gl.LINEAR),
+        wrap_s: .Some(gl.CLAMP_TO_EDGE),
+        wrap_t: .Some(gl.CLAMP_TO_EDGE)
+    })
+    let framebuffer = app.create_framebuffer()
+    framebuffer.color_target(mut app.state, 0, .Texture(texture.clone()), .None)
+    o.mask_texture = .Some(texture)
+    o.mask_framebuffer = .Some(framebuffer)
+    o.mask_width = w
+    o.mask_height = h
+}
+
+/// Copies up to one upload batch of triangle points starting at `start` into
+/// the scratch buffer; returns the vertex count copied.
+pub fn InteractHighlightOverlay.write_triangle_verts(mut o: InteractHighlightOverlay, points: [(f32, f32, f32)], start: i32) -> i32 {
+    let remaining = (points.len().to_i32() - start) / 3 * 3
+    let max_count = if remaining < TRI_POINTS_PER_UPLOAD { remaining } else { TRI_POINTS_PER_UPLOAD }
+    let count = if max_count < 0 { 0 } else { max_count }
+    let vi: i32 = 0
+    let i: i32 = 0
+    while i < count {
+        let p = points[(start + i).to_u64()]
+        o.tri_verts[vi.to_u64()] = p.0
+        o.tri_verts[(vi + 1).to_u64()] = p.1
+        o.tri_verts[(vi + 2).to_u64()] = p.2
+        vi += 3
+        i += 1
+    }
+    count
+}
+
+pub fn InteractHighlightOverlay.dispose(mut o: InteractHighlightOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    match o.tri_positions {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.delete()
+        }
+        .None => {}
+    }
+    match o.tri_array {
+        .Some(va) => {
+            let arr = va.clone()
+            arr.delete(mut app.state)
+        }
+        .None => {}
+    }
+    match o.quad_positions {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.delete()
+        }
+        .None => {}
+    }
+    match o.quad_array {
+        .Some(va) => {
+            let arr = va.clone()
+            arr.delete(mut app.state)
+        }
+        .None => {}
+    }
+    match o.mask_framebuffer {
+        .Some(fb) => {
+            let f = fb.clone()
+            f.delete(mut app.state)
+        }
+        .None => {}
+    }
+    match o.mask_texture {
+        .Some(t) => {
+            let tex = t.clone()
+            tex.delete(mut app.state)
+        }
+        .None => {}
+    }
+    o.tri_positions = .None
+    o.tri_array = .None
+    o.tri_draw_call = .None
+    o.quad_positions = .None
+    o.quad_array = .None
+    o.quad_draw_call = .None
+    o.mask_framebuffer = .None
+    o.mask_texture = .None
+    o.mask_width = 0
+    o.mask_height = 0
+}

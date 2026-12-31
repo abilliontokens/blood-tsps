@@ -1,0 +1,720 @@
+namespace game.audio
+
+/// Fade parameters in client ticks (`OsrsFadeParams`).
+pub struct OsrsFadeParams {
+    pub fade_out_delay_ticks: i32
+    pub fade_out_duration_ticks: i32
+    pub fade_in_delay_ticks: i32
+    pub fade_in_duration_ticks: i32
+}
+
+/// Which song queue a song belongs to (`OsrsSongKind`).
+@derive(Copy, Eq, Show)
+pub enum OsrsSongKind {
+    Music,
+    Jingle
+}
+
+pub fn OsrsSongKind.value(k: OsrsSongKind) -> i32 {
+    match k {
+        .Music => 0,
+        .Jingle => 1,
+    }
+}
+
+pub fn OsrsSongKind.from_value(v: i32) -> Option<OsrsSongKind> {
+    match v {
+        1 => .Some(.Jingle),
+        _ => .Some(.Music),
+    }
+}
+
+/// One song in the OSRS-style music manager (`OsrsMusicSong`). The synth is
+/// a pool index (0 realtime, 1 secondary, 2 tertiary); `uid` is stable
+/// identity for the task queue, which splices the song list.
+pub struct OsrsMusicSong {
+    pub uid: i64
+    pub track_id: i32
+    pub kind: OsrsSongKind
+    pub synth_index: i32 = -1
+    pub loaded: bool = false
+    pub failed: bool = false
+    pub started: bool = false
+    pub is_fading: bool = false
+    pub marked_for_removal: bool = false
+    pub music_track_volume_int: i32 = 0
+    pub pcm_volume: f64 = 0.0
+}
+
+pub struct OsrsDebugSong {
+    pub track_id: i32
+    pub loaded: bool
+    pub started: bool
+    pub music_track_volume_int: i32
+    pub pcm_volume: f64
+}
+
+pub struct OsrsDebugRequest {
+    pub track_id: i32
+}
+
+pub struct OsrsQueuedAfterJingle {
+    pub track_ids: Vec<i32>
+    pub fades: OsrsFadeParams
+}
+
+/// The debug snapshot `getOsrsMusicDebugState` returns.
+pub struct OsrsMusicDebugState {
+    pub songs: Vec<OsrsDebugSong>
+    pub requests: Vec<OsrsDebugRequest>
+    pub task_queue_length: i32
+    pub queued_after_jingle: Option<OsrsQueuedAfterJingle>
+}
+
+struct LegacyPending {
+    track_id: i32
+    fade_in_ms: f64
+    due_ms: f64
+    stop_only: bool
+}
+
+/// Login screen music ("Scape Main"), by DJB2 name hash.
+pub const LOGIN_MUSIC_HASH: i32 = 1120933843
+
+/// Music playback: the OSRS song-task queue over three realtime synths,
+/// jingle interruption with area-track resume, and the legacy track path
+/// (`game/audio/MusicSystem.ts`). Loads are the synths' synchronous
+/// loaded-or-pending verdicts; `tick` drives them.
+pub struct MusicSystem {
+    priv cache: rs.cache.CacheSystem
+    priv volume: f64 = 0.5
+    priv muted: bool = false
+    priv current_track_id: i32 = -1
+    priv is_playing: bool = false
+    priv load_sequence: i32 = 0
+    priv realtime_synth: game.audio.music.realtime.RealtimeMidiSynth
+    priv secondary_synth: game.audio.music.realtime.RealtimeMidiSynth
+    priv tertiary_synth: game.audio.music.realtime.RealtimeMidiSynth
+    priv secondary_track_id: i32 = -1
+    priv playing_jingle: bool = false
+    priv pending_area_track_id: i32 = -1
+    priv pending_area_track_name: Option<str> = .None
+    priv jingle_end_pending: bool = false
+    priv osrs_requests: Vec<OsrsMusicSong> = []
+    priv osrs_songs: Vec<OsrsMusicSong> = []
+    priv osrs_task_queue: Vec<OsrsSongTask> = []
+    priv osrs_requested_track_ids: Vec<i32> = []
+    priv osrs_queued_area_tracks: Option<Vec<i32>> = .None
+    priv osrs_queued_area_fade: Option<OsrsFadeParams> = .None
+    priv osrs_current_request: Vec<i64> = []
+    priv osrs_current_request_kind: OsrsSongKind = .Music
+    priv synth_ref_counts: [i32; 3] = [0, 0, 0]
+    priv legacy_voice: i32 = -1
+    priv next_buffer_id: i32 = 1
+    priv legacy_pending: Option<LegacyPending> = .None
+    priv next_song_uid: i64 = 1
+}
+
+pub fn MusicSystem.new(move cache: rs.cache.CacheSystem) -> MusicSystem {
+    MusicSystem {
+        cache: move cache,
+        realtime_synth: game.audio.music.realtime.RealtimeMidiSynth.new(),
+        secondary_synth: game.audio.music.realtime.RealtimeMidiSynth.new(),
+        tertiary_synth: game.audio.music.realtime.RealtimeMidiSynth.new(),
+    }
+}
+
+/// Whether a jingle is playing; area music changes queue behind it.
+pub fn MusicSystem.playing_jingle(s: MusicSystem) -> bool {
+    s.playing_jingle
+}
+
+/// The TS `setOnJingleEnd` callback, as a polled edge: true once when a
+/// jingle finishes (the TS client never subscribed; the callback slot does
+/// not port because Blood cannot store the capturing closure).
+pub fn MusicSystem.take_jingle_ended(mut s: MusicSystem) -> bool {
+    let got = s.jingle_end_pending
+    s.jingle_end_pending = false
+    got
+}
+
+/// Stores a pending track to play after the jingle finishes.
+pub fn MusicSystem.queue_area_track(mut s: MusicSystem, track_id: i32, track_name: Option<str>) {
+    s.pending_area_track_id = track_id
+    s.pending_area_track_name = track_name.clone()
+}
+
+/// Drives the song/jingle queues and the synths' schedulers.
+pub fn MusicSystem.tick(mut s: MusicSystem, ticks: i32) needs { host.Cache, host.Audio, host.Log, host.Clock } {
+    let count = if ticks > 0 { ticks } else { 0 }
+    let n: i32 = 0
+    while n < count {
+        s.realtime_synth.tick(s.cache)
+        s.secondary_synth.tick(s.cache)
+        s.tertiary_synth.tick(s.cache)
+        s.process_pending_legacy()
+        s.process_osrs_music_queue_tick()
+        s.process_osrs_jingle_queue_tick()
+        n += 1
+    }
+}
+
+pub fn MusicSystem.get_osrs_music_debug_state(s: MusicSystem) -> OsrsMusicDebugState {
+    let songs: Vec<OsrsDebugSong> = []
+    let i: u64 = 0
+    while i < s.osrs_songs.len() {
+        let song = s.osrs_songs[i]
+        songs.push(OsrsDebugSong { track_id: song.track_id, loaded: song.loaded, started: song.started, music_track_volume_int: song.music_track_volume_int, pcm_volume: song.pcm_volume })
+        i += 1
+    }
+    let requests: Vec<OsrsDebugRequest> = []
+    let j: u64 = 0
+    while j < s.osrs_requests.len() {
+        requests.push(OsrsDebugRequest { track_id: s.osrs_requests[j].track_id })
+        j += 1
+    }
+    let queued_after_jingle: Option<OsrsQueuedAfterJingle> = match s.osrs_queued_area_tracks.clone() {
+        .Some(tracks) => {
+            match s.osrs_queued_area_fade {
+                .Some(fades) => {
+                    if s.playing_jingle {
+                        .Some(OsrsQueuedAfterJingle { track_ids: tracks.clone(), fades })
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+    OsrsMusicDebugState {
+        songs,
+        requests,
+        task_queue_length: s.osrs_task_queue.len().to_i32(),
+        queued_after_jingle,
+    }
+}
+
+pub fn MusicSystem.output_volume(s: MusicSystem) -> f64 {
+    if s.muted { 0.0 } else { s.volume }
+}
+
+pub fn MusicSystem.get_music_track_volume_int(s: MusicSystem) -> i32 {
+    let v = (s.volume * 255.0).round().to_i32()
+    if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+pub fn MusicSystem.apply_output_volume(mut s: MusicSystem) needs { host.Audio } {
+    let volume = s.output_volume()
+    s.realtime_synth.set_volume(volume)
+    s.secondary_synth.set_volume(volume)
+    s.tertiary_synth.set_volume(volume)
+    if s.legacy_voice >= 0 {
+        host.Audio.set(s.legacy_voice, volume, 0.0, 1.0, 1)
+    }
+}
+
+pub fn MusicSystem.set_volume(mut s: MusicSystem, vol: f64) needs { host.Audio, host.Cache, host.Log } {
+    let was_audible = s.output_volume() > 0.0
+    let v = vol
+    if v < 0.0 {
+        v = 0.0
+    }
+    if v > 1.0 {
+        v = 1.0
+    }
+    s.volume = v
+    s.apply_output_volume()
+    if !was_audible && s.output_volume() > 0.0 {
+        s.resume_remembered_music()
+    }
+    let new_int = s.get_music_track_volume_int()
+    let i: u64 = 0
+    while i < s.osrs_songs.len() {
+        s.osrs_songs[i].music_track_volume_int = new_int
+        let pcm = s.osrs_songs[i].pcm_volume
+        if pcm > new_int.to_f64() {
+            pcm = new_int.to_f64()
+        }
+        if pcm < 0.0 {
+            pcm = 0.0
+        }
+        if !s.osrs_songs[i].is_fading {
+            pcm = new_int.to_f64()
+        }
+        s.osrs_songs[i].pcm_volume = pcm
+        let synth_index = s.osrs_songs[i].synth_index
+        if synth_index >= 0 {
+            let pcm_int = pcm.trunc().to_i32()
+            if pcm_int < 0 {
+                pcm_int = 0
+            }
+            if pcm_int > new_int {
+                pcm_int = new_int
+            }
+            let ratio = if new_int > 0 { pcm_int.to_f64() / new_int.to_f64() } else { 0.0 }
+            s.synth_set_output_gain(synth_index, ratio)
+        }
+        i += 1
+    }
+}
+
+pub fn MusicSystem.set_muted(mut s: MusicSystem, muted: bool) needs { host.Audio, host.Cache, host.Log } {
+    let was_audible = s.output_volume() > 0.0
+    s.muted = muted
+    s.apply_output_volume()
+    if !was_audible && s.output_volume() > 0.0 {
+        s.resume_remembered_music()
+    }
+}
+
+/// Volume came back with nothing playing: start the remembered area track.
+pub fn MusicSystem.resume_remembered_music(mut s: MusicSystem) needs { host.Cache, host.Audio, host.Log } {
+    if s.playing_jingle || !s.osrs_task_queue.is_empty() {
+        return
+    }
+    let i: u64 = 0
+    while i < s.osrs_songs.len() {
+        if s.osrs_songs[i].started {
+            return
+        }
+        i += 1
+    }
+    let tracks = match s.osrs_queued_area_tracks.clone() {
+        .Some(t) => t,
+        .None => return,
+    }
+    if tracks.is_empty() {
+        return
+    }
+    let entries = s.create_osrs_song_entries(tracks.view_of(), .Music)
+    s.queue_osrs_songs(move entries, OsrsFadeParams { fade_out_delay_ticks: 0, fade_out_duration_ticks: 0, fade_in_delay_ticks: 0, fade_in_duration_ticks: 0 }, false)
+}
+
+/// Plays login screen music ("Scape Main").
+pub fn MusicSystem.play_login_music(mut s: MusicSystem) -> bool needs { host.Cache, host.Audio, host.Log } {
+    let track_id = s.find_track_by_name("scape main")
+    if track_id >= 0 {
+        host.Log.line("[MusicSystem] Playing login music (trackId=$track_id)")
+        s.play_song(track_id, 0, 0, 0, 0)
+        return true
+    }
+    let track_id_by_hash = s.find_track_by_name_hash(LOGIN_MUSIC_HASH)
+    if track_id_by_hash >= 0 {
+        host.Log.line("[MusicSystem] Playing login music by hash (trackId=$track_id_by_hash)")
+        s.play_song(track_id_by_hash, 0, 0, 0, 0)
+        return true
+    }
+    host.Log.line("[MusicSystem] Could not find login music track")
+    false
+}
+
+pub fn MusicSystem.find_track_by_name(s: MusicSystem, name: str) -> i32 {
+    match s.cache.get_index(rs.cache.IDX_DAT2_MUSIC_TRACKS) {
+        .Some(index) => index.get_archive_id(name),
+        .None => -1,
+    }
+}
+
+pub fn MusicSystem.find_track_by_name_hash(s: MusicSystem, name_hash: i32) -> i32 {
+    let index = match s.cache.get_index(rs.cache.IDX_DAT2_MUSIC_TRACKS) {
+        .Some(ci) => ci,
+        .None => return -1,
+    }
+    let archive_ids = index.get_archive_ids()
+    let i: u64 = 0
+    while i < archive_ids.len() {
+        let archive_id = archive_ids[i]
+        match index.get_archive_reference(archive_id) {
+            .Some(r) => {
+                if r.name_hash == name_hash {
+                    return archive_id
+                }
+            }
+            .None => {},
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Stops/fades current music (MUSIC_STOP).
+pub fn MusicSystem.stop_music(mut s: MusicSystem, fade_out_delay_ticks: i32, fade_out_duration_ticks: i32) needs { host.Cache, host.Audio, host.Log } {
+    s.clear_queued_area_songs()
+    s.pending_area_track_id = -1
+    s.pending_area_track_name = .None
+    if s.playing_jingle {
+        s.stop_osrs_music_immediate()
+        return
+    }
+    if s.osrs_songs.is_empty() || (fade_out_delay_ticks == 0 && fade_out_duration_ticks == 0) {
+        s.stop_osrs_music_immediate()
+        return
+    }
+    s.osrs_requests = []
+    s.osrs_task_queue = []
+    s.osrs_requested_track_ids = []
+    let old_uids: Vec<i64> = s.song_uids_of()
+    let primary_uid = s.select_osrs_fade_out_song(old_uids.view_of())
+    let primary = match primary_uid {
+        .Some(u) => u,
+        .None => {
+            s.stop_osrs_music_immediate()
+            return
+        }
+    }
+    s.silence_osrs_songs_for_replacement(old_uids.view_of(), .Some(primary))
+    s.osrs_task_queue.push(make_delay_task(.None, fade_out_delay_ticks))
+    s.osrs_task_queue.push(make_fade_out_task(.Some(Box.new(make_clear_songs_task(move old_uids))), primary, fade_out_duration_ticks))
+}
+
+/// Requests one music track (SOUND_SONG).
+pub fn MusicSystem.play_song(mut s: MusicSystem, track_id: i32, fade_out_delay_ticks: i32, fade_out_duration_ticks: i32, fade_in_delay_ticks: i32, fade_in_duration_ticks: i32) needs { host.Cache, host.Audio, host.Log } {
+    s.request_osrs_songs([track_id].to_vec(), OsrsFadeParams { fade_out_delay_ticks, fade_out_duration_ticks, fade_in_delay_ticks, fade_in_duration_ticks })
+}
+
+/// Requests two music tracks (MUSIC_DUAL) for crossfade preload.
+pub fn MusicSystem.play_dual_tracks(mut s: MusicSystem, track1: i32, track2: i32, fade_out_delay_ticks: i32, fade_out_duration_ticks: i32, fade_in_delay_ticks: i32, fade_in_duration_ticks: i32) needs { host.Cache, host.Audio, host.Log } {
+    s.request_osrs_songs([track1, track2].to_vec(), OsrsFadeParams { fade_out_delay_ticks, fade_out_duration_ticks, fade_in_delay_ticks, fade_in_duration_ticks })
+}
+
+/// Crossfades between the two loaded tracks.
+pub fn MusicSystem.crossfade_tracks(mut s: MusicSystem, fade_out_delay_ticks: i32, fade_out_duration_ticks: i32, fade_in_delay_ticks: i32, fade_in_duration_ticks: i32) needs { host.Cache, host.Audio, host.Log } {
+    if s.osrs_songs.len() <= 1u64 {
+        return
+    }
+    let a = s.osrs_songs[0].clone()
+    let b = s.osrs_songs[1].clone()
+    if !a.loaded || !b.loaded || !a.started || !b.started {
+        return
+    }
+    s.osrs_task_queue.push(make_swap_first_two_songs_task())
+    let lanes: Vec<OsrsSongTask> = []
+    lanes.push(make_delay_task(.Some(Box.new(make_fade_in_task(.None, b.uid, fade_in_duration_ticks))), fade_in_delay_ticks))
+    lanes.push(make_delay_task(.Some(Box.new(make_fade_out_task(.None, a.uid, fade_out_duration_ticks))), fade_out_delay_ticks))
+    s.osrs_task_queue.push(make_concurrent_task(move lanes))
+}
+
+/// Plays a jingle, suspending queued area music until the jingle queue drains.
+pub fn MusicSystem.play_jingle(mut s: MusicSystem, jingle_id: i32, delay: i32) -> bool needs { host.Cache, host.Audio, host.Log } {
+    let _ = delay
+    if jingle_id < 0 || !(s.output_volume() > 0.0) {
+        return false
+    }
+    let track_ids: Vec<i32> = [jingle_id].to_vec()
+    let entries = s.create_osrs_song_entries(track_ids.view_of(), .Jingle)
+    s.queue_osrs_songs(move entries, OsrsFadeParams { fade_out_delay_ticks: 0, fade_out_duration_ticks: 0, fade_in_delay_ticks: 0, fade_in_duration_ticks: 0 }, true)
+    s.playing_jingle = true
+    host.Log.line("[MusicSystem] Playing jingle $jingle_id")
+    true
+}
+
+/// Legacy convenience API (ms-based): fades through the tick schedule
+/// instead of awaiting, so the fade-out and the new track land on ticks.
+pub fn MusicSystem.play_track_with_fade(mut s: MusicSystem, track_id: i32, fade_in_ms: f64, fade_out_ms: f64) -> bool needs { host.Cache, host.Audio, host.Log, host.Clock } {
+    if s.playing_jingle {
+        s.queue_area_track(track_id, .None)
+        return true
+    }
+    if s.current_track_id == track_id && s.is_playing {
+        return true
+    }
+    if fade_out_ms > 0.0 && s.is_playing {
+        s.realtime_synth.fade_out(fade_out_ms / 1000.0)
+        s.legacy_pending = .Some(LegacyPending { track_id, fade_in_ms, due_ms: host.Clock.now_ms() + fade_out_ms, stop_only: false })
+        return true
+    }
+    s.stop()
+    let success = s.play_track(track_id)
+    if success && fade_in_ms > 0.0 {
+        s.fade_in(fade_in_ms / 1000.0)
+    }
+    success
+}
+
+pub fn MusicSystem.fade_in(mut s: MusicSystem, duration_sec: f64) needs { host.Audio } {
+    if s.is_playing {
+        s.realtime_synth.fade_in(duration_sec)
+    }
+}
+
+pub fn MusicSystem.process_pending_legacy(mut s: MusicSystem) needs { host.Cache, host.Audio, host.Log, host.Clock } {
+    let pending = match s.legacy_pending.clone() {
+        .Some(p) => p,
+        .None => return,
+    }
+    if host.Clock.now_ms() < pending.due_ms {
+        return
+    }
+    s.legacy_pending = .None
+    if pending.stop_only {
+        s.stop()
+        return
+    }
+    s.stop()
+    let success = s.play_track(pending.track_id)
+    if success && pending.fade_in_ms > 0.0 {
+        s.fade_in(pending.fade_in_ms / 1000.0)
+    }
+}
+
+/// Plays a secondary track (dual playback). Kept from the original; the
+/// OSRS queue above is what the client drives today.
+pub fn MusicSystem.play_secondary_track(mut s: MusicSystem, track_id: i32) -> bool needs { host.Cache, host.Audio, host.Log } {
+    if track_id < 0 {
+        return false
+    }
+    s.secondary_track_id = track_id
+    if s.secondary_synth.load_track(s.cache, track_id) {
+        s.secondary_synth.set_volume(s.output_volume())
+        s.secondary_synth.set_looping(true)
+        s.secondary_synth.play()
+        return true
+    }
+    false
+}
+
+pub fn MusicSystem.stop_secondary_track(mut s: MusicSystem) needs { host.Audio } {
+    s.secondary_synth.stop()
+    s.secondary_track_id = -1
+}
+
+/// Plays a track on the realtime synth, falling back to the legacy synth
+/// decode (the browser `decodeAudioData` and HTML-audio fallbacks have no
+/// page op yet; see the stage report).
+pub fn MusicSystem.play_track(mut s: MusicSystem, track_id: i32) -> bool needs { host.Cache, host.Audio, host.Log } {
+    if s.current_track_id == track_id && s.is_playing {
+        return true
+    }
+    s.stop()
+    s.load_sequence += 1
+    s.current_track_id = track_id
+    s.is_playing = true
+    if s.realtime_synth.load_track(s.cache, track_id) {
+        s.realtime_synth.set_volume(s.output_volume())
+        s.realtime_synth.set_looping(true)
+        s.realtime_synth.play()
+        return true
+    }
+    if s.play_track_legacy(track_id) {
+        return true
+    }
+    s.is_playing = false
+    s.current_track_id = -1
+    false
+}
+
+pub fn MusicSystem.play_track_legacy(mut s: MusicSystem, track_id: i32) -> bool needs { host.Cache, host.Audio, host.Log } {
+    let index = match s.cache.get_index(rs.cache.IDX_DAT2_MUSIC_TRACKS) {
+        .Some(ci) => ci,
+        .None => return false,
+    }
+    let file = match try index.get_file_smart(track_id, []) {
+        .Ok(f) => f,
+        .Err(rs.cache.CacheError.GroupMissing { index: gi, archive: ga }) => {
+            host.Cache.request(gi, ga)
+            return false
+        }
+        .Err(_) => return false,
+    }
+    let file = match file {
+        .Some(f) => f,
+        .None => return false,
+    }
+    let data = file.data.clone()
+    if data.len() > 2u64 && data[0] == 0x1fu8 && data[1] == 0x8bu8 {
+        match try rs.compression.Gzip.decompress(data.view_of()) {
+            .Ok(out) => {
+                data = out
+            }
+            .Err(_) => {
+                host.Log.line("[MusicSystem] Gunzip failed for track $track_id")
+            }
+        }
+    }
+    match find_magic(data.view_of(), 0x4fu8, 0x67u8, 0x67u8, 0x53u8) {
+        .Some(start) => {
+            if start > 0u64 {
+                data = std.slice.to_vec(data[start..])
+            }
+        }
+        .None => {},
+    }
+    if is_ogg_vorbis(data.view_of()) {
+        host.Log.line("[MusicSystem] Ogg Vorbis track $track_id has no page decode op yet")
+        return false
+    }
+    // Legacy 317-style synth path: decode to a wav, then take its PCM16.
+    let wav = decode_legacy_wav(data.view_of())
+    let wav = match wav {
+        .Some(w) => w,
+        .None => return false,
+    }
+    let pcm = match parse_wav_pcm16(wav.view_of()) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if pcm.1.is_empty() {
+        return false
+    }
+    let buffer_id = s.next_buffer_id
+    s.next_buffer_id += 1
+    let frames = floats_to_le_bytes(pcm.1.view_of())
+    host.Audio.upload_buffer(buffer_id, 1, pcm.0, frames.view_of())
+    let voice = s.next_buffer_id + 1000000
+    s.legacy_voice = voice
+    host.Audio.play(voice, buffer_id, s.output_volume(), 0.0, 1.0, 1, 0.0, 0.0)
+    true
+}
+
+fn decode_legacy_wav(data: [u8]) -> Option<Vec<u8>> {
+    let bytes: Vec<i8> = []
+    let i: u64 = 0
+    while i < data.len() {
+        bytes.push(data[i].to_i8())
+        i += 1
+    }
+    let buffer = rs.audio.music.MusicBuffer.new(bytes.view_of())
+    let track = rs.audio.music.SoundTrack.new()
+    match try track.decode(mut buffer) {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    let wav = track.encode(1, rs.audio.music.SoundTrackTables.new())
+    if wav.current_position > 44i64 {
+        let n = wav.current_position.to_u64()
+        let take = if n < wav.buffer.len() { n } else { wav.buffer.len() }
+        let out: Vec<u8> = []
+        let j: u64 = 0
+        while j < take {
+            out.push(wav.buffer[j].to_u8())
+            j += 1
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Stops all music playback and clears pending area tracks.
+pub fn MusicSystem.stop(mut s: MusicSystem) needs { host.Cache, host.Audio, host.Log } {
+    s.stop_osrs_music_immediate()
+    s.legacy_pending = .None
+    s.realtime_synth.stop()
+    s.stop_secondary_track()
+    s.tertiary_synth.stop()
+    if s.legacy_voice >= 0 {
+        host.Audio.stop(s.legacy_voice)
+        s.legacy_voice = -1
+    }
+    s.is_playing = false
+    s.current_track_id = -1
+    s.pending_area_track_id = -1
+    s.pending_area_track_name = .None
+}
+
+/// Disposes the synths (the page owns the shared audio context).
+pub fn MusicSystem.dispose(mut s: MusicSystem) needs { host.Cache, host.Audio, host.Log } {
+    s.stop()
+    s.realtime_synth.dispose()
+    s.secondary_synth.dispose()
+    s.tertiary_synth.dispose()
+}
+
+/// The page reports a cache group arrived: let the synths retry their
+/// pending loads.
+pub fn MusicSystem.on_cache_ready(mut s: MusicSystem, index: i32, archive: i32) needs { host.Cache, host.Audio, host.Log } {
+    s.realtime_synth.on_cache_ready(s.cache, index, archive)
+    s.secondary_synth.on_cache_ready(s.cache, index, archive)
+    s.tertiary_synth.on_cache_ready(s.cache, index, archive)
+}
+
+pub fn MusicSystem.clear_queued_area_songs(mut s: MusicSystem) {
+    s.osrs_queued_area_tracks = .None
+    s.osrs_queued_area_fade = .None
+}
+
+pub fn MusicSystem.stop_osrs_music_immediate(mut s: MusicSystem) needs { host.Cache, host.Audio, host.Log } {
+    s.clear_queued_area_songs()
+    s.clear_osrs_playback_immediate()
+}
+
+fn find_magic(data: [u8], a: u8, b: u8, c: u8, d: u8) -> Option<u64> {
+    if data.len() < 4u64 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3u64 < data.len() {
+        if data[i] == a && data[i + 1u64] == b && data[i + 2u64] == c && data[i + 3u64] == d {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn is_ogg_vorbis(data: [u8]) -> bool {
+    data.len() > 3u64 && data[0] == 0x4fu8 && data[1] == 0x67u8 && data[2] == 0x67u8 && data[3] == 0x53u8
+}
+
+/// Parses a PCM16 wav (the legacy synth's output): (sample_rate, samples).
+fn parse_wav_pcm16(data: [u8]) -> Option<(i32, Vec<f32>)> {
+    if data.len() < 44u64 {
+        return .None
+    }
+    if !(data[0] == 0x52u8 && data[1] == 0x49u8 && data[2] == 0x46u8 && data[3] == 0x46u8) {
+        return .None
+    }
+    let channels = u16_at(data, 22u64).to_i32()
+    let rate = u32_at(data, 24u64).to_i32()
+    let bits = u16_at(data, 34u64).to_i32()
+    if channels < 1 || rate <= 0 || bits != 16 {
+        return .None
+    }
+    let off: u64 = 12u64
+    while off + 8u64 <= data.len() {
+        let size = u32_at(data, off + 4u64)
+        if data[off] == 0x64u8 && data[off + 1u64] == 0x61u8 && data[off + 2u64] == 0x74u8 && data[off + 3u64] == 0x61u8 {
+            let start = off + 8u64
+            let end = start + size.to_u64()
+            if end > data.len() {
+                end = data.len()
+            }
+            let samples: Vec<f32> = []
+            let i = start
+            let ch: i32 = 0
+            let sum: f32 = 0f32
+            let count: i32 = 0
+            while i + 1u64 < end {
+                let v = i16_at(data, i).to_f32()
+                sum += v
+                count += 1
+                ch += 1
+                if ch >= channels {
+                    samples.push(sum / count.to_f32() / 32768.0f32)
+                    sum = 0f32
+                    count = 0
+                    ch = 0
+                }
+                i += 2u64
+            }
+            return .Some((rate, samples))
+        }
+        off = off + 8u64 + size.to_u64() + (size.to_u64() & 1u64)
+    }
+    .None
+}
+
+fn u16_at(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32)
+}
+
+fn u32_at(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32) | (data[at + 2u64].to_u32() << 16u32) | (data[at + 3u64].to_u32() << 24u32)
+}
+
+fn i16_at(data: [u8], at: u64) -> i32 {
+    let v = u16_at(data, at)
+    if v >= 32768u32 { v.to_i32() - 65536 } else { v.to_i32() }
+}

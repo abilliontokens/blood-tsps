@@ -1,0 +1,185 @@
+namespace render.npc
+
+/// The lizard and its opaque tray share one cache model and rely on painter
+/// order.
+pub fn uses_npc_priority_pass(npc_type_id: i32) -> bool {
+    npc_type_id == 6011
+}
+
+priv fn u32le_at(vertices: [u8], offset: u64) -> u32 {
+    if offset + 4u64 > vertices.len() { return 0 }
+    vertices[offset].to_u32()
+        | (vertices[offset + 1u64].to_u32() << 8u32)
+        | (vertices[offset + 2u64].to_u32() << 16u32)
+        | (vertices[offset + 3u64].to_u32() << 24u32)
+}
+
+/// A face's render priority as SceneBuffer packs it into an actor vertex.
+priv fn vertex_priority(vertices: [u8], vertex: i32) -> u32 {
+    if vertex < 0 { return 0 }
+    (u32le_at(vertices, vertex.to_u64() * 24u64 + 8u64) >> 6u32) & 7u32
+}
+
+/// Whether an actor mesh's faces span more than one render priority. The
+/// OSRS client paints such a model's higher priorities over its lower ones
+/// whatever their depth: a translucent mesh like this needs the painter
+/// pass, as depth alone keeps an outer shell in front of the layers inside.
+/// An empty `face_priorities` reads the vertex's banded priority. (The
+/// original memoizes by index-array identity; Blood vectors have no
+/// identity, so this recomputes — same complexity class as the sort.)
+pub fn has_mixed_priorities(vertices: [u8], indices: [i32], face_priorities: [u8]) -> bool {
+    if indices.len() == 0 { return false }
+    let first: u32 = face_priority_of(vertices, indices, face_priorities, 0u64)
+    let face: u64 = 1
+    while face * 3u64 < indices.len() {
+        if face_priority_of(vertices, indices, face_priorities, face) != first { return true }
+        face += 1
+    }
+    false
+}
+
+priv fn face_priority_of(vertices: [u8], indices: [i32], face_priorities: [u8], face: u64) -> u32 {
+    if face < face_priorities.len() {
+        face_priorities[face].to_u32()
+    } else {
+        vertex_priority(vertices, indices[face * 3u64])
+    }
+}
+
+/// View-space Z direction in model space, after the actor shader's Y rotation.
+priv fn view_direction(view_matrix: [f32], rotation: i32) -> (f64, f64, f64) {
+    let angle: f64 = rotation.to_f64() * 3.141592653589793 / 1024.0
+    let sin: f64 = angle.sin()
+    let cos: f64 = angle.cos()
+    let m2: f64 = view_matrix[2u64].to_f64()
+    let m6: f64 = view_matrix[6u64].to_f64()
+    let m10: f64 = view_matrix[10u64].to_f64()
+    (m2 * cos - m10 * sin, m6, m2 * sin + m10 * cos)
+}
+
+priv struct PainterFaces {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    zs: Vec<f64>,
+    priorities: Vec<u8>,
+}
+
+/// What the painter's order needs of a mesh, whatever the camera: each
+/// face's corner sums and priority.
+priv fn get_painter_faces(vertices: [u8], indices: [i32], face_priorities: [u8]) -> PainterFaces {
+    let count: u64 = indices.len() / 3u64
+    let faces = PainterFaces {
+        xs: Vec.filled(count, 0.0),
+        ys: Vec.filled(count, 0.0),
+        zs: Vec.filled(count, 0.0),
+        priorities: Vec.filled(count, 0u8),
+    }
+    let face: u64 = 0
+    while face < count {
+        let corner: u64 = 0
+        while corner < 3 {
+            let vi: i32 = indices[face * 3u64 + corner]
+            let offset: u64 = if vi < 0 { 0u64 } else { vi.to_u64() * 24u64 }
+            let fraction: u32 = u32le_at(vertices, offset + 16u64)
+            faces.xs[face] += (u32le_at(vertices, offset) >> 17u32).to_f64() + (fraction & 1023u32).to_f64() / 1024.0
+            faces.ys[face] += (u32le_at(vertices, offset + 4u64) & 32767u32).to_f64() + ((fraction >> 10u32) & 1023u32).to_f64() / 1024.0
+            faces.zs[face] += (u32le_at(vertices, offset + 8u64) >> 17u32).to_f64() + ((fraction >> 20u32) & 1023u32).to_f64() / 1024.0
+            corner += 1
+        }
+        faces.priorities[face] = face_priority_of(vertices, indices, face_priorities, face).to_u8()
+        face += 1
+    }
+    faces
+}
+
+/// Orders `faces` by one byte of `keys`, lowest first; faces with the same
+/// byte keep their order.
+priv fn order_by_byte(faces: Vec<u32>, keys: [u32], shift: u64) -> Vec<u32> {
+    let starts: Vec<u32> = Vec.filled(257u64, 0u32)
+    for key in keys {
+        starts[(((key >> shift.to_u32()) & 255u32) + 1u32).to_u64()] += 1
+    }
+    let i: u64 = 1
+    while i < 257 {
+        starts[i] += starts[i - 1u64]
+        i += 1
+    }
+    let ordered: Vec<u32> = Vec.filled(faces.len(), 0u32)
+    for face in faces.view_of() {
+        let at: u64 = ((keys[face.to_u64()] >> shift.to_u32()) & 255u32).to_u64()
+        ordered[starts[at].to_u64()] = face
+        starts[at] += 1
+    }
+    ordered
+}
+
+/// The OSRS painter's order for one actor mesh: priority groups lowest
+/// first, each drawn from far to near. Translation is constant across
+/// faces, so only the camera's direction matters.
+pub fn sort_painter_indices(vertices: [u8], indices: [i32], view_matrix: [f32], rotation: i32, face_priorities: [u8]) -> Vec<i32> {
+    let (view_x, view_y, view_z) = view_direction(view_matrix, rotation)
+    let faces_data = get_painter_faces(vertices, indices, face_priorities)
+    let count: u64 = faces_data.priorities.len()
+    let depths: Vec<f64> = Vec.filled(count, 0.0)
+    let mut_min: f64 = 1.7976931348623157e308
+    let mut_max: f64 = -1.7976931348623157e308
+    let min: f64 = mut_min
+    let max: f64 = mut_max
+    let face: u64 = 0
+    while face < count {
+        let depth: f64 = view_x * faces_data.xs[face] - view_y * faces_data.ys[face] + view_z * faces_data.zs[face]
+        depths[face] = depth
+        if depth < min { min = depth }
+        if depth > max { max = depth }
+        face += 1
+    }
+    let scale: f64 = if max > min { 65535.0 / (max - min) } else { 0.0 }
+    let keys: Vec<u32> = Vec.filled(count, 0u32)
+    let faces_order: Vec<u32> = Vec.filled(count, 0u32)
+    let f: u64 = 0
+    while f < count {
+        keys[f] = (faces_data.priorities[f].to_u32() << 16u32) | (((depths[f] - min) * scale) + 0.5).to_i32().to_u32()
+        faces_order[f] = f.to_u32()
+        f += 1
+    }
+    let mut_faces: Vec<u32> = faces_order
+    // LSD radix sort by byte: shifts 0, 8, 16.
+    mut_faces = order_by_byte(mut_faces, keys, 0u64)
+    mut_faces = order_by_byte(mut_faces, keys, 8u64)
+    mut_faces = order_by_byte(mut_faces, keys, 16u64)
+    let sorted: Vec<i32> = Vec.filled(indices.len(), 0)
+    let o: u64 = 0
+    while o < count {
+        let src: u64 = mut_faces[o].to_u64() * 3u64
+        sorted[o * 3u64] = indices[src]
+        sorted[o * 3u64 + 1u64] = indices[src + 1u64]
+        sorted[o * 3u64 + 2u64] = indices[src + 2u64]
+        o += 1
+    }
+    sorted
+}
+
+/// A mesh's painter order for this camera, with the key naming the result
+/// for the GPU geometry cache. (The original memoizes by index-array
+/// identity; see `has_mixed_priorities`.)
+pub struct PainterIndices {
+    pub key: str,
+    pub indices: Vec<i32>,
+}
+
+pub fn get_painter_indices(base_key: str, vertices: [u8], indices: [i32], view_matrix: [f32], rotation: i32, face_priorities: [u8]) -> PainterIndices {
+    let (view_x, view_y, view_z) = view_direction(view_matrix, rotation)
+    let key: str = "${base_key}|priority:${view_x},${view_y},${view_z}"
+    PainterIndices {
+        key,
+        indices: sort_painter_indices(vertices, indices, view_matrix, rotation, face_priorities),
+    }
+}
+
+pub fn get_npc_priority_geometry(geometry: DynamicNpcFrameGeometry, view_matrix: [f32], rotation: i32) -> DynamicNpcFrameGeometry {
+    let sorted = get_painter_indices(geometry.key.clone(), geometry.opaque_vertices.clone(), geometry.opaque_indices.clone(), view_matrix, rotation, [])
+    let out: DynamicNpcFrameGeometry = geometry.clone()
+    out.key = sorted.key
+    out.opaque_indices = sorted.indices
+    out
+}

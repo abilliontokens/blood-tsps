@@ -1,0 +1,251 @@
+// Port of render/render/textures/setup.ts. TS `host.x` is `r.x`;
+// `host.osrsClient.x` is `app.x` (second parameter). The water textures load
+// asynchronously through the Http/Images services (the original's
+// `loadWaterTextureData`/`loadImageAsset` Promises): `init_water_textures`
+// starts one request per asset and the integrator routes completions to
+// `water_http_done`/`water_image_done`, which finish the upload.
+namespace render.render.textures
+
+/// How many water assets the layer stack holds (TS `WATER_TEXTURE_ASSETS`).
+fn water_asset_count() -> u64 {
+    render.WATER_TEXTURE_ASSETS.len()
+}
+
+/// Queue the water texture load: one HTTP request per asset layer.
+pub fn render.WebGLOsrsRenderer.init_water_textures(mut r: render.WebGLOsrsRenderer) needs { host.Http } {
+    r.water_texture_failed = false
+    r.water_texture_pending.clear()
+    r.water_texture_layers.clear()
+    let layer: u64 = 0
+    while layer < water_asset_count() {
+        r.water_texture_layers.push([])
+        let req: i32 = r.water_texture_req_next
+        r.water_texture_req_next += 1
+        r.water_texture_pending.insert(req, layer.to_i32())
+        host.Http.get(req, render.WATER_TEXTURE_ASSETS[layer], 0)
+        layer += 1
+    }
+}
+
+/// HTTP completion for one water asset: decode it (same request id).
+pub fn render.WebGLOsrsRenderer.water_http_done(mut r: render.WebGLOsrsRenderer, req: i32, status: i32, bytes: [u8]) needs { host.Images, gl.Gl, host.Log } {
+    if r.water_texture_pending.get_cloned(req).is_none() {
+        return
+    }
+    if status < 200 || status >= 300 {
+        r.water_texture_pending.remove(req)
+        r.water_texture_failed = true
+        render.WebGLOsrsRenderer.finish_water_textures(mut r)
+        return
+    }
+    host.Images.decode(req, bytes)
+}
+
+/// Image completion for one water asset layer: scale it to the water texture
+/// size (the original's canvas draw) and store it.
+pub fn render.WebGLOsrsRenderer.water_image_done(mut r: render.WebGLOsrsRenderer, req: i32, width: i32, height: i32, rgba: [u8]) needs { gl.Gl, host.Log } {
+    let layer: i32 = match r.water_texture_pending.get_cloned(req) {
+        .Some(v) => v,
+        .None => return,
+    }
+    r.water_texture_pending.remove(req)
+    if width <= 0 || height <= 0 {
+        r.water_texture_failed = true
+        render.WebGLOsrsRenderer.finish_water_textures(mut r)
+        return
+    }
+    let scaled: Vec<u8> = scale_rgba_bilinear(rgba, width, height, render.WATER_TEXTURE_SIZE, render.WATER_TEXTURE_SIZE)
+    let lu: u64 = layer.to_u64()
+    if lu < r.water_texture_layers.len() {
+        r.water_texture_layers[lu] = scaled
+    }
+    render.WebGLOsrsRenderer.finish_water_textures(mut r)
+}
+
+/// Bilinear resample of RGBA8 pixels (the canvas drawImage scaling).
+fn scale_rgba_bilinear(src: [u8], src_w: i32, src_h: i32, dst_w: i32, dst_h: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return out
+    }
+    let y: i32 = 0
+    while y < dst_h {
+        let src_y: f64 = (y.to_f64() + 0.5) * src_h.to_f64() / dst_h.to_f64() - 0.5
+        let y0: i32 = src_y.floor().to_i32()
+        let y1: i32 = y0 + 1
+        let fy: f64 = src_y - y0.to_f64()
+        let cy0: i32 = std.num.max(0, std.num.min(src_h - 1, y0))
+        let cy1: i32 = std.num.max(0, std.num.min(src_h - 1, y1))
+        let x: i32 = 0
+        while x < dst_w {
+            let src_x: f64 = (x.to_f64() + 0.5) * src_w.to_f64() / dst_w.to_f64() - 0.5
+            let x0: i32 = src_x.floor().to_i32()
+            let x1: i32 = x0 + 1
+            let fx: f64 = src_x - x0.to_f64()
+            let cx0: i32 = std.num.max(0, std.num.min(src_w - 1, x0))
+            let cx1: i32 = std.num.max(0, std.num.min(src_w - 1, x1))
+            let c: i32 = 0
+            while c < 4 {
+                let cu: u64 = c.to_u64()
+                let v00: f64 = rgba_at(src, src_w, cx0, cy0, cu).to_f64()
+                let v10: f64 = rgba_at(src, src_w, cx1, cy0, cu).to_f64()
+                let v01: f64 = rgba_at(src, src_w, cx0, cy1, cu).to_f64()
+                let v11: f64 = rgba_at(src, src_w, cx1, cy1, cu).to_f64()
+                let top: f64 = v00 + (v10 - v00) * fx
+                let bottom: f64 = v01 + (v11 - v01) * fx
+                let value: f64 = top + (bottom - top) * fy
+                // Canvas stores the rounded sample.
+                out.push((value + 0.5).floor().to_i32().to_u8())
+                c += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+fn rgba_at(src: [u8], width: i32, x: i32, y: i32, channel: u64) -> u8 {
+    let index: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64 + channel
+    if index < src.len() {
+        src[index]
+    } else {
+        0u8
+    }
+}
+
+/// Once every asset has settled, upload the layer stack (zeros on failure,
+/// as the original's catch path does).
+pub fn render.WebGLOsrsRenderer.finish_water_textures(mut r: render.WebGLOsrsRenderer) needs { gl.Gl, host.Log } {
+    if !r.water_texture_pending.is_empty() {
+        return
+    }
+    let layer_bytes: u64 = (render.WATER_TEXTURE_SIZE * render.WATER_TEXTURE_SIZE * 4).to_u64()
+    let data: Vec<u8> = []
+    if r.water_texture_failed {
+        r.water_shading_unavailable = true
+        host.Log.line("[water] Failed to load water textures; water renders with the vanilla texture path")
+        let total: u64 = layer_bytes * water_asset_count()
+        data = Vec.filled(total, 0u8)
+    } else {
+        r.water_shading_unavailable = false
+        for layer in r.water_texture_layers.view_of() {
+            let i: u64 = 0
+            while i < layer_bytes {
+                if i < layer.len() {
+                    data.push(layer[i])
+                } else {
+                    data.push(0u8)
+                }
+                i += 1
+            }
+        }
+    }
+    match move r.water_textures {
+        .Some(tex) => {
+            let tex: picogl.Texture = tex
+            tex.delete(mut r.app.state)
+        }
+        .None => {}
+    }
+    r.water_textures = .Some(r.app.create_texture_array_pico(.Some(picogl.TextureImage.U8(move data)), render.WATER_TEXTURE_SIZE, render.WATER_TEXTURE_SIZE, water_asset_count().to_i32(), picogl.TextureOptions {
+        internal_format: .Some(gl.RGBA8),
+        format: .Some(gl.RGBA),
+        type_: .Some(gl.UNSIGNED_BYTE),
+        min_filter: .Some(gl.LINEAR_MIPMAP_LINEAR),
+        mag_filter: .Some(gl.LINEAR),
+        wrap_s: .Some(gl.REPEAT),
+        wrap_t: .Some(gl.REPEAT),
+    }))
+}
+
+pub fn render.WebGLOsrsRenderer.init_textures(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { gl.Gl, host.Cache, host.Log, host.Clock, host.Jobs } {
+    let all_texture_ids: [i32] = app.texture_loader.get_texture_ids()
+    let ids: Vec<i32> = []
+    let cap: u64 = (render.MAX_TEXTURES - 1).to_u64()
+    for id in all_texture_ids {
+        if ids.len() < cap && app.texture_loader.is_sd(id) {
+            ids.push(id)
+        }
+    }
+    r.texture_ids = ids
+    r.texture_id_index_map.clear()
+    r.texture_frame_counts.clear()
+    let i: u64 = 0
+    while i < r.texture_ids.len() {
+        let id: i32 = r.texture_ids[i]
+        r.texture_id_index_map.insert(id, (i + 1u64).to_i32())
+        r.texture_frame_counts.insert(id, 1)
+        i += 1
+    }
+    r.texture_layer_count = r.texture_ids.len().to_i32() + 1
+    r.init_texture_array(mut app)
+    r.init_materials_texture(mut app)
+}
+
+/// The known water texture ids, unless shading is unavailable (then none).
+pub fn render.WebGLOsrsRenderer.collect_water_texture_ids(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> std.Set<i32> needs { host.Cache, host.Log, host.Clock } {
+    let ids: std.Set<i32> = std.Set.new()
+    if r.water_shading_unavailable {
+        return ids
+    }
+    r.collect_water_overlay_colors(mut app)
+    for id in render.water.KNOWN_WATER_TEXTURE_IDS {
+        ids.insert(id)
+    }
+    ids
+}
+
+/// Overlay colours for the known water textures, from the overlay loader.
+pub fn render.WebGLOsrsRenderer.collect_water_overlay_colors(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Cache, host.Log, host.Clock } {
+    r.water_overlay_colors.clear()
+    let loader: rs.config.floortype.ArchiveOverlayFloorTypeLoader = match try app.loader_factory.get_overlay_type_loader() {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let overlay_count: i32 = loader.get_count()
+    let overlay_id: i32 = 0
+    while overlay_id < overlay_count {
+        match try loader.load_cloned(overlay_id) {
+            .Ok(overlay) => {
+                let texture_id: i32 = overlay.texture_id
+                if render.water.is_known_water_texture_id(texture_id) && !r.water_overlay_colors.contains(texture_id) && (overlay.primary_rgb & 0xffffff) != 0 {
+                    let rgb: [f64; 3] = render.water_rgb(overlay.primary_rgb)
+                    // Stored as 0..255 ints (the renderer's map type); read back
+                    // scaled by 1/255 in get_water_material_params.
+                    r.water_overlay_colors.insert(texture_id, [rgb[0] * 255.0, rgb[1] * 255.0, rgb[2] * 255.0])
+                }
+            }
+            .Err(_) => {}
+        }
+        overlay_id += 1
+    }
+}
+
+/// The 117HD water parameters for a texture: swamp and ice are fixed, other
+/// waters take their surface colour from the vanilla bank or the overlay
+/// colours over the default material.
+pub fn render.WebGLOsrsRenderer.get_water_material_params(r: render.WebGLOsrsRenderer, texture_id: i32) -> render.WaterMaterialParams {
+    if texture_id == 25 {
+        return render.SWAMP_WATER_MATERIAL
+    }
+    if texture_id == 91 {
+        return render.ICE_WATER_MATERIAL
+    }
+    let vanilla: std.Map<i32, [f64; 3]> = render.vanilla_water_surface_colors()
+    let surface: Option<[f64; 3]> = match vanilla.get_cloned(texture_id) {
+        .Some(c) => .Some(c),
+        .None => match r.water_overlay_colors.get_cloned(texture_id) {
+            .Some(c) => .Some([c[0] / 255.0, c[1] / 255.0, c[2] / 255.0]),
+            .None => .None,
+        },
+    }
+    match surface {
+        .Some(color) => {
+            let params: render.WaterMaterialParams = render.DEFAULT_WATER_MATERIAL
+            params.surface_color = color
+            params
+        }
+        .None => render.DEFAULT_WATER_MATERIAL,
+    }
+}

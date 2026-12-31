@@ -1,0 +1,119 @@
+namespace game.worker
+
+/// Idle delay before storing a deferred square (`SquareSaves.IDLE_MS`).
+pub const SQUARE_SAVE_IDLE_MS: f64 = 500.0
+
+/// Delay between two stored squares (`SquareSaves.NEXT_MS`): a build
+/// that arrives meanwhile goes first.
+pub const SQUARE_SAVE_NEXT_MS: f64 = 20.0
+
+/// Approximate stored bytes of a built square, for the deferred save
+/// bound: the packed sections plus a flat allowance for the head's own
+/// arrays. (The original sums `mapGeometrySources` byte lengths; the
+/// packed sections cover the same buffers.)
+pub fn square_geometry_bytes(packed: render.loader.PackedSdMapData) -> i64 {
+    packed.sections.len().to_i64() + 65536i64
+}
+
+/// Stores built squares once the worker has nothing to build. Storing one
+/// takes the worker 40-155 ms, and the player waits for that square and
+/// for the next one this worker builds, so a square's buffers go to the
+/// renderer first and a copy waits here; past `limit_bytes` of waiting
+/// copies a square is stored before it is handed over instead. The
+/// original's idle timers become `pump_idle`, called by the shell between
+/// jobs (Blood has no timers).
+pub struct SquareSaves {
+    pub limit_bytes: i64 = 0,
+    pub max_squares: i32 = DEFAULT_MAX_SQUARES,
+    priv waiting: std.OrderedMap<str, (SquareEntry, i64)>,
+    priv waiting_bytes: i64 = 0,
+    priv builds: i32 = 0,
+    priv purged: std.Set<str>,
+    priv next_pump_ms: f64 = 0.0,
+}
+
+pub fn SquareSaves.new() -> SquareSaves {
+    SquareSaves {
+        waiting: std.OrderedMap.new(),
+        purged: std.Set.new(),
+    }
+}
+
+pub fn SquareSaves.set_limit(mut saves: SquareSaves, limit: i32) {
+    saves.max_squares = clamp_square_limit(limit)
+}
+
+pub fn SquareSaves.build_started(mut saves: SquareSaves) {
+    saves.builds += 1
+}
+
+pub fn SquareSaves.build_ended(mut saves: SquareSaves) {
+    saves.builds -= 1
+}
+
+/// Queues a copy of the square for deferred storage (or stores it at
+/// once past the waiting bound). An unchanged build stores at once;
+/// only a changed variant waits, since its buffers may be rebuilt again.
+pub fn SquareSaves.save(mut saves: SquareSaves, key: str, entry: SquareEntry, now_ms: f64) needs { host.Squares } {
+    let variants: Option<str> = changed_variants(key.clone())
+    match variants.clone() {
+        .Some(prefix) => {
+            let waiting_keys: Vec<str> = saves.waiting.keys()
+            for waiting_key in waiting_keys.view_of() {
+                if std.text.starts_with(waiting_key.clone(), prefix.clone()) {
+                    saves.forget(waiting_key.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    let bytes: i64 = square_geometry_bytes(entry.packed.clone())
+    if saves.waiting_bytes + bytes > saves.limit_bytes {
+        if variants.is_none() {
+            write_square(key.clone(), entry, saves.max_squares, mut saves.purged, now_ms)
+        }
+        return
+    }
+    saves.forget(key.clone())
+    saves.waiting.insert(key.clone(), (entry.clone(), bytes))
+    saves.waiting_bytes += bytes
+    saves.next_pump_ms = now_ms + SQUARE_SAVE_IDLE_MS
+}
+
+priv fn SquareSaves.forget(mut saves: SquareSaves, key: str) {
+    match saves.waiting.remove(key.clone()) {
+        .Some((_, bytes)) => {
+            saves.waiting_bytes -= bytes
+        }
+        .None => {}
+    }
+}
+
+/// Before reading `key`: a copy still waiting is stored first.
+pub fn SquareSaves.settle(mut saves: SquareSaves, key: str, now_ms: f64) needs { host.Squares } {
+    match saves.waiting.remove(key.clone()) {
+        .Some((entry, bytes)) => {
+            saves.waiting_bytes -= bytes
+            write_square(key.clone(), entry, saves.max_squares, mut saves.purged, now_ms)
+        }
+        .None => {}
+    }
+}
+
+/// Stores the oldest waiting square when the worker is idle and the
+/// inter-store delay has passed. Called by the shell between jobs.
+pub fn SquareSaves.pump_idle(mut saves: SquareSaves, now_ms: f64) needs { host.Squares } {
+    if saves.builds > 0 || saves.waiting.len() == 0u64 { return }
+    if now_ms < saves.next_pump_ms { return }
+    match try saves.waiting.key_at(0u64) {
+        .Ok(key) => {
+            saves.settle(key.clone(), now_ms)
+            saves.next_pump_ms = now_ms + SQUARE_SAVE_NEXT_MS
+        }
+        .Err(_) => {}
+    }
+}
+
+pub fn SquareSaves.waiting_count(saves: SquareSaves) -> u64 {
+    saves.waiting.len()
+}

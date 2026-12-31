@@ -1,0 +1,394 @@
+// Server sub-interface mounting (gameframe pane redirects, mount/close,
+// held widget properties): the OsrsClient methods of lines 1758-1898 and
+// 2036-2063, plus isChatboxClickThrough (1924-1932).
+//
+// The network layer decodes if_opensub into a WidgetPayload and calls
+// game.App.handle_widget_payload (5.osrsclient-b), which calls
+// mount_sub_interface(group_id, target_uid, modal, remount) here. The
+// TS payload's postScripts/hiddenUids arrive on mount_sub_interface_payload
+// for callers that carry them; the events slice's OpenSub has neither.
+namespace game
+
+/// Cache pane-redirect table for a gameframe root, loaded once per root.
+pub fn App.get_gameframe_pane_redirect(mut app: game.App, root: i32) -> Option<std.OrderedMap<i32, i32>> needs { host.Log, host.Cache, host.Clock } {
+    match app.gameframe_pane_redirects.get_cloned(root) {
+        .Some(cached) => match cached {
+            .Some(m) => {
+                let out: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+                for (k, v) in m.entries() { out.insert(k, v) }
+                .Some(move out)
+            },
+            .None => .None,
+        },
+        .None => {
+            let enum_loader = app.loader_factory.get_enum_type_loader() catch { _ => return .None }
+            let loaded: Option<std.OrderedMap<i32, i32>> = game.widgets.load_gameframe_pane_redirect(enum_loader, root)
+            let stored: Option<std.Map<i32, i32>> = if loaded is .Some(m) {
+                let out: std.Map<i32, i32> = std.Map.new()
+                for (k, v) in m.entries() { out.insert(k, v) }
+                .Some(move out)
+            } else { .None }
+            app.gameframe_pane_redirects.insert(root, stored)
+            loaded
+        }
+    }
+}
+
+/// Server mounts target standard (161) children; translate onto the active
+/// gameframe root. -1 means the component has no equivalent in this layout
+/// (e.g. the buff bar in fixed mode) and the mount is dropped.
+pub fn App.map_gameframe_target_uid(mut app: game.App, uid: i32) -> i32 needs { host.Log, host.Cache, host.Clock } {
+    let root: i32 = app.widget_manager.root_interface
+    let effective_root: i32 = if root < 0 { game.STANDARD_GAMEFRAME_ROOT } else { root }
+    if effective_root == game.STANDARD_GAMEFRAME_ROOT {
+        return uid
+    }
+    if js.ushr(uid, 16) & 65535 != game.STANDARD_GAMEFRAME_ROOT {
+        return uid
+    }
+    let redirect: std.OrderedMap<i32, i32> = match app.get_gameframe_pane_redirect(effective_root) {
+        .Some(map) => map,
+        .None => return uid,
+    }
+    match redirect.get_cloned(uid & 65535) {
+        .Some(mapped) => {
+            if mapped < 0 {
+                return -1
+            }
+            js.shl(effective_root, 16) | (mapped & 65535)
+        }
+        .None => -1,
+    }
+}
+
+/// The server addresses the fourteen side tabs using the standard layout.
+pub fn App.side_tab_group(mut app: game.App, slot: i32) -> Option<i32> needs { host.Log, host.Cache, host.Clock } {
+    let uid: i32 = app.map_gameframe_target_uid(js.shl(game.STANDARD_GAMEFRAME_ROOT, 16) | (76 + slot))
+    if uid < 0 {
+        return .None
+    }
+    match app.widget_manager.interface_parents.get_cloned(uid) {
+        .Some(parent) => .Some(parent.group),
+        .None => .None,
+    }
+}
+
+/// True while the server has a sub-interface mounted at this standard
+/// (161) target.
+pub fn App.has_server_sub_interface(app: game.App, standard_target_uid: i32) -> bool {
+    app.server_sub_interfaces.contains(standard_target_uid)
+}
+
+/// Main and side modals close when a world click lands outside the mounted
+/// interface; chatbox modals (dialogues) and overlays do not.
+pub fn App.is_close_on_outside_click_target(app: game.App, standard_target_uid: i32, typ: i32) -> bool {
+    game.widgets.is_close_on_outside_click_modal_target(standard_target_uid, typ)
+}
+
+/// Whether a click outside a modal should send the global IF_CLOSE.
+pub fn App.has_close_on_outside_click_modal(app: game.App) -> bool {
+    let close: bool = false
+    for parent in app.widget_manager.interface_parents.values().view_of() {
+        if !parent.close_on_outside_click {
+            continue
+        }
+        // The server's world-action path closes transient modals alongside a persistent panel.
+        let persist: bool = match common.gamemode.GamemodeContentStore.get_custom_interface(app.gamemode_content_store, parent.group) {
+            .Some(definition) => match definition.get_view("lifecycle") {
+                .Some(lifecycle) => match lifecycle.get_view("persistOnWorldInteraction") {
+                    .Some(value) => value.as_bool() ?? false,
+                    .None => false,
+                },
+                .None => false,
+            },
+            .None => false,
+        }
+        if persist {
+            return false
+        }
+        close = true
+    }
+    close
+}
+
+/// Mounts a sub-interface and runs everything the open asked for.
+/// `remount` mounts an open again after a root change, which the server
+/// does not resend the contents of. `modal` carries the payload's type 0.
+pub fn App.mount_sub_interface(mut app: game.App, group_id: i32, target_uid: i32, modal: bool, remount: bool) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let type_: i32 = if modal { 0 } else { 1 }
+    app.mount_sub_interface_payload(game.SubInterfacePayload {
+        group_id: group_id,
+        target_uid: target_uid,
+        modal: modal,
+        type_: type_,
+    }, remount)
+}
+
+/// Full-payload mount: as mount_sub_interface, plus the payload's
+/// post-open scripts and initially-hidden uids.
+pub fn App.mount_sub_interface_payload(mut app: game.App, payload: game.SubInterfacePayload, remount: bool) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let standard_target_uid: i32 = payload.target_uid
+    // Whatever mounts in the chatbox takes the place of a question the client is asking.
+    if standard_target_uid == game.CHATBOX_MODAL_UID {
+        app.forget_chatbox_question()
+    }
+    // Keep the server address even when this layout has no corresponding pane.
+    app.server_sub_interfaces.insert(standard_target_uid, payload.clone())
+    let target_uid: i32 = app.map_gameframe_target_uid(standard_target_uid)
+    if target_uid < 0 {
+        host.Log.line("[OsrsClient] group ${payload.group_id} has no target in gameframe ${app.widget_manager.root_interface}; skipped")
+        return
+    }
+    if app.widget_manager.get_group(payload.group_id).is_none() {
+        host.Log.line("[OsrsClient] group ${payload.group_id} could not be loaded; nothing was mounted")
+        return
+    }
+    widgets.WidgetManager.open_sub_interface(mut app, target_uid, payload.group_id, payload.type_, app.is_close_on_outside_click_target(standard_target_uid, payload.type_))
+    for vm in mut app.cs2_vms {
+        vm.clear_handler_caches()
+    }
+    app.transmit_cycles.mark_widgets_loaded()
+    // PlayerDesign (679) starts each open from the live appearance, so an
+    // abandoned or unconfirmed editing session is not carried into the next open.
+    if payload.group_id == 679 {
+        app.player_design.clear()
+    }
+    for post in payload.post_scripts.view_of() {
+        let wargs: Vec<game.WidgetArg> = []
+        for a in post.args.view_of() {
+            wargs.push(match a {
+                .Int(v) => game.WidgetArg.Int(v),
+                .Str(s) => game.WidgetArg.Str(s.clone()),
+                .Null => game.WidgetArg.Null,
+                .Array(_) => game.WidgetArg.Null,
+            })
+        }
+        app.run_widget_scoped_client_script(target_uid, post.script_id, wargs.view_of(), "post")
+    }
+    app.trigger_initial_var_transmit_for_group(payload.group_id)
+    for raw_uid in payload.hidden_uids.view_of() {
+        let uid: i32 = raw_uid
+        let widget: widgets.WidgetNode = match app.widget_manager.widget_mut(uid) {
+            .Some(w) => w,
+            .None => continue,
+        }
+        if widget.hidden == true && widget.is_hidden == true {
+            continue
+        }
+        widget.is_hidden = true
+        widget.hidden = true
+        app.widget_manager.replace_widget(move widget)
+        app.widget_manager.invalidate_widget_render(uid, "server-hidden")
+    }
+    if app.login_state.hide_world_list && (payload.group_id == game.LOGOUT_GROUP || payload.group_id == (js.ushr(game.MEMBERSHIP_NOTICE_WORLD_UID, 16))) {
+        app.update_world_list_buttons()
+    }
+    let ci_runtime = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+    let _ = ci_runtime.on_interface_opened(mut app, payload.group_id, remount)
+    let ci_fresh = std.mem.replace(mut app.custom_interfaces, ci_runtime)
+    let _ = move ci_fresh
+}
+
+/// Closes the server sub-interface at a standard (161) target (ESC or the
+/// close button, or the server's if_close).
+pub fn App.close_server_sub_interface(mut app: game.App, standard_target_uid: i32) needs { host.Cache, host.Log, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    if standard_target_uid == game.CHATBOX_MODAL_UID {
+        app.forget_chatbox_question()
+    }
+    app.cancel_pending_interface_open(standard_target_uid)
+    app.server_sub_interfaces.remove(standard_target_uid)
+    let target_uid: i32 = app.map_gameframe_target_uid(standard_target_uid)
+    if target_uid < 0 {
+        return
+    }
+    host.Log.line("[OsrsClient] Server closing sub-interface at widget $target_uid (ESC or close button)")
+    let closing_group_id: i32 = match app.widget_manager.get_sub_interface(target_uid) {
+        .Some(parent) => parent.group,
+        .None => -1,
+    }
+    host.Log.line("[OsrsClient] Closing group ID: $closing_group_id")
+    widgets.WidgetManager.close_sub_interface(mut app, target_uid, false)
+    for vm in mut app.cs2_vms {
+        vm.clear_handler_caches()
+    }
+}
+
+/// Forgets a queued interface open for a target, cancelling its pooled
+/// update when no other pending open still needs the same group.
+pub fn App.cancel_pending_interface_open(mut app: game.App, target_uid: i32) {
+    let pending: game.PendingInterfaceOpen = match app.pending_interface_opens.get_cloned(target_uid) {
+        .Some(entry) => entry,
+        .None => return,
+    }
+    app.pending_interface_opens.remove(target_uid)
+    let still_needed: bool = false
+    for entry in app.pending_interface_opens.values().view_of() {
+        if entry.group_id == pending.group_id {
+            still_needed = true
+        }
+    }
+    if !still_needed {
+        app.pending_interface_updates.cancel(pending.group_id)
+    }
+}
+
+/// A property for a cache interface that is not loaded yet waits for it to
+/// load (see HeldWidgetProperties); true when the payload was held.
+pub fn App.hold_for_unloaded_group(mut app: game.App, payload: game.WidgetPayload) -> bool {
+    let held: Option<widgets.HeldProperty> = held_property_for(payload.clone())
+    let .Some(property) = held else {
+        return false
+    }
+    let uid: i32 = property.uid
+    if app.widget_manager.get_widget_by_uid(uid).is_some() {
+        return false
+    }
+    if app.widget_manager.is_group_loaded(js.ushr(uid, 16) & 65535) {
+        return false
+    }
+    app.held_widget_properties.hold(move property)
+    true
+}
+
+/// Flattens a held server property payload, or None for actions that are
+/// never held (the original's HELD_WIDGET_ACTIONS set).
+fn held_property_for(payload: game.WidgetPayload) -> Option<widgets.HeldProperty> {
+    match payload {
+        .SetText { uid, text, server_owned } => .Some(widgets.HeldProperty { action: "set_text", uid: uid, server_owned: server_owned, text_value: text.clone() }),
+        .SetActions { uid, actions } => .Some(widgets.HeldProperty { action: "set_actions", uid: uid, text_value: join_actions(actions.view_of()) }),
+        .SetHidden { uid, hidden } => .Some(widgets.HeldProperty { action: "set_hidden", uid: uid, bool_value: hidden }),
+        .SetModel { uid, model_id } => .Some(widgets.HeldProperty { action: "set_model", uid: uid, int_value: model_id }),
+        .SetAngle { uid, angle_x, angle_y, zoom } => .Some(widgets.HeldProperty { action: "set_angle", uid: uid, int_value: angle_x, int_value_2: angle_y, int_value_3: zoom }),
+        .SetColour { uid, colour } => .Some(widgets.HeldProperty { action: "set_colour", uid: uid, int_value: colour }),
+        .SetPosition { uid, x, y } => .Some(widgets.HeldProperty { action: "set_position", uid: uid, int_value: x, int_value_2: y }),
+        .SetItem { uid, item_id, quantity } => .Some(widgets.HeldProperty { action: "set_item", uid: uid, item_ids: [item_id], item_quantities: [quantity ?? 1] }),
+        .SetNpcHead { uid, npc_id } => .Some(widgets.HeldProperty { action: "set_npc_head", uid: uid, int_value: npc_id }),
+        .SetAnimation { uid, animation_id } => .Some(widgets.HeldProperty { action: "set_animation", uid: uid, int_value: animation_id }),
+        .SetPlayerHead { uid } => .Some(widgets.HeldProperty { action: "set_player_head", uid: uid }),
+        .SetRotateSpeed { uid, speed_x, speed_y } => .Some(widgets.HeldProperty { action: "set_rotate_speed", uid: uid, int_value: speed_x, int_value_2: speed_y }),
+        _ => .None,
+    }
+}
+
+/// Rebuilds the server payload a held property came from, for replay through
+/// handle_widget_payload once its group has loaded.
+fn held_property_payload(property: widgets.HeldProperty) -> Option<game.WidgetPayload> {
+    let uid: i32 = property.uid
+    if property.action == "set_text" {
+        return .Some(.SetText { uid: uid, text: property.text_value.clone(), server_owned: property.server_owned })
+    }
+    if property.action == "set_actions" {
+        return .Some(.SetActions { uid: uid, actions: split_actions(property.text_value.clone()) })
+    }
+    if property.action == "set_hidden" {
+        return .Some(.SetHidden { uid: uid, hidden: property.bool_value })
+    }
+    if property.action == "set_model" {
+        return .Some(.SetModel { uid: uid, model_id: property.int_value })
+    }
+    if property.action == "set_angle" {
+        return .Some(.SetAngle { uid: uid, angle_x: property.int_value, angle_y: property.int_value_2, zoom: property.int_value_3 })
+    }
+    if property.action == "set_colour" {
+        return .Some(.SetColour { uid: uid, colour: property.int_value })
+    }
+    if property.action == "set_position" {
+        return .Some(.SetPosition { uid: uid, x: property.int_value, y: property.int_value_2 })
+    }
+    if property.action == "set_item" {
+        let item_id: i32 = if property.item_ids.is_empty() { -1 } else { property.item_ids[0] }
+        let quantity: Option<i32> = if property.item_quantities.is_empty() { .None } else { .Some(property.item_quantities[0]) }
+        return .Some(.SetItem { uid: uid, item_id: item_id, quantity: quantity })
+    }
+    if property.action == "set_npc_head" {
+        return .Some(.SetNpcHead { uid: uid, npc_id: property.int_value })
+    }
+    if property.action == "set_animation" {
+        return .Some(.SetAnimation { uid: uid, animation_id: property.int_value })
+    }
+    if property.action == "set_player_head" {
+        return .Some(.SetPlayerHead { uid: uid })
+    }
+    if property.action == "set_rotate_speed" {
+        return .Some(.SetRotateSpeed { uid: uid, speed_x: property.int_value, speed_y: property.int_value_2 })
+    }
+    .None
+}
+
+fn split_actions(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let pos: u64 = 0
+    for ch: u32 in text.chars() {
+        if ch == 44 {
+            out.push(text[start..pos].clone())
+            start = pos + 1
+        }
+        // Advance by the codepoint's UTF-8 byte length.
+        if ch < 128 {
+            pos += 1
+        } else if ch < 2048 {
+            pos += 2
+        } else if ch < 65536 {
+            pos += 3
+        } else {
+            pos += 4
+        }
+    }
+    out.push(text[start..pos].clone())
+    out
+}
+
+/// Replays everything held for a group that has just loaded, in arrival
+/// order (the TS onGroupLoaded assignment in OsrsClient init).
+pub fn App.apply_held_widget_properties(mut app: game.App, group_id: i32) needs { host.Cache, host.Log, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    for property in app.held_widget_properties.take(group_id) {
+        match held_property_payload(property) {
+            .Some(payload) => app.handle_widget_payload(payload),
+            .None => {},
+        }
+    }
+}
+
+/// Drains WidgetManager events: every group loaded since the last drain
+/// replays its held widget properties; every interface closed with the
+/// original's `onInterfaceClose` drops its input-controller and
+/// custom-interface state and click targets; remounts are consumed (their
+/// only TS listener was RuneLite's WidgetLoaded, a dropped feature).
+pub fn App.drain_widget_manager_events(mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let events: Vec<i32> = app.widget_manager.loaded_events.clone()
+    app.widget_manager.loaded_events = []
+    for group_id in events.view_of() {
+        app.apply_held_widget_properties(group_id)
+    }
+    let closed: Vec<widgets.WidgetClosedEvent> = app.widget_manager.closed_events.clone()
+    app.widget_manager.closed_events = []
+    for event in closed.view_of() {
+        if event.notify_close {
+            app.on_interface_closed(event.group)
+        }
+    }
+    app.widget_manager.remounted_events = []
+}
+
+fn join_actions(actions: [str]) -> str {
+    let out: str = ""
+    let first: bool = true
+    for action in actions {
+        if !first {
+            out = "$out,"
+        }
+        first = false
+        out = "$out$action"
+    }
+    out
+}
+
+/// Whether the transparent chatbox's message area lets clicks through to
+/// the world.
+pub fn App.is_chatbox_click_through(app: game.App) -> bool {
+    game.widgets.interaction.is_chatbox_click_through_active(app)
+}

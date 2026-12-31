@@ -1,0 +1,972 @@
+namespace widgets.gl
+
+/// Render metrics for one widget overlay pass (`WidgetsOverlayRenderMetrics`).
+pub struct WidgetsOverlayRenderMetrics {
+    pub layout_w: i32,
+    pub layout_h: i32,
+    pub render_scale_x: f64,
+    pub render_scale_y: f64,
+    pub render_offset_x: f64,
+    pub render_offset_y: f64,
+}
+
+/// The lazily-built shared renderers (item icons, model previews, chatheads),
+/// cached once on the host (the original keeps them on the renderer instance).
+/// Construction needs are `game.App` fields (loaders, cache system).
+pub struct WidgetsOverlayHost {
+    pub width: i32,
+    pub height: i32,
+    pub has_scene_uniforms: bool,
+    pub model_2d_renderer: Option<ui.model.Model2DRenderer>,
+    pub chathead_factory: Option<render.ChatheadFactory>,
+    pub player_chathead_factory: Option<render.PlayerChatheadFactory>,
+    pub player_model_loader_2d: Option<rs.config.player.PlayerModelLoader>,
+    pub item_icon_renderer: Option<ui.item.ItemIconRenderer>,
+    /// The shared font loader for this host (the original builds one per overlay).
+    pub font_loader: widgets.gl.SharedFontLoader,
+    pub font_cache_generation: i32,
+    /// Root interface group the last compute_widget_roots pass resolved.
+    pub resolved_group_id: Option<i32>,
+}
+
+/// Consumes the host: releases the 2D model and item-icon renderers and
+/// the chathead factories; the font loader and metrics drop.
+pub fn WidgetsOverlayHost.release(move h: WidgetsOverlayHost) {
+    match move h.model_2d_renderer {
+        .Some(renderer) => {
+            ui.model.Model2DRenderer.release(move renderer)
+        }
+        .None => {}
+    }
+    match move h.chathead_factory {
+        .Some(factory) => {
+            render.ChatheadFactory.release(move factory)
+        }
+        .None => {}
+    }
+    match move h.player_chathead_factory {
+        .Some(factory) => {
+            render.PlayerChatheadFactory.release(move factory)
+        }
+        .None => {}
+    }
+    match move h.player_model_loader_2d {
+        .Some(loader) => {
+            rs.config.player.PlayerModelLoader.release(move loader)
+        }
+        .None => {}
+    }
+    match move h.item_icon_renderer {
+        .Some(renderer) => {
+            ui.item.ItemIconRenderer.release(move renderer)
+        }
+        .None => {}
+    }
+}
+
+pub fn WidgetsOverlayHost.new(width: i32, height: i32) -> WidgetsOverlayHost {
+    WidgetsOverlayHost {
+        width,
+        height,
+        has_scene_uniforms: false,
+        model_2d_renderer: .None,
+        chathead_factory: .None,
+        player_chathead_factory: .None,
+        player_model_loader_2d: .None,
+        item_icon_renderer: .None,
+        font_loader: widgets.gl.SharedFontLoader.new(),
+        font_cache_generation: 0,
+        resolved_group_id: .None,
+    }
+}
+
+/// Parameters for a widget model render (`renderModelCanvas` in the original):
+/// plain data, with the widget fields the factory reads lifted onto it.
+pub struct ModelCanvasParams {
+    pub xan2d: Option<i32>,
+    pub yan2d: Option<i32>,
+    pub zan2d: Option<i32>,
+    pub zoom2d: Option<i32>,
+    pub zoom3d: Option<i32>,
+    pub offset_x2d: Option<i32>,
+    pub offset_y2d: Option<i32>,
+    pub orthographic: bool,
+    pub sequence_id: Option<i32>,
+    pub sequence_frame: Option<i32>,
+    pub depth_test: bool,
+    pub ambient: Option<i32>,
+    pub contrast: Option<i32>,
+    pub light_x: Option<i32>,
+    pub light_y: Option<i32>,
+    pub light_z: Option<i32>,
+    // Widget fields the factory branches on.
+    pub widget_width: i32,
+    pub widget_height: i32,
+    pub widget_content_type: i32,
+    pub widget_model_type: i32,
+    pub widget_is_player_model: bool,
+    pub widget_is_npc_chathead: bool,
+    pub widget_npc_type_id: Option<i32>,
+    pub widget_npc_portrait_fit: bool,
+    pub widget_npc_full_body: bool,
+    pub widget_is_player_chathead: bool,
+    pub widget_item_id: Option<i32>,
+    pub widget_item_quantity: i32,
+    pub widget_fit_model: bool,
+    pub widget_player_model_keep_equipment: bool,
+    pub player_appearance: Option<rs.config.player.PlayerAppearance>,
+    pub fit_to_widget: Option<FitToWidget>,
+    pub screen_above: Option<i32>,
+    pub screen_below: Option<i32>,
+    pub triangles: Option<ui.model.ModelTriangles>,
+}
+
+/// A fit-to-box request for a model render.
+pub struct FitToWidget {
+    pub width: i32,
+    pub height: i32,
+    pub padding: i32,
+}
+
+/// The result of a widget model render: a canvas and its draw offsets. When
+/// the renderer's GPU triangles path filled (`triangles` is Some and filled),
+/// `canvas` is 0 and the caller uploads the triangles instead.
+pub struct ModelCanvasResult {
+    pub canvas: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub triangles: Option<ui.model.ModelTriangles> = .None,
+}
+
+/// Scales a portrait so the model fits its row. Projected size is roughly
+/// `extent * zoom3d / zoom2d`, so the zoom that fits the widget box comes straight
+/// from the model's own bounds: one arithmetic pass, and the render it feeds is
+/// cached per npc.
+pub fn fit_portrait_params(mut model: rs.model.Model, move params: ModelCanvasParams) -> ModelCanvasParams {
+    rs.model.Model.calculate_bounds_cylinder(mut model)
+    let box_height = if params.widget_height - 2 > 1 { params.widget_height - 2 } else { 1 }
+    let box_width = if params.widget_width - 2 > 1 { params.widget_width - 2 } else { 1 }
+    let model_height = if model.height > 0 { model.height } else { 0 }
+    let model_width = if model.xz_radius > 0 { model.xz_radius * 2 } else { 0 }
+    let zoom3d_in = match params.zoom3d {
+        .Some(v) => v,
+        .None => 512,
+    }
+    let zoom3d = if zoom3d_in > 1 { zoom3d_in } else { 1 }
+    let by_height = model_height.to_f64() * zoom3d.to_f64() / box_height.to_f64()
+    let by_width = model_width.to_f64() * zoom3d.to_f64() / box_width.to_f64()
+    let zoom2d = if by_height > by_width { by_height } else { by_width }
+    let zoom2d_i = js.to_int32(zoom2d)
+    params.zoom2d = .Some(if zoom2d_i > 1 { zoom2d_i } else { 1 })
+    params
+}
+
+fn child_count(manager: widgets.WidgetManager, w: widgets.WidgetNode) -> i32 {
+    let dynamic_count = w.children.len().to_i32()
+    let static_count = manager.get_static_children_by_parent_uid(w.uid).len().to_i32()
+    dynamic_count + static_count
+}
+
+fn has_visual_content(manager: widgets.WidgetManager, viewport_root: widgets.WidgetNode) -> bool {
+    let child_count = child_count(manager, viewport_root.clone())
+    let has_mounted_interface = manager.interface_parents.contains(viewport_root.uid)
+    let not_container = match viewport_root.widget_type {
+        .Some(t) => t != 0,
+        .None => true,
+    }
+    not_container
+        || child_count > 0
+        || has_mounted_interface
+        || viewport_root.sprite_id >= 0
+        || viewport_root.sprite_id2 >= 0
+        || viewport_root.filled
+}
+
+/// Computes the widget roots for one pass: lays out every root of the current
+/// root interface in the renderer's UI space, registers each for dirty
+/// tracking, skips empty layer roots, and appends the viewport-fitted roots.
+pub fn compute_widget_roots(mut app: game.App, mut host: WidgetsOverlayHost, metrics: WidgetsOverlayRenderMetrics) -> Vec<widgets.WidgetNode> needs { host.Cache, host.Log, host.Clock } {
+    let roots: Vec<widgets.WidgetNode> = []
+    let manager = app.widget_manager.clone()
+    // Widget layout runs in renderer-defined UI space and renders directly into
+    // the canvas buffer (metrics come from host.compute_ui_render_metrics).
+    let layout_w = metrics.layout_w
+    let layout_h = metrics.layout_h
+    let scale_x = metrics.render_scale_x
+    let scale_y = metrics.render_scale_y
+    let offset_x = metrics.render_offset_x
+    let offset_y = metrics.render_offset_y
+
+    // Keep CS2 IF_GETCANVASSIZE / widget manager dimensions aligned with the layout space.
+    widgets.WidgetManager.resize(mut manager, layout_w, layout_h)
+
+    // The current root interface (set by server via IF_OPENTOPLEVEL); every root
+    // of it renders as a top-level layer.
+    let current_root_interface = manager.root_interface
+    if current_root_interface != -1 {
+        let all_roots = manager.get_all_group_roots(current_root_interface)
+        for root_uid in all_roots.view_of() {
+            let uid = root_uid.clone()
+            // Layout each root independently in the current UI layout space.
+            widgets.layout.layout_widgets(mut manager, mut app, uid, layout_w, layout_h)
+            let viewport_root = match widgets.WidgetManager.widget_cloned(manager, uid) {
+                .Some(w) => w,
+                .None => continue,
+            }
+            if !has_visual_content(manager, viewport_root.clone()) {
+                continue
+            }
+            // Register the root widget for dirty tracking at its drawn rect.
+            let root_x = viewport_root.x
+            let root_y = viewport_root.y
+            let root_w = if viewport_root.width != 0 { viewport_root.width } else { layout_w }
+            let root_h = if viewport_root.height != 0 { viewport_root.height } else { layout_h }
+            let draw_x = js.to_int32((root_x.to_f64() * scale_x + offset_x).round())
+            let draw_y = js.to_int32((root_y.to_f64() * scale_y + offset_y).round())
+            let draw_right = js.to_int32(((root_x + root_w).to_f64() * scale_x + offset_x).round())
+            let draw_bottom = js.to_int32(((root_y + root_h).to_f64() * scale_y + offset_y).round())
+            let draw_w = if draw_right - draw_x > 1 { draw_right - draw_x } else { 1 }
+            let draw_h = if draw_bottom - draw_y > 1 { draw_bottom - draw_y } else { 1 }
+            widgets.WidgetManager.register_root_widget(mut manager, uid, draw_x, draw_y, draw_w, draw_h)
+            roots.push(viewport_root.clone())
+        }
+        if all_roots_len(roots) > 0 && host.resolved_group_id != .Some(current_root_interface) {
+            host.resolved_group_id = .Some(current_root_interface)
+        }
+        let _ = current_root_interface
+    }
+    app.widget_manager = manager.clone()
+
+    let fitted_manager = app.widget_manager.clone()
+    let fitted = widgets.layout.prepare_viewport_fitted_roots(mut fitted_manager, widgets.layout.RenderTransform {
+        scale_x,
+        scale_y,
+        offset_x: js.to_int32(offset_x.round()),
+        offset_y: js.to_int32(offset_y.round()),
+    })
+    for uid in fitted.view_of() {
+        match widgets.WidgetManager.widget_cloned(fitted_manager, uid.clone()) {
+            .Some(w) => roots.push(w),
+            .None => {},
+        }
+    }
+    app.widget_manager = fitted_manager
+    roots
+}
+
+fn all_roots_len(roots: Vec<widgets.WidgetNode>) -> i32 { roots.len().to_i32() }
+
+/// The plain obj loader under the App's custom obj loader base, for callers
+/// that take an `ObjTypeLoader` (the post-processing/custom-definition layers
+/// are not carried across).
+fn app_obj_type_loader(app: game.App) -> rs.config.objtype.ObjTypeLoader {
+    match app.obj_type_loader.base {
+        .PostProcessed(pp) => pp.base.clone(),
+        .CustomDefinition(loader) => loader.base.base.clone(),
+    }
+}
+
+/// Creates the App's item icon renderer from its loaders, once (take-out /
+/// put-back on `app.item_icon_renderer`, the renderer's single home). Public
+/// so other units (the renderer init) can initialize the shared renderer.
+pub fn ensure_item_icon_renderer(mut app: game.App) needs { host.Cache } {
+    match move app.item_icon_renderer {
+        .Some(renderer) => { app.item_icon_renderer = .Some(move renderer) },
+        .None => {
+            let obj_loader = match app.obj_type_loader.base {
+                .PostProcessed(pp) => pp.base.clone(),
+                .CustomDefinition(loader) => loader.base.base.clone(),
+            }
+            let renderer = ui.item.ItemIconRenderer.new(
+                move obj_loader,
+                app.model_loader.clone(),
+                custom.items.clone_texture_loader(app.texture_loader),
+                .Some(app.cache_system.clone()),
+                app.palette.clone(),
+                rs.MathTables.new(),
+                app.clan_motif.clone(),
+            )
+            app.item_icon_renderer = .Some(renderer)
+        },
+    }
+}
+
+/// The item icon canvas for an item (created lazily; loaders can become ready
+/// after the overlay is built).
+pub fn get_item_icon_canvas(
+    mut app: game.App,
+    item_id: i32,
+    qty: Option<i32>,
+    outline: Option<i32>,
+    shadow: Option<i32>,
+    quantity_mode: Option<i32>,
+    width: Option<i32>,
+    height: Option<i32>,
+) -> Option<u32> needs { host.Cache, host.Canvas2d, host.Log, host.Clock } {
+    ensure_item_icon_renderer(mut app)
+    let renderer = match move app.item_icon_renderer {
+        .Some(r) => r,
+        .None => { app.item_icon_renderer = .None; return .None },
+    }
+    let options = ui.item.ItemIconRenderOptions {
+        outline,
+        shadow,
+        quantity_mode,
+        width,
+        height,
+    }
+    let result = ui.item.ItemIconRenderer.render_to_canvas(
+        mut renderer,
+        item_id,
+        match qty { .Some(v) => v, .None => 1 },
+        options,
+        mut app.definition_archives,
+    )
+    app.item_icon_renderer = .Some(renderer)
+    result
+}
+
+fn ensure_model_2d_renderer(mut app: game.App, mut host: WidgetsOverlayHost) {
+    match move host.model_2d_renderer {
+        .Some(renderer) => { host.model_2d_renderer = .Some(move renderer) },
+        .None => {
+            let seq_loader: Option<rs.config.ArchiveTypeLoader<rs.config.seqtype.SeqType>> = match app.seq_type_loader.base.base.clone() {
+                .Archive(a) => .Some(a.loader.clone()),
+                .Index(_) => .None,
+                .Archived(_) => .None,
+            }
+            host.model_2d_renderer = std.Option.Some(ui.model.Model2DRenderer.new(
+                rs.MathTables.new(),
+                app.palette.clone(),
+                app_obj_type_loader(app),
+                app.model_loader.clone(),
+                custom.items.clone_texture_loader(app.texture_loader),
+                seq_loader,
+                rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader),
+                rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(app.skeletal_seq_loader),
+        app.custom_items,
+        app.custom_models,
+        app.gear_visuals,
+                custom.items.ColorDebugState {},
+                app.clan_motif.clone(),
+            ))
+        },
+    }
+}
+
+fn ensure_chathead_factory(mut app: game.App, mut host: WidgetsOverlayHost) {
+    match move host.chathead_factory {
+        .Some(factory) => { host.chathead_factory = .Some(move factory) },
+        .None => { host.chathead_factory = .Some(render.ChatheadFactory.new(app.model_loader.clone(), custom.items.clone_texture_loader(app.texture_loader))) },
+    }
+}
+
+fn npc_type_transformed(mut app: game.App, npc_id: i32) -> Option<rs.config.npctype.NpcType> needs { host.Cache, host.Log, host.Clock } {
+    let base = match try app.npc_type_loader.load_cloned(npc_id) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let base_for_transform = base.clone()
+    match try app.npc_type_loader.load_transformed(mut base_for_transform, app.var_manager) {
+        .Ok(.Some(t)) => .Some(t),
+        .Ok(.None) => .Some(base),
+        .Err(_) => .None,
+    }
+}
+
+fn local_player_appearance(mut app: game.App) -> Option<rs.config.player.PlayerAppearance> {
+    let ecs = app.player_ecs.clone()
+    match ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(idx) => {
+            let appearance = ecs.get_appearance(idx)
+            app.player_ecs = ecs
+            appearance
+        },
+        .None => .None,
+    }
+}
+
+/// The shared font loader call for this host: the font for `id`, if loaded.
+pub fn host_font(mut app: game.App, mut host: WidgetsOverlayHost, id: i32) -> Option<rs.font.BitmapFont> needs { host.Cache, host.Log, host.Clock } {
+    let cs = app.cache_system.clone()
+    widgets.gl.SharedFontLoader.load(mut host.font_loader, host.font_cache_generation, cs, id)
+}
+
+/// The factory's flat params down to the renderer's params: the widget_*
+/// branch fields stay here, the draw fields carry over, and unset renderer
+/// fields take their defaults.
+fn to_model2d_params(p: ModelCanvasParams) -> ui.model.Model2DParams {
+    ui.model.Model2DParams {
+        xan2d: p.xan2d, yan2d: p.yan2d, zan2d: p.zan2d, zoom2d: p.zoom2d, zoom3d: p.zoom3d,
+        offset_x2d: p.offset_x2d, offset_y2d: p.offset_y2d,
+        orthographic: p.orthographic, depth_test: p.depth_test,
+        sequence_id: p.sequence_id, sequence_frame: p.sequence_frame,
+        ambient: p.ambient, contrast: p.contrast, light_x: p.light_x, light_y: p.light_y, light_z: p.light_z,
+        fit_to_widget: match p.fit_to_widget.clone() {
+            .Some(f) => .Some(ui.model.WidgetFit { width: f.width, height: f.height, padding: .Some(f.padding) }),
+            .None => .None,
+        },
+        screen_above: p.screen_above,
+        screen_below: p.screen_below,
+        triangles: match p.triangles.clone() {
+            .Some(t) => .Some(t),
+            .None => .None,
+        },
+    }
+}
+
+fn to_model_canvas_result(c: Option<ui.model.Model2DCanvas>) -> Option<ModelCanvasResult> {
+    match c {
+        .Some(v) => .Some(ModelCanvasResult { canvas: v.canvas, offset_x: v.offset_x.to_i32(), offset_y: v.offset_y.to_i32() }),
+        .None => .None,
+    }
+}
+
+/// Renders a widget model to a canvas (the original's `renderModelCanvas`
+/// dispatch): player models, NPC chatheads/bodies, locs, items, then models.
+pub fn render_model_canvas(
+    mut app: game.App,
+    mut host: WidgetsOverlayHost,
+    model_id: i32,
+    move params: ModelCanvasParams,
+    width: i32,
+    height: i32,
+) -> Option<ModelCanvasResult> needs { host.Cache, host.Log, host.Clock, host.Canvas2d } {
+    ensure_model_2d_renderer(mut app, mut host)
+    let renderer = match move host.model_2d_renderer {
+        .Some(r) => r,
+        .None => {
+            host.model_2d_renderer = .None
+            return .None
+        }
+    }
+
+    let is_player_model_widget = params.widget_content_type == 328 || params.widget_model_type == 7 || params.widget_is_player_model
+    if is_player_model_widget {
+        if host.player_model_loader_2d.is_none() {
+            match rs.cache.CacheSystem.get_index(app.cache_system, rs.cache.IDX_DAT2_CONFIGS) {
+                .Some(index_view) => {
+                    let configs_index = index_view.to_owned()
+                    match app.cache_system.cache_info.clone() {
+                        .Some(info) => {
+                            match try rs.cache.CacheIndex.get_archive(configs_index, rs.cache.CFG_DAT2_OBJS, []) {
+                                .Ok(obj_archive) => {
+                                    let fresh_loader = rs.config.player.PlayerModelLoader.new(
+                                        app.idk_type_loader.loader.clone(),
+                                        rs.config.ArchiveTypeLoader.new(info, obj_archive),
+                                        app.model_loader.clone(),
+                                        custom.items.clone_texture_loader(app.texture_loader),
+                                    )
+                                    match move host.player_model_loader_2d {
+                                        .Some(old) => {
+                                            rs.config.player.PlayerModelLoader.release(move old)
+                                            host.player_model_loader_2d = .Some(move fresh_loader)
+                                        }
+                                        .None => {
+                                            host.player_model_loader_2d = .Some(move fresh_loader)
+                                        }
+                                    }
+                                },
+                                .Err(_) => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        // contentType=328 renders the local player model; prefer the ECS
+        // local-player appearance so server-driven updates reflect immediately.
+        let local_appearance = local_player_appearance(mut app)
+        let appearance_src = if params.widget_content_type == 328 {
+            match (local_appearance.clone(), params.player_appearance.clone()) {
+                (.Some(a), _) => std.Option.Some(a),
+                (.None, b) => b,
+            }
+        } else {
+            match (params.player_appearance.clone(), local_appearance.clone()) {
+                (.Some(a), _) => std.Option.Some(a),
+                (.None, b) => b,
+            }
+        }
+        let player_loader_opt = move host.player_model_loader_2d
+        match (player_loader_opt, appearance_src) {
+            (.Some(loader2d), .Some(appearance)) => {
+                let pa = appearance
+                let gender = pa.gender
+                let equip: Vec<i32> = []
+                let ei: u64 = 0
+                while ei < 14 {
+                    equip.push(if ei < pa.equip.len() { pa.equip[ei] } else { -1 })
+                    ei += 1
+                }
+                if !params.widget_player_model_keep_equipment {
+                    let ki: u64 = 0
+                    while ki < equip.len() {
+                        equip[ki] = -1
+                        ki += 1
+                    }
+                }
+                let colors_src = pa.colors.clone()
+                let colors: Vec<i32> = []
+                let ci: u64 = 0
+                while ci < 5 {
+                    colors.push(if ci < colors_src.len() { colors_src[ci] & 0xff } else { 0 })
+                    ci += 1
+                }
+                let kits_src = pa.kits.clone()
+                let kits: Vec<i32> = []
+                let ki2: u64 = 0
+                while ki2 < 7 {
+                    kits.push(if ki2 < kits_src.len() { kits_src[ki2] } else { -1 })
+                    ki2 += 1
+                }
+                let rebuilt = rs.config.player.PlayerAppearance.new(gender, colors, kits, equip, pa.prayer_head_icon)
+                let rebuilt2 = rebuilt
+                if params.widget_player_model_keep_equipment {
+                    rebuilt2.color_texture_overrides = pa.color_texture_overrides.clone()
+                }
+                rebuilt2.composition_items = pa.composition_items.clone()
+                // Widget type-6 models render into the parent clip, not the widget
+                // bounds, so render to tight extents and let the scissor clip.
+                let equipped: Vec<Option<i32>> = []
+                let q: u64 = 0
+                while q < rebuilt2.equip.len() {
+                    equipped.push(if rebuilt2.equip[q] >= 0 { std.Option.Some(rebuilt2.equip[q]) } else { std.Option.None })
+                    q += 1
+                }
+                match rs.config.player.PlayerModelLoader.build_static_model_from_equipment(mut loader2d, rebuilt2.clone(), equipped) catch { _ => .None } {
+                    .Some(model) => {
+                        let result = to_model_canvas_result(ui.model.Model2DRenderer.render_model_instance_to_canvas_extents(mut renderer, move model, to_model2d_params(params)))
+                        host.player_model_loader_2d = .Some(loader2d)
+                        host.model_2d_renderer = .Some(renderer)
+                        return result
+                    },
+                    .None => {},
+                }
+                host.player_model_loader_2d = .Some(loader2d)
+            },
+            (.Some(loader2d), .None) => {
+                host.player_model_loader_2d = .Some(loader2d)
+            },
+            (.None, _) => {
+                host.player_model_loader_2d = .None
+            },
+        }
+    }
+
+    if params.widget_is_npc_chathead {
+        match params.widget_npc_type_id {
+            .Some(npc_type_id) => {
+                host.model_2d_renderer = .Some(renderer)
+                ensure_chathead_factory(mut app, mut host)
+                renderer = match move host.model_2d_renderer {
+                    .Some(r) => r,
+                    .None => {
+                        host.model_2d_renderer = .None
+                        return .None
+                    }
+                }
+                let npc_type = npc_type_transformed(mut app, npc_type_id)
+                let portrait = params.widget_npc_portrait_fit
+                if params.widget_npc_full_body {
+                    // Server-defined type-6 widgets can opt into a fitted, animated
+                    // NPC body; NpcModelLoader has already applied the idle pose.
+                    match npc_type.clone() {
+                        .Some(npc) => {
+                            match move app.renderer {
+                                .Some(osrs_renderer) => {
+                                    let osrs_renderer = osrs_renderer
+app.renderer = .None
+                                    match osrs_renderer.get_interact_npc_model_loader(mut app) {
+                                        .Some(loader) => {
+                                            let npc_loader = loader
+                                            let body = npc_loader.get_model(npc.clone(), params.sequence_id.unwrap_or(-1), params.sequence_frame.unwrap_or(-1), -1, -1, .None, false) catch { _ => .None }
+                                            rs.config.npctype.NpcModelLoader.release(move npc_loader)
+                                            app.renderer = match move app.renderer {
+                                    .Some(existing) => {
+                                        render.WebGLOsrsRenderer.release(move existing)
+                                        .Some(osrs_renderer)
+                                    },
+                                    .None => .Some(osrs_renderer),
+                                }
+                                            match body {
+                                                .Some(body_model) => {
+                                                    let pw: i32 = params.widget_width
+                                                    let ph: i32 = params.widget_height
+                                                    let fit_model = body_model.clone()
+                                                    let fitted_params = fit_portrait_params(mut fit_model, move params)
+                                                    fitted_params.sequence_id = .None
+                                                    fitted_params.sequence_frame = .None
+                                                    fitted_params.fit_to_widget = .Some(FitToWidget { width: pw, height: ph, padding: 8 })
+                                                    let result = to_model_canvas_result(ui.model.Model2DRenderer.render_model_instance_to_canvas_extents(mut renderer, move body_model, to_model2d_params(fitted_params)))
+                                                    host.model_2d_renderer = .Some(renderer)
+                                                    return result
+                                                },
+                                                .None => {}
+                                            }
+                                        },
+                                        .None => {
+                                            app.renderer = match move app.renderer {
+                                    .Some(existing) => {
+                                        render.WebGLOsrsRenderer.release(move existing)
+                                        .Some(osrs_renderer)
+                                    },
+                                    .None => .Some(osrs_renderer),
+                                }
+                                        },
+                                    }
+                                },
+                                .None => {
+                                    app.renderer = .None
+                                }
+                            }
+                        },
+                        .None => {}
+                    }
+                    host.model_2d_renderer = .Some(renderer)
+                    return .None
+                }
+                let chathead_factory_opt = move host.chathead_factory
+                match (npc_type.clone(), chathead_factory_opt) {
+                    (.Some(npc), .Some(factory)) => {
+                        let has_chathead_ids = match npc.chathead_model_ids.clone() {
+                            .Some(ids) => !ids.is_empty(),
+                            .None => false,
+                        }
+                        if has_chathead_ids {
+                            match render.ChatheadFactory.get(mut factory, npc.clone()) {
+                                .Some(chat_model) => {
+                                    host.chathead_factory = .Some(factory)
+                                    let use_params = if portrait { let m = chat_model.clone(); fit_portrait_params(mut m, move params) } else { params.clone() }
+                                    let result = to_model_canvas_result(ui.model.Model2DRenderer.render_model_instance_to_canvas_extents(mut renderer, move chat_model, to_model2d_params(use_params)))
+                                    host.model_2d_renderer = .Some(renderer)
+                                    return result
+                                },
+                                .None => {
+                                    host.chathead_factory = .Some(factory)
+                                },
+                            }
+                        } else {
+                            host.chathead_factory = .Some(factory)
+                        }
+                    },
+                    (.Some(npc), .None) => {
+                        host.chathead_factory = .None
+                    },
+                    (.None, .Some(factory)) => {
+                        host.chathead_factory = .Some(factory)
+                    },
+                    (.None, .None) => {
+                        host.chathead_factory = .None
+                    },
+                }
+                if portrait {
+                    // ::npcs rows: most npcs have no chathead, so fall back to the
+                    // body model. Both builders cache per npc id. modelId is an
+                    // npc id here, never a model id: draw nothing rather than
+                    // whatever model happens to share the number.
+                    match npc_type.clone() {
+                        .Some(npc) => {
+                            match move app.renderer {
+                                .Some(osrs_renderer) => {
+                                    let osrs_renderer = osrs_renderer
+app.renderer = .None
+                                    match osrs_renderer.get_interact_npc_model_loader(mut app) {
+                                        .Some(loader) => {
+                                            let npc_loader = loader
+                                            let body = npc_loader.get_model(npc.clone(), -1, -1, -1, -1, .None, false) catch { _ => .None }
+                                            rs.config.npctype.NpcModelLoader.release(move npc_loader)
+                                            app.renderer = match move app.renderer {
+                                    .Some(existing) => {
+                                        render.WebGLOsrsRenderer.release(move existing)
+                                        .Some(osrs_renderer)
+                                    },
+                                    .None => .Some(osrs_renderer),
+                                }
+                                            match body {
+                                                .Some(body_model) => {
+                                                    let fit_model = body_model.clone()
+                                                    let use_params = fit_portrait_params(mut fit_model, move params)
+                                                    let result = to_model_canvas_result(ui.model.Model2DRenderer.render_model_instance_to_canvas_extents(mut renderer, move body_model, to_model2d_params(use_params)))
+                                                    host.model_2d_renderer = .Some(renderer)
+                                                    return result
+                                                },
+                                                .None => {}
+                                            }
+                                        },
+                                        .None => {
+                                            app.renderer = match move app.renderer {
+                                    .Some(existing) => {
+                                        render.WebGLOsrsRenderer.release(move existing)
+                                        .Some(osrs_renderer)
+                                    },
+                                    .None => .Some(osrs_renderer),
+                                }
+                                        },
+                                    }
+                                },
+                                .None => {
+                                    app.renderer = .None
+                                }
+                            }
+                        },
+                        .None => {}
+                    }
+                    host.model_2d_renderer = .Some(renderer)
+                    return .None
+                }
+            },
+            .None => {},
+        }
+    } else if params.widget_is_player_chathead {
+        match move host.player_chathead_factory {
+            .Some(factory) => { host.player_chathead_factory = .Some(move factory) },
+            .None => {
+                let model = app.model_loader.clone()
+                host.player_chathead_factory = .Some(render.PlayerChatheadFactory.new(
+                    move model,
+                    custom.items.clone_texture_loader(app.texture_loader),
+                    rs.config.idktype.IdkTypeLoader { loader: app.idk_type_loader.loader.clone() },
+                    .Some(app_obj_type_loader(app)),
+                ))
+            },
+        }
+        let appearance = match params.player_appearance.clone() {
+            .Some(a) => std.Option.Some(a),
+            .None => local_player_appearance(mut app),
+        }
+        match appearance.clone() {
+            .Some(app23) => {
+                let npc_id: i32 = app23.npc_transformation_id
+                if npc_id >= 0 {
+                    host.model_2d_renderer = .Some(renderer)
+                    ensure_chathead_factory(mut app, mut host)
+                    let renderer = match move host.model_2d_renderer {
+                        .Some(r) => r,
+                        .None => {
+                            host.model_2d_renderer = .None
+                            return .None
+                        }
+                    }
+                    let npc_type = npc_type_transformed(mut app, npc_id)
+                    let chathead_factory_opt = move host.chathead_factory
+                    match (npc_type, chathead_factory_opt) {
+                        (.Some(npc), .Some(factory)) => {
+                            match render.ChatheadFactory.get(mut factory, npc.clone()) {
+                                .Some(chat_model) => {
+                                    host.chathead_factory = .Some(factory)
+                                    let result = to_model_canvas_result(ui.model.Model2DRenderer.render_model_instance_to_canvas_extents(mut renderer, move chat_model, to_model2d_params(params)))
+                                    host.model_2d_renderer = .Some(renderer)
+                                    return result
+                                },
+                                .None => {
+                                    host.chathead_factory = .Some(factory)
+                                },
+                            }
+                        },
+                        (.Some(npc), .None) => {
+                            host.chathead_factory = .None
+                        },
+                        (.None, .Some(factory)) => {
+                            host.chathead_factory = .Some(factory)
+                        },
+                        (.None, .None) => {
+                            host.chathead_factory = .None
+                        },
+                    }
+                    host.model_2d_renderer = .Some(renderer)
+                    return .None
+                }
+                let player_chathead_opt = move host.player_chathead_factory
+                match (player_chathead_opt, appearance.clone()) {
+                    (.Some(factory), a) => {
+                        match render.PlayerChatheadFactory.get(mut factory, app.gear_visuals, a) {
+                            .Some(chat_model) => {
+                                host.player_chathead_factory = .Some(factory)
+                                let result = to_model_canvas_result(ui.model.Model2DRenderer.render_model_instance_to_canvas_extents(mut renderer, move chat_model, to_model2d_params(params)))
+                                host.model_2d_renderer = .Some(renderer)
+                                return result
+                            },
+                            .None => {
+                                host.player_chathead_factory = .Some(factory)
+                            },
+                        }
+                    },
+                    (.None, _) => {
+                        host.player_chathead_factory = .None
+                    },
+                }
+            },
+            .None => {},
+        }
+    }
+
+    // Model type 9 is an NPC's body (cc_setnpcmodel): modelId is the NPC id.
+    // Never the raw model that happens to share the NPC's number.
+    if params.widget_model_type == render.render.init.WIDGET_MODEL_TYPE_NPC {
+        let npc_type = npc_type_transformed(mut app, model_id)
+        match npc_type.clone() {
+            .Some(npc) => {
+                match move app.renderer {
+                    .Some(osrs_renderer) => {
+                        let osrs_renderer = osrs_renderer
+app.renderer = .None
+                        match osrs_renderer.get_interact_npc_model_loader(mut app) {
+                            .Some(loader) => {
+                                let npc_loader = loader
+                                let body = npc_loader.get_model(npc.clone(), -1, -1, -1, -1, .None, false) catch { _ => .None }
+                                rs.config.npctype.NpcModelLoader.release(move npc_loader)
+                                app.renderer = match move app.renderer {
+                                    .Some(existing) => {
+                                        render.WebGLOsrsRenderer.release(move existing)
+                                        .Some(osrs_renderer)
+                                    },
+                                    .None => .Some(osrs_renderer),
+                                }
+                                match body {
+                                    .Some(body_model) => {
+                                        let result = to_model_canvas_result(ui.model.Model2DRenderer.render_model_instance_to_canvas_extents(mut renderer, move body_model, to_model2d_params(params)))
+                                        host.model_2d_renderer = .Some(renderer)
+                                        return result
+                                    },
+                                    .None => {}
+                                }
+                            },
+                            .None => {
+                                app.renderer = match move app.renderer {
+                                    .Some(existing) => {
+                                        render.WebGLOsrsRenderer.release(move existing)
+                                        .Some(osrs_renderer)
+                                    },
+                                    .None => .Some(osrs_renderer),
+                                }
+                            },
+                        }
+                    },
+                    .None => {
+                        app.renderer = .None
+                    }
+                }
+            },
+            .None => {}
+        }
+        host.model_2d_renderer = .Some(renderer)
+        return .None
+    }
+
+    // Model type 8 is a loc's model: modelId is a loc id, never a model id.
+    if params.widget_model_type == render.render.init.WIDGET_MODEL_TYPE_LOC {
+        let loc_type_loader: Option<rs.config.loctype.LocTypeLoader> = match move app.loc_type_loader {
+            .Standard(l) => {
+                let call_loader = l.clone()
+                app.loc_type_loader = .Standard(l)
+                std.Option.Some(call_loader)
+            },
+            .Custom(c) => {
+                app.loc_type_loader = .Custom(c)
+                std.Option.None
+            },
+        }
+        let interact_loc: Option<rs.config.loctype.LocModelLoader> = match move app.renderer {
+            .Some(osrs_renderer) => {
+                let osrs_renderer = osrs_renderer
+app.renderer = .None
+                let loader = osrs_renderer.get_interact_loc_model_loader(mut app)
+                app.renderer = match move app.renderer {
+                    .Some(existing) => {
+                        render.WebGLOsrsRenderer.release(move existing)
+                        .Some(osrs_renderer)
+                    },
+                    .None => .Some(osrs_renderer),
+                }
+                loader
+            },
+            .None => {
+                app.renderer = .None
+                .None
+            },
+        }
+        match render.render.init.widget_loc_model(model_id, loc_type_loader, move interact_loc, .Some(custom.items.clone_texture_loader(app.texture_loader))) {
+            .Some(loc_model) => {
+                let result = to_model_canvas_result(ui.model.Model2DRenderer.render_model_instance_to_canvas_extents(mut renderer, move loc_model, to_model2d_params(params)))
+                let _ = move loc_type_loader
+                host.model_2d_renderer = .Some(renderer)
+                return result
+            },
+            .None => {}
+        }
+        let _ = move loc_type_loader
+        host.model_2d_renderer = .Some(renderer)
+        return .None
+    }
+
+    match params.widget_item_id {
+        .Some(item_id) => {
+            if item_id >= 0 {
+                let qty = if params.widget_item_quantity != 0 { params.widget_item_quantity } else { 1 }
+                let use_params = if params.widget_fit_model {
+                    let p = params.clone()
+                    p.fit_to_widget = .Some(FitToWidget { width, height, padding: 8 })
+                    p
+                } else {
+                    params.clone()
+                }
+                let result = to_model_canvas_result(ui.model.Model2DRenderer.render_item_to_canvas_extents(mut renderer, item_id, qty, to_model2d_params(use_params), width, height))
+                host.model_2d_renderer = .Some(renderer)
+                return result
+            }
+        },
+        .None => {},
+    }
+
+    if model_id < 0 {
+        host.model_2d_renderer = .Some(renderer)
+        return .None
+    }
+
+    let params2d = to_model2d_params(params)
+    let result = to_model_canvas_result(ui.model.Model2DRenderer.render_to_canvas_extents(mut renderer, model_id, mut params2d, width, height))
+    host.model_2d_renderer = .Some(renderer)
+    match result {
+        .Some(r) => {
+            let r = r
+            r.triangles = match params2d.triangles.clone() {
+                .Some(t) => if t.filled { .Some(t) } else { .None },
+                .None => .None,
+            }
+            .Some(r)
+        },
+        .None => .None,
+    }
+}
+
+/// Builds the widget overlay (HUD, gameframe, menus, minimap, tooltips) against
+/// a backend-neutral host, lazily creating the shared renderers from whatever
+/// loaders the game.App currently has. Returns the overlay and stores the host's
+/// resolved state; init failures leave the overlay built (the original retries
+/// init once the cache is ready).
+pub fn create_widgets_overlay(mut app: game.App, mut ovh: WidgetsOverlayHost) -> ui.devoverlay.WidgetsOverlay needs { host.Cache, host.Log } {
+    // Get required loaders from the game.App; create the item icon renderer if
+    // available now (it is otherwise reinitialized once loaders arrive).
+    ensure_item_icon_renderer(mut app)
+    match move ovh.player_chathead_factory {
+        .Some(factory) => { ovh.player_chathead_factory = .Some(move factory) },
+        .None => {
+            let model = app.model_loader.clone()
+            ovh.player_chathead_factory = .Some(render.PlayerChatheadFactory.new(
+                move model,
+                custom.items.clone_texture_loader(app.texture_loader),
+                rs.config.idktype.IdkTypeLoader { loader: app.idk_type_loader.loader.clone() },
+                .Some(app_obj_type_loader(app)),
+            ))
+        },
+    }
+    // Construction only: the OverlayManager/renderer runs the trait init with
+    // the picogl app + scene uniforms when they exist (the original also inits
+    // here, but retries in initOverlays when the cache is not ready).
+    let overlay = ui.devoverlay.WidgetsOverlay.new(ovh.width, ovh.height, ovh.has_scene_uniforms)
+    host.Log.line("[widgets] WidgetsOverlay initialized")
+    overlay
+}

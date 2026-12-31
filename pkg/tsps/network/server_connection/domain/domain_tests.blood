@@ -1,0 +1,144 @@
+namespace network.server_connection.domain.tests
+
+// Smithing state machine, window-state clones, skills snapshots and
+// deltas, and the item-price book load/complete cycle.
+
+test "smithing open clamps modes and close resets" {
+    provide { host.Log.Record, host.Clock.Record, host.Net.Record, host.Http.Record } {
+        let app: game.App = game.App.new()
+        defer game.App.release(move app)
+        network.server_connection.domain.handle_smithing_payload(mut app, .Open {
+            forge_mode: true,
+            title: "Smithing".clone(),
+            options: [],
+            quantity_mode: 9,
+            custom_quantity: .Some(-5)
+        })
+        assert app.server_conn.last_smithing_state.open
+        assert app.server_conn.last_smithing_state.mode == "forge"
+        assert app.server_conn.last_smithing_state.quantity_mode == 4
+        assert app.server_conn.last_smithing_state.custom_quantity == .Some(0)
+        network.server_connection.domain.handle_smithing_payload(mut app, .Mode {
+            quantity_mode: 2,
+            custom_quantity: .Some(150000)
+        })
+        assert app.server_conn.last_smithing_state.quantity_mode == 2
+        assert app.server_conn.last_smithing_state.custom_quantity == .Some(150000)
+        assert app.server_conn.last_smithing_state.open
+        network.server_connection.domain.handle_smithing_payload(mut app, .Close)
+        assert !app.server_conn.last_smithing_state.open
+        assert app.server_conn.last_smithing_state.mode == "smelt"
+    }
+}
+
+test "window state clones are deep" {
+    let shop: network.server_connection.types.ShopWindowState = network.server_connection.domain.create_default_shop_state()
+    let clone: network.server_connection.types.ShopWindowState = network.server_connection.domain.clone_shop_state(shop.clone())
+    clone.stock.push(network.server_connection.types.ShopStockEntryMessage {
+        slot: 0, item_id: 4151, quantity: 2, default_quantity: .None, price_each: .None, sell_price: .None
+    })
+    assert shop.stock.len() == 0u64
+    assert clone.stock.len() == 1u64
+    let trade: network.server_connection.types.TradeWindowState = network.server_connection.domain.create_default_trade_state()
+    assert !trade.open
+    assert trade.stage == "offer"
+}
+
+test "skills snapshot then delta updates the map" {
+    provide { host.Log.Record, host.Clock.Record, host.Net.Record, host.Cache.Record, host.Http.Record, host.Audio.Record, host.Jobs.Record, host.Storage.Record, host.Dom.Record, host.Random.Record, gl.Gl.Record, host.Timer.Record } {
+        let app: game.App = game.App.new()
+        defer game.App.release(move app)
+        network.server_connection.domain.emit_skills(mut app, network.packet.SkillsPayload {
+            snapshot: true,
+            skills: [
+                network.packet.SkillEntry { id: 0, xp: 100, base_level: 5, virtual_level: 5, boost: 0, current_level: 7 },
+                network.packet.SkillEntry { id: 3, xp: 200, base_level: 6, virtual_level: 6, boost: 0, current_level: 6 }
+            ],
+            total_level: 11,
+            combat_level: 4
+        })
+        assert app.skills_map.lookup(0).is_some()
+        match app.skills_map.lookup(0) {
+            .Some(stat) => {
+                assert stat.current_level == 7
+                assert stat.base_level == 5
+                assert stat.xp == 100
+            },
+            .None => assert false
+        }
+        match app.server_conn.last_skills_state.clone() {
+            .Some(state) => {
+                assert state.total_level == 11
+                assert state.by_id.values().len() == 2u64
+            },
+            .None => assert false
+        }
+        network.server_connection.domain.emit_skills(mut app, network.packet.SkillsPayload {
+            snapshot: false,
+            skills: [
+                network.packet.SkillEntry { id: 0, xp: 250, base_level: 5, virtual_level: 5, boost: 0, current_level: 5 }
+            ],
+            total_level: 11,
+            combat_level: 4
+        })
+        match app.skills_map.lookup(0) {
+            .Some(stat) => {
+                assert stat.xp == 250
+                assert stat.current_level == 5
+            },
+            .None => assert false
+        }
+        match app.server_conn.last_skills_state.clone() {
+            .Some(state) => assert state.by_id.values().len() == 2u64,
+            .None => assert false
+        }
+    }
+}
+
+test "item prices load complete and pending transitions" {
+    provide { host.Log.Record, host.Clock.Record, host.Net.Record, host.Http.Record } {
+        let app: game.App = game.App.new()
+        defer game.App.release(move app)
+        app.server_conn.last_url = "ws://world.example:43594/game".clone()
+        let before: Option<i32> = network.server_connection.domain.guide_price(mut app, 4151)
+        assert before.is_none()
+        let prices_req: i32 = app.item_prices.prices_req
+        assert prices_req != 0
+        assert network.server_connection.domain.item_prices_pending(mut app)
+        let claimed: bool = network.server_connection.domain.complete_item_prices(
+            mut app, prices_req, 200, "{\"4151\":1200000,\"11802\":9000000}"
+        )
+        assert claimed
+        let price: Option<i32> = network.server_connection.domain.guide_price(mut app, 4151)
+        assert price == .Some(1200000)
+        let unquoted: Option<i32> = network.server_connection.domain.guide_price(mut app, 9999)
+        assert unquoted == .Some(0)
+        let alchemy_req: i32 = app.item_prices.alchemy_req
+        assert alchemy_req != 0
+        let claimed_alchemy: bool = network.server_connection.domain.complete_item_prices(
+            mut app, alchemy_req, 200, "{\"4151\":[840,504]}"
+        )
+        assert claimed_alchemy
+        let values: Option<(i32, i32)> = network.server_connection.domain.alchemy_values(mut app, 4151)
+        assert values == .Some((840, 504))
+        let refused: Option<(i32, i32)> = network.server_connection.domain.alchemy_values(mut app, 13190)
+        assert refused == .Some((0, 0))
+        assert !network.server_connection.domain.item_prices_pending(mut app)
+        let bogus: bool = network.server_connection.domain.complete_item_prices(mut app, 987654, 200, "{}")
+        assert !bogus
+    }
+}
+
+test "item price load failure lands empty tables" {
+    provide { host.Log.Record, host.Clock.Record, host.Net.Record, host.Http.Record } {
+        let app: game.App = game.App.new()
+        defer game.App.release(move app)
+        app.server_conn.last_url = "ws://world.example:43594/game".clone()
+        network.server_connection.domain.load_item_prices(mut app)
+        let req: i32 = app.item_prices.prices_req
+        let claimed: bool = network.server_connection.domain.complete_item_prices(mut app, req, 500, "")
+        assert claimed
+        let price: Option<i32> = network.server_connection.domain.guide_price(mut app, 4151)
+        assert price == .Some(0)
+    }
+}

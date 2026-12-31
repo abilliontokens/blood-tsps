@@ -1,0 +1,564 @@
+namespace render.projectiles
+
+const TILE_SIZE: f64 = 128.0
+const MAP_SIZE: i32 = 64
+
+/// Where an actor endpoint currently is, in fine world units.
+pub struct EntityPosition {
+    pub x: f64,
+    pub y: f64,
+    pub plane: i32
+}
+
+/// A resolved launch endpoint: fine world position, ground height there
+/// (world units) and plane.
+pub struct EndpointPosition {
+    pub x: f64,
+    pub y: f64,
+    pub ground: f64,
+    pub plane: i32
+}
+
+pub struct DynamicSourceMeta {
+    pub actor: common.projectiles.ProjectileActorRef,
+    pub plane: i32,
+    pub source_height: i32
+}
+
+pub struct DynamicTargetMeta {
+    pub actor: common.projectiles.ProjectileActorRef,
+    pub plane: i32
+}
+
+/// Handles looking up Players and NPCs from the ECS and resolving their specific
+/// coordinate points (accounting for OSRS Chest/Head height logic). Stateless in
+/// the port: the renderer and client the original held are passed per call.
+pub struct ProjectileTargetSystem {}
+
+/// Where an actor stands, or none when it is not there. `plane` is the
+/// caller-supplied plane override (the original's optional argument).
+pub fn ProjectileTargetSystem.get_entity_position(system: ProjectileTargetSystem, mut app: game.App, mut r: render.WebGLOsrsRenderer, actor: common.projectiles.ProjectileActorRef, plane: Option<i32>) -> Option<EntityPosition> {
+    match actor {
+        .Player(server_id) => {
+            let idx: i32 = match app.player_ecs.get_index_for_server_id(server_id) {
+                .Some(i) => i,
+                .None => return .None
+            }
+            // A player on a boat stands in deck coordinates: aim where the deck is drawn (a
+            // Barracuda Trial's crates flying to the boat).
+            let world_view_id: i32 = app.player_ecs.get_world_view_id(idx)
+            let on_deck: Option<render.DeckProjectedPoint> = if world_view_id >= 0 {
+                r.project_deck_to_world(world_view_id, app.player_ecs.get_x(idx).to_f64(), app.player_ecs.get_y(idx).to_f64())
+            } else {
+                .None
+            }
+            // Somebody on a raised deck can be drawn beside their tile.
+            let seat: Option<content.Place> = match on_deck.clone() {
+                .Some(_) => content.place_of(app, .Some(content.ActorRef { kind: .Player, index: idx }), 0.0),
+                .None => .None
+            }
+            let x: f64 = match seat.clone() {
+                .Some(s) => s.x * TILE_SIZE,
+                .None => match on_deck.clone() {
+                    .Some(d) => d.x,
+                    .None => app.player_ecs.get_x(idx).to_f64()
+                }
+            }
+            let y: f64 = match seat {
+                .Some(s) => s.z * TILE_SIZE,
+                .None => match on_deck.clone() {
+                    .Some(d) => d.y,
+                    .None => app.player_ecs.get_y(idx).to_f64()
+                }
+            }
+            // Aboard, on the deck's own floor (live's target is the deck tile, level 1), so the
+            // projectile lands on the deck, not on the sea under it.
+            let resolved_plane: i32 = if on_deck.is_some() {
+                app.player_ecs.get_level(idx)
+            } else {
+                match plane {
+                    .Some(p) => p,
+                    .None => app.player_ecs.get_level(idx)
+                }
+            }
+            .Some(EntityPosition { x, y, plane: resolved_plane })
+        }
+        .Npc(server_id) => {
+            let ecs_id: i32 = match app.npc_ecs.get_ecs_id_for_server(server_id) {
+                .Some(i) => i,
+                .None => return .None
+            }
+            if !app.npc_ecs.is_active(ecs_id) || !app.npc_ecs.is_linked(ecs_id) {
+                return .None
+            }
+            // An NPC aboard a boat: where its deck is drawn.
+            let npc_view: i32 = app.npc_ecs.get_world_view_id(ecs_id)
+            if npc_view >= 0 {
+                match r.project_deck_to_world(npc_view, app.npc_ecs.get_world_x(ecs_id).to_f64(), app.npc_ecs.get_world_y(ecs_id).to_f64()) {
+                    .Some(on_deck) => {
+                        return .Some(EntityPosition { x: on_deck.x, y: on_deck.y, plane: app.npc_ecs.get_level(ecs_id) })
+                    }
+                    .None => {}
+                }
+            }
+            // NPCs are stored in local map coords, convert to World
+            let npc_x: i32 = app.npc_ecs.get_x(ecs_id)
+            let npc_y: i32 = app.npc_ecs.get_y(ecs_id)
+            let map_id: i32 = app.npc_ecs.get_map_id(ecs_id)
+            let world_x: i32 = (js.sar(map_id, 8) << 13) + npc_x
+            let world_y: i32 = ((map_id & 255) << 13) + npc_y
+            let world_plane: i32 = app.npc_ecs.get_level(ecs_id)
+            let resolved_plane: i32 = match plane {
+                .Some(p) => p,
+                .None => world_plane
+            }
+            .Some(EntityPosition { x: world_x.to_f64(), y: world_y.to_f64(), plane: resolved_plane })
+        }
+    }
+}
+
+pub fn ProjectileTargetSystem.is_local_player(system: ProjectileTargetSystem, app: game.App, server_id: i32) -> bool {
+    app.controlled_player_server_id == server_id
+}
+
+/// Manages active projectiles.
+pub struct ProjectileManager {
+    pub projectiles: std.Map<i32, Projectile> = std.Map.new(),
+    /// Shots that still follow their actors (content/Shots.ts); the
+    /// original keyed this state by manager in a WeakMap.
+    pub shots: content.Shots = content.Shots {},
+    // Reusable buffer for get_projectiles_for_map (avoids per-call allocation)
+    pub projectiles_for_map_buffer: Vec<Projectile> = [],
+    priv next_id: i32 = 1,
+    // Time tracking: the integer client cycle being simulated and the raw
+    // cycle time of the last update; the has- flags are the NaN sentinels.
+    priv sim_cycle: f64 = 0.0,
+    priv has_sim_cycle: bool = false,
+    priv last_advance_time: f64 = 0.0,
+    priv has_last_advance_time: bool = false,
+    priv dynamic_targets: std.Map<i32, DynamicTargetMeta> = std.Map.new(),
+    priv dynamic_sources: std.Map<i32, DynamicSourceMeta> = std.Map.new(),
+    priv target_system: ProjectileTargetSystem = ProjectileTargetSystem {}
+}
+
+/// Consumes the manager: its maps and the shots/target state drop.
+pub fn ProjectileManager.release(move m: ProjectileManager) {
+    let ProjectileManager { shots, target_system, .. } = move m
+    match move shots { _ => {} }
+    match move target_system { _ => {} }
+}
+
+pub fn ProjectileManager.new() -> ProjectileManager {
+    ProjectileManager {}
+}
+
+pub fn ProjectileManager.get_current_cycle_float(m: ProjectileManager, mut app: game.App) -> f64 needs { host.Clock } {
+    network.server_connection.timing.get_client_cycle_float(mut app)
+}
+
+pub fn ProjectileManager.get_current_tick(m: ProjectileManager, mut app: game.App) -> i32 needs { host.Clock } {
+    if m.has_sim_cycle { return js.to_int32(m.sim_cycle) }
+    js.to_int32(m.get_current_cycle_float(mut app).floor())
+}
+
+/// Gets ground height in world units. Renderer height sampling already uses
+/// negative-up tile heights; that sign is kept and scaled to 128-unit world
+/// space.
+pub fn ProjectileManager.get_ground_height(m: ProjectileManager, mut app: game.App, mut r: render.WebGLOsrsRenderer, x: f64, y: f64, plane: i32) -> f64 {
+    // projectile Z is solved against getTileHeight(..., Client_plane),
+    // i.e. height sampling uses the render/height plane (bridge-promoted), not the
+    // interaction/roof plane.
+    let sample: game.scene.BridgeHeightSample = game.scene.sample_actor_height_for_world_tile(r.map_manager, x / TILE_SIZE, y / TILE_SIZE, plane, game.scene.BridgePlaneStrategy.Render)
+    if sample.height.is_finite() {
+        return sample.height * TILE_SIZE
+    }
+
+    // Fallback to renderer helper (render-plane strategy).
+    let h: f64 = r.get_approx_tile_height(mut app, x / TILE_SIZE, y / TILE_SIZE, .Some(plane))
+    if h.is_finite() {
+        return h * TILE_SIZE
+    }
+    0.0
+}
+
+fn tile_to_world_center(tile: f64) -> f64 {
+    tile * TILE_SIZE + TILE_SIZE / 2.0
+}
+
+pub fn ProjectileManager.resolve_endpoint_position(m: ProjectileManager, mut app: game.App, mut r: render.WebGLOsrsRenderer, endpoint: common.projectiles.ProjectileEndpoint) -> EndpointPosition {
+    match endpoint.actor.clone() {
+        .Some(actor) => {
+            match m.target_system.get_entity_position(mut app, mut r, actor, .Some(endpoint.plane)) {
+                .Some(pos) => {
+                    let ground: f64 = m.get_ground_height(mut app, mut r, pos.x, pos.y, pos.plane)
+                    return EndpointPosition { x: pos.x, y: pos.y, ground, plane: pos.plane }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let x: f64 = tile_to_world_center(endpoint.tile_x.to_f64())
+    let y: f64 = tile_to_world_center(endpoint.tile_y.to_f64())
+    let ground: f64 = m.get_ground_height(mut app, mut r, x, y, endpoint.plane)
+    EndpointPosition { x, y, ground, plane: endpoint.plane }
+}
+
+pub fn ProjectileManager.get_gfx_frame_data(m: ProjectileManager, mut app: game.App, r: render.WebGLOsrsRenderer, gfx_id: i32) -> (Option<Vec<i32>>, i32) needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match move r.gfx_renderer.clone() {
+        .Some(gr) => {
+let gr = gr
+            let lengths: Option<Vec<i32>> = gr.cache.get_frame_lengths(mut app, gfx_id)
+            let count: i32 = gr.cache.get_frame_count(mut app, gfx_id)
+            (lengths, count)
+        }
+        .None => (.None, 1)
+    }
+}
+
+/// LaunchLogic: launch one projectile from a server shot, returning its id.
+pub fn ProjectileManager.launch(mut m: ProjectileManager, mut app: game.App, mut r: render.WebGLOsrsRenderer, launch: common.projectiles.ProjectileLaunch) -> i32 needs { host.Cache, host.Clock, host.Log } fails { rs.cache.CacheError } {
+    // Raised decks and plugins move the start and the end of a shot (content/Shots.ts).
+    let prepared: content.PreparedShot = content.prepare_shot(mut app, launch.clone())
+    let shot: common.projectiles.ProjectileLaunch = prepared.shot.clone()
+    let receipt_cycle: i32 = js.to_int32(m.get_current_cycle_float(mut app).floor())
+    let start_cycle: i32 = receipt_cycle + shot.start_cycle_offset
+    let end_cycle: i32 = receipt_cycle + if shot.start_cycle_offset + 1 > shot.end_cycle_offset { shot.start_cycle_offset + 1 } else { shot.end_cycle_offset }
+    let source: EndpointPosition = m.resolve_endpoint_position(mut app, mut r, shot.source.clone())
+    let target: EndpointPosition = m.resolve_endpoint_position(mut app, mut r, shot.target.clone())
+
+    let id: i32 = m.next_id
+    m.next_id += 1
+    let frame_data: (Option<Vec<i32>>, i32) = m.get_gfx_frame_data(mut app, r, shot.projectile_id)?
+    let projectile: Projectile = Projectile.new(ProjectileConfig {
+        projectile_id: shot.projectile_id,
+        debug_id: id,
+        source_x: source.x,
+        source_y: source.y,
+        source_z: source.ground - shot.source_height.to_f64(),
+        target_x: target.x,
+        target_y: target.y,
+        target_ground_z: target.ground,
+        start_cycle,
+        end_cycle,
+        start_pos: shot.start_pos.to_f64(),
+        source_height: shot.source_height,
+        end_height: shot.end_height,
+        slope: shot.slope,
+        plane: shot.source.plane,
+        target_plane: .Some(shot.target.plane),
+        source_actor: shot.source.actor.clone(),
+        target_actor: shot.target.actor.clone(),
+        frame_lengths: frame_data.0.clone(),
+        frame_count: frame_data.1,
+        impact_spot_id: .None
+    })
+    m.setup_dynamic_tracking(id, shot.clone())
+    match prepared.pending.clone() {
+        .Some(pending) => content.register_launched(mut m.shots, move pending, id),
+        .None => {}
+    }
+
+    if receipt_cycle >= start_cycle {
+        projectile.track_target(receipt_cycle.to_f64())
+        // OSRS updates already-active projectiles on the same client cycle they spawn.
+        let catch_up_raw: i32 = projectile.end_cycle_exact - receipt_cycle
+        let catch_up_cycles: i32 = if catch_up_raw < 0 { 0 } else if catch_up_raw > 1 { 1 } else { catch_up_raw }
+        if catch_up_cycles > 0 {
+            projectile.advance(catch_up_cycles.to_f64())
+        } else {
+            projectile.snap_to_target()
+        }
+    }
+
+    m.projectiles.insert(id, move projectile)
+    id
+}
+
+pub fn ProjectileManager.setup_dynamic_tracking(mut m: ProjectileManager, id: i32, launch: common.projectiles.ProjectileLaunch) {
+    match launch.source.actor.clone() {
+        .Some(actor) => {
+            m.dynamic_sources.insert(id, DynamicSourceMeta { actor, plane: launch.source.plane, source_height: launch.source_height })
+        }
+        .None => {}
+    }
+
+    match launch.target.actor.clone() {
+        .Some(actor) => {
+            m.dynamic_targets.insert(id, DynamicTargetMeta { actor, plane: launch.target.plane })
+        }
+        .None => {}
+    }
+}
+
+// =========================================================================
+//  Update Loop (The Core)
+// =========================================================================
+
+/// Advance the simulation to the current client cycle. `delta_time_ms` is
+/// accepted for interface parity; the client clock drives everything.
+pub fn ProjectileManager.update(mut m: ProjectileManager, mut app: game.App, mut r: render.WebGLOsrsRenderer, delta_time_ms: Option<f64>) needs { host.Clock } {
+    let current_cycle_raw: f64 = m.get_current_cycle_float(mut app)
+    let target_tick: f64 = current_cycle_raw.floor()
+
+    // Initialize Sim Cycle if first run, and again if the client clock went back (it restarts
+    // on a relog without a page load): ticks are only solved past simCycle, so a stale one
+    // left every projectile hanging over its caster until the new clock caught up (#1862).
+    if !m.has_sim_cycle || !m.has_last_advance_time || current_cycle_raw < m.last_advance_time {
+        m.sim_cycle = target_tick
+        m.has_sim_cycle = true
+        m.last_advance_time = current_cycle_raw
+        m.has_last_advance_time = true
+        return
+    }
+
+    // We need to solve each integer boundary before advancing through that cycle,
+    // mirroring OSRS order: setDestination(cycle) then advance(graphicsCycle).
+    // A slow frame (a new area's maps loading) moves the client clock on by up to its
+    // 2-second backlog at once, so every one of those cycles is replayed: a projectile that
+    // skipped some fell behind its flight and was removed mid-air at its end cycle (#1862).
+    let t: f64 = m.last_advance_time
+    let boundaries_processed: i32 = 0
+    let max_boundaries_per_update: i32 = 100
+
+    while t < current_cycle_raw && boundaries_processed < max_boundaries_per_update {
+        let next_boundary_raw: f64 = (t.floor() + 1.0)
+        let next_boundary: f64 = if next_boundary_raw < current_cycle_raw { next_boundary_raw } else { current_cycle_raw }
+        let step: f64 = next_boundary - t
+
+        let int_tick: f64 = (next_boundary + 1e-6).floor()
+        if (next_boundary - int_tick).abs() < 1e-6 && int_tick > m.sim_cycle {
+            m.sim_cycle = int_tick
+            m.update_discrete_tick(mut app, mut r, js.to_int32(int_tick))
+            boundaries_processed += 1
+        }
+
+        if step > 0.0 {
+            m.update_continuous_frame(step, next_boundary)
+            t = next_boundary
+        } else {
+            t = next_boundary
+        }
+    }
+
+    // If we are still behind (tab background throttling), fast-forward the rest without
+    // discrete solves to avoid spiraling, but through all of it: dropping time leaves
+    // projectiles short of where their flight puts them.
+    if t < current_cycle_raw {
+        m.update_continuous_frame(current_cycle_raw - t, current_cycle_raw)
+    }
+
+    m.last_advance_time = current_cycle_raw
+}
+
+/// Handles logic that happens exactly once per Game Tick: updating dynamic
+/// target positions, releasing source tethers, calculating trajectory.
+pub fn ProjectileManager.update_discrete_tick(mut m: ProjectileManager, mut app: game.App, mut r: render.WebGLOsrsRenderer, tick: i32) {
+    content.move_shots(mut app, mut m.shots)
+    let ids: Vec<i32> = []
+    for (id, _) in m.projectiles.entries() {
+        ids.push(id)
+    }
+    for id in ids {
+        let projectile: Projectile = match m.projectiles.get_cloned(id) {
+            .Some(p) => p,
+            .None => continue
+        }
+        // A. Update Target Position (Homing)
+        match m.dynamic_targets.get_cloned(id) {
+            .Some(meta) => m.apply_target_actor_to_projectile(mut app, mut r, mut projectile, meta),
+            .None => {}
+        }
+
+        // B. Update Source Position (Tethering - only before launch)
+        match m.dynamic_sources.get_cloned(id) {
+            .Some(meta) => {
+                if !projectile.has_started() {
+                    m.apply_source_actor_to_projectile(mut app, mut r, mut projectile, meta)
+                } else {
+                    // OSRS behavior: Once it flies, it detaches from source
+                    m.dynamic_sources.remove(id)
+                }
+            }
+            .None => {}
+        }
+
+        // C. Validate Start Height (Fix for late map loads)
+        // If the map loaded *after* spawn, the ground height was 0. Fix it now.
+        if tick == projectile.start_cycle + 1 {
+            m.validate_source_height(mut app, mut r, mut projectile)
+        }
+
+        // D. Physics Solve
+        if tick >= projectile.start_cycle && tick <= projectile.end_cycle + 1 {
+            projectile.track_target(tick.to_f64())
+        }
+
+        m.projectiles.insert(id, move projectile)
+    }
+}
+
+/// Handles visual interpolation between ticks.
+pub fn ProjectileManager.update_continuous_frame(mut m: ProjectileManager, delta: f64, absolute_time: f64) {
+    let step_start_time: f64 = absolute_time - delta
+    let ids: Vec<i32> = []
+    for (id, _) in m.projectiles.entries() {
+        ids.push(id)
+    }
+    for id in ids {
+        let projectile: Projectile = match m.projectiles.get_cloned(id) {
+            .Some(p) => p,
+            .None => continue
+        }
+        // Wait until start time; clamp partial-step that crosses spawn.
+        if absolute_time <= projectile.start_cycle.to_f64() { continue }
+        let effective_delta: f64 = if step_start_time < projectile.start_cycle.to_f64() {
+            absolute_time - projectile.start_cycle.to_f64()
+        } else {
+            delta
+        }
+
+        // Advance visual state
+        let remaining_raw: f64 = projectile.end_cycle_exact.to_f64() - absolute_time
+        let remaining: f64 = if remaining_raw < 0.0 { 0.0 } else { remaining_raw }
+
+        // Calculate step (don't overshoot)
+        let step: f64 = if effective_delta < remaining { effective_delta } else { remaining }
+
+        if step > 0.0 {
+            projectile.advance(step)
+        } else {
+            projectile.snap_to_target()
+        }
+
+        // Expiry Check
+        if absolute_time >= projectile.end_cycle_exact.to_f64() - 1e-4 {
+            m.remove_projectile(id)
+        } else {
+            m.projectiles.insert(id, move projectile)
+        }
+    }
+}
+
+pub fn ProjectileManager.apply_source_actor_to_projectile(m: ProjectileManager, mut app: game.App, mut r: render.WebGLOsrsRenderer, mut projectile: Projectile, meta: DynamicSourceMeta) {
+    match m.target_system.get_entity_position(mut app, mut r, meta.actor.clone(), .Some(meta.plane)) {
+        .Some(pos) => {
+            let ground: f64 = m.get_ground_height(mut app, mut r, pos.x, pos.y, pos.plane)
+            projectile.set_source(pos.x, pos.y, ground - meta.source_height.to_f64())
+        }
+        .None => {}
+    }
+}
+
+pub fn ProjectileManager.apply_target_actor_to_projectile(m: ProjectileManager, mut app: game.App, mut r: render.WebGLOsrsRenderer, mut projectile: Projectile, meta: DynamicTargetMeta) {
+    match m.target_system.get_entity_position(mut app, mut r, meta.actor.clone(), .Some(meta.plane)) {
+        .Some(pos) => {
+            let ground: f64 = m.get_ground_height(mut app, mut r, pos.x, pos.y, pos.plane)
+            projectile.set_target(pos.x, pos.y, ground, true)
+        }
+        .None => {}
+    }
+}
+
+pub fn ProjectileManager.validate_source_height(m: ProjectileManager, mut app: game.App, mut r: render.WebGLOsrsRenderer, mut projectile: Projectile) {
+    let s: Point3 = projectile.get_source()
+    let ground: f64 = m.get_ground_height(mut app, mut r, s.x, s.y, projectile.plane)
+    projectile.revalidate_source_height(ground)
+}
+
+// =========================================================================
+//  Lifecycle & cleanup
+// =========================================================================
+
+pub fn ProjectileManager.get_projectiles(m: ProjectileManager) -> Vec<Projectile> {
+    let out: Vec<Projectile> = []
+    for (_, p) in m.projectiles.entries() {
+        out.push(p.clone())
+    }
+    out
+}
+
+pub fn ProjectileManager.active_projectiles(m: ProjectileManager) -> Vec<(i32, Projectile)> {
+    m.projectiles.entries()
+}
+
+pub fn ProjectileManager.remove(mut m: ProjectileManager, id: i32) {
+    m.remove_projectile(id)
+}
+
+pub fn ProjectileManager.remove_projectile(mut m: ProjectileManager, id: i32) {
+    m.projectiles.remove(id)
+    m.dynamic_targets.remove(id)
+    let _ = m.dynamic_sources.remove(id)
+}
+
+pub fn ProjectileManager.clear(mut m: ProjectileManager) {
+    m.projectiles.clear()
+    m.dynamic_targets.clear()
+    m.dynamic_sources.clear()
+    m.has_sim_cycle = false
+    m.has_last_advance_time = false
+}
+
+// =========================================================================
+//  Public Getters / Interface Impl
+// =========================================================================
+
+pub fn ProjectileManager.get_active_projectiles(m: ProjectileManager, mut app: game.App) -> Vec<Projectile> needs { host.Clock } {
+    let tick: i32 = m.get_current_tick(mut app)
+    let out: Vec<Projectile> = []
+    for (_, p) in m.projectiles.entries() {
+        if tick >= p.start_cycle {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+pub fn ProjectileManager.get_projectiles_for_map(mut m: ProjectileManager, mut app: game.App, r: render.WebGLOsrsRenderer, map_x: i32, map_y: i32) -> [Projectile] from { m } needs { host.Clock } {
+    let tick: i32 = m.get_current_tick(mut app)
+    m.projectiles_for_map_buffer.clear()
+    // An instance scene is one map square: it draws every projectile in the scene, as it does
+    // every NPC (a Gauntlet arena need not be in the square the scene is built as).
+    let scene: Option<render.InstanceSceneMap> = if r.instance_active { r.instance_scene_map.clone() } else { .None }
+    for (_, p) in m.projectiles.entries() {
+        if tick < p.start_cycle { continue }
+
+        let pos: Point3 = p.get_position()
+        // Map check: X >> 13 gives map coordinate (8192 units per map)
+        // Or using tiles: (X / 128) >> 6
+        let p_map_x: i32 = match scene.clone() {
+            .Some(s) => s.map_x,
+            .None => js.sar(js.to_int32(pos.x), 13)
+        }
+        let p_map_y: i32 = match scene.clone() {
+            .Some(s) => s.map_y,
+            .None => js.sar(js.to_int32(pos.y), 13)
+        }
+
+        if p_map_x == map_x && p_map_y == map_y {
+            m.projectiles_for_map_buffer.push(p.clone())
+        }
+    }
+    m.projectiles_for_map_buffer.view_of()
+}
+
+pub fn ProjectileManager.get_count(m: ProjectileManager) -> i32 {
+    m.projectiles.len().to_i32()
+}
+
+pub fn ProjectileManager.is_local_caster(m: ProjectileManager, app: game.App, p: Projectile) -> bool {
+    // Reverse lookup source meta (slow, but rare). The original compares
+    // projectile identity; the port matches the manager id the launch
+    // stamped into `debug_id`.
+    for (id, meta) in m.dynamic_sources.entries() {
+        if id == p.debug_id {
+            match meta.actor.clone() {
+                .Player(server_id) => return m.target_system.is_local_player(app, server_id),
+                .Npc(_) => return false
+            }
+        }
+    }
+    false
+}

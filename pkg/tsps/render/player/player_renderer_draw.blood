@@ -1,0 +1,889 @@
+// Per-map player passes (TS PlayerRenderer.addPlayerRenderData,
+// renderOpaqueForMap, renderTransparentPlayerPass and the render-player
+// selection). The snow-actor submissions in the original are weather
+// (dropped) and deleted here.
+namespace render.player
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn player_mode_for(mut app: game.App, pid: i32) -> render.PlayerAnimMode needs { host.Cache, host.Clock, host.Log } {
+    let moving: bool = app.player_ecs.is_moving(pid)
+    let wants_run: bool = app.player_ecs.is_run_visual(pid) || app.player_ecs.is_running(pid)
+    if moving {
+        if wants_run { .Run } else { .Walk }
+    } else {
+        .Idle
+    }
+}
+
+fn hand_items_from_load(mut app: game.App, seq_id: i32) -> Option<rs.config.player.SeqHandItems> needs { host.Cache, host.Clock, host.Log } {
+    match try app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, seq_id) {
+        .Ok(seq) => .Some(rs.config.player.SeqHandItems { left_hand_item: seq.left_hand_item, right_hand_item: seq.right_hand_item }),
+        .Err(_) => .None
+    }
+}
+
+fn update_player_gear_visuals(mut app: game.App, mut r: render.WebGLOsrsRenderer, gear_textures: Vec<i32>) needs { gl.Gl, host.Cache, host.Clock } {
+    match app.texture_loader {
+        .Gear(g) => {
+            let state: custom.items.GearVisualUploadState = r.gear_visual_upload_state.clone()
+            let changed: Vec<(i32, Vec<i32>)> = custom.items.update_gear_visuals(state.clone(), app.gear_visuals, g.view(), gear_textures.view_of())
+            custom.items.note_gear_visuals_uploaded(mut state, changed.clone())
+            r.gear_visual_upload_state = state
+            if !changed.is_empty() {
+                r.update_texture_array(changed)
+            }
+        },
+        .Sprite(_) => {},
+    }
+}
+
+/// Append player instance data for a given map into the unified actor buffer
+/// and write the map's data texture offset for this frame's ring slot.
+pub fn PlayerRenderer.add_player_render_data(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer, mut map: render.WebGLMapSquare) needs { host.Dom, host.Storage, host.Log, host.Cache, host.Clock } {
+    let n: i32 = app.player_ecs.size()
+    if n == 0 { return }
+
+    // Always use slot 0 for double-buffered actor data
+    let sample_idx: u64 = 0
+
+    let base_offset: i32 = r.actor_render_count
+    // Write offset for the ring slot we will sample during this frame's draw
+    if sample_idx < map.player_data_texture_offsets.len() {
+        map.player_data_texture_offsets[sample_idx] = base_offset
+    }
+
+    let map_base_tile_x: i32 = map.get_render_base_tile_x()
+    let map_base_tile_y: i32 = map.get_render_base_tile_y()
+    let map_tile_span: i32 = map.get_local_tile_span()
+
+    // Append only players selected for this map for this frame (matches draw path exactly).
+    let render_players: Vec<i32> = p.get_render_players_for_map(mut app, mut r, map.clone())
+    let index_in_map: i32 = 0
+    for i in render_players.view_of() {
+        let px: i32 = app.player_ecs.get_x(i)
+        let py: i32 = app.player_ecs.get_y(i)
+        let tile_x: i32 = js.to_int32(px.to_f64() / 128.0)
+        let tile_y: i32 = js.to_int32(py.to_f64() / 128.0)
+
+        // Ensure capacity (8 uint16 per actor = 2 texels)
+        if r.unified_actor_data {
+            let new_count: i32 = r.actor_render_count + 1
+            if r.actor_render_data.len().to_i32() / 8 < new_count {
+                let new_len: i32 = ((new_count * 2 + 15) / 16) * 16 * 8
+                let new_data: Vec<u16> = Vec.filled(new_len.to_u64(), 0u16)
+                let c: u64 = 0
+                while c < r.actor_render_data.len() && c < new_data.len() {
+                    new_data[c] = r.actor_render_data[c]
+                    c += 1
+                }
+                r.actor_render_data = move new_data
+            }
+        }
+
+        let local_tile_x: i32 = tile_x - map_base_tile_x
+        let local_tile_y: i32 = tile_y - map_base_tile_y
+
+        let span_max: i32 = if map_tile_span - 1 < 0 { 0 } else { map_tile_span - 1 }
+        let tx: i32 = clamp_i32(local_tile_x, 0, span_max)
+        let ty: i32 = clamp_i32(local_tile_y, 0, span_max)
+        let render_plane: i32 = game.scene.resolve_height_sample_plane_for_local(map.clone(), app.player_ecs.get_level(i), tx, ty)
+
+        // actor positions advance on client cycles; do not render-time interpolate.
+        let local_x: i32 = px - map_base_tile_x * 128
+        let local_y: i32 = py - map_base_tile_y * 128
+        // Apply yaw bias so model forward aligns with OSRS orientation
+        let rot: i32 = (app.player_ecs.get_rotation(i) + r.player_rotation_bias_units) & 2047
+
+        if r.unified_actor_data {
+            let offset: u64 = r.actor_render_count.to_u64() * 8
+            // Texel 0: position, plane|rotation, interactionId
+            r.actor_render_data[offset] = (local_x & 65535).to_u16()
+            r.actor_render_data[offset + 1] = (local_y & 65535).to_u16()
+            r.actor_render_data[offset + 2] = (render_plane | (rot << 2)).to_u16()
+            r.actor_render_data[offset + 3] = (PLAYER_INTERACT_BASE + (index_in_map & 32767)).to_u16()
+            // Texel 1: per-actor HSL override
+            // Pack: R = hue(7) | sat(7) << 7, G = lum(7) | amount(8) << 7
+            let over: game.ecs.NpcColorOverride = app.player_ecs.get_color_override(i)
+            // The original reads `osrsClient.clientCycle`, which OsrsClient never
+            // defines (0), so this override never shows there; kept for parity.
+            let client_cycle: i32 = 0
+            if over.amount != 0 && client_cycle >= over.start_cycle && client_cycle < over.end_cycle {
+                r.actor_render_data[offset + 4] = ((over.hue & 127) | ((over.sat & 127) << 7)).to_u16()
+                r.actor_render_data[offset + 5] = ((over.lum & 127) | ((over.amount & 255) << 7)).to_u16()
+            } else {
+                r.actor_render_data[offset + 4] = 0
+                r.actor_render_data[offset + 5] = 0
+            }
+            r.actor_render_data[offset + 6] = (game.scene.pack_fade_and_footprint(0, game.scene.player_footprint(app.player_ecs, i)) & 65535).to_u16()
+            let seq_lookup = game.PreloadedSeqLookup.for_app(mut app, [app.player_ecs.get_anim_seq_id(i), app.player_ecs.get_anim_movement_seq_id(i)])
+            r.actor_render_data[offset + 7] = (game.scene.pack_actor_lift(game.scene.player_height_offset(app.player_ecs, mut app.seq_height_cache, mut seq_lookup, i)) & 65535).to_u16()
+            r.actor_render_count += 1
+        }
+        index_in_map += 1
+    }
+}
+
+/// Group this map's players by appearance/animation for one pass (the
+/// grouping loop the original duplicates in both passes; `alpha_gate`
+/// skips players the opaque pass counted zero alpha for). Fills
+/// `batch_groups` (opaque) or `alpha_batch_groups` (transparent).
+fn collect_player_batch(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer, player_indices: Vec<i32>, active_player_count: i32, combat_target_pid: i32, alpha_gate: bool) needs { gl.Gl, host.Cache, host.Clock, host.Dom, host.Log, host.Storage } fails { rs.cache.CacheError } {
+    if alpha_gate {
+        p.alpha_batch_groups.clear()
+    } else {
+        p.batch_groups.clear()
+    }
+
+    let j: u64 = 0
+    while j < player_indices.len() {
+        let pid: i32 = player_indices[j]
+        if alpha_gate {
+            match p.frame_player_alpha_counts.get_cloned(pid) {
+                .Some(cached_alpha_count) => {
+                    if cached_alpha_count <= 0 { continue }
+                }
+                .None => {}
+            }
+        }
+        let slot: i32 = p.slots_buffer[j]
+        let moving: bool = app.player_ecs.is_moving(pid)
+        let mode: render.PlayerAnimMode = player_mode_for(mut app, pid)
+        let action_seq_id: i32 = app.player_ecs.get_anim_seq_id(pid)
+        let movement_seq_id: i32 = app.player_ecs.get_anim_movement_seq_id(pid)
+        let idle_seq_id: i32 = app.player_ecs.get_anim_seq(pid, game.ecs.PlayerAnimKey.Idle)
+
+        let action_delay: i32 = app.player_ecs.get_anim_seq_delay(pid)
+        let action_active: bool = action_seq_id >= 0 && action_delay == 0
+        let forced_seq: Option<(i32, i32)> = p.resolve_controlled_idle_seq_override(mut app, r, pid)?
+        let use_action_sequence: bool = forced_seq.is_none() && action_active
+        let unanimated_idle: bool = should_use_unanimated_idle_player(active_player_count, p.can_batch_player(app, r, pid) && pid != combat_target_pid, moving, action_active, movement_seq_id, idle_seq_id, mut app)
+
+        let movement_frame_idx: i32 = 0
+        let action_frame_idx: i32 = 0
+        if !unanimated_idle {
+            let server_id_opt: Option<i32> = app.player_ecs.get_server_id_for_index(pid)
+            match server_id_opt {
+                .Some(server_id) => {
+                    let controller: game.PlayerAnimController = app.player_anim_controller.clone()
+                    let movement_state: Option<game.PlayerMovementSeqState> = controller.get_movement_sequence_state(server_id)
+                    movement_frame_idx = match movement_state.clone() {
+                        .Some(s) => s.frame,
+                        .None => 0
+                    }
+                    let action_state: Option<game.PlayerSeqState> = controller.get_sequence_state(mut app, app.player_ecs.clone(), server_id)
+                    action_frame_idx = match action_state.clone() {
+                        .Some(s) => s.frame,
+                        .None => 0
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        if forced_seq.is_none() && !action_active && movement_seq_id < 0 { continue }
+
+        let seq_id: i32 = if unanimated_idle {
+            -1
+        } else {
+            match forced_seq.clone() {
+                .Some(f) => f.0,
+                .None => if use_action_sequence { action_seq_id } else { movement_seq_id }
+            }
+        }
+        let frame_idx: i32 = if unanimated_idle {
+            0
+        } else {
+            match forced_seq.clone() {
+                .Some(f) => f.1,
+                .None => if use_action_sequence { action_frame_idx } else { movement_frame_idx }
+            }
+        }
+        let overlay_seq_id: Option<i32> = .None
+        let overlay_frame_idx: Option<i32> = .None
+        if use_action_sequence {
+            let can_layer: bool = false
+            match try app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, action_seq_id) {
+                .Ok(st) => {
+                    if st.is_skeletal_seq() {
+                        can_layer = st.skeletal_masks.is_some()
+                    } else {
+                        can_layer = match st.masks.clone() {
+                            .Some(masks) => !masks.is_empty(),
+                            .None => false
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+            if can_layer && movement_seq_id >= 0 && movement_seq_id != idle_seq_id {
+                overlay_seq_id = .Some(movement_seq_id)
+                overlay_frame_idx = .Some(movement_frame_idx)
+            }
+        }
+
+        let app0: rs.config.player.PlayerAppearance = match app.player_ecs.get_appearance(pid) {
+            .Some(a) => a,
+            .None => continue
+        }
+
+        let effective_app: rs.config.player.PlayerAppearance = app0.clone()
+        if app0.npc_transformation_id < 0 {
+            let action_hand: Option<rs.config.player.SeqHandItems> = hand_items_from_load(mut app, action_seq_id)
+            let posed_hand: Option<rs.config.player.SeqHandItems> = if seq_id >= 0 {
+                hand_items_from_load(mut app, seq_id)
+            } else {
+                .None
+            }
+            effective_app = rs.config.player.with_posed_seq_hand_items(
+                app0.clone(),
+                app.custom_items,
+                action_hand,
+                action_seq_id,
+                action_delay,
+                forced_seq.is_some(),
+                posed_hand,
+                seq_id,
+            )
+        }
+        let server_id: i32 = match app.player_ecs.get_server_id_for_index(pid) {
+            .Some(s) => s,
+            .None => continue
+        }
+        effective_app = p.get_first_person_appearance(app, pid, effective_app.clone())
+        let renderable: rs.config.player.PlayerAppearance = match p.resolve_renderable_appearance(mut app, mut r, server_id, effective_app.clone()) {
+            .Some(a) => a,
+            .None => continue
+        }
+        effective_app = renderable
+
+        // Create batch key from appearance hash, sequence ID, and frame index
+        let app_key: str = p.get_appearance_cache_key(app.gear_visuals, mut effective_app.clone())
+        let overlay_key: str = match (overlay_seq_id.clone(), overlay_frame_idx.clone()) {
+            (.Some(os), .Some(of)) => "|${os}|${of}",
+            _ => "".clone()
+        }
+        let interpolation: Option<rs.model.seq.ActorInterpolation> = if forced_seq.is_some() || unanimated_idle {
+            .None
+        } else {
+            player_interpolation(app, pid, seq_id, frame_idx, overlay_seq_id.clone(), overlay_frame_idx.clone())
+        }
+        let cycle_key: str = rs.model.seq.interpolation_key(interpolation.clone())
+        let precision_key: str = if p.remove_vertex_snapping() == .Some(true) { ":precise".clone() } else { "".clone() }
+        let normal_key: str = if p.preserve_vanilla_normals() { ":vanilla-normals".clone() } else { "".clone() }
+        let batch_key: str = "${app_key}|${seq_id}|${frame_idx}${cycle_key}${overlay_key}${precision_key}${normal_key}"
+
+        // Add player to batch group
+        let instance: PlayerBatchInstance = PlayerBatchInstance { slot, pid, mode }
+        if alpha_gate {
+            match move p.alpha_batch_groups.get_cloned(batch_key.clone()) {
+                .Some(group) => {
+let group = group
+                    group.instances.push(instance.clone())
+                    p.alpha_batch_groups.insert(batch_key.clone(), move group)
+                }
+                .None => {
+                    p.alpha_batch_groups.insert(batch_key.clone(), PlayerBatchGroup {
+                        appearance: effective_app.clone(),
+                        seq_id,
+                        frame_idx,
+                        interpolation: interpolation.clone(),
+                        overlay_seq_id: overlay_seq_id.clone(),
+                        overlay_frame_idx: overlay_frame_idx.clone(),
+                        instances: [instance.clone()]
+                    })
+                }
+            }
+        } else {
+            match move p.batch_groups.get_cloned(batch_key.clone()) {
+                .Some(group) => {
+let group = group
+                    group.instances.push(instance.clone())
+                    p.batch_groups.insert(batch_key.clone(), move group)
+                }
+                .None => {
+                    p.batch_groups.insert(batch_key.clone(), PlayerBatchGroup {
+                        appearance: effective_app.clone(),
+                        seq_id,
+                        frame_idx,
+                        interpolation: interpolation.clone(),
+                        overlay_seq_id: overlay_seq_id.clone(),
+                        overlay_frame_idx: overlay_frame_idx.clone(),
+                        instances: [instance.clone()]
+                    })
+                }
+            }
+        }
+        j += 1
+    }
+}
+
+fn configure_player_draw(mut r: render.WebGLOsrsRenderer, mut dc: picogl.DrawCall, program: picogl.Program, map: render.WebGLMapSquare, base_offset: i32, actor_data_texture: picogl.Texture) {
+    r.configure_draw_call(mut dc, program.clone())
+    match r.scene_uniform_buffer.clone() {
+        .Some(sb) => dc.uniform_block(program.clone(), "SceneUniforms", sb),
+        .None => {}
+    }
+    dc.uniform_f32s("u_mapPos", [map.render_pos_x.to_f32(), map.render_pos_y.to_f32()])
+    dc.uniform_i32("u_npcDataOffset", base_offset)
+    dc.uniform_i32("u_modelYOffset", r.player_y_offset)
+    dc.uniform_f32s("u_worldEntityTransform", player_identity_mat4())
+    dc.texture(program.clone(), "u_npcDataTexture", actor_data_texture.clone())
+    dc.texture(program.clone(), "u_heightMap", map.height_map_texture.clone())
+    dc.uniform_i32("u_sceneBorderSize", map.border_size)
+}
+
+fn opaque_player_program(r: render.WebGLOsrsRenderer) -> Option<picogl.Program> {
+    match r.player_program_opaque.clone() {
+        .Some(prog) => .Some(prog),
+        .None => r.player_program.clone()
+    }
+}
+
+fn player_world_entity_transform(app: game.App, animator: Option<render.WorldEntityAnimator>, pid: i32, world_view_id: i32) -> js.Mat4 {
+    match content.actor_move(app, content.ActorRef { kind: .Player, index: pid }, .Body) {
+        .Some(m) => m,
+        .None => match animator {
+            .Some(a) => match a.get_transform(world_view_id) {
+                .Some(m) => m,
+                .None => js.Mat4.identity()
+            },
+            .None => js.Mat4.identity()
+        }
+    }
+}
+
+/// Render opaque player geometry for a single map using unified actor texture data.
+pub fn PlayerRenderer.render_opaque_for_map(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer, map: render.WebGLMapSquare, actor_data_texture_index: i32, actor_data_texture: Option<picogl.Texture>) needs { gl.Gl, host.Cache, host.Clock, host.Dom, host.Log, host.Random, host.Storage } fails { rs.cache.CacheError } {
+    let actor_texture: picogl.Texture = match actor_data_texture.clone() {
+        .Some(t) => t,
+        .None => return
+    }
+    let main_draw_call: picogl.DrawCall = match p.draw_call.clone() {
+        .Some(dc) => dc,
+        .None => return
+    }
+    if p.draw_ranges.is_none() { return }
+
+    if actor_data_texture_index < 0 || actor_data_texture_index.to_u64() >= map.player_data_texture_offsets.len() { return }
+    let base_offset_player: i32 = map.player_data_texture_offsets[actor_data_texture_index.to_u64()]
+    if base_offset_player == -1 { return }
+
+    // Determine players selected for this map this frame (same set used by actor data upload).
+    let player_indices: Vec<i32> = p.get_render_players_for_map(mut app, mut r, map.clone())
+    if player_indices.is_empty() { return }
+    let active_player_count: i32 = app.player_ecs.get_active_count()
+    let combat_target_pid: i32 = match r.get_combat_target_player_ecs_index(app) {
+        .Some(v) => v,
+        .None => -1
+    }
+
+    // Reuse the slot buffer.
+    while p.slots_buffer.len() < player_indices.len() {
+        p.slots_buffer.push(0)
+    }
+    // Compute slot indices (order within this map) while building the player list
+    let slot_counter: i32 = 0
+    for j in 0..player_indices.len() {
+        p.slots_buffer[j] = slot_counter
+        slot_counter += 1
+    }
+
+    // Group players by appearance and animation state for batching
+    collect_player_batch(mut p, mut app, mut r, player_indices.clone(), active_player_count, combat_target_pid, false)?
+
+    let prog: picogl.Program = match opaque_player_program(r) {
+        .Some(pr) => pr,
+        .None => return
+    }
+
+    // Batched rendering: process each batch group through the active draw backend.
+    let draw: picogl.DrawCall = main_draw_call.clone()
+    let player_deck_h: i32 = r.get_world_entity_deck_height(0, 0)
+    configure_player_draw(mut r, mut draw, prog.clone(), map.clone(), base_offset_player, actor_texture.clone())
+
+    // Player models use the same winding as terrain/NPC geometry. Respect
+    // the renderer's culling setting here; rendering both sides exposes
+    // internal leg faces as dark triangles when a player is lifted above
+    // the floor.
+    if r.cull_back_face { r.app.enable(gl.CULL_FACE) } else { r.app.disable(gl.CULL_FACE) }
+
+    let poses: std.OrderedMap<str, PlayerGpuPose> = p.prepare_poses(mut app, mut r, p.batch_groups.entries())?
+
+    let group_entries: Vec<(str, PlayerBatchGroup)> = p.batch_groups.entries()
+    for (batch_key, group) in group_entries {
+        // The first-person camera can look at the reverse side of an arm,
+        // weapon, or shield face. Those pieces must be double-sided; normal
+        // player models retain back-face culling to avoid visible internals.
+        if group.appearance.first_person_arms_only {
+            r.app.disable(gl.CULL_FACE)
+        } else if r.cull_back_face {
+            r.app.enable(gl.CULL_FACE)
+        } else {
+            r.app.disable(gl.CULL_FACE)
+        }
+        if group.instances.is_empty() { continue }
+
+        let base_rec: game.ecs.PlayerBaseRecord = match p.ensure_base_for_appearance(mut app, mut r, group.appearance.clone()) {
+            .Some(rec) => rec,
+            .None => continue
+        }
+        let appearance_key: str = p.get_appearance_cache_key(app.gear_visuals, mut group.appearance.clone())
+
+        // Players in the same group share appearance and animation geometry. Upload it once,
+        // while retaining one instance per actor slot for exact placement.
+        let slots: Vec<i32> = []
+        let batch_source: Option<PlayerBatchInstance> = .None
+        for inst in group.instances.view_of() {
+            if p.can_batch_player(app, r, inst.pid) {
+                match batch_source.clone() {
+                    .Some(_) => {}
+                    .None => batch_source = .Some(inst.clone())
+                }
+                slots.push(inst.slot)
+            }
+        }
+
+        match batch_source.clone() {
+            .Some(source) => {
+                let posed: Option<PlayerGpuPose> = poses.get_cloned(batch_key.clone())
+                let gpu_geometry: Option<PlayerGpuGeometry> = match posed.clone() {
+                    .Some(pose) => .Some(pose.geometry.clone()),
+                    .None => p.get_player_gpu_geometry(mut r, batch_key.clone())
+                }
+                if gpu_geometry.is_none() {
+                    p.dynamic_update_buffers_for(mut app, mut r, base_rec.base_model.clone(), appearance_key.clone(), base_rec.base_center_x, base_rec.base_center_z, group.seq_id, group.frame_idx, .Some(batch_key.clone()), source.pid, .Some(source.mode), group.overlay_seq_id.clone(), group.overlay_frame_idx.clone(), .CacheOnly, group.interpolation.clone())?
+                    gpu_geometry = p.get_player_gpu_geometry(mut r, batch_key.clone())
+                }
+                let counts: DynCounts = match gpu_geometry.clone() {
+                    .Some(geom) => DynCounts {
+                        count_opaque: match geom.opaque.clone() {
+                            .Some(pass) => pass.count,
+                            .None => 0
+                        },
+                        count_alpha: match geom.alpha.clone() {
+                            .Some(pass) => pass.count,
+                            .None => 0
+                        }
+                    },
+                    .None => p.dynamic_update_buffers_for(mut app, mut r, base_rec.base_model.clone(), appearance_key.clone(), base_rec.base_center_x, base_rec.base_center_z, group.seq_id, group.frame_idx, .Some(batch_key.clone()), source.pid, .Some(source.mode), group.overlay_seq_id.clone(), group.overlay_frame_idx.clone(), .OpaqueOnly, group.interpolation.clone())?
+                }
+                for inst in group.instances.view_of() {
+                    if p.can_batch_player(app, r, inst.pid) {
+                        match gpu_geometry.clone() {
+                            .Some(geom) => match geom.logical_height.clone() {
+                                .Some(height) => app.player_ecs.set_animated_height(inst.pid, height),
+                                .None => {}
+                            },
+                            .None => {}
+                        }
+                        p.frame_player_alpha_counts.insert(inst.pid, counts.count_alpha)
+                    }
+                }
+                if counts.count_opaque > 0 {
+                    let gpu_pass: Option<PlayerGpuPass> = match gpu_geometry.clone() {
+                        .Some(geom) => geom.opaque.clone(),
+                        .None => .None
+                    }
+                    let player_draw: picogl.DrawCall = match gpu_pass.clone() {
+                        .Some(pass) => {
+                            let dc2: picogl.DrawCall = pass.draw_call.clone()
+                            configure_player_draw(mut r, mut dc2, prog.clone(), map.clone(), base_offset_player, actor_texture.clone())
+                            dc2
+                        }
+                        .None => draw.clone()
+                    }
+                    match posed.clone() {
+                        .Some(pose) => player_draw.uniform_i32("u_poseRow", pose.row),
+                        .None => {}
+                    }
+                    let slot_buffer: picogl.VertexBuffer = match r.player_slot_buffer.clone() {
+                        .Some(b) => b,
+                        .None => continue
+                    }
+                    let va: picogl.VertexArray = match gpu_pass.clone() {
+                        .Some(pass) => pass.vao.clone(),
+                        .None => match r.player_vertex_array.clone() {
+                            .Some(v) => v,
+                            .None => continue
+                        }
+                    }
+                    let scratch: Vec<i32> = p.player_slot_scratch.clone()
+                    draw_player_slots(mut player_draw, mut r.app.state, mut prog, mut slot_buffer, mut scratch, slots.view_of(), counts.count_opaque, va, true)
+                    p.player_slot_scratch = scratch
+                }
+            }
+            .None => {}
+        }
+
+        for inst in group.instances.view_of() {
+            if batch_source.is_some() && p.can_batch_player(app, r, inst.pid) {
+                continue
+            }
+            let counts: DynCounts = p.dynamic_update_buffers_for(mut app, mut r, base_rec.base_model.clone(), appearance_key.clone(), base_rec.base_center_x, base_rec.base_center_z, group.seq_id, group.frame_idx, .Some(batch_key.clone()), inst.pid, .Some(inst.mode), group.overlay_seq_id.clone(), group.overlay_frame_idx.clone(), .Both, group.interpolation.clone())?
+            p.frame_player_alpha_counts.insert(inst.pid, counts.count_alpha)
+
+            // Per-player WorldView: apply deck height + bobbing transform
+            // inst.pid is the ECS index directly (from playerIndices)
+            let wv_id: i32 = app.player_ecs.get_world_view_id(inst.pid)
+            if wv_id >= 0 {
+                let we_transform: js.Mat4 = player_world_entity_transform(app, r.world_entity_animator, inst.pid, wv_id)
+                draw.uniform_i32("u_modelYOffset", r.player_y_offset + player_deck_h)
+                draw.uniform_f32s("u_worldEntityTransform", we_transform.m.to_vec())
+            }
+
+            // Use drawIdOverride since gl_DrawID will be 0 for single-range draws
+            draw.uniform_i32("u_drawIdOverride", inst.slot)
+            draw.draw_ranges([picogl.DrawRange { offset: 0, count: counts.count_opaque, instances: 1 }])
+            let va: picogl.VertexArray = match r.player_vertex_array.clone() {
+                .Some(v) => v,
+                .None => continue
+            }
+            draw.draw(mut r.app.state, mut prog, va, true)
+
+            // Restore overworld uniforms after WE player draw
+            if wv_id >= 0 {
+                draw.uniform_i32("u_modelYOffset", r.player_y_offset)
+                draw.uniform_f32s("u_worldEntityTransform", player_identity_mat4())
+            }
+        }
+        draw.uniform_i32("u_drawIdOverride", -1)
+    }
+    if r.cull_back_face { r.app.enable(gl.CULL_FACE) }
+}
+
+/// Transparent player pass (alpha faces). Disabled when using dynamic player anim.
+pub fn PlayerRenderer.render_transparent_player_pass(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer, player_data_texture_index: i32, player_data_texture: Option<picogl.Texture>) needs { gl.Gl, host.Cache, host.Clock, host.Dom, host.Log, host.Random, host.Storage } fails { rs.cache.CacheError } {
+    let tex: picogl.Texture = match player_data_texture.clone() {
+        .Some(t) => t,
+        .None => return
+    }
+    let draw_call_alpha: picogl.DrawCall = match p.draw_call_alpha.clone() {
+        .Some(dc) => dc,
+        .None => return
+    }
+    if p.draw_ranges_alpha.is_none() { return }
+
+    let prog: picogl.Program = match r.player_program.clone() {
+        .Some(pr) => pr,
+        .None => return
+    }
+
+    let visible_count: i32 = r.map_manager.visible_map_count()
+    let mi: i32 = 0
+    while mi < visible_count {
+        let map: render.WebGLMapSquare = r.map_manager.visible_maps[mi.to_u64()].clone()
+        if player_data_texture_index < 0 || player_data_texture_index.to_u64() >= map.player_data_texture_offsets.len() {
+            mi += 1
+            continue
+        }
+        let base_offset: i32 = map.player_data_texture_offsets[player_data_texture_index.to_u64()]
+        if base_offset == -1 {
+            mi += 1
+            continue
+        }
+
+        let player_indices: Vec<i32> = p.get_render_players_for_map(mut app, mut r, map.clone())
+        if player_indices.is_empty() {
+            mi += 1
+            continue
+        }
+        let active_player_count: i32 = app.player_ecs.get_active_count()
+        let combat_target_pid: i32 = match r.get_combat_target_player_ecs_index(app) {
+            .Some(v) => v,
+            .None => -1
+        }
+
+        // Reuse slots buffer instead of creating new array
+        while p.slots_buffer.len() < player_indices.len() {
+            p.slots_buffer.push(0)
+        }
+        while p.slots_buffer.len() > player_indices.len() {
+            match try p.slots_buffer.pop() {
+                .Ok(_) => {},
+                .Err(_) => break,
+            }
+        }
+        let slot_counter: i32 = 0
+        for j in 0..player_indices.len() {
+            p.slots_buffer[j] = slot_counter
+            slot_counter += 1
+        }
+
+        // Group players by appearance and animation for alpha pass
+        collect_player_batch(mut p, mut app, mut r, player_indices.clone(), active_player_count, combat_target_pid, true)?
+
+        if p.alpha_batch_groups.is_empty() {
+            mi += 1
+            continue
+        }
+
+        // Render batched alpha groups.
+        let alpha_poses: std.OrderedMap<str, PlayerGpuPose> = p.prepare_poses(mut app, mut r, p.alpha_batch_groups.entries())?
+        let draw: picogl.DrawCall = draw_call_alpha.clone()
+        let alpha_deck_h: i32 = r.get_world_entity_deck_height(0, 0)
+        configure_player_draw(mut r, mut draw, prog.clone(), map.clone(), base_offset, tex.clone())
+
+        r.app.disable(gl.CULL_FACE)
+
+        let group_entries: Vec<(str, PlayerBatchGroup)> = p.alpha_batch_groups.entries()
+        for (batch_key, group) in group_entries {
+            if group.instances.is_empty() { continue }
+
+            let base_rec: game.ecs.PlayerBaseRecord = match p.ensure_base_for_appearance(mut app, mut r, group.appearance.clone()) {
+                .Some(rec) => rec,
+                .None => continue
+            }
+            let appearance_key: str = p.get_appearance_cache_key(app.gear_visuals, mut group.appearance.clone())
+            let gear_textures: Vec<i32> = custom.items.get_model_gear_textures(base_rec.base_model.face_textures.clone())
+
+            let slots: Vec<i32> = []
+            let batch_source: Option<PlayerBatchInstance> = .None
+            for inst in group.instances.view_of() {
+                if p.can_batch_player(app, r, inst.pid) {
+                    match batch_source.clone() {
+                        .Some(_) => {}
+                        .None => batch_source = .Some(inst.clone())
+                    }
+                    slots.push(inst.slot)
+                }
+            }
+
+            match batch_source.clone() {
+                .Some(source) => {
+                    let posed: Option<PlayerGpuPose> = alpha_poses.get_cloned(batch_key.clone())
+                    let gpu_geometry: Option<PlayerGpuGeometry> = match posed.clone() {
+                        .Some(pose) => .Some(pose.geometry.clone()),
+                        .None => p.get_player_gpu_geometry(mut r, batch_key.clone())
+                    }
+                    if gpu_geometry.is_none() {
+                        p.dynamic_update_buffers_for(mut app, mut r, base_rec.base_model.clone(), appearance_key.clone(), base_rec.base_center_x, base_rec.base_center_z, group.seq_id, group.frame_idx, .Some(batch_key.clone()), source.pid, .Some(source.mode), group.overlay_seq_id.clone(), group.overlay_frame_idx.clone(), .CacheOnly, group.interpolation.clone())?
+                        gpu_geometry = p.get_player_gpu_geometry(mut r, batch_key.clone())
+                    }
+                    let counts: DynCounts = match gpu_geometry.clone() {
+                        .Some(geom) => DynCounts {
+                            count_opaque: 0,
+                            count_alpha: match geom.alpha.clone() {
+                                .Some(pass) => pass.count,
+                                .None => 0
+                            }
+                        },
+                        .None => p.dynamic_update_buffers_for(mut app, mut r, base_rec.base_model.clone(), appearance_key.clone(), base_rec.base_center_x, base_rec.base_center_z, group.seq_id, group.frame_idx, .Some(batch_key.clone()), source.pid, .Some(source.mode), group.overlay_seq_id.clone(), group.overlay_frame_idx.clone(), .AlphaOnly, group.interpolation.clone())?
+                    }
+                    if counts.count_alpha > 0 {
+                        update_player_gear_visuals(mut app, mut r, gear_textures.clone())
+                        let gpu_pass: Option<PlayerGpuPass> = match gpu_geometry.clone() {
+                            .Some(geom) => geom.alpha.clone(),
+                            .None => .None
+                        }
+                        let player_draw: picogl.DrawCall = match gpu_pass.clone() {
+                            .Some(pass) => {
+                                let dc2: picogl.DrawCall = pass.draw_call.clone()
+                                configure_player_draw(mut r, mut dc2, prog.clone(), map.clone(), base_offset, tex.clone())
+                                dc2
+                            }
+                            .None => draw.clone()
+                        }
+                        match posed.clone() {
+                            .Some(pose) => player_draw.uniform_i32("u_poseRow", pose.row),
+                            .None => {}
+                        }
+                        let slot_buffer: picogl.VertexBuffer = match r.player_slot_buffer.clone() {
+                            .Some(b) => b,
+                            .None => continue
+                        }
+                        let va: picogl.VertexArray = match gpu_pass.clone() {
+                            .Some(pass) => pass.vao.clone(),
+                            .None => match r.player_vertex_array_alpha.clone() {
+                                .Some(v) => v,
+                                .None => continue
+                            }
+                        }
+                        let scratch: Vec<i32> = p.player_slot_scratch.clone()
+                        draw_player_slots(mut player_draw, mut r.app.state, mut prog, mut slot_buffer, mut scratch, slots.view_of(), counts.count_alpha, va, true)
+                        p.player_slot_scratch = scratch
+                    }
+                }
+                .None => {}
+            }
+
+            for inst in group.instances.view_of() {
+                if batch_source.is_some() && p.can_batch_player(app, r, inst.pid) {
+                    continue
+                }
+                let counts: DynCounts = p.dynamic_update_buffers_for(mut app, mut r, base_rec.base_model.clone(), appearance_key.clone(), base_rec.base_center_x, base_rec.base_center_z, group.seq_id, group.frame_idx, .Some(batch_key.clone()), inst.pid, .Some(inst.mode), group.overlay_seq_id.clone(), group.overlay_frame_idx.clone(), .AlphaOnly, group.interpolation.clone())?
+
+                if counts.count_alpha <= 0 { continue }
+                update_player_gear_visuals(mut app, mut r, gear_textures.clone())
+
+                // Per-player WorldView: apply deck height + bobbing transform
+                let wv_id_alpha: i32 = app.player_ecs.get_world_view_id(inst.pid)
+                if wv_id_alpha >= 0 {
+                    let we_transform: js.Mat4 = player_world_entity_transform(app, r.world_entity_animator, inst.pid, wv_id_alpha)
+                    draw.uniform_i32("u_modelYOffset", r.player_y_offset + alpha_deck_h)
+                    draw.uniform_f32s("u_worldEntityTransform", we_transform.m.to_vec())
+                }
+
+                // Use drawIdOverride since gl_DrawID will be 0 for single-range draws
+                draw.uniform_i32("u_drawIdOverride", inst.slot)
+                draw.draw_ranges([picogl.DrawRange { offset: 0, count: counts.count_alpha, instances: 1 }])
+                let va: picogl.VertexArray = match r.player_vertex_array_alpha.clone() {
+                    .Some(v) => v,
+                    .None => continue
+                }
+                draw.draw(mut r.app.state, mut prog, va, true)
+
+                // Restore overworld uniforms after WE player draw
+                if wv_id_alpha >= 0 {
+                    draw.uniform_i32("u_modelYOffset", r.player_y_offset)
+                    draw.uniform_f32s("u_worldEntityTransform", player_identity_mat4())
+                }
+            }
+            draw.uniform_i32("u_drawIdOverride", -1)
+        }
+        if r.cull_back_face { r.app.enable(gl.CULL_FACE) }
+        mi += 1
+    }
+}
+
+pub fn PlayerRenderer.is_controlled_pid(p: PlayerRenderer, app: game.App, pid: i32) -> bool {
+    match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(idx) => idx == pid,
+        .None => false
+    }
+}
+
+pub fn PlayerRenderer.can_batch_player(p: PlayerRenderer, app: game.App, r: render.WebGLOsrsRenderer, pid: i32) -> bool {
+    r.player_slot_buffer.is_some() && !p.is_controlled_pid(app, pid) && app.player_ecs.get_world_view_id(pid) < 0
+}
+
+pub fn PlayerRenderer.reset_render_selection_frame_if_needed(mut p: PlayerRenderer, r: render.WebGLOsrsRenderer) {
+    let frame_id: i32 = r.stats.frame_count
+    if frame_id == p.frame_render_selection_id { return }
+    p.frame_render_selection_id = frame_id
+    p.frame_render_players_by_map.clear()
+    p.frame_player_alpha_counts.clear()
+}
+
+pub fn PlayerRenderer.get_render_players_for_map(mut p: PlayerRenderer, mut app: game.App, mut r: render.WebGLOsrsRenderer, map: render.WebGLMapSquare) -> Vec<i32> needs { host.Dom, host.Storage, host.Log, host.Cache, host.Clock } {
+    p.reset_render_selection_frame_if_needed(r)
+
+    let key: i32 = js.shl(map.map_x & 65535, 16) | (map.map_y & 65535)
+    match p.frame_render_players_by_map.get_cloned(key) {
+        .Some(cached) => return cached,
+        .None => {}
+    }
+
+    let out: Vec<i32> = []
+    let overlay_view: Option<game.worldview.WorldView> = app.world_view_manager.get_world_view_by_overlay_map_id(map.id)
+    // Nobody shows aboard a boat drawn flat.
+    match overlay_view.clone() {
+        .Some(view) => {
+            if app.world_view_manager.is_flattened(view.id) { return out }
+        }
+        .None => {}
+    }
+    let render_self: bool = app.render_self
+    // Instances are one 104-tile scene, not a single 64-tile world map square.
+    let base_tile_x: i32 = map.get_render_base_tile_x()
+    let base_tile_y: i32 = map.get_render_base_tile_y()
+    let tile_span: i32 = map.get_local_tile_span()
+
+    for active_pid in app.player_ecs.get_all_active_indices().view_of() {
+        let pid: i32 = active_pid
+        let is_first_person_player: bool = p.is_first_person_arms_player(app, pid, .None)
+        if !render_self && !is_first_person_player && p.is_controlled_pid(app, pid) {
+            continue
+        }
+
+        let px: i32 = app.player_ecs.get_x(pid)
+        let py: i32 = app.player_ecs.get_y(pid)
+        let tile_x: i32 = js.sar(px, 7)
+        let tile_y: i32 = js.sar(py, 7)
+        let world_view_id: i32 = app.player_ecs.get_world_view_id(pid)
+
+        match overlay_view.clone() {
+            .Some(view) => {
+                if world_view_id != view.id {
+                    continue
+                }
+                if !view.contains_tile(tile_x, tile_y) {
+                    continue
+                }
+            }
+            .None => {
+                if world_view_id >= 0 {
+                    continue
+                }
+                if tile_x < base_tile_x || tile_x >= base_tile_x + tile_span || tile_y < base_tile_y || tile_y >= base_tile_y + tile_span {
+                    continue
+                }
+            }
+        }
+        if !is_first_person_player && !r.should_render_player_index(mut app, pid) {
+            continue
+        }
+
+        out.push(pid)
+    }
+
+    let policy: game.performance.PerformancePolicy = game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, app.device_info.clone())
+    let max_players_per_map: f64 = policy.max_players_per_map
+    if max_players_per_map.is_finite() && out.len().to_f64() > max_players_per_map {
+        let self_pid: i32 = match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+            .Some(i) => i,
+            .None => -1
+        }
+        let target_pid: i32 = match r.get_combat_target_player_ecs_index(app) {
+            .Some(v) => v,
+            .None => -1
+        }
+        let sx: i32 = if self_pid >= 0 { app.player_ecs.get_x(self_pid) } else { 0 }
+        let sy: i32 = if self_pid >= 0 { app.player_ecs.get_y(self_pid) } else { 0 }
+        // Stable insertion sort by squared distance (self and combat target first at -1),
+        // matching the original's Array.prototype.sort order for equal keys.
+        let a: u64 = 1
+        while a < out.len() {
+            let b: u64 = a
+            while b > 0 {
+                let prev_pid: i32 = out[b - 1]
+                let cur_pid: i32 = out[b]
+                let dist_prev: i64 = if prev_pid == self_pid || prev_pid == target_pid {
+                    -1
+                } else {
+                    let dxp: i64 = app.player_ecs.get_x(prev_pid).to_i64() - sx.to_i64()
+                    let dyp: i64 = app.player_ecs.get_y(prev_pid).to_i64() - sy.to_i64()
+                    dxp * dxp + dyp * dyp
+                }
+                let dist_cur: i64 = if cur_pid == self_pid || cur_pid == target_pid {
+                    -1
+                } else {
+                    let dxc: i64 = app.player_ecs.get_x(cur_pid).to_i64() - sx.to_i64()
+                    let dyc: i64 = app.player_ecs.get_y(cur_pid).to_i64() - sy.to_i64()
+                    dxc * dxc + dyc * dyc
+                }
+                if dist_prev > dist_cur {
+                    let tmp: i32 = out[b]
+                    out[b] = out[b - 1]
+                    out[b - 1] = tmp
+                    b -= 1
+                } else {
+                    break
+                }
+            }
+            a += 1
+        }
+        let keep: u64 = if max_players_per_map < 0.0 { 0 } else { js.to_int32(max_players_per_map).to_u64() }
+        while out.len() > keep {
+            match try out.pop() {
+                .Ok(_) => {},
+                .Err(_) => break,
+            }
+        }
+    }
+
+    p.frame_render_players_by_map.insert(key, out.clone())
+    out
+}

@@ -1,0 +1,353 @@
+namespace game.worldview
+
+// Which boats, and which NPCs under them, are drawn as a flat tinted shape
+// this frame. The OSRS client draws the boat the player is on, then their
+// own (draw mode 2), nobody's (0), the NPCs and players, and last the other
+// players' (1). One of those lying over a player, an NPC with options or a
+// boat drawn before it is flattened. An NPC that may hide (a kraken) is
+// flattened under any boat drawn before it.
+
+/// WORLDENTITY_INFO draw modes (OSRS `priority`).
+@derive(Copy, Eq, Show)
+pub enum WorldEntityDrawMode {
+    Nobody,
+    OtherPlayer,
+    Own,
+}
+
+pub fn WorldEntityDrawMode.value(m: WorldEntityDrawMode) -> i32 {
+    match m {
+        .Nobody => 0,
+        .OtherPlayer => 1,
+        .Own => 2,
+    }
+}
+
+pub fn WorldEntityDrawMode.from_value(v: i32) -> Option<WorldEntityDrawMode> {
+    match v {
+        0 => .Some(.Nobody),
+        1 => .Some(.OtherPlayer),
+        2 => .Some(.Own),
+        _ => .None,
+    }
+}
+
+const HALF_TILE: i32 = 64
+const ACTOR_INSET: i32 = 1
+const ACTOR_FAR_INSET: i32 = 2
+const HEADING_STEP: i32 = 128
+
+/// An axis-aligned box in fine world coordinates.
+pub struct WorldEntityBounds {
+    pub min_x: f64
+    pub max_x: f64
+    pub min_y: f64
+    pub max_y: f64
+}
+
+/// A boat's hull as corners, turned `angle` (0-2047, clockwise from above,
+/// or a fractional orientation) about its position.
+fn hull_corners(centre_x: f64, centre_y: f64, half_width: f64, half_length: f64, angle: f64) -> Vec<f64> {
+    let radians = angle * std.f64.PI / 1024.0
+    let cos = radians.cos()
+    let sin = radians.sin()
+    let corners: Vec<f64> = []
+    let signs: Vec<(f64, f64)> = [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)]
+    for (sign_x, sign_y) in signs.view_of() {
+        let dx = sign_x * half_width
+        let dy = sign_y * half_length
+        corners.push(centre_x + dx * cos + dy * sin)
+        corners.push(centre_y + dy * cos - dx * sin)
+    }
+    corners
+}
+
+fn bounds_of(corners: [f64]) -> WorldEntityBounds {
+    WorldEntityBounds {
+        min_x: std.num.min(std.num.min(corners[0], corners[2]), std.num.min(corners[4], corners[6])),
+        max_x: std.num.max(std.num.max(corners[0], corners[2]), std.num.max(corners[4], corners[6])),
+        min_y: std.num.min(std.num.min(corners[1], corners[3]), std.num.min(corners[5], corners[7])),
+        max_y: std.num.max(std.num.max(corners[1], corners[3]), std.num.max(corners[5], corners[7])),
+    }
+}
+
+/// The upright box around a boat's hull (boats are tested against each
+/// other with this). The client turns the hull's own offset the other way
+/// here than for actors, so a turned sloop's box is beside its hull.
+fn hull_box(entity: WorldEntity, world_type: rs.config.worldentitytype.WorldEntityType) -> WorldEntityBounds {
+    let orientation = entity.position.orientation
+    let radians = orientation * std.f64.PI / 1024.0
+    let cos = radians.cos()
+    let sin = radians.sin()
+    let centre_x = entity.position.x + world_type.bounds_x.to_f64() * cos - world_type.bounds_y.to_f64() * sin
+    let centre_y = entity.position.z + world_type.bounds_y.to_f64() * cos + world_type.bounds_x.to_f64() * sin
+    bounds_of(hull_corners(
+        centre_x,
+        centre_y,
+        world_type.bounds_width.to_f64() / 2.0,
+        world_type.bounds_height.to_f64() / 2.0,
+        orientation,
+    ).view_of())
+}
+
+fn boxes_touch(a: WorldEntityBounds, b: WorldEntityBounds) -> bool {
+    a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
+}
+
+/// Whether an actor `size` tiles across at a fine position stands on a
+/// boat's hull.
+pub fn is_actor_over_hull(
+    entity: WorldEntity,
+    world_type: rs.config.worldentitytype.WorldEntityType,
+    fine_x: i32,
+    fine_y: i32,
+    size: i32,
+) -> bool {
+    let orientation = entity.position.orientation
+    let rounded = js.to_int32((orientation + HALF_TILE.to_f64()).trunc()) & 2047
+    let angle = rounded - (rounded % HEADING_STEP)
+    let radians = angle.to_f64() * std.f64.PI / 1024.0
+    let cos = radians.cos()
+    let sin = radians.sin()
+    let centre_x = entity.position.x + world_type.bounds_y.to_f64() * sin - world_type.bounds_x.to_f64() * cos
+    let centre_y = entity.position.z + world_type.bounds_y.to_f64() * cos + world_type.bounds_x.to_f64() * sin
+    let half = (size * HALF_TILE).to_f64()
+    let min_x = fine_x.to_f64() - half + ACTOR_INSET.to_f64()
+    let min_y = fine_y.to_f64() - half + ACTOR_INSET.to_f64()
+    let max_x = fine_x.to_f64() + half - ACTOR_FAR_INSET.to_f64()
+    let max_y = fine_y.to_f64() + half - ACTOR_FAR_INSET.to_f64()
+    // Two convex shapes are apart exactly when one edge direction separates them.
+    let corners = hull_corners(
+        centre_x,
+        centre_y,
+        world_type.bounds_width.to_f64() / 2.0,
+        world_type.bounds_height.to_f64() / 2.0,
+        angle.to_f64(),
+    )
+    let hull = bounds_of(corners.view_of())
+    if hull.max_x < min_x || hull.min_x > max_x || hull.max_y < min_y || hull.min_y > max_y {
+        return false
+    }
+    !apart(min_x, max_x, min_y, max_y, centre_x, centre_y, cos, -sin, world_type.bounds_width.to_f64() / 2.0)
+        && !apart(min_x, max_x, min_y, max_y, centre_x, centre_y, sin, cos, world_type.bounds_height.to_f64() / 2.0)
+}
+
+fn apart(
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    centre_x: f64,
+    centre_y: f64,
+    axis_x: f64,
+    axis_y: f64,
+    reach: f64,
+) -> bool {
+    let middle = ((min_x + max_x) / 2.0 - centre_x) * axis_x + ((min_y + max_y) / 2.0 - centre_y) * axis_y
+    let extent = (axis_x.abs() * (max_x - min_x) + axis_y.abs() * (max_y - min_y)) / 2.0
+    middle.abs() > reach + extent
+}
+
+/// A boat considered for drawing this frame, with its flattened state.
+pub struct DrawnWorldEntity {
+    pub entity_index: i32
+    pub entity: WorldEntity
+    pub world_type: rs.config.worldentitytype.WorldEntityType
+    pub flattened: bool
+}
+
+/// Settles `WorldEntity.flattened` and `WorldViewManager.flattened_npcs`
+/// for this frame's positions.
+pub fn update_world_entity_overlap(
+    mut manager: WorldViewManager,
+    active_world_entity_ids: [i32],
+    mut player_ecs: game.ecs.PlayerEcs,
+    mut npc_ecs: game.ecs.NpcEcs,
+    controlled_player_server_id: i32,
+    mut world_entity_type_loader: rs.config.worldentitytype.ArchiveWorldEntityTypeLoader,
+    has_world_entity_type_loader: bool,
+    mut npc_type_loader: custom.npcs.CustomNpcTypeLoader,
+    has_npc_type_loader: bool,
+) needs { host.Cache, host.Log, host.Clock } {
+    manager.flattened_npcs.clear()
+    if active_world_entity_ids.is_empty() {
+        return
+    }
+
+    let aboard = match player_ecs.get_index_for_server_id(controlled_player_server_id) {
+        .Some(local_index) => player_ecs.get_world_view_id(local_index),
+        .None => -1,
+    }
+
+    let boats: Vec<DrawnWorldEntity> = []
+    let current: Option<DrawnWorldEntity> = .None
+    for id in active_world_entity_ids {
+        let entity = match manager.get_world_entity(id) {
+            .Some(e) => e,
+            .None => continue,
+        }
+        WorldViewManager.set_entity_flattened(mut manager, id, false)
+        let world_type: Option<rs.config.worldentitytype.WorldEntityType> = if entity.has_position
+            && entity.config_id >= 0
+            && has_world_entity_type_loader
+        {
+            try {
+                std.Option.Some(world_entity_type_loader.load_cloned(entity.config_id)?)
+            } catch {
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        let world_type = match world_type {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let drawn_boat = DrawnWorldEntity {
+            entity_index: id,
+            entity: entity.clone(),
+            world_type,
+            flattened: false,
+        }
+        if id == aboard {
+            current = .Some(drawn_boat)
+        } else {
+            boats.push(drawn_boat)
+        }
+    }
+
+    let drawn: Vec<DrawnWorldEntity> = []
+    match current.clone() {
+        .Some(boat) => {
+            drawn.push(boat)
+        }
+        .None => {}
+    }
+    for boat in boats.clone().view_of() {
+        if boat.entity.draw_mode == WorldEntityDrawMode.Own.value() {
+            drawn.push(boat.clone())
+        }
+    }
+    for boat in boats.clone().view_of() {
+        if boat.entity.draw_mode != WorldEntityDrawMode.Nobody.value() {
+            continue
+        }
+        let touches_current = match current.clone() {
+            .Some(current_boat) => boxes_touch(
+                hull_box(boat.entity.clone(), boat.world_type.clone()),
+                hull_box(current_boat.entity.clone(), current_boat.world_type.clone()),
+            ),
+            .None => false,
+        }
+        let flattened = boat.world_type.flatten_on_own_boat_overlap && current.is_some() && touches_current
+        WorldViewManager.set_entity_flattened(mut manager, boat.entity_index, flattened)
+        let updated = boat.clone()
+        updated.flattened = flattened
+        drawn.push(updated)
+    }
+
+    let others: Vec<DrawnWorldEntity> = []
+    let others = others
+    for boat in boats.view_of() {
+        if boat.entity.draw_mode == WorldEntityDrawMode.OtherPlayer.value() {
+            others.push(boat.clone())
+        }
+    }
+    let covering: Vec<DrawnWorldEntity> = []
+    for boat in drawn.view_of() {
+        if !boat.flattened {
+            covering.push(boat.clone())
+        }
+    }
+
+    for npc_id in npc_ecs.get_all_active_ids() {
+        if !npc_ecs.is_linked(npc_id) || npc_ecs.get_world_view_id(npc_id) >= 0 {
+            continue
+        }
+        let npc_type: Option<rs.config.npctype.NpcType> = if has_npc_type_loader {
+            try {
+                std.Option.Some(npc_type_loader.load_cloned(npc_ecs.get_npc_type_id(npc_id))?)
+            } catch {
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        let npc_type = match npc_type {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let size = std.num.max(1, npc_ecs.get_size(npc_id))
+        let world_x = npc_ecs.get_world_x(npc_id)
+        let world_y = npc_ecs.get_world_y(npc_id)
+        if npc_type.can_hide_for_overlap {
+            for boat in covering.view_of() {
+                if is_actor_over_hull(boat.entity.clone(), boat.world_type.clone(), world_x, world_y, size) {
+                    manager.flattened_npcs.insert(npc_id)
+                    break
+                }
+            }
+        }
+        let has_action = false
+        for action in npc_type.actions.view_of() {
+            match action {
+                .Some(text) => {
+                    if !text.is_empty() {
+                        has_action = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !has_action {
+            continue
+        }
+        let other_index: u64 = 0
+        while other_index < others.len() {
+            let boat = others[other_index].clone()
+            if !boat.flattened && is_actor_over_hull(boat.entity.clone(), boat.world_type.clone(), world_x, world_y, size) {
+                let updated_boat = boat.clone()
+                updated_boat.flattened = true
+                others[other_index] = updated_boat
+                WorldViewManager.set_entity_flattened(mut manager, boat.entity_index, true)
+            }
+            other_index += 1
+        }
+    }
+
+    for boat_ref in others.view_of() {
+        let boat = boat_ref.clone()
+        let flattened = boat.flattened
+        if !flattened {
+            for index in player_ecs.get_all_active_indices() {
+                if player_ecs.get_world_view_id(index) >= 0 {
+                    continue
+                }
+                if !is_actor_over_hull(
+                    boat.entity.clone(),
+                    boat.world_type.clone(),
+                    player_ecs.get_x(index),
+                    player_ecs.get_y(index),
+                    1,
+                ) {
+                    continue
+                }
+                flattened = true
+                break
+            }
+        }
+        if !flattened {
+            let boat_box = hull_box(boat.entity.clone(), boat.world_type.clone())
+            for other in drawn.view_of() {
+                if boxes_touch(boat_box, hull_box(other.entity.clone(), other.world_type.clone())) {
+                    flattened = true
+                    break
+                }
+            }
+        }
+        WorldViewManager.set_entity_flattened(mut manager, boat.entity_index, flattened)
+        let updated = boat.clone()
+        updated.flattened = flattened
+        drawn.push(updated)
+    }
+}

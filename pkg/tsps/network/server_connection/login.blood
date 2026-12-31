@@ -1,0 +1,282 @@
+// network/serverConnection/login.ts — sending login credentials,
+// the connect retry, remembered-login forgetting, logout and the
+// manual handshake. Deferred logins ride server_conn.pending_login
+// (flushed on the welcome greeting); the retry and forget-socket
+// deadlines tick from the connection tick beside the welcome timer.
+// subscribeLoginResponse/subscribeLogoutResponse are dropped: the
+// listener sets become direct calls (logout answers reach the client
+// through game.App.on_logout_response).
+
+namespace network.server_connection
+
+/// Whether the handshake is sent automatically on socket open.
+pub fn set_auto_send_handshake(mut app: game.App, auto: bool) {
+    app.server_conn.auto_send_handshake = auto
+}
+
+/// The flags of the login a resumed session repeats (LOGIN_FLAG_*).
+pub fn get_session_login_flags(app: game.App) -> i32 {
+    app.server_conn.session_login_flags
+}
+
+fn login_message(username: str, password: str, revision: i32, flags: i32) -> network.packet.ClientMessage {
+    .Login { username: username.clone(), password: password.clone(), revision: revision, flags: flags }
+}
+
+fn store_pending_login(mut app: game.App, username: str, password: str, revision: i32, flags: i32) {
+    app.server_conn.pending_login = .Some(login_message(username, password, revision, flags))
+    app.server_conn.pending_login_conn = app.server_conn.conn_id
+}
+
+fn connect_for_login(mut app: game.App, url: str, force_fresh: bool, username: str, password: str, revision: i32, flags: i32) needs { host.Net, host.Log, host.Clock, host.Dom, host.Jobs } {
+    if force_fresh && app.server_conn.conn_id != 0 {
+        let old: i32 = app.server_conn.conn_id
+        app.server_conn.conn_id = 0
+        app.server_conn.socket_open = false
+        host.Net.close(old, 1000)
+    }
+    network.server_connection.connection.init_server_connection(mut app, url.clone())
+    if app.server_conn.conn_id != 0 {
+        if app.server_conn.socket_open {
+            network.server_connection.connection.send(mut app, login_message(username.clone(), password.clone(), revision, flags))
+        } else {
+            store_pending_login(mut app, username.clone(), password.clone(), revision, flags)
+        }
+    }
+}
+
+/// Send login credentials to the server. If the socket is not open
+/// (e.g. after logout), reconnect first; the login itself is deferred
+/// until the welcome greeting. `password` is the "Stay logged in"
+/// token when `flags` has LOGIN_FLAG_TOKEN.
+pub fn send_login(mut app: game.App, username: str, password: str, revision: i32 = 0, flags: i32 = 0) needs { host.Net, host.Log, host.Clock, host.Dom, host.Jobs, host.Http } {
+    // Store credentials for session resumption on reconnect.
+    app.server_conn.session_username = .Some(username.clone())
+    app.server_conn.session_password = .Some(password.clone())
+    app.server_conn.session_revision = revision
+    app.server_conn.session_login_flags = flags
+    game.plugins.characters.CharactersPlugin.login_attempt(mut app.login_state)
+    app.server_conn.pending_login = .None
+    app.server_conn.login_connect_attempt_id += 1
+    if app.server_conn.web_rtc_config.is_some() && !network.server_connection.outgoing.connection_info.resolve_server_transport(mut app) {
+        return
+    }
+    // Clear suppress flag — the user is intentionally logging in.
+    app.server_conn.suppress_reconnect = false
+
+    if !app.server_conn.socket_open {
+        host.Log.line("[tsps] socket not open, reconnecting before login")
+        network.server_connection.connection.clear_login_connect_retry_timer(mut app)
+        let url: str = app.server_conn.last_url.clone()
+        connect_for_login(mut app, url, false, username.clone(), password.clone(), revision, flags)
+        // WebRTC owns its ICE timeout and reports a terminal connect
+        // failure to the login UI.
+        if app.server_conn.web_rtc_config.is_some() {
+            return
+        }
+        app.server_conn.login_retry_due_ms =
+            host.Clock.now_ms() + network.server_connection.constants.LOGIN_CONNECT_RETRY_DELAY_MS.to_f64()
+        app.server_conn.has_login_retry_timer = true
+        return
+    }
+    network.server_connection.connection.clear_login_connect_retry_timer(mut app)
+    network.server_connection.connection.send(mut app, login_message(username, password, revision, flags))
+}
+
+/// Tick the login-connect retry (called from the connection tick):
+/// a login whose socket never opened retries once on a fresh direct
+/// websocket connection.
+pub fn tick_login_retry(mut app: game.App, now_ms: f64) needs { host.Net, host.Log, host.Clock, host.Dom, host.Jobs } {
+    if !app.server_conn.has_login_retry_timer {
+        return
+    }
+    if now_ms < app.server_conn.login_retry_due_ms {
+        return
+    }
+    app.server_conn.has_login_retry_timer = false
+    if app.server_conn.socket_open {
+        return
+    }
+    host.Log.line("[tsps] login connect not established, retrying direct websocket connect")
+    let url: str = app.server_conn.last_url.clone()
+    let username: str = match app.server_conn.session_username.clone() {
+        .Some(s) => s,
+        .None => ""
+    }
+    let password: str = match app.server_conn.session_password.clone() {
+        .Some(s) => s,
+        .None => ""
+    }
+    connect_for_login(
+        mut app, url, true, username, password,
+        app.server_conn.session_revision, app.server_conn.session_login_flags
+    )
+}
+
+/// Ask the server to drop a remembered-login token. Uses a short-lived
+/// socket of its own so it works from the login screen whether or not
+/// the game socket is open. A WebRTC world has no plain socket to
+/// reach, so its token is left to expire.
+pub fn forget_remembered_login(mut app: game.App, username: str, token: str) needs { host.Net, host.Log, host.Clock } {
+    if app.server_conn.web_rtc_config.is_some() {
+        return
+    }
+    let conn: i32 = app.server_conn.next_conn_id
+    app.server_conn.next_conn_id += 1
+    app.server_conn.forget_conn = conn
+    app.server_conn.forget_username = .Some(username.clone())
+    app.server_conn.forget_token = .Some(token.clone())
+    app.server_conn.forget_greeting = .Some(std.Box.new(network.server_connection.protocol_compatibility.ProtocolGreeting.new()))
+    app.server_conn.forget_deadline_ms = host.Clock.now_ms() + 5000.0
+    let url: str = app.server_conn.last_url.clone()
+    let empty: [u8] = []
+    host.Net.open(conn, url, empty, empty, host.NET_TRANSPORT_WEBSOCKET)
+}
+
+fn close_forget_socket(mut app: game.App, code: i32) needs { host.Net } {
+    let conn: i32 = app.server_conn.forget_conn
+    app.server_conn.forget_conn = 0
+    app.server_conn.forget_username = .None
+    app.server_conn.forget_token = .None
+    app.server_conn.forget_greeting = .None
+    if conn != 0 {
+        host.Net.close(conn, code)
+    }
+}
+
+/// The forget socket reported open: nothing to send yet (the login
+/// forget goes out on its welcome greeting).
+pub fn handle_forget_opened(mut app: game.App, conn: i32) {
+    let _: i32 = conn
+}
+
+/// One batch on an auxiliary (forget) socket.
+pub fn handle_forget_message(mut app: game.App, conn: i32, bytes: [u8]) needs { host.Net, host.Log } {
+    if conn == 0 || conn != app.server_conn.forget_conn {
+        return
+    }
+    let result: network.packet.BatchDecodeResult = network.packet.decode_batched_server_packets(bytes)
+    let greeting: network.server_connection.protocol_compatibility.ProtocolGreeting =
+        match app.server_conn.forget_greeting.clone() {
+            .Some(b) => b.get(),
+            .None => network.server_connection.protocol_compatibility.ProtocolGreeting.new()
+        }
+    for msg in result.messages.view_of() {
+        greeting.receive(msg.clone())
+        app.server_conn.forget_greeting = .Some(std.Box.new(network.server_connection.protocol_compatibility.ProtocolGreeting { version: greeting.version, complete: greeting.complete, mismatch: greeting.mismatch }))
+        if greeting.mismatch {
+            close_forget_socket(mut app, 4003)
+            return
+        }
+        if greeting.complete {
+            if result.stalled {
+                close_forget_socket(mut app, 1000)
+                return
+            }
+            let username: str = match app.server_conn.forget_username.clone() {
+                .Some(s) => s,
+                .None => ""
+            }
+            let token: str = match app.server_conn.forget_token.clone() {
+                .Some(s) => s,
+                .None => ""
+            }
+            let encoded: Option<Vec<u8>> = try network.packet.encode_client_message(.LoginForget { username: username, token: token })
+            match encoded {
+                .Some(encoded) => {
+                    host.Net.send(conn, encoded.view_of())
+                },
+                .None => {}
+            }
+            close_forget_socket(mut app, 1000)
+            return
+        }
+    }
+    if result.stalled {
+        close_forget_socket(mut app, 1000)
+    }
+}
+
+/// The forget socket closed: forget the attempt.
+pub fn handle_forget_closed(mut app: game.App, conn: i32) {
+    if conn != 0 && conn == app.server_conn.forget_conn {
+        app.server_conn.forget_conn = 0
+        app.server_conn.forget_username = .None
+        app.server_conn.forget_token = .None
+        app.server_conn.forget_greeting = .None
+    }
+}
+
+/// Tick the forget socket's lifetime (called from the connection tick).
+pub fn tick_forget_login(mut app: game.App, now_ms: f64) needs { host.Net } {
+    if app.server_conn.forget_conn != 0 && now_ms >= app.server_conn.forget_deadline_ms {
+        close_forget_socket(mut app, 1000)
+    }
+}
+
+/// Send a logout request. The server checks whether the player can
+/// log out (not in combat, etc.) and answers; approval is delivered
+/// to game.App.on_logout_response.
+pub fn send_logout(mut app: game.App) needs { host.Net, host.Log } {
+    if !app.server_conn.socket_open {
+        host.Log.line("[tsps] cannot send logout, socket not open")
+        return
+    }
+    network.server_connection.connection.send(mut app, .Logout)
+}
+
+/// Suppress reconnection after a server-approved logout.
+pub fn suppress_reconnection(mut app: game.App) {
+    app.server_conn.login_connect_attempt_id += 1
+    app.server_conn.has_logged_in = false
+    app.server_conn.session_username = .None
+    app.server_conn.session_password = .None
+    app.server_conn.session_login_flags = 0
+    app.server_conn.pending_login = .None
+    network.server_connection.connection.clear_login_connect_retry_timer(mut app)
+    app.server_conn.suppress_reconnect = true
+    app.server_conn.has_reconnect_timer = false
+}
+
+/// Execute one character-flow command (the sends the TS picker plugin
+/// made directly): select/create/delete packets, the post-select
+/// handshake, picker sign-out, a refused reconnect (which also leaves to
+/// the login screen, as the TS does), and reopening the picker on
+/// Connecting. Called for packet answers (auth_tick) and for picker
+/// clicks/Enter staged in `pending_character_command`.
+pub fn execute_character_command(mut app: game.App, move cmd: game.plugins.characters.CharacterCommand) needs { host.Net, host.Random, host.Log, host.Clock, host.Cache, host.Audio, host.Storage, host.Dom, host.Http, host.Jobs, host.Timer, gl.Gl } {
+    match cmd {
+        .Select { name } => network.server_connection.connection.send(mut app, .CharacterSelect { name: name }),
+        .Create { name } => network.server_connection.connection.send(mut app, .CharacterCreate { name: name }),
+        .Delete { name, confirm_name } => network.server_connection.connection.send(mut app, .CharacterDelete { name: name, confirm_name: confirm_name }),
+        .Handshake { name } => send_handshake(mut app, .Some(name)),
+        .SignOut => {
+            suppress_reconnection(mut app)
+            network.server_connection.connection.dispose_server_connection(mut app, "character select sign out")
+            app.update_game_state(game.login.GameState.LoginScreen)
+        },
+        .RefusedReconnect { message } => {
+            game.plugins.characters.leave_refused_reconnect(mut app, message)
+            app.update_game_state(game.login.GameState.LoginScreen)
+        },
+        .ReopenPicker => app.update_game_state(game.login.GameState.Connecting),
+    }
+}
+
+/// Manually send the handshake (used after login success when the
+/// auto-handshake is off). The client type was captured at connect.
+pub fn send_handshake(mut app: game.App, name: Option<str> = .None) needs { host.Net, host.Log } {
+    if !app.server_conn.socket_open {
+        host.Log.line("[tsps] cannot send handshake, socket not open")
+        return
+    }
+    let client_type: i32 = app.server_conn.client_type
+    network.server_connection.connection.send(mut app, .Handshake {
+        name: match name.clone() {
+            .Some(s) => .Some(s),
+            .None => .Some("Player")
+        },
+        appearance: .None,
+        client_type: .Some(client_type)
+    })
+}

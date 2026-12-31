@@ -1,0 +1,907 @@
+// Port of widgets/gl/widgetsGl/renderWidgetTree.ts: the WebGL widget-tree renderer.
+// The TS original is one 4,300-line function with nested closures; here it is a
+// per-pass state struct (RenderWidgetTreePass) plus method-group files:
+//   render_widget_tree.blood          entry, setup, menu handler, click dispatch, text wrappers
+//   render_widget_tree_draw.blood     draw_node core: prep, layout, click registration, children glue
+//   render_widget_tree_types.blood    per-type drawing (rect, sprite, model, line, tooltip, text)
+//   render_widget_tree_maps.blood     compass, world map, overview, minimap content types
+//   render_widget_tree_containers.blood  type 0/11 container children
+//   render_widget_tree_finalize.blood deferred drags, outlines, debug, context menu, profiling
+// Cross-frame per-canvas state lives on widgets.gl.ui_input.UiState (see report);
+// cross-cutting client state on game.App. Dropped with their TS branches: the
+// FrameRecorder (common/debug is dropped), plugin hooks (clientPlugins), and the
+// RuneLite plugin world-map points (plugins are removed).
+namespace widgets.gl.widgets_gl
+
+/// A point in device pixels (the IF1 tooltip pointer).
+pub struct TreePoint {
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+/// One keyboard-focus outline collected during the pass, drawn in finalize.
+pub struct KeyboardOutline {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub clip: widgets.gl.ClipRect = widgets.gl.ClipRect { x0: 0, y0: 0, x1: 0, y1: 0 }
+}
+
+/// The result of one software model render (game.App.render_widget_model): either a GPU
+/// texture (the triangles path) or a canvas to upload.
+pub struct RenderedWidgetModel {
+    pub gpu_texture: Option<widgets.gl.Texture> = .None
+    pub canvas: u32 = 0
+    pub canvas_w: i32 = 0
+    pub canvas_h: i32 = 0
+    pub offset_x: i32 = 0
+    pub offset_y: i32 = 0
+}
+
+/// Minimap click-to-walk capture: everything the registered target's handlers need
+/// after the pass, matching the TS closures over fineX/fineY/mask/zoom.
+pub struct MinimapClickContext {
+    pub fine_x: i32 = 0
+    pub fine_y: i32 = 0
+    pub mask_x: i32 = 0
+    pub mask_y: i32 = 0
+    pub mask_w: i32 = 0
+    pub mask_h: i32 = 0
+    pub mask_sprite_w: i32 = 0
+    pub mask_sprite_h: i32 = 0
+    pub minimap_zoom: f64 = 4.0
+    /// The minimap widget's uid (the TS walkUnlessUnderWindow closure's w.uid).
+    pub widget_uid: i32 = -1
+    pub rotation: game.scene.MinimapRotation = game.scene.MinimapRotation {}
+    pub mask_starts: Vec<i32> = []
+    pub mask_widths: Vec<i32> = []
+}
+
+/// The open right-click menu published on UiState (shape owned by the
+/// choose-option port; entries are the shared menu-entry type).
+pub struct UiMenu {
+    pub open: bool = false
+    pub follow: bool = false
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub entries: Vec<widgets.menu.MenuEntrySimple> = []
+    pub target_widget_uid: Option<i32> = .None
+    pub source: str = ""
+    pub menu_state: ui.menu.MenuState
+}
+
+/// ClickAction.Custom kind for the minimap click-to-walk target (game.App dispatch
+/// switches on this; the captured state is UiState.minimap_click).
+pub const MINIMAP_CLICK_WALK: i32 = 1
+/// ClickAction.Custom kind for the minimap zoom reset (right/middle click).
+pub const MINIMAP_CLICK_RESET_ZOOM: i32 = 2
+
+/// Per-pass state of one renderWidgetTreeGL call: the TS function's locals that
+/// draw_node and its branches share (profiling counters, scales, clip, hover).
+pub struct RenderWidgetTreePass {
+    pub profile: bool = false
+    pub profile_start_ms: f64 = 0.0
+    pub draw_calls_start: i64 = 0
+    pub texture_draw_calls_start: i64 = 0
+    pub solid_draw_calls_start: i64 = 0
+    pub gradient_draw_calls_start: i64 = 0
+    pub masked_draw_calls_start: i64 = 0
+    pub root_offset_x: f64 = 0.0
+    pub root_offset_y: f64 = 0.0
+    pub root_scale_x: f64 = 1.0
+    pub root_scale_y: f64 = 1.0
+    pub text_ctx: widgets.components.TextDrawContext = widgets.components.TextDrawContext.new()
+    pub arc_caches: std.Map<str, ArcRenderCache> = std.Map.new()
+    pub host_h: i32 = 0
+    pub clip_x0: i32 = 0
+    pub clip_y0: i32 = 0
+    pub clip_x1: i32 = 0
+    pub clip_y1: i32 = 0
+    pub clicked_widget_uid: Option<i32> = .None
+    pub widget_flags_version: i32 = 0
+    pub click_pass_state: i32 = 0
+    pub moused_over_if1_uid: Option<i32> = .None
+    pub hovered_owner_uid: Option<i32> = .None
+    pub if1_tooltip_pointer: Option<TreePoint> = .None
+    pub if1_tooltip_cycle: i32 = 0
+    pub keyboard_outlines: Vec<KeyboardOutline> = []
+    // Profiling accumulators (the TS locals), summed into app.widget_profile at the end.
+    pub click_registration_ms: f64 = 0.0
+    pub click_probe_ms: f64 = 0.0
+    pub click_derive_ms: f64 = 0.0
+    pub click_primary_find_ms: f64 = 0.0
+    pub click_inventory_primary_ms: f64 = 0.0
+    pub click_primary_resolve_ms: f64 = 0.0
+    pub click_cancel_setup_ms: f64 = 0.0
+    pub click_meta_ms: f64 = 0.0
+    pub click_target_ms: f64 = 0.0
+    pub click_register_ms: f64 = 0.0
+    pub minimap_ms: f64 = 0.0
+    pub sprite_ms: f64 = 0.0
+    pub model_ms: f64 = 0.0
+    pub text_ms: f64 = 0.0
+    pub rect_ms: f64 = 0.0
+    pub line_ms: f64 = 0.0
+    pub container_ms: f64 = 0.0
+    pub prep_ms: f64 = 0.0
+    pub layout_ms: f64 = 0.0
+    pub clip_ms: f64 = 0.0
+    pub bounds_ms: f64 = 0.0
+    pub selection_ms: f64 = 0.0
+    pub defer_ms: f64 = 0.0
+    pub scrollbar_ms: f64 = 0.0
+    pub hover_ms: f64 = 0.0
+    pub compass_ms: f64 = 0.0
+    pub container_scaffold_ms: f64 = 0.0
+    pub scroll_clamp_ms: f64 = 0.0
+    pub prep_content_type_ms: f64 = 0.0
+    pub prep_visibility_ms: f64 = 0.0
+    pub debug_rect_ms: f64 = 0.0
+    pub menu_overlay_ms: f64 = 0.0
+    pub static_dispatch_ms: f64 = 0.0
+    pub dynamic_dispatch_ms: f64 = 0.0
+    pub interface_parent_dispatch_ms: f64 = 0.0
+    pub click_shallow_ms: f64 = 0.0
+    pub text_widgets: i64 = 0
+    pub sprite_widgets: i64 = 0
+    pub model_widgets: i64 = 0
+    pub minimap_widgets: i64 = 0
+    pub interactive_widgets: i64 = 0
+    pub container_widgets: i64 = 0
+    pub leaf_widgets: i64 = 0
+    pub static_children_visited: i64 = 0
+    pub dynamic_children_visited: i64 = 0
+    pub interface_parent_roots_visited: i64 = 0
+    pub click_candidate_widgets: i64 = 0
+    pub click_registered_widgets: i64 = 0
+    pub cancel_selection_widgets: i64 = 0
+    pub menu_derive_widgets: i64 = 0
+    pub menu_entries_total: i64 = 0
+    pub model_cache_hits: i64 = 0
+    pub model_cache_misses: i64 = 0
+    pub text_texture_draw_calls: i64 = 0
+    pub sprite_texture_draw_calls: i64 = 0
+    pub model_texture_draw_calls: i64 = 0
+    pub minimap_texture_draw_calls: i64 = 0
+}
+
+/// JS Math.round for a device-pixel coordinate (values are in canvas range).
+pub fn iround(v: f64) -> i32 { v.round().to_i32() }
+
+/// JS "| 0" (wrap) for a computed float.
+pub fn itrunc(v: f64) -> i32 { js.to_int32(v) }
+
+pub fn clampi(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clampf(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// ASCII lowercase (menu option matching in the TS compares lowercased ASCII text).
+pub fn ascii_lower(s: str) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        bytes.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// The menu-entry option test used throughout: trimmed, lowercased, non-empty.
+pub fn option_key(option: str) -> str { ascii_lower(option.trim()) }
+
+/// Parses a click target id of the form "widget:${uid}".
+pub fn parse_widget_uid(target_id: str) -> Option<i32> {
+    match try std.text.strip_prefix(target_id, "widget:") {
+        .Err(_) => .None,
+        .Ok(rest) => {
+            let parsed: Option<i64> = try std.text.parse_i64(rest)
+            match parsed {
+                .Some(n) => .Some(n.to_i32()),
+                .None => .None,
+            }
+        }
+    }
+}
+
+/// Asks for another draw pass (the TS scheduleRender): the flag is consumed by
+/// game.App.frame, which repaints all roots when the host hook handles it.
+pub fn schedule_render(mut ui: widgets.gl.ui_input.UiState) {
+    if !ui.render_requested { ui.render_requested = true }
+}
+
+/// Widget flags with the per-frame cache (TS getCachedWidgetFlags): the manager's
+/// flags (IF_SETEVENTS overrides applied), cached by uid for this pass.
+pub fn get_cached_widget_flags(mut pass: RenderWidgetTreePass, mut app: game.App, mut ui: widgets.gl.ui_input.UiState, mut w: widgets.WidgetNode) -> i32 {
+    let uid = w.uid
+    match ui.widget_flags_frame_cache.get_view(uid) {
+        .Some(cached) => {
+            let v: i32 = cached
+            return v
+        }
+        .None => {}
+    }
+    let flags = app.widget_manager.get_widget_flags(w)
+    ui.widget_flags_frame_cache.insert(uid, flags)
+    w.widget_flags_version = .Some(pass.widget_flags_version)
+    flags
+}
+
+/// Whether a component is hidden by the visible map or its own hidden flag
+/// (TS isComponentHidden; parent-hidden propagation is the traversal's eff).
+pub fn is_component_hidden(opts: GLRenderOpts, w: widgets.WidgetNode) -> bool {
+    match opts.visible.get_view(w.uid) {
+        .Some(v) => {
+            let hidden_now: bool = v
+            hidden_now == false || w.hidden
+        }
+        .None => w.hidden,
+    }
+}
+
+/// A primary-click menu context. A helper because callers' `ui` parameters
+/// shadow the ui package, so `ui.menu.MenuClickSource` does not resolve there.
+fn primary_click_context() -> ui.menu.MenuClickContext {
+    ui.menu.MenuClickContext { source: .Some(ui.menu.MenuClickSource.Primary) }
+}
+
+/// Runs the open Choose Option menu (hover, submenus, clicks) and draws it over
+/// what is there (TS drawContextMenuGL). The examine hook and menu state are
+/// game.App/UiState data in Blood; draw_choose_option_menu reads them.
+pub fn draw_context_menu_gl(mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState) needs { gl.Gl, host.Cache, host.Canvas2d, host.Dom, host.Log, host.Storage, host.Clock, host.Net, host.Http, host.Jobs, host.Audio, host.Random, host.Timer } {
+    // The draw pass clears state.menu on a pick/close-away, so capture the
+    // open menu first for the layout fit inputs (TS readChooseOptionMenuLayout).
+    let fit_entries: i32 = 0
+    match app.choose_option_state.menu.clone() {
+        .Some(m) => {
+            let n: i32 = m.entries.len().to_i32()
+            if n > fit_entries { fit_entries = n }
+            for e in m.entries.view_of() {
+                let sn: i32 = e.sub_entries.len().to_i32()
+                if sn > fit_entries { fit_entries = sn }
+            }
+        }
+        .None => {}
+    }
+    let s: f64 = widgets.gl.get_menu_render_scale(app.choose_option_state, mut app.ui_scale)
+    let layout = widgets.gl.read_choose_option_menu_layout(widgets.gl.MenuLayoutRead {
+        start_entry_value: app.get_game_option(13).to_f64(),
+        spacing_value: app.get_game_option(14).to_f64(),
+        minimenu_scroll_enabled: app.minimenu_scroll_enabled,
+        root_interface: app.widget_manager.root_interface,
+        fit_entries,
+        fit_height: if s > 0.0 { glr.height.to_f64() / s } else { 0.0 },
+    })
+    let input = widgets.gl.MenuInput {
+        last_button: app.input_manager.click_mode3,
+        save_click_x: js.to_int32(app.input_manager.save_click_x),
+        save_click_y: js.to_int32(app.input_manager.save_click_y),
+        mouse_x: js.to_int32(app.input_manager.mouse_x),
+        mouse_y: js.to_int32(app.input_manager.mouse_y),
+        touch_tap_pending: app.input_manager.pending_touch_tap.is_some(),
+        haptics: .Some(app.input_manager.haptics.clone()),
+    }
+    let font: Option<rs.font.BitmapFont> = ui.fonts.load(0, app.cache_system.clone(), widgets.gl.font_bold_12_id())
+    let mc = widgets.gl.MenuMeasureCache.new()
+    let clicks_opt: Option<widgets.gl.click_registry.ClickRegistry> = .Some(move ui.bridge.clicks)
+    let outcome = widgets.gl.draw_choose_option_menu(mut app.choose_option_state, mut mc, mut glr, mut clicks_opt, input, font, mut app.text_templates, mut app.ui_scale, layout, app.menu_keyboard_index ?? -1, app.menu_keyboard_select, network.server_connection.timing.get_client_cycle(mut app))
+    match move clicks_opt {
+        .Some(c) => { ui.bridge.clicks = c }
+        .None => {
+            ui.bridge.clicks = widgets.gl.click_registry.ClickRegistry.new()
+        }
+    }
+    if outcome.keyboard_index >= 0 { app.menu_keyboard_index = .Some(outcome.keyboard_index) }
+    match outcome.picked.clone() {
+        .Some(p) => {
+            match p.menu_state_index {
+                .Some(idx) => {
+                    let menu_state: ui.menu.MenuState = app.menu_state.clone()
+                    let action_state = std.mem.replace(mut app.menu_action_state, app.menu_action_state.clone())
+                    menu_state.invoke(mut app, mut action_state, idx, .Some(p.x), .Some(p.y), .Some(primary_click_context()))
+                    let action_fresh = std.mem.replace(mut app.menu_action_state, action_state)
+                    let _ = move action_fresh
+                    app.menu_state = menu_state
+                }
+                .None => {}
+            }
+            app.close_menu()
+        }
+        .None => {}
+    }
+    if outcome.closed_away { app.close_menu() }
+}
+
+/// Texture-cache accessors over UiState's lazily created cache (created in the
+/// entry setup before any drawing).
+pub fn tex_sprite_by_id(mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, id: i32) -> Option<widgets.gl.Texture> needs { gl.Gl, host.Cache, host.Canvas2d, host.Http, host.Net, host.Clock } {
+    match move ui.texture_cache {
+        .Some(tc) => {
+            let tc = tc
+            let r = tc.get_sprite_by_id(mut glr, mut app.server_sprites, mut app.sprite_overrides, app.net_conn_id, widgets.gl.sprite_content_conn(app), id)
+            ui.texture_cache = .Some(tc)
+            r
+        }
+        .None => { ui.texture_cache = .None; .None }
+    }
+}
+
+pub fn tex_by_sprite_id(mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, id: i32) -> Option<widgets.gl.Texture> needs { gl.Gl, host.Cache, host.Canvas2d, host.Http, host.Net, host.Clock } {
+    match move ui.texture_cache {
+        .Some(tc) => {
+            let tc = tc
+            let r = tc.get_by_sprite_id(mut glr, mut app.server_sprites, mut app.sprite_overrides, app.net_conn_id, widgets.gl.sprite_content_conn(app), id)
+            ui.texture_cache = .Some(tc)
+            r
+        }
+        .None => { ui.texture_cache = .None; .None }
+    }
+}
+
+pub fn tex_peek_sprite_by_id(mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, id: i32) -> Option<widgets.gl.Texture> {
+    match move ui.texture_cache {
+        .Some(tc) => {
+            let tc = tc
+            let r = tc.peek_sprite_by_id(mut glr, app.sprite_overrides, id)
+            ui.texture_cache = .Some(tc)
+            r
+        }
+        .None => { ui.texture_cache = .None; .None }
+    }
+}
+
+pub fn tex_widget_sprite_by_id(mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, id: i32, border_type: i32, shadow_color: i32, flip_h: bool, flip_v: bool) -> Option<widgets.gl.Texture> needs { gl.Gl, host.Cache, host.Canvas2d, host.Http, host.Net, host.Clock } {
+    match move ui.texture_cache {
+        .Some(tc) => {
+            let tc = tc
+            let r = tc.get_widget_sprite_by_id(mut glr, mut app.server_sprites, mut app.sprite_overrides, app.net_conn_id, widgets.gl.sprite_content_conn(app), id, border_type, shadow_color, flip_h, flip_v)
+            ui.texture_cache = .Some(tc)
+            r
+        }
+        .None => { ui.texture_cache = .None; .None }
+    }
+}
+
+pub fn tex_widget_sprite_mask_by_id(mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, id: i32, border_type: i32, shadow_color: i32, flip_h: bool, flip_v: bool) -> Option<widgets.gl.SpriteMaskData> needs { gl.Gl, host.Cache, host.Canvas2d } {
+    match move ui.texture_cache {
+        .Some(tc) => {
+            let tc = tc
+            let r = tc.get_widget_sprite_mask_by_id(mut glr, id, border_type, shadow_color, flip_h, flip_v)
+            ui.texture_cache = .Some(tc)
+            r
+        }
+        .None => { ui.texture_cache = .None; .None }
+    }
+}
+
+pub fn tex_item_icon_by_id(mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, item_id: i32, qty: i32, outline: i32, shadow: i32, qty_mode: i32, w: i32, h: i32) -> Option<widgets.gl.Texture> needs { gl.Gl, host.Cache, host.Canvas2d, host.Log, host.Clock } {
+    match move ui.texture_cache {
+        .Some(tc) => {
+            let tc = tc
+            let r = match move app.item_icon_renderer {
+                .Some(renderer) => {
+                    let renderer = renderer
+                    let key = renderer.content_key.clone()
+                    let r = tc.get_item_icon_by_id(mut glr, mut renderer, mut app.definition_archives, key, item_id, qty, outline, shadow, qty_mode, w, h)
+                    app.item_icon_renderer = .Some(renderer)
+                    r
+                }
+                .None => { app.item_icon_renderer = .None; .None },
+            }
+            ui.texture_cache = .Some(tc)
+            r
+        }
+        .None => { ui.texture_cache = .None; .None }
+    }
+}
+
+pub fn tex_from_rgba(mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, key: str, pixels: [u8], w: i32, h: i32) -> Option<widgets.gl.Texture> needs { gl.Gl } {
+    match move ui.texture_cache {
+        .Some(tc) => {
+            let tc = tc
+            let r = .Some(tc.get_texture_from_rgba_pixels(mut glr, key, pixels, w, h))
+            ui.texture_cache = .Some(tc)
+            r
+        }
+        .None => { ui.texture_cache = .None; .None }
+    }
+}
+
+pub fn tex_from_url(mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, url: str) -> Option<widgets.gl.Texture> needs { gl.Gl, host.Http } {
+    match move ui.texture_cache {
+        .Some(tc) => {
+            let tc = tc
+            let r = tc.get_texture_from_url(mut glr, url)
+            ui.texture_cache = .Some(tc)
+            r
+        }
+        .None => { ui.texture_cache = .None; .None }
+    }
+}
+
+pub fn tex_by_key(glr: widgets.gl.GlRenderer, key: str) -> Option<widgets.gl.Texture> {
+    widgets.gl.TextureCache.get_texture_by_key(glr, key)
+}
+
+/// Scissor-stack helpers over UiState's lazily created stack. The TS stack flushes
+/// the renderer's batches before changing the scissor; Blood scissor methods take
+/// the renderer for that.
+pub fn sc_push_rect(mut ui: widgets.gl.ui_input.UiState, mut glr: widgets.gl.GlRenderer, x: i32, y: i32, w: i32, h: i32) needs { gl.Gl } {
+    widgets.gl.GlRenderer.flush(mut glr)
+    match move ui.scissor {
+        .Some(sc) => {
+            let sc = sc
+            sc.push_canvas_rect(x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64())
+            ui.scissor = .Some(sc)
+        }
+        .None => { ui.scissor = .None }
+    }
+}
+
+pub fn sc_expand(mut ui: widgets.gl.ui_input.UiState, mut glr: widgets.gl.GlRenderer, x0: i32, y0: i32, x1: i32, y1: i32) needs { gl.Gl } {
+    widgets.gl.GlRenderer.flush(mut glr)
+    match move ui.scissor {
+        .Some(sc) => {
+            let sc = sc
+            sc.expand_clip(x0.to_f64(), y0.to_f64(), x1.to_f64(), y1.to_f64())
+            ui.scissor = .Some(sc)
+        }
+        .None => { ui.scissor = .None }
+    }
+}
+
+pub fn sc_pop(mut ui: widgets.gl.ui_input.UiState, mut glr: widgets.gl.GlRenderer) needs { gl.Gl } {
+    widgets.gl.GlRenderer.flush(mut glr)
+    match move ui.scissor {
+        .Some(sc) => {
+            let sc = sc
+            sc.pop()
+            ui.scissor = .Some(sc)
+        }
+        .None => { ui.scissor = .None }
+    }
+}
+
+/// The three text wrappers (drawWrappedTextGL/drawTextGL/drawRichTextGL in TS):
+/// mod_icons inline images resolve through the texture cache inside TextRenderer.
+pub fn draw_wrapped_text_gl(mut pass: RenderWidgetTreePass, mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, text: str, x: i32, y: i32, w: i32, h: i32, font_id: i32, color: i32, line_height: i32, shadow: bool, y_align: i32, x_align: i32, alpha: f64) -> Option<widgets.TextBounds> needs { gl.Gl, host.Canvas2d, host.Cache } {
+    let inline_images = inline_images_for_text(mut app, mut ui, text)
+    widgets.components.draw_wrapped_text_gl(mut glr, mut pass.text_ctx, app.font_cache, inline_images, text, x, y, w, h, font_id, color, line_height, shadow, y_align, x_align, pass.root_scale_x, pass.root_scale_y, alpha, mut app.text_templates)
+}
+
+pub fn draw_text_gl(mut pass: RenderWidgetTreePass, mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, text: str, x: i32, y: i32, w: i32, h: i32, font_id: i32, color: i32, x_align: i32, y_align: i32, shadow: bool, alpha: f64) needs { gl.Gl, host.Canvas2d, host.Cache } {
+    let inline_images = inline_images_for_text(mut app, mut ui, text)
+    let _ = widgets.components.draw_text_gl(mut glr, mut pass.text_ctx, app.font_cache, inline_images, text, x, y, w, h, font_id, color, x_align, y_align, shadow, alpha, pass.root_scale_x, pass.root_scale_y, mut app.text_templates)
+}
+
+/// Rich text is defined for parity with the TS wrappers; the tree renderer itself
+/// draws through the wrapped-text path. Highlight regexes do not exist in Blood:
+/// the TextRenderer port takes no highlight.
+pub fn draw_rich_text_gl(mut pass: RenderWidgetTreePass, mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, text: str, x: i32, y: i32, w: i32, h: i32, font_id: i32, default_color: i32, x_align: i32, y_align: i32, shadow: bool) needs { gl.Gl, host.Canvas2d, host.Cache } {
+    widgets.components.draw_rich_text_gl(mut glr, mut pass.text_ctx, app.font_cache, text, x, y, w, h, font_id, default_color, x_align, y_align, shadow, .None, pass.root_scale_x, pass.root_scale_y, mut app.text_templates)
+}
+
+/// Resolves the `<img=N>` ids in `text` to inline images, the Blood form of
+/// the TS inlineImageResolver (texture-cache `mod_icons` sprite or custom
+/// mod icon). Ids not in the text cost nothing.
+fn inline_images_for_text(mut app: game.App, mut ui: widgets.gl.ui_input.UiState, text: str) -> std.Map<i32, widgets.components.InlineImage> needs { host.Cache, host.Canvas2d } {
+    let images: std.Map<i32, widgets.components.InlineImage> = std.Map.new()
+    if ui.texture_cache.is_none() { return images }
+    let ids: Vec<i32> = []
+    let stage: i32 = 0
+    let img_id: i32 = 0
+    let has_digit = false
+    for cp in text.chars() {
+        let ch: i32 = (cp & 0xff).to_i32()
+        let lc = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+        if stage == 0 {
+            if lc == 60 { stage = 1 }
+        } else if stage == 1 {
+            stage = if lc == 105 { 2 } else if lc == 60 { 1 } else { 0 }
+        } else if stage == 2 {
+            stage = if lc == 109 { 3 } else if lc == 60 { 1 } else { 0 }
+        } else if stage == 3 {
+            stage = if lc == 103 { 4 } else if lc == 60 { 1 } else { 0 }
+        } else if stage == 4 {
+            if lc == 61 { stage = 5; img_id = 0; has_digit = false } else if lc == 60 { stage = 1 } else { stage = 0 }
+        } else if lc >= 48 && lc <= 57 {
+            img_id = img_id * 10 + (lc - 48)
+            has_digit = true
+        } else {
+            if lc == 62 && has_digit { ids.push(img_id) }
+            stage = if lc == 60 { 1 } else { 0 }
+            has_digit = false
+        }
+    }
+    if ids.is_empty() { return images }
+    match move ui.texture_cache {
+        .Some(tc) => {
+            let tc = tc
+            let i: u64 = 0
+            while i < ids.len() {
+                let id = ids[i]
+                if images.get_view(id).is_none() {
+                    match mod_icon_image(mut app, mut tc, id) {
+                        .Some(image) => { images.insert(id, image) },
+                        .None => {}
+                    }
+                }
+                i += 1
+            }
+            ui.texture_cache = .Some(tc)
+        },
+        .None => { ui.texture_cache = .None }
+    }
+    images
+}
+
+fn mod_icon_image(mut app: game.App, mut tc: widgets.gl.TextureCache, id: i32) -> Option<widgets.components.InlineImage> needs { host.Cache, host.Canvas2d } {
+    let canvas = match tc.get_sprite_canvas(mut app.gamemode_content_store, "mod_icons", id) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let dims = match app.gamemode_content_store.custom_mod_icons.lookup(id) {
+        .Some(entry) => (entry.width, entry.height),
+        .None => {
+            let archive_id = rs.cache.CacheIndex.get_archive_id(tc.sprite_index, "mod_icons")
+            if archive_id < 0 { return .None }
+            let sprites = match try rs.sprite.SpriteLoader.load_into_indexed_sprites(tc.sprite_index, archive_id) {
+                .Ok(.Some(s)) => s,
+                .Ok(.None) => return .None,
+                .Err(_) => return .None
+            }
+            if id < 0 || id.to_u64() >= sprites.len() { return .None }
+            let sprite = sprites[id.to_u64()].clone()
+            (if sprite.width != 0 { sprite.width } else { sprite.sub_width }, if sprite.height != 0 { sprite.height } else { sprite.sub_height })
+        }
+    }
+    .Some(widgets.components.InlineImage { canvas_id: canvas, width: dims.0, height: dims.1 })
+}
+
+/// Depth-first search for (group, file) inside a subtree (TS findWidgetLocal):
+/// static children through the manager, then runtime (CC_CREATE) children.
+pub fn find_widget_local(mut app: game.App, w: widgets.WidgetNode, gid: i32, fid: i32) -> Option<widgets.WidgetNode> {
+    if w.group_id == gid && w.file_id == fid { return .Some(w.clone()) }
+    for child_uid in app.widget_manager.get_static_children_by_parent_uid(w.uid).view_of() {
+        match app.widget_manager.widget_by_uid(child_uid) {
+            .Some(child) => match find_widget_local(mut app, child.clone(), gid, fid) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    for child_uid in app.widget_manager.get_dynamic_children_by_parent(w.uid).view_of() {
+        match app.widget_manager.widget_by_uid(child_uid) {
+            .Some(child) => match find_widget_local(mut app, child.clone(), gid, fid) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn find_widget_by_group_file(mut app: game.App, w: widgets.WidgetNode, gid: i32, fid: i32) -> Option<widgets.WidgetNode> needs { host.Log, host.Cache } {
+    match app.widget_manager.find_widget(gid, fid) {
+        .Some(uid) => match app.widget_manager.widget_by_uid(uid) {
+            .Some(found) => .Some(found.to_owned()),
+            .None => find_widget_local(mut app, w, gid, fid),
+        },
+        .None => find_widget_local(mut app, w, gid, fid),
+    }
+}
+
+/// The single click dispatcher (TS widgetClickDispatcher): looks the widget's
+/// click metadata up by uid and fires the on-widget-action hook.
+pub fn dispatch_widget_click(mut app: game.App, mut ui: widgets.gl.ui_input.UiState, target_id: str, click_x: Option<i32>, click_y: Option<i32>) needs { host.Log, host.Net, host.Http, host.Cache, host.Storage, host.Clock, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let .Some(uid) = parse_widget_uid(target_id) else { return }
+    let .Some(meta_c) = ui.click_meta.get_cloned(uid) else { return }
+    if ui.on_widget_action == widgets.gl.ui_input.UiHook.None {
+        host.Log.line("[widgets-gl] No onWidgetAction hook set!")
+        return
+    }
+    app.on_widget_action(meta_c.widget_uid, meta_c.option.clone(), meta_c.target.clone(), meta_c.slot, meta_c.item_id, click_x, click_y)
+}
+
+/// Opens the pinned widget/world-map menu for a right-click at (x, y) (the TS
+/// input.setMenuHandler body): world-map icons first, then the hovered target,
+/// then the topmost actionable hit, then a Cancel-only menu over blocking UI.
+pub fn new_menu_state() -> ui.menu.MenuState { ui.menu.MenuState.new() }
+
+pub fn make_menu_entry(option: str, target: Option<str>, opcode: i32, target_id: i32, arg1: i32, arg2: i32, handler: ui.menu.MenuHandler) -> ui.menu.MenuStateRow {
+    let handler: Option<ui.menu.MenuHandler> = match handler {
+        .None => .None,
+        h => .Some(h.clone()),
+    }
+    ui.menu.MenuStateRow { option: option.clone(), target: target.clone(), opcode: .Some(opcode), target_id: .Some(target_id), arg1: .Some(arg1), arg2: .Some(arg2), handler }
+}
+
+pub fn open_widget_menu(mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, opts: GLRenderOpts, x: i32, y: i32) needs { gl.Gl, host.Log, host.Cache, host.Clock, host.Dom } {
+    let chat_through = app.is_chatbox_click_through()
+    // World-map surface? No hovered widget, or the hovered widget is the map itself.
+    let world_map_surface = true
+    match ui.bridge.clicks.get_hover_target() {
+        .Some(hover) => {
+            if hover.id.starts_with("widget:") {
+                match parse_widget_uid(hover.id) {
+                    .Some(uid) => match app.widget_manager.get_widget_by_uid(uid) {
+                        .Some(w) => { world_map_surface = w.content_type == 1400 }
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            } else {
+                world_map_surface = false
+            }
+        }
+        .None => {}
+    }
+    if world_map_surface {
+        let entries = app.get_world_map_menu_entries_at(x.to_f64(), y.to_f64())
+        let real = false
+        for entry in entries.view_of() {
+            let lower = option_key(entry.option)
+            if !lower.is_empty() && lower != "cancel" { real = true }
+        }
+        if real {
+            let menu_state = new_menu_state()
+            let stored: Vec<widgets.menu.MenuEntrySimple> = []
+            for entry in entries {
+                let idx = menu_state.add(make_menu_entry(entry.option.clone(), entry.target.clone(), entry.opcode ?? 0, entry.target_id ?? 0, entry.map_x ?? 0, entry.map_y ?? 0, entry.handler.clone()))
+                let e = widgets.menu.MenuEntrySimple { option: entry.option.clone(), target: entry.target.clone(), option_text: entry.option_text.clone(), opcode: entry.opcode ?? 0, target_id: entry.target_id ?? 0, map_x: entry.map_x ?? 0, map_y: entry.map_y ?? 0, on_click: widgets.gl.click_registry.ClickAction.None, menu_state_index: idx }
+                stored.push(move e)
+            }
+            ui.menu = .Some(UiMenu { open: true, follow: false, x, y, entries: stored, target_widget_uid: .None, source: "worldmap".clone(), menu_state })
+            app.close_world_menu()
+            return
+        }
+    }
+    // Prefer the hovered click target (registered during render) as the menu anchor.
+    match ui.bridge.clicks.get_hover_target() {
+        .Some(hover) => {
+            if hover.id.starts_with("widget:") {
+                match parse_widget_uid(hover.id) {
+                    .Some(uid) => match app.widget_manager.get_widget_by_uid(uid) {
+                        .Some(w) => {
+                            let w = w.to_owned()
+                            let passes = chat_through && game.widgets.interaction.is_chat_message_area_widget(app, w.uid)
+                            let is_dummy = w.dummy_root
+                            if !is_dummy && !passes {
+                                let cand = app.widget_menu_entries(w.clone(), x, y)
+                                let has_custom = !cand.is_empty()
+                                let selection_state = game.widgets.input.build_menu_selection_state(app)
+                                let base = widgets.menu.derive_menu_entries_for_widget(mut app.widget_manager, w.clone(), has_custom, selection_state, mut app.text_templates)
+                                for b in base { cand.push(b.clone()) }
+                                if widgets.menu.has_context_menu_option(cand.clone()) {
+                                    let stacked_simple = with_stacked_buttons(mut app, mut ui, w.clone(), move cand, .None)
+                                    let stacked: Vec<widgets.menu.MenuEntrySimple> = []
+                                    for e in stacked_simple { stacked.push(widgets.menu.MenuEntrySimple.from_simple_entry(e, widgets.gl.click_registry.ClickAction.None)) }
+                                    open_entries_menu(mut app, mut ui, x, y, stacked, .Some(w.uid))
+                                    return
+                                }
+                            }
+                        }
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let hits = collect_hits(mut app, mut ui, opts, x, y)
+    let chosen_uid: Option<i32> = .None
+    let chosen_entries: Vec<widgets.menu.SimpleMenuEntry> = []
+    let i: i64 = hits.len().to_i64() - 1
+    while i >= 0 {
+        let cand_uid = hits[i.to_u64()]
+        match app.widget_manager.get_widget_by_uid(cand_uid) {
+            .Some(candidate) => {
+                let candidate = candidate.to_owned()
+                let passes = chat_through && game.widgets.interaction.is_chat_message_area_widget(app, candidate.uid)
+                if passes { i -= 1; continue }
+                let cand = app.widget_menu_entries(candidate.clone(), x, y)
+                let has_custom = !cand.is_empty()
+                let selection_state = game.widgets.input.build_menu_selection_state(app)
+                let base = widgets.menu.derive_menu_entries_for_widget(mut app.widget_manager, candidate.clone(), has_custom, selection_state, mut app.text_templates)
+                for b in base { cand.push(b.clone()) }
+                if widgets.menu.has_context_menu_option(cand.clone()) {
+                    chosen_uid = .Some(candidate.uid)
+                    chosen_entries = with_stacked_buttons(mut app, mut ui, candidate.clone(), move cand, .Some(hits.clone()))
+                    break
+                }
+            }
+            .None => {}
+        }
+        i -= 1
+    }
+    match chosen_uid {
+        .Some(uid) => {
+            let chosen_simple: Vec<widgets.menu.MenuEntrySimple> = []
+            for e in chosen_entries { chosen_simple.push(widgets.menu.MenuEntrySimple.from_simple_entry(e, widgets.gl.click_registry.ClickAction.None)) }
+            open_entries_menu(mut app, mut ui, x, y, chosen_simple, .Some(uid))
+            return
+        }
+        .None => {}
+    }
+    // No actionable entries: a blocking widget under the click still gets a
+    // Cancel-only menu (the world pass skips picks over UI entirely).
+    let filtered: Vec<i32> = {
+        let out: Vec<i32> = []
+        for h in hits.view_of() {
+            match app.widget_manager.get_widget_by_uid(h) {
+                .Some(w) => {
+                    let passes = chat_through && game.widgets.interaction.is_chat_message_area_widget(app, w.uid)
+                    if !passes { out.push(h) }
+                }
+                .None => {}
+            }
+        }
+        out
+    }
+    let built = game.widgets.input.build_mounts_and_capture(mut app)
+    let blocking_uid = widgets.menu.find_blocking_widget_in_hits(mut app.widget_manager, filtered, built.1, mut app.text_templates)
+    let blocking = if blocking_uid >= 0 {
+        std.Option.Some(blocking_uid)
+    } else {
+        game.widgets.interaction.get_world_click_blocking_widget_at_point(mut app, app.widget_interaction.clicked_widget, x.to_f64(), y.to_f64(), chat_through)
+    }
+    match blocking {
+        .Some(uid) => {
+            let cancel: Vec<widgets.menu.MenuEntrySimple> = [widgets.menu.MenuEntrySimple { option: "Cancel".clone(), target: .None, option_text: .None, opcode: 0, target_id: 0, map_x: 0, map_y: 0, on_click: widgets.gl.click_registry.ClickAction.None, menu_state_index: -1 }]
+            open_entries_menu(mut app, mut ui, x, y, cancel, .Some(uid))
+        }
+        .None => {}
+    }
+}
+
+/// Stacked IF1 buttons (Tan 1/5/X/All) each add their option (TS withStackedButtons).
+pub fn with_stacked_buttons(mut app: game.App, mut ui: widgets.gl.ui_input.UiState, w: widgets.WidgetNode, move entries: Vec<widgets.menu.SimpleMenuEntry>, hits: Option<Vec<i32>>) -> Vec<widgets.menu.SimpleMenuEntry> {
+    if !widgets.menu.is_if1_menu_button(w.clone()) { return entries }
+    let all_hits: Vec<i32> = match hits {
+        .Some(h) => h,
+        .None => collect_hits_no_opts(mut app, mut ui),
+    }
+    let hit_entries: std.Map<i32, Vec<widgets.menu.SimpleMenuEntry>> = std.Map.new()
+    for hit_uid in all_hits.view_of() {
+        match app.widget_manager.get_widget_by_uid(hit_uid) {
+            .Some(hw) => {
+                let hw = hw.to_owned()
+                if widgets.menu.is_if1_menu_button(hw.clone()) {
+                    let selection_state = game.widgets.input.build_menu_selection_state(app)
+                    hit_entries.insert(hit_uid, widgets.menu.derive_menu_entries_for_widget(mut app.widget_manager, hw, false, selection_state, mut app.text_templates))
+                }
+            }
+            .None => {}
+        }
+    }
+    widgets.menu.with_stacked_if1_button_entries(mut app.widget_manager, w, move entries, all_hits, hit_entries)
+}
+
+/// Hits across all roots rendered this pass, back to front, dummy roots dropped.
+pub fn collect_hits(mut app: game.App, mut ui: widgets.gl.ui_input.UiState, opts: GLRenderOpts, x: i32, y: i32) -> Vec<i32> {
+    let built = game.widgets.input.build_mounts_and_capture(mut app)
+    widgets.menu.collect_widgets_at_point_across_roots(mut app.widget_manager, ui.widget_roots.clone(), x, y, opts.visible, built.0, built.1.clone())
+}
+
+pub fn collect_hits_no_opts(mut app: game.App, mut ui: widgets.gl.ui_input.UiState) -> Vec<i32> {
+    ui.widget_roots.clone()
+}
+
+/// Maps derived entries through the menu bridge and publishes them on UiState.
+pub fn open_entries_menu(mut app: game.App, mut ustate: widgets.gl.ui_input.UiState, x: i32, y: i32, entries: Vec<widgets.menu.MenuEntrySimple>, target_uid: Option<i32>) needs { host.Dom } {
+    ustate.mouse_x = x
+    ustate.mouse_y = y
+    let menu_state = new_menu_state()
+    let simple_entries: Vec<widgets.menu.SimpleMenuEntry> = []
+    for e in entries { simple_entries.push(widgets.menu.MenuEntrySimple.to_simple_entry(e)) }
+    let ctx = ui.menu.WidgetMenuContext { chosen_widget_uid: target_uid ?? -1, label_include_ids: app.config.debug_id, selection: game.widgets.input.build_menu_selection_state(app) }
+    let bridged = ui.menu.widget_entries_to_simple(mut app.widget_manager, simple_entries, ctx)
+    let mapped: Vec<widgets.menu.MenuEntrySimple> = []
+    for e in bridged { mapped.push(widgets.menu.MenuEntrySimple { option: e.option.clone(), target: e.target.clone(), option_text: e.option_text.clone(), opcode: e.opcode ?? 0, target_id: e.target_id ?? 0, map_x: e.map_x ?? 0, map_y: e.map_y ?? 0, on_click: widgets.gl.click_registry.ClickAction.None, menu_state_index: e.menu_state_index ?? -1 }) }
+    ustate.menu = .Some(UiMenu { open: true, follow: false, x, y, entries: mapped, target_widget_uid: target_uid, source: "widgets".clone(), menu_state })
+    app.close_world_menu()
+}
+
+/// One widget-tree render pass (TS renderWidgetTreeGL): setup, tree draw,
+/// deferred drags, debug/menu overlays and profiling (the finalize file).
+pub fn render_widget_tree_gl(mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, mut root: widgets.WidgetNode, opts: GLRenderOpts) needs { gl.Gl, host.Cache, host.Canvas2d, host.Dom, host.Clock, host.Log, host.Storage, host.Http, host.Net, host.Jobs, host.Audio, host.Random, host.Timer, host.Images } {
+    app.widget_profile.widget_render_count = 0
+    let pass = RenderWidgetTreePass {}
+    pass.profile = app.widget_profile.enabled && app.widget_profile.verbose
+    if pass.profile {
+        pass.profile_start_ms = host.Clock.now_ms()
+        let counters = glr.get_perf_counters()
+        pass.draw_calls_start = counters.draw_calls.to_i64()
+        pass.texture_draw_calls_start = counters.texture_draw_calls.to_i64()
+        pass.solid_draw_calls_start = counters.solid_draw_calls.to_i64()
+        pass.gradient_draw_calls_start = counters.gradient_draw_calls.to_i64()
+        pass.masked_draw_calls_start = counters.masked_draw_calls.to_i64()
+    }
+    pass.host_h = glr.height
+    // Lazy per-canvas caches (TS canvas.__textureCache / __scissorStack).
+    if ui.texture_cache.is_none() {
+        ui.texture_cache = .Some(widgets.gl.TextureCache.new(opts.sprite_index.clone()))
+    }
+    if ui.scissor.is_none() {
+        ui.scissor = .Some(widgets.gl.ScissorStack.new(glr.width, glr.height))
+    } else {
+        match move ui.scissor {
+            .Some(sc) => {
+                let sc = sc
+                sc.reinit(glr.width, glr.height)
+                ui.scissor = .Some(sc)
+            }
+            .None => { ui.scissor = .None }
+        }
+    }
+    pass.widget_flags_version = app.widget_manager.get_widget_flags_version()
+    ui.widget_flags_frame_cache.clear()
+    pass.root_offset_x = opts.root_offset_x.to_f64()
+    pass.root_offset_y = opts.root_offset_y.to_f64()
+    let scale_x_raw = opts.root_scale_x ?? opts.root_scale ?? 1.0
+    let scale_y_raw = opts.root_scale_y ?? opts.root_scale ?? 1.0
+    pass.root_scale_x = if std.f64.is_finite(scale_x_raw) && scale_x_raw > 0.0 { scale_x_raw } else { 1.0 }
+    pass.root_scale_y = if std.f64.is_finite(scale_y_raw) && scale_y_raw > 0.0 { scale_y_raw } else { 1.0 }
+    // The widget being held for a drag is drawn semi-transparent.
+    pass.clicked_widget_uid = game.widgets.interaction.held_widget_translucent_uid(app, app.widget_interaction.clicked_widget ?? -1)
+    app.widget_manager.validate_all_layouts()
+    gl.Gl.enable(gl.SCISSOR_TEST)
+    let clip_opt = opts.root_clip.clone()
+    let (c_x0, c_y0, c_x1, c_y1) = match clip_opt.clone() {
+        .Some(c) => (c.x0, c.y0, c.x1, c.y1),
+        .None => (0i32, 0i32, glr.width, glr.height),
+    }
+    pass.clip_x0 = clampi(c_x0, 0, glr.width)
+    pass.clip_y0 = clampi(c_y0, 0, glr.height)
+    pass.clip_x1 = clampi(c_x1, pass.clip_x0, glr.width)
+    pass.clip_y1 = clampi(c_y1, pass.clip_y0, glr.height)
+    let clip_w = pass.clip_x1 - pass.clip_x0
+    let clip_h = pass.clip_y1 - pass.clip_y0
+    if clip_w <= 0 || clip_h <= 0 { return }
+    gl.Gl.scissor(pass.clip_x0, pass.host_h - pass.clip_y1, clip_w, clip_h)
+    if ui.full_clip.x1 == 0 && ui.full_clip.y1 == 0 {
+        ui.full_clip = widgets.gl.ClipRect { x0: pass.clip_x0, y0: pass.clip_y0, x1: pass.clip_x1, y1: pass.clip_y1 }
+    } else {
+        ui.full_clip.x0 = pass.clip_x0
+        ui.full_clip.y0 = pass.clip_y0
+        ui.full_clip.x1 = pass.clip_x1
+        ui.full_clip.y1 = pass.clip_y1
+    }
+    ui.bridge.clicks.set_visible_map(opts.visible.clone())
+    if !ui.widget_roots.contains(root.uid) { ui.widget_roots.push(root.uid) }
+    // Hover mirrors for legacy consumers (UiState.mouse_x/y already tracked by input).
+    let (pointer_x, pointer_y) = ui.bridge.get_pointer_pos(js.to_int32(app.input_manager.mouse_x), js.to_int32(app.input_manager.mouse_y))
+    ui.mouse_x = pointer_x
+    ui.mouse_y = pointer_y
+    pass.moused_over_if1_uid = app.widget_manager.if1_mouse_over.uid
+    match ui.bridge.clicks.get_hover_target() {
+        .Some(hover) => match hover.widget_uid {
+            .Some(huid) => match app.widget_manager.get_widget_by_uid(huid) {
+                .Some(hw) => { pass.hovered_owner_uid = hw.hover_owner_uid }
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    pass.if1_tooltip_cycle = app.cycle_cntr()
+    ui.if1_tooltip.advance(pass.if1_tooltip_cycle)
+    if !app.menu_open && app.widget_interaction.clicked_widget.is_none() {
+        pass.if1_tooltip_pointer = .Some(TreePoint { x: pointer_x, y: pointer_y })
+    }
+    pass.click_pass_state = pass.widget_flags_version * 4 + (if app.client_state.is_spell_selected { 2 } else { 0 }) + (if app.client_state.is_item_selected == 1 { 1 } else { 0 })
+    ui.deferred_dragged.clear()
+    ui.debug_rects.clear()
+    sc_push_rect(mut ui, mut glr, ui.full_clip.x0, ui.full_clip.y0, ui.full_clip.x1 - ui.full_clip.x0, ui.full_clip.y1 - ui.full_clip.y0)
+    draw_node(mut pass, mut app, mut glr, mut ui, opts, mut root, 0, 0, true, false, ui.full_clip.clone(), true)
+    if ui.if1_tooltip.is_active() { schedule_render(mut ui) }
+    finalize_pass(mut pass, mut app, mut glr, mut ui, opts)
+}

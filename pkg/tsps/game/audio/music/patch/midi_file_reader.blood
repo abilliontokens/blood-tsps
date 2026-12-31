@@ -1,0 +1,172 @@
+namespace game.audio.music.patch
+
+/// One event from `MidiFileReader.readEvents` (`music/patch/MidiFileReader.ts`).
+@derive(std.Eq)
+pub enum MidiEvent {
+    Tempo { microsec_per_quarter: i32, tick: i32 }
+    NoteOn { channel: i32, key: i32, velocity: i32, tick: i32 }
+    NoteOff { channel: i32, key: i32, velocity: i32, tick: i32 }
+}
+
+/// Minimal MIDI parser for OSRS cache music tracks (note/tempo events only).
+/// Bad input fails `parse` with `rs.io.DataError`; `read_events` abandons a
+/// corrupt track instead of failing, as the original does.
+pub struct MidiFileReader {
+    pub division: i32 = 0
+    priv track_offsets: Vec<i64> = []
+    priv track_positions: Vec<i64> = []
+    priv track_lengths: Vec<i64> = []
+    priv running_status: Vec<i32> = []
+    priv buffer: rs.io.ByteBuffer = rs.io.ByteBuffer.empty()
+}
+
+pub fn MidiFileReader.new() -> MidiFileReader {
+    MidiFileReader {}
+}
+
+pub fn MidiFileReader.parse(mut r: MidiFileReader, data: [u8]) -> () fails { rs.io.DataError } {
+    r.buffer = rs.io.ByteBuffer.of(data)
+    r.buffer.offset = 10u64
+    let track_count = r.buffer.read_unsigned_short()?
+    r.division = r.buffer.read_unsigned_short()?
+    r.track_offsets = []
+    let i: i32 = 0
+    while i < track_count {
+        let chunk_type = r.buffer.read_int()?
+        let length = r.buffer.read_int()?
+        if chunk_type == 0x4d54726b {
+            r.track_offsets.push(r.buffer.offset.to_i64())
+            r.buffer.offset = (r.buffer.offset.to_i64() + length.to_i64()).to_u64()
+            i += 1
+        } else {
+            r.buffer.offset = (r.buffer.offset.to_i64() + length.to_i64()).to_u64()
+            // TS: i-- (a non-track chunk does not count); the loop re-reads here.
+            if r.buffer.offset > r.buffer.data.len() { fail .Truncated }
+        }
+    }
+    r.track_positions = r.track_offsets.clone()
+    r.track_lengths = Vec.filled(track_count.to_u64(), 0i64)
+    r.running_status = Vec.filled(track_count.to_u64(), 0i32)
+}
+
+@overflow(wrap)
+fn tick_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn MidiFileReader.read_events(mut r: MidiFileReader) -> Vec<MidiEvent> {
+    let events: Vec<MidiEvent> = []
+    let ticks: Vec<i32> = Vec.filled(r.track_positions.len(), 0i32)
+    let finished_tracks: i32 = 0
+    let track_count = r.track_positions.len().to_i32()
+    while finished_tracks < track_count {
+        let min_tick: i32 = 2147483647
+        let track: i32 = -1
+        let t: i32 = 0
+        while t < track_count {
+            let pos = r.track_positions[t.to_u64()]
+            if pos >= 0 && ticks[t.to_u64()] < min_tick {
+                min_tick = ticks[t.to_u64()]
+                track = t
+            }
+            t += 1
+        }
+        if track == -1 { break }
+        let tu = track.to_u64()
+        r.buffer.offset = r.track_positions[tu].to_u64()
+        let delta = match try r.buffer.read_var_int() {
+            .Ok(d) => d,
+            .Err(_) => {
+                r.track_positions[tu] = -1
+                finished_tracks += 1
+                -1
+            }
+        }
+        if delta == -1 && r.track_positions[tu] == -1 {
+            continue
+        }
+        ticks[tu] = tick_add(ticks[tu], delta)
+        if r.buffer.offset >= r.buffer.data.len() {
+            r.track_positions[tu] = -1
+            finished_tracks += 1
+            continue
+        }
+        let status_byte = r.buffer.data[r.buffer.offset].to_i32()
+        let status = status_byte
+        if status < 0x80 {
+            status = r.running_status[tu]
+        } else {
+            r.buffer.offset += 1
+            r.running_status[tu] = status
+        }
+        if status == 0xff {
+            let meta = match try r.buffer.read_unsigned_byte() {
+                .Ok(v) => v,
+                .Err(_) => {
+                    r.track_positions[tu] = -1
+                    finished_tracks += 1
+                    -2
+                }
+            }
+            if meta == -2 { continue }
+            let len = match try r.buffer.read_var_int() {
+                .Ok(v) => v,
+                .Err(_) => {
+                    r.track_positions[tu] = -1
+                    finished_tracks += 1
+                    -2
+                }
+            }
+            if len == -2 { continue }
+            if meta == 0x2f {
+                r.buffer.offset = (r.buffer.offset.to_i64() + len.to_i64()).to_u64()
+                r.track_positions[tu] = -1
+                finished_tracks += 1
+                continue
+            } else if meta == 0x51 && len == 3 {
+                let tempo = match try r.buffer.read_medium() {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        r.track_positions[tu] = -1
+                        finished_tracks += 1
+                        -2
+                    }
+                }
+                if tempo == -2 && r.track_positions[tu] == -1 { continue }
+                events.push(.Tempo { microsec_per_quarter: tempo, tick: ticks[tu] })
+            } else {
+                r.buffer.offset = (r.buffer.offset.to_i64() + len.to_i64()).to_u64()
+            }
+        } else if (status & 0xf0) == 0x90 || (status & 0xf0) == 0x80 {
+            let key = match try r.buffer.read_unsigned_byte() {
+                .Ok(v) => v,
+                .Err(_) => vidx_key(r.buffer.data.len())
+            }
+            let velocity = match try r.buffer.read_unsigned_byte() {
+                .Ok(v) => v,
+                .Err(_) => 0
+            }
+            if key < 0 {
+                r.track_positions[tu] = -1
+                finished_tracks += 1
+                continue
+            }
+            let channel = status & 0x0f
+            if (status & 0xf0) == 0x90 && velocity > 0 {
+                events.push(.NoteOn { channel, key, velocity, tick: ticks[tu] })
+            } else {
+                events.push(.NoteOff { channel, key, velocity, tick: ticks[tu] })
+            }
+        } else {
+            let midi_class = status & 0xf0
+            let data_bytes: i64 = if midi_class == 0xc0 || midi_class == 0xd0 { 1 } else { 2 }
+            r.buffer.offset = (r.buffer.offset.to_i64() + data_bytes).to_u64()
+        }
+        r.track_positions[tu] = r.buffer.offset.to_i64()
+    }
+    events
+}
+
+fn vidx_key(_len: u64) -> i32 {
+    -1
+}

@@ -1,0 +1,1941 @@
+namespace game.ecs
+
+// Player store: one `Vec` column per component over dense ECS indices
+// (server ids map to indices; freed indices recycle through the free list).
+//
+// Blood differences from the original, by the porting rules:
+// - `mutationListeners` (subscribers were the dropped WebGPU renderer and
+//   the plugin bridge) is a pending queue drained with `drain_mutations`.
+// - The seated-pose plugin hook is gone with the plugins, so somebody never
+//   sits here: the `sits`/`seatedAction` branches in `get_rotation`,
+//   `get_anim_seq_id` and the idle case of `get_anim_seq` are the original's
+//   not-seated path, taken unconditionally.
+// - Head icons read the appearance's flattened `prayer_head_icon` /
+//   `skull_head_icon` fields (the original's `headIcons` record).
+// - `interactionOrientationProvider` (a stored closure over
+//   PlayerMovementSync) is a pushed map: `set_interaction_orientation`.
+// - Movement debug's sink closure is the `pending_debug_rows` queue drained
+//   with `drain_movement_debug_rows`; its clock-provider closure is the
+//   pushed `set_telemetry_server_clock` value.
+
+/// Slots in one player's server interpolation queue (`PlayerEcs.MAX_INTERP_QUEUE`).
+pub const MAX_INTERP_QUEUE: i32 = 32
+
+/// One animation slot of a player (`PlayerAnimKey` in the original).
+@derive(Copy, Eq, Show)
+pub enum PlayerAnimKey {
+    Idle,
+    Walk,
+    WalkBack,
+    WalkLeft,
+    WalkRight,
+    Run,
+    RunBack,
+    RunLeft,
+    RunRight,
+    Crawl,
+    CrawlBack,
+    CrawlLeft,
+    CrawlRight,
+    TurnLeft,
+    TurnRight
+}
+
+pub fn PlayerAnimKey.as_str(key: PlayerAnimKey) -> str {
+    match key {
+        .Idle => "idle",
+        .Walk => "walk",
+        .WalkBack => "walkBack",
+        .WalkLeft => "walkLeft",
+        .WalkRight => "walkRight",
+        .Run => "run",
+        .RunBack => "runBack",
+        .RunLeft => "runLeft",
+        .RunRight => "runRight",
+        .Crawl => "crawl",
+        .CrawlBack => "crawlBack",
+        .CrawlLeft => "crawlLeft",
+        .CrawlRight => "crawlRight",
+        .TurnLeft => "turnLeft",
+        .TurnRight => "turnRight",
+    }
+}
+
+pub fn PlayerAnimKey.from_str(s: str) -> Option<PlayerAnimKey> {
+    match s {
+        "idle" => .Some(.Idle),
+        "walk" => .Some(.Walk),
+        "walkBack" => .Some(.WalkBack),
+        "walkLeft" => .Some(.WalkLeft),
+        "walkRight" => .Some(.WalkRight),
+        "run" => .Some(.Run),
+        "runBack" => .Some(.RunBack),
+        "runLeft" => .Some(.RunLeft),
+        "runRight" => .Some(.RunRight),
+        "crawl" => .Some(.Crawl),
+        "crawlBack" => .Some(.CrawlBack),
+        "crawlLeft" => .Some(.CrawlLeft),
+        "crawlRight" => .Some(.CrawlRight),
+        "turnLeft" => .Some(.TurnLeft),
+        "turnRight" => .Some(.TurnRight),
+        _ => .None,
+    }
+}
+
+/// The animation sequences of one player set (`PlayerAnimSet`: a partial
+/// record over `PlayerAnimKey`, absent = unset).
+pub struct PlayerAnimSet {
+    pub idle: Option<i32> = .None,
+    pub walk: Option<i32> = .None,
+    pub walk_back: Option<i32> = .None,
+    pub walk_left: Option<i32> = .None,
+    pub walk_right: Option<i32> = .None,
+    pub run: Option<i32> = .None,
+    pub run_back: Option<i32> = .None,
+    pub run_left: Option<i32> = .None,
+    pub run_right: Option<i32> = .None,
+    pub crawl: Option<i32> = .None,
+    pub crawl_back: Option<i32> = .None,
+    pub crawl_left: Option<i32> = .None,
+    pub crawl_right: Option<i32> = .None,
+    pub turn_left: Option<i32> = .None,
+    pub turn_right: Option<i32> = .None
+}
+
+/// The server-provided default animations (`game.ServerPlayerSeqs` on game.App)
+/// as a `PlayerAnimSet` for `set_anim_set` / `set_default_anim_set`.
+pub fn player_anim_set_from_server_seqs(seqs: game.ServerPlayerSeqs) -> PlayerAnimSet {
+    PlayerAnimSet {
+        idle: seqs.idle,
+        walk: seqs.walk,
+        walk_back: seqs.walk_back,
+        walk_left: seqs.walk_left,
+        walk_right: seqs.walk_right,
+        run: seqs.run,
+        run_back: seqs.run_back,
+        run_left: seqs.run_left,
+        run_right: seqs.run_right,
+        crawl: seqs.crawl,
+        crawl_back: seqs.crawl_back,
+        crawl_left: seqs.crawl_left,
+        crawl_right: seqs.crawl_right,
+        turn_left: seqs.turn_left,
+        turn_right: seqs.turn_right,
+    }
+}
+
+/// A continuous (local-prediction) position (`continuousPositions` values).
+pub struct ContinuousPosition {
+    pub x: f64,
+    pub y: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub running: bool,
+    pub moving: bool,
+    pub rotation: i32
+}
+
+/// A rotation override for one player (interaction facing).
+pub struct RotationOverride {
+    pub index: i32,
+    pub rotation: i32
+}
+
+/// Where an overhead chat sample is taken (`setTelemetrySampleSource`).
+@derive(Copy, Eq, Show)
+pub enum TelemetrySampleSource {
+    ClientTick,
+    RendererFrame,
+    ServerTick
+}
+
+pub fn TelemetrySampleSource.as_str(source: TelemetrySampleSource) -> str {
+    match source {
+        .ClientTick => "clientTick",
+        .RendererFrame => "rendererFrame",
+        .ServerTick => "serverTick",
+    }
+}
+
+/// The options of one `set_overhead_chat` call (the original's opts object).
+pub struct OverheadChatOpts {
+    pub text: str,
+    pub color: Option<i32> = .None,
+    pub effect: Option<i32> = .None,
+    pub mod_icon: Option<i32> = .None,
+    pub duration: Option<i32> = .None,
+    pub pattern: Option<Vec<i32>> = .None
+}
+
+/// One player's overhead chat state (`get_overhead_chat`).
+pub struct OverheadChat {
+    pub text: str,
+    pub color: i32,
+    pub effect: i32,
+    pub mod_icon: i32,
+    pub remaining: i32,
+    pub duration: i32,
+    pub pattern: Option<Vec<i32>>
+}
+
+/// One movement-debug telemetry row (see player_ecs_movement.blood).
+pub struct MovementDebugRow {
+    pub id: Option<i32>,
+    pub epoch_ms: f64,
+    pub render_time_ms: i32,
+    pub frame: i32,
+    pub server_tick: Option<i32>,
+    pub server_phase: f64,
+    pub world_x: f64,
+    pub world_y: f64,
+    pub sub_x: i32,
+    pub sub_y: i32,
+    pub tile_x: i32,
+    pub tile_y: i32,
+    pub plane: i32,
+    pub rotation: i32,
+    pub target_rotation: i32,
+    pub rotation_deg: f64,
+    pub orientation: i32,
+    pub is_moving: bool,
+    pub is_running: bool,
+    pub is_run_visual: bool,
+    pub step_t: f32,
+    pub seg_tiles: i32,
+    pub overrun: f32,
+    pub move_dir: Option<i32>,
+    pub direction: Option<i32>,
+    pub turn_ticks: i32,
+    pub turn_dir: str,
+    pub tile_dwell_ms: i64,
+    pub dest_tile_x: Option<i32>,
+    pub dest_tile_y: Option<i32>,
+    pub dest_dist_cheb: Option<i32>,
+    pub path_len_hint: i32,
+    pub path_queue_length: i32,
+    pub interacting_type: str,
+    pub interacting_name: str,
+    pub interacting_index: i32,
+    pub interacting_npc_id: i32,
+    pub animation: i32,
+    pub movement_seq: i32,
+    pub pose: i32,
+    pub movement_frame: i32,
+    pub pose_frame: i32,
+    pub ms_between_pose_frame_increments: f64,
+    pub ms_since_pose_frame_change: f64,
+    pub ms_between_movement_frame_increments: f64,
+    pub ms_since_movement_frame_change: f64,
+    pub graphic: i32,
+    pub sample_source: TelemetrySampleSource
+}
+
+fn filled_col<T: std.Clone>(n: i32, fill: T) -> Vec<T> {
+    if n <= 0 { [] } else { Vec.filled(n.to_u64(), fill.clone()) }
+}
+
+fn grow_col<T: std.Clone>(mut col: Vec<T>, new_len: i32, fill: T) {
+    while col.len().to_i64() < new_len.to_i64() {
+        col.push(fill.clone())
+    }
+}
+
+// `PlayerAppearance` is not `Clone`/`Discard` (linear gear-visual handle),
+// so its column grows with a fresh `None` instead of a cloned fill.
+fn grow_col_appearances(mut col: Vec<Option<rs.config.player.PlayerAppearance>>, new_len: i32) {
+    while col.len().to_i64() < new_len.to_i64() {
+        col.push(.None)
+    }
+}
+
+fn pin_range(e: PlayerEcs, i: i32) -> bool {
+    i >= 0 && i < e.capacity
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// The player store. See the file header for the Blood differences.
+pub struct PlayerEcs {
+    priv capacity: i32 = 0,
+    priv count: i32 = 0,
+    priv client_cycle: i32 = 0,
+    priv server_tick_ms: i32 = 600,
+    // Visual speed multipliers (do not affect server cadence)
+    priv walk_speed_multiplier: f64 = 1.0,
+    priv run_speed_multiplier: f64 = 1.0,
+    priv client_tick_duration_ms: i32 = 20,
+    priv speed_scale: f64 = 1.0,
+    priv srv_step_per_client_tick: f64 = 0.03333333333333333, // 1/30
+    // Server ID mapping
+    priv server_id_to_index: std.OrderedMap<i32, i32> = std.OrderedMap.new(),
+    priv index_to_server_id: std.OrderedMap<i32, i32> = std.OrderedMap.new(),
+    priv free_indices: Vec<i32> = [],
+    priv pending_mutations: Vec<ActorMutation> = [],
+    priv seq_type_loader: Option<rs.config.seqtype.SeqTypeLoader> = .None,
+    priv interaction_orientations: std.Map<i32, i32> = std.Map.new(),
+    priv continuous_positions: std.Map<i32, ContinuousPosition> = std.Map.new(),
+    priv rotation_override: Option<RotationOverride> = .None,
+    priv default_anim_set: PlayerAnimSet = PlayerAnimSet {},
+    priv movement_debug_enabled: bool = false,
+    priv pending_debug_rows: Vec<MovementDebugRow> = [],
+    priv telemetry_sample_source: TelemetrySampleSource = .ClientTick,
+    priv telemetry_clock: Option<(i32, f64)> = .None,
+    priv server_interp_enabled: bool = true,
+    priv name_to_index: std.Map<str, i32> = std.Map.new(),
+    priv animated_heights: std.Map<i32, i32> = std.Map.new(),
+    priv model_height_overrides: std.Map<i32, i32> = std.Map.new(),
+    // Shared base-model cache keyed by appearance hash so multiple players with
+    // the same appearance reuse the same model/pivot without rebuilding it.
+    priv appearance_base_cache: std.OrderedMap<str, PlayerBaseRecord> = std.OrderedMap.new(),
+    priv x: Vec<i32> = [],
+    priv y: Vec<i32> = [],
+    priv prev_x: Vec<i32> = [],
+    priv prev_y: Vec<i32> = [],
+    // Where each player stood when the last cycle ended, and the cycle before: a frame is drawn
+    // between the two (see RenderGlide).
+    priv cycle_end_x: Vec<i32> = [],
+    priv cycle_end_y: Vec<i32> = [],
+    priv glide_from_x: Vec<i32> = [],
+    priv glide_from_y: Vec<i32> = [],
+    priv render_fraction: f64 = 1.0,
+    priv level: Vec<i32> = [],
+    priv rotation: Vec<i32> = [],
+    priv target_rot: Vec<i32> = [],
+    priv rotation_counter: Vec<i32> = [],
+    priv movement_delay_counter: Vec<i32> = [],
+    priv target_x: Vec<i32> = [],
+    priv target_y: Vec<i32> = [],
+    priv running: Vec<i32> = [],
+    priv walk_speed: Vec<i32> = [],
+    priv run_speed: Vec<i32> = [],
+    priv rotation_speed: Vec<i32> = [],
+    priv rotation_accel: Vec<i32> = [],
+    priv rotation_vel: Vec<i32> = [],
+    // Face tile / face direction. Cleared when pathLength==0 or movementDelay>0.
+    priv face_sub_x: Vec<i32> = [],
+    priv face_sub_y: Vec<i32> = [],
+    priv face_dir: Vec<i32> = [],
+    priv face_instant: Vec<i32> = [],
+    // Animation timing (tick accumulator for potential parity)
+    priv anim_tick: Vec<i32> = [],
+    // Dynamic animation state per player
+    priv anim_seq_id: Vec<i32> = [],
+    priv anim_action_seq_id: Vec<i32> = [],
+    priv anim_movement_seq_id: Vec<i32> = [],
+    // Action sequence frame state (mirrors Actor.sequenceFrame/sequenceFrameCycle).
+    priv anim_seq_frame: Vec<i32> = [],
+    priv anim_seq_frame_cycle: Vec<i32> = [],
+    priv anim_frame_count: Vec<i32> = [],
+    priv anim_is_skeletal: Vec<i32> = [],
+    priv anim_base_center_x: Vec<i32> = [],
+    priv anim_base_center_z: Vec<i32> = [],
+    priv anim_phase_bias: Vec<f32> = [],
+    priv anim_dist_traveled: Vec<f32> = [],
+    priv anim_seq_delay: Vec<i32> = [],
+    priv anim_loop_counter: Vec<i32> = [],
+    priv anim_idle_seq: Vec<i32> = [],
+    priv anim_walk_seq: Vec<i32> = [],
+    priv anim_walk_back_seq: Vec<i32> = [],
+    priv anim_walk_left_seq: Vec<i32> = [],
+    priv anim_walk_right_seq: Vec<i32> = [],
+    priv anim_run_seq: Vec<i32> = [],
+    priv anim_run_back_seq: Vec<i32> = [],
+    priv anim_run_left_seq: Vec<i32> = [],
+    priv anim_run_right_seq: Vec<i32> = [],
+    priv anim_crawl_seq: Vec<i32> = [],
+    priv anim_crawl_back_seq: Vec<i32> = [],
+    priv anim_crawl_left_seq: Vec<i32> = [],
+    priv anim_crawl_right_seq: Vec<i32> = [],
+    priv anim_turn_left_seq: Vec<i32> = [],
+    priv anim_turn_right_seq: Vec<i32> = [],
+    // WorldView membership (-1 = overworld, >=0 = entity index)
+    priv world_view_id: Vec<i32> = [],
+    // Tile dwell tracking for telemetry
+    priv dwell_tile_x: Vec<i32> = [],
+    priv dwell_tile_y: Vec<i32> = [],
+    priv dwell_ticks: Vec<u64> = [],
+    // Player metadata
+    priv names: Vec<Option<str>> = [],
+    priv appearances: Vec<Option<rs.config.player.PlayerAppearance>> = [],
+    priv combat_levels: Vec<i32> = [],
+    priv teams: Vec<i32> = [],
+    priv hidden: Vec<i32> = [],
+    // Model cache for dynamic animation
+    priv base_models: Vec<Option<rs.model.Model>> = [],
+    priv model_indices_count: Vec<i32> = [],
+    priv model_indices_count_alpha: Vec<i32> = [],
+    // Occupancy (committed tile for collision/interaction)
+    priv occ_tile_x: Vec<i32> = [],
+    priv occ_tile_y: Vec<i32> = [],
+    priv occ_plane: Vec<i32> = [],
+    priv occ_map_x: Vec<i32> = [],
+    priv occ_map_y: Vec<i32> = [],
+    // Movement frame/cycle synchronization (OSRS behavior)
+    priv forced_movement_counter: Vec<i32> = [],
+    priv forced_movement_steps: Vec<i32> = [],
+    // OSRS Forced Movement System (teleports, knockback)
+    priv forced_move_start_cycle: Vec<i32> = [],
+    priv forced_move_end_cycle: Vec<i32> = [],
+    priv forced_move_start_x: Vec<i32> = [],
+    priv forced_move_start_y: Vec<i32> = [],
+    priv forced_move_end_x: Vec<i32> = [],
+    priv forced_move_end_y: Vec<i32> = [],
+    priv forced_move_target_rot: Vec<i32> = [],
+    // Server dictates movement; client interpolates between server steps
+    priv srv_last_x: Vec<i32> = [],
+    priv srv_last_y: Vec<i32> = [],
+    priv srv_next_x: Vec<i32> = [],
+    priv srv_next_y: Vec<i32> = [],
+    priv srv_t: Vec<f32> = [],
+    priv srv_seg_factor: Vec<f32> = [],
+    priv srv_pending_valid: Vec<i32> = [],
+    priv srv_pending_x: Vec<i32> = [],
+    priv srv_pending_y: Vec<i32> = [],
+    priv srv_pending_factor: Vec<f32> = [],
+    priv srv_overrun: Vec<f32> = [],
+    priv moving_hold: Vec<i32> = [],
+    priv srv_arrived_held: Vec<i32> = [],
+    priv step_parity: Vec<i32> = [],
+    priv srv_snap_dx: Vec<i32> = [],
+    priv srv_snap_dy: Vec<i32> = [],
+    priv srv_snap_ticks: Vec<i32> = [],
+    // Buffered interpolation queue (per-player ring buffer)
+    priv srv_queue_x: Vec<i32> = [],
+    priv srv_queue_y: Vec<i32> = [],
+    priv srv_queue_factor: Vec<f32> = [],
+    priv srv_queue_rot: Vec<i32> = [],
+    priv srv_queue_head: Vec<i32> = [],
+    priv srv_queue_tail: Vec<i32> = [],
+    priv srv_queue_len: Vec<i32> = [],
+    // Whether we are in a continuous movement chain (immediate segment start optimization)
+    priv srv_chain_active: Vec<i32> = [],
+    // Interaction state per player (server-sourced)
+    priv interaction_index: Vec<i32> = [],
+    // Overhead chat state
+    priv overhead_text: Vec<Option<str>> = [],
+    priv overhead_pattern: Vec<Option<Vec<i32>>> = [],
+    priv overhead_color_id: Vec<i32> = [],
+    priv overhead_effect: Vec<i32> = [],
+    priv overhead_cycle: Vec<i32> = [],
+    priv overhead_duration: Vec<i32> = [],
+    priv overhead_mod_icon: Vec<i32> = [],
+    // Head icons (prayer/pk overhead)
+    priv head_icon_prayer: Vec<i32> = [],
+    priv head_icon_pk: Vec<i32> = [],
+    // Color override (damage/poison/freeze tints)
+    priv color_override_hue: Vec<i32> = [],
+    priv color_override_sat: Vec<i32> = [],
+    priv color_override_lum: Vec<i32> = [],
+    priv color_override_amount: Vec<i32> = [],
+    priv color_override_start_cycle: Vec<i32> = [],
+    priv color_override_end_cycle: Vec<i32> = []
+}
+
+pub fn PlayerEcs.new(initial_capacity: i32 = 16) -> PlayerEcs {
+    let e = PlayerEcs {}
+    e.ensure_capacity(initial_capacity)
+    e
+}
+
+fn PlayerEcs.ensure_capacity(mut e: PlayerEcs, min: i32) {
+    if e.capacity >= min { return }
+    let doubled: i32 = e.capacity * 2
+    let new_cap: i32 = if min > doubled {
+        if min > 16 { min } else { 16 }
+    } else if doubled > 16 {
+        doubled
+    } else {
+        16
+    }
+    grow_col(mut e.x, new_cap, 0)
+    grow_col(mut e.y, new_cap, 0)
+    grow_col(mut e.prev_x, new_cap, 0)
+    grow_col(mut e.prev_y, new_cap, 0)
+    grow_col(mut e.cycle_end_x, new_cap, 0)
+    grow_col(mut e.cycle_end_y, new_cap, 0)
+    grow_col(mut e.glide_from_x, new_cap, 0)
+    grow_col(mut e.glide_from_y, new_cap, 0)
+    grow_col(mut e.level, new_cap, 0)
+    grow_col(mut e.rotation, new_cap, 0)
+    grow_col(mut e.target_rot, new_cap, 0)
+    grow_col(mut e.rotation_counter, new_cap, 0)
+    grow_col(mut e.movement_delay_counter, new_cap, 0)
+    grow_col(mut e.target_x, new_cap, 0)
+    grow_col(mut e.target_y, new_cap, 0)
+    grow_col(mut e.running, new_cap, 0)
+    grow_col(mut e.walk_speed, new_cap, 0)
+    grow_col(mut e.run_speed, new_cap, 0)
+    grow_col(mut e.rotation_speed, new_cap, 0)
+    grow_col(mut e.rotation_accel, new_cap, 0)
+    grow_col(mut e.rotation_vel, new_cap, 0)
+    grow_col(mut e.face_sub_x, new_cap, -1)
+    grow_col(mut e.face_sub_y, new_cap, -1)
+    grow_col(mut e.face_dir, new_cap, -1)
+    grow_col(mut e.face_instant, new_cap, 0)
+    grow_col(mut e.anim_tick, new_cap, 0)
+    grow_col(mut e.anim_seq_id, new_cap, 0)
+    grow_col(mut e.anim_action_seq_id, new_cap, 0)
+    grow_col(mut e.anim_movement_seq_id, new_cap, 0)
+    grow_col(mut e.anim_seq_frame, new_cap, 0)
+    grow_col(mut e.anim_seq_frame_cycle, new_cap, 0)
+    grow_col(mut e.anim_frame_count, new_cap, 0)
+    grow_col(mut e.anim_is_skeletal, new_cap, 0)
+    grow_col(mut e.anim_base_center_x, new_cap, 0)
+    grow_col(mut e.anim_base_center_z, new_cap, 0)
+    grow_col(mut e.anim_phase_bias, new_cap, 0.0f32)
+    grow_col(mut e.anim_dist_traveled, new_cap, 0.0f32)
+    grow_col(mut e.anim_seq_delay, new_cap, 0)
+    grow_col(mut e.anim_loop_counter, new_cap, 0)
+    grow_col(mut e.anim_idle_seq, new_cap, -1)
+    grow_col(mut e.anim_walk_seq, new_cap, -1)
+    grow_col(mut e.anim_walk_back_seq, new_cap, -1)
+    grow_col(mut e.anim_walk_left_seq, new_cap, -1)
+    grow_col(mut e.anim_walk_right_seq, new_cap, -1)
+    grow_col(mut e.anim_run_seq, new_cap, -1)
+    grow_col(mut e.anim_run_back_seq, new_cap, -1)
+    grow_col(mut e.anim_run_left_seq, new_cap, -1)
+    grow_col(mut e.anim_run_right_seq, new_cap, -1)
+    grow_col(mut e.anim_crawl_seq, new_cap, -1)
+    grow_col(mut e.anim_crawl_back_seq, new_cap, -1)
+    grow_col(mut e.anim_crawl_left_seq, new_cap, -1)
+    grow_col(mut e.anim_crawl_right_seq, new_cap, -1)
+    grow_col(mut e.anim_turn_left_seq, new_cap, -1)
+    grow_col(mut e.anim_turn_right_seq, new_cap, -1)
+    grow_col(mut e.world_view_id, new_cap, 0)
+    grow_col(mut e.dwell_tile_x, new_cap, 0)
+    grow_col(mut e.dwell_tile_y, new_cap, 0)
+    grow_col(mut e.dwell_ticks, new_cap, 0u64)
+    grow_col(mut e.model_indices_count, new_cap, 0)
+    grow_col(mut e.model_indices_count_alpha, new_cap, 0)
+    grow_col(mut e.srv_last_x, new_cap, 0)
+    grow_col(mut e.srv_last_y, new_cap, 0)
+    grow_col(mut e.srv_next_x, new_cap, 0)
+    grow_col(mut e.srv_next_y, new_cap, 0)
+    grow_col(mut e.srv_t, new_cap, 0.0f32)
+    grow_col(mut e.srv_seg_factor, new_cap, 0.0f32)
+    grow_col(mut e.srv_pending_valid, new_cap, 0)
+    grow_col(mut e.srv_pending_x, new_cap, 0)
+    grow_col(mut e.srv_pending_y, new_cap, 0)
+    grow_col(mut e.srv_pending_factor, new_cap, 0.0f32)
+    grow_col(mut e.srv_overrun, new_cap, 0.0f32)
+    grow_col(mut e.moving_hold, new_cap, 0)
+    grow_col(mut e.srv_arrived_held, new_cap, 0)
+    grow_col(mut e.step_parity, new_cap, 0)
+    grow_col(mut e.srv_snap_dx, new_cap, 0)
+    grow_col(mut e.srv_snap_dy, new_cap, 0)
+    grow_col(mut e.srv_snap_ticks, new_cap, 0)
+    grow_col(mut e.forced_movement_counter, new_cap, 0)
+    grow_col(mut e.forced_movement_steps, new_cap, 0)
+    grow_col(mut e.forced_move_start_cycle, new_cap, 0)
+    grow_col(mut e.forced_move_end_cycle, new_cap, 0)
+    grow_col(mut e.forced_move_start_x, new_cap, 0)
+    grow_col(mut e.forced_move_start_y, new_cap, 0)
+    grow_col(mut e.forced_move_end_x, new_cap, 0)
+    grow_col(mut e.forced_move_end_y, new_cap, 0)
+    grow_col(mut e.forced_move_target_rot, new_cap, 0)
+    // Buffered interpolation queues (flat prefix growth: block size is fixed)
+    grow_col(mut e.srv_queue_x, new_cap * MAX_INTERP_QUEUE, 0)
+    grow_col(mut e.srv_queue_y, new_cap * MAX_INTERP_QUEUE, 0)
+    grow_col(mut e.srv_queue_factor, new_cap * MAX_INTERP_QUEUE, 0.0f32)
+    grow_col(mut e.srv_queue_rot, new_cap * MAX_INTERP_QUEUE, 0)
+    grow_col(mut e.srv_queue_head, new_cap, 0)
+    grow_col(mut e.srv_queue_tail, new_cap, 0)
+    grow_col(mut e.srv_queue_len, new_cap, 0)
+    grow_col(mut e.srv_chain_active, new_cap, 0)
+    grow_col(mut e.combat_levels, new_cap, 0)
+    grow_col(mut e.teams, new_cap, 0)
+    grow_col(mut e.hidden, new_cap, 0)
+    grow_col(mut e.overhead_color_id, new_cap, 0)
+    grow_col(mut e.overhead_effect, new_cap, 0)
+    grow_col(mut e.overhead_cycle, new_cap, 0)
+    grow_col(mut e.overhead_duration, new_cap, 0)
+    grow_col(mut e.overhead_mod_icon, new_cap, -1)
+    grow_col(mut e.head_icon_prayer, new_cap, -1)
+    grow_col(mut e.head_icon_pk, new_cap, -1)
+    grow_col(mut e.color_override_hue, new_cap, 0)
+    grow_col(mut e.color_override_sat, new_cap, 0)
+    grow_col(mut e.color_override_lum, new_cap, 0)
+    grow_col(mut e.color_override_amount, new_cap, 0)
+    grow_col(mut e.color_override_start_cycle, new_cap, 0)
+    grow_col(mut e.color_override_end_cycle, new_cap, 0)
+    grow_col(mut e.interaction_index, new_cap, rs.interaction.NO_INTERACTION)
+    // initialize new slots as 255 (uninitialized)
+    grow_col(mut e.occ_tile_x, new_cap, 0)
+    grow_col(mut e.occ_tile_y, new_cap, 0)
+    grow_col(mut e.occ_plane, new_cap, 255)
+    grow_col(mut e.occ_map_x, new_cap, 0)
+    grow_col(mut e.occ_map_y, new_cap, 0)
+    // Metadata columns
+    let none_text: Option<str> = .None
+    grow_col(mut e.names, new_cap, none_text)
+    grow_col_appearances(mut e.appearances, new_cap)
+    let none_model: Option<rs.model.Model> = .None
+    grow_col(mut e.base_models, new_cap, none_model)
+    let none_overhead: Option<str> = .None
+    grow_col(mut e.overhead_text, new_cap, none_overhead)
+    let none_pattern: Option<Vec<i32>> = .None
+    grow_col(mut e.overhead_pattern, new_cap, none_pattern)
+    e.capacity = new_cap
+}
+
+fn PlayerEcs.notify_mutation(mut e: PlayerEcs, move mutation: ActorMutation) {
+    e.pending_mutations.push(move mutation)
+}
+
+/// Every mutation recorded since the last drain (the original's
+/// `mutationListeners` subscribers; see the file header).
+pub fn PlayerEcs.drain_mutations(mut e: PlayerEcs) -> Vec<ActorMutation> {
+    let out: Vec<ActorMutation> = e.pending_mutations.clone()
+    e.pending_mutations.clear()
+    out
+}
+
+pub fn PlayerEcs.set_seq_type_loader(mut e: PlayerEcs, move loader: Option<rs.config.seqtype.SeqTypeLoader>) {
+    e.seq_type_loader = loader
+}
+
+/// Pushes one player's interaction orientation (the original's
+/// `interactionOrientationProvider` answer; `None` clears it).
+pub fn PlayerEcs.set_interaction_orientation(mut e: PlayerEcs, i: i32, orientation: Option<i32>) {
+    match orientation {
+        .Some(v) => {
+            e.interaction_orientations.insert(i, v)
+        },
+        .None => {
+            let _ = e.interaction_orientations.remove(i)
+        },
+    }
+}
+
+// Server ID management
+
+pub fn PlayerEcs.get_index_for_server_id(e: PlayerEcs, server_id: i32) -> Option<i32> {
+    e.server_id_to_index.get_cloned(server_id)
+}
+
+pub fn PlayerEcs.get_server_id_for_index(e: PlayerEcs, index: i32) -> Option<i32> {
+    e.index_to_server_id.get_cloned(index)
+}
+
+/// Returns all active player server IDs.
+pub fn PlayerEcs.get_all_server_ids(e: PlayerEcs) -> Vec<i32> {
+    e.server_id_to_index.keys()
+}
+
+/// Returns all active player ECS indices.
+pub fn PlayerEcs.get_all_active_indices(e: PlayerEcs) -> Vec<i32> {
+    e.server_id_to_index.values()
+}
+
+/// Reassigns the mapping of a player from one serverId to another, preserving the same ECS slot.
+/// If the oldId is not found, this is a no-op and returns the index for newId if it exists.
+pub fn PlayerEcs.reassign_server_id(mut e: PlayerEcs, old_id: i32, new_id: i32) -> Option<i32> {
+    if old_id == new_id { return e.server_id_to_index.get_cloned(old_id) }
+    let idx: Option<i32> = e.server_id_to_index.get_cloned(old_id)
+    let idx: i32 = match idx {
+        .Some(v) => v,
+        .None => return e.server_id_to_index.get_cloned(new_id),
+    }
+    // If newId is already mapped, keep it and do not clobber; return existing
+    match e.server_id_to_index.get_cloned(new_id) {
+        .Some(existing_new) => return .Some(existing_new),
+        .None => {},
+    }
+    let _ = e.server_id_to_index.remove(old_id)
+    e.server_id_to_index.insert(new_id, idx)
+    e.index_to_server_id.insert(idx, new_id)
+    .Some(idx)
+}
+
+pub fn PlayerEcs.allocate_player(mut e: PlayerEcs, server_id: i32) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    // Check if already allocated
+    match e.server_id_to_index.get_cloned(server_id) {
+        .Some(existing) => return existing,
+        .None => {},
+    }
+    // Get next available index
+    let index: i32 = 0
+    if !e.free_indices.is_empty() {
+        index = e.free_indices.try_pop() ?? 0
+    } else {
+        index = e.count
+        e.count += 1
+        e.ensure_capacity(e.count)
+    }
+    // Set up mappings
+    e.server_id_to_index.insert(server_id, index)
+    e.index_to_server_id.insert(index, server_id)
+    let u: u64 = index.to_u64()
+    // Initialize player state
+    e.x[u] = 0
+    e.y[u] = 0
+    e.prev_x[u] = 0
+    e.prev_y[u] = 0
+    e.cycle_end_x[u] = 0
+    e.cycle_end_y[u] = 0
+    e.glide_from_x[u] = 0
+    e.glide_from_y[u] = 0
+    e.level[u] = 0
+    let _ = e.model_height_overrides.remove(index)
+    let _ = e.animated_heights.remove(index)
+    e.rotation[u] = 0
+    e.target_rot[u] = 0
+    e.face_sub_x[u] = -1
+    e.face_sub_y[u] = -1
+    e.face_dir[u] = -1
+    e.face_instant[u] = 0
+    e.walk_speed[u] = 4
+    e.run_speed[u] = 8
+    e.rotation_speed[u] = 32
+    e.rotation_accel[u] = 8
+    // Initialize animation state
+    e.anim_seq_id[u] = -1
+    e.anim_action_seq_id[u] = -1
+    e.anim_movement_seq_id[u] = -1
+    e.anim_seq_frame[u] = 0
+    e.anim_seq_frame_cycle[u] = 0
+    e.anim_frame_count[u] = 1
+    e.anim_is_skeletal[u] = 0
+    e.anim_base_center_x[u] = 0
+    e.anim_base_center_z[u] = 0
+    e.anim_phase_bias[u] = 0.0f32
+    e.anim_dist_traveled[u] = 0.0f32
+    // Initialize WorldView membership
+    e.world_view_id[u] = -1
+    // Initialize metadata
+    e.remove_name_mapping(index)
+    e.names[u] = .None
+    e.appearances[u] = .None
+    e.combat_levels[u] = 0
+    e.teams[u] = 0
+    e.hidden[u] = 0
+    // Initialize model cache
+    e.base_models[u] = .None
+    e.model_indices_count[u] = 0
+    e.model_indices_count_alpha[u] = 0
+    // Initialize interpolation queue
+    e.srv_queue_head[u] = 0
+    e.srv_queue_tail[u] = 0
+    e.srv_queue_len[u] = 0
+    e.srv_chain_active[u] = 0
+    e.srv_snap_dx[u] = 0
+    e.srv_snap_dy[u] = 0
+    e.srv_snap_ticks[u] = 0
+    // Clear forced movement state
+    e.clear_forced_movement(index)
+    e.set_anim_set(index, .None, true)
+    e.clear_overhead_chat(index)
+    // Init dwell tracking to current tile so dwellTicks starts at 0
+    let tx: i32 = js.sar(e.x[u], 7)
+    let ty: i32 = js.sar(e.y[u], 7)
+    e.dwell_tile_x[u] = tx
+    e.dwell_tile_y[u] = ty
+    e.dwell_ticks[u] = 0
+    e.notify_mutation(ActorMutation { index, kind: .Spawn })
+    index
+}
+
+pub fn PlayerEcs.deallocate_player(mut e: PlayerEcs, server_id: i32) {
+    let index: i32 = match e.server_id_to_index.get_cloned(server_id) {
+        .Some(v) => v,
+        .None => return,
+    }
+    e.notify_mutation(ActorMutation { index, kind: .Despawn })
+    e.set_rotation_override(index, .None)
+    let _ = e.continuous_positions.remove(index)
+    let _ = e.server_id_to_index.remove(server_id)
+    let _ = e.index_to_server_id.remove(index)
+    e.free_indices.push(index)
+    if !pin_range(e, index) { return }
+    let u: u64 = index.to_u64()
+    // Clear occupancy
+    e.occ_plane[u] = 255
+    // Clear metadata
+    e.remove_name_mapping(index)
+    e.names[u] = .None
+    e.appearances[u] = .None
+    e.combat_levels[u] = 0
+    e.teams[u] = 0
+    e.hidden[u] = 0
+    // Clear model cache
+    e.base_models[u] = .None
+    e.model_indices_count[u] = 0
+    e.model_indices_count_alpha[u] = 0
+    e.interaction_index[u] = rs.interaction.NO_INTERACTION
+    // Overlay loops walk every slot below size(), freed ones included.
+    e.head_icon_pk[u] = -1
+    e.head_icon_prayer[u] = -1
+    e.clear_overhead_chat(index)
+}
+
+/// Reset all player state - used on disconnect/logout to prevent memory leaks.
+/// Clears all players, mappings, and caches.
+pub fn PlayerEcs.reset(mut e: PlayerEcs) needs { host.Log } {
+    // Deallocate all players by server ID
+    let server_ids: Vec<i32> = e.server_id_to_index.keys()
+    for server_id in server_ids.view_of() {
+        e.deallocate_player(server_id)
+    }
+    // Clear all mappings
+    e.server_id_to_index.clear()
+    e.index_to_server_id.clear()
+    e.name_to_index.clear()
+    e.free_indices.clear()
+    // Reset count (keeps capacity/arrays allocated for reuse)
+    e.count = 0
+    // Clear all metadata arrays
+    let i: i32 = 0
+    while i < e.capacity {
+        let u: u64 = i.to_u64()
+        e.names[u] = .None
+        e.appearances[u] = .None
+        e.base_models[u] = .None
+        e.combat_levels[u] = 0
+        e.teams[u] = 0
+        e.hidden[u] = 0
+        i += 1
+    }
+    // Clear appearance cache
+    e.cleanup_appearance_cache(.None)
+    // Reset client cycle
+    e.client_cycle = 0
+    host.Log.line("[PlayerEcs] Reset complete - all players cleared")
+}
+
+pub fn PlayerEcs.size(e: PlayerEcs) -> i32 {
+    e.count
+}
+
+pub fn PlayerEcs.get_active_count(e: PlayerEcs) -> i32 {
+    e.server_id_to_index.len().to_i32()
+}
+
+/// The position to use: the cycle's, or while a frame is drawn the one it shows.
+pub fn PlayerEcs.get_x(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { return 0 }
+    let u: u64 = i.to_u64()
+    let x: i32 = e.x[u]
+    if e.render_fraction < 1.0 { x + glide_offset(e.glide_from_x[u], x, e.render_fraction) } else { x }
+}
+
+pub fn PlayerEcs.get_y(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { return 0 }
+    let u: u64 = i.to_u64()
+    let y: i32 = e.y[u]
+    if e.render_fraction < 1.0 { y + glide_offset(e.glide_from_y[u], y, e.render_fraction) } else { y }
+}
+
+/// How far the frame being drawn is into the current cycle (0 to 1). The renderer sets it
+/// for the length of a frame and puts it back to 1, so game logic reads cycle positions.
+pub fn PlayerEcs.set_render_fraction(mut e: PlayerEcs, fraction: f64) {
+    e.render_fraction = if fraction >= 0.0 && fraction < 1.0 { fraction } else { 1.0 }
+}
+
+pub fn PlayerEcs.get_prev_x(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.prev_x[i.to_u64()] }
+}
+
+pub fn PlayerEcs.get_prev_y(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.prev_y[i.to_u64()] }
+}
+
+pub fn PlayerEcs.get_world_view_id(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.world_view_id[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_world_view_id(mut e: PlayerEcs, i: i32, view_id: i32) {
+    if pin_range(e, i) { e.world_view_id[i.to_u64()] = view_id }
+}
+
+pub fn PlayerEcs.get_level(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.level[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_level(mut e: PlayerEcs, i: i32, lvl: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    let v: i32 = lvl & 3
+    e.level[u] = v
+    // Keep occupancy plane coherent for debugging/devoverlay queries
+    e.occ_plane[u] = v & 255
+}
+
+pub fn PlayerEcs.get_rotation(e: PlayerEcs, i: i32) -> i32 {
+    // Somebody in a seat looks where the seat does; the seated-pose plugin
+    // hook is dropped with the plugins, so nobody sits here.
+    if !pin_range(e, i) { 0 } else { e.rotation[i.to_u64()] }
+}
+
+pub fn PlayerEcs.get_target_rotation(e: PlayerEcs, i: i32) -> i32 {
+    match e.get_rotation_override(i) {
+        .Some(v) => v,
+        .None => if pin_range(e, i) { e.target_rot[i.to_u64()] } else { 0 },
+    }
+}
+
+fn PlayerEcs.get_rotation_override(e: PlayerEcs, i: i32) -> Option<i32> {
+    match e.rotation_override.clone() {
+        .Some(ov) => {
+            if ov.index == i && e.get_interaction_index(i) == rs.interaction.NO_INTERACTION && !e.is_forced_movement_active(i, e.client_cycle) {
+                .Some(ov.rotation)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+// Rotation counter: tracks consecutive ticks rotating for turn animation delay
+
+pub fn PlayerEcs.get_rotation_counter(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.rotation_counter[i.to_u64()] }
+}
+
+pub fn PlayerEcs.increment_rotation_counter(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) {
+        let u: u64 = i.to_u64()
+        e.rotation_counter[u] = if e.rotation_counter[u] < 255 { e.rotation_counter[u] + 1 } else { 255 }
+    }
+}
+
+pub fn PlayerEcs.reset_rotation_counter(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) { e.rotation_counter[i.to_u64()] = 0 }
+}
+
+// Movement delay counter: accumulated delay from blocking sequences
+
+pub fn PlayerEcs.get_movement_delay_counter(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.movement_delay_counter[i.to_u64()] }
+}
+
+pub fn PlayerEcs.increment_movement_delay(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) {
+        let u: u64 = i.to_u64()
+        e.movement_delay_counter[u] = if e.movement_delay_counter[u] < 255 { e.movement_delay_counter[u] + 1 } else { 255 }
+    }
+}
+
+pub fn PlayerEcs.decrement_movement_delay(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) {
+        let u: u64 = i.to_u64()
+        if e.movement_delay_counter[u] > 0 {
+            e.movement_delay_counter[u] -= 1
+        }
+    }
+}
+
+pub fn PlayerEcs.reset_movement_delay(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) { e.movement_delay_counter[i.to_u64()] = 0 }
+}
+
+// Animation sequence delay (sequenceDelay): ticks before action sequence starts
+
+pub fn PlayerEcs.get_anim_seq_delay(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.anim_seq_delay[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_anim_seq_delay(mut e: PlayerEcs, i: i32, delay: i32) {
+    if pin_range(e, i) {
+        e.anim_seq_delay[i.to_u64()] = (if delay > 0 { delay } else { 0 }) & 255
+    }
+}
+
+pub fn PlayerEcs.decrement_anim_seq_delay(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) {
+        let u: u64 = i.to_u64()
+        if e.anim_seq_delay[u] > 0 {
+            e.anim_seq_delay[u] -= 1
+        }
+    }
+}
+
+// Animation loop counter: tracks loops for action sequences
+
+pub fn PlayerEcs.get_anim_loop_counter(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.anim_loop_counter[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_anim_loop_counter(mut e: PlayerEcs, i: i32, count: i32) {
+    if pin_range(e, i) {
+        e.anim_loop_counter[i.to_u64()] = (if count > 0 { count } else { 0 }) & 255
+    }
+}
+
+pub fn PlayerEcs.increment_anim_loop_counter(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) {
+        let u: u64 = i.to_u64()
+        e.anim_loop_counter[u] = if e.anim_loop_counter[u] < 255 { e.anim_loop_counter[u] + 1 } else { 255 }
+    }
+}
+
+pub fn PlayerEcs.reset_anim_loop_counter(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) { e.anim_loop_counter[i.to_u64()] = 0 }
+}
+
+// Forced movement steps: remaining forced movement steps
+
+pub fn PlayerEcs.get_forced_movement_steps(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.forced_movement_steps[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_forced_movement_steps(mut e: PlayerEcs, i: i32, steps: i32) {
+    if pin_range(e, i) {
+        e.forced_movement_steps[i.to_u64()] = (if steps > 0 { steps } else { 0 }) & 255
+    }
+}
+
+pub fn PlayerEcs.decrement_forced_movement_steps(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) {
+        let u: u64 = i.to_u64()
+        if e.forced_movement_steps[u] > 0 {
+            e.forced_movement_steps[u] -= 1
+        }
+    }
+}
+
+// OSRS Forced Movement System - Accessor methods
+
+pub fn PlayerEcs.start_forced_movement(
+    mut e: PlayerEcs,
+    i: i32,
+    start_cycle: i32,
+    end_cycle: i32,
+    start_x: i32,
+    start_y: i32,
+    end_x: i32,
+    end_y: i32,
+    target_rot: i32,
+) {
+    if !pin_range(e, i) { return }
+    e.clear_continuous_position(i)
+    e.clear_server_queue(i)
+    // PlayerSlot.applyExactMove sets pathX/Y[0] to the landing tile without
+    // moving the rendered actor there. Subsequent walks extend from it.
+    let u: u64 = i.to_u64()
+    e.srv_last_x[u] = end_x
+    e.srv_next_x[u] = end_x
+    e.target_x[u] = end_x
+    e.srv_last_y[u] = end_y
+    e.srv_next_y[u] = end_y
+    e.target_y[u] = end_y
+    e.forced_move_start_cycle[u] = start_cycle
+    e.forced_move_end_cycle[u] = end_cycle
+    e.forced_move_start_x[u] = start_x
+    e.forced_move_start_y[u] = start_y
+    e.forced_move_end_x[u] = end_x
+    e.forced_move_end_y[u] = end_y
+    e.forced_move_target_rot[u] = target_rot & 2047
+}
+
+pub fn PlayerEcs.is_forced_movement_active(e: PlayerEcs, i: i32, current_cycle: i32) -> bool {
+    if !pin_range(e, i) { return false }
+    let end_cycle: i32 = e.forced_move_end_cycle[i.to_u64()]
+    end_cycle > 0 && current_cycle <= end_cycle
+}
+
+pub fn PlayerEcs.get_forced_move_start_cycle(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.forced_move_start_cycle[i.to_u64()] }
+}
+
+pub fn PlayerEcs.get_forced_move_end_cycle(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.forced_move_end_cycle[i.to_u64()] }
+}
+
+pub fn PlayerEcs.clear_forced_movement(mut e: PlayerEcs, i: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.forced_move_start_cycle[u] = 0
+    e.forced_move_end_cycle[u] = 0
+    e.forced_move_start_x[u] = 0
+    e.forced_move_start_y[u] = 0
+    e.forced_move_end_x[u] = 0
+    e.forced_move_end_y[u] = 0
+    e.forced_move_target_rot[u] = 0
+}
+
+// Color override (damage/poison/freeze tints)
+
+pub fn PlayerEcs.get_color_override(e: PlayerEcs, i: i32) -> NpcColorOverride {
+    if !pin_range(e, i) {
+        return NpcColorOverride { hue: 0, sat: 0, lum: 0, amount: 0, start_cycle: 0, end_cycle: 0 }
+    }
+    let u: u64 = i.to_u64()
+    NpcColorOverride {
+        hue: e.color_override_hue[u],
+        sat: e.color_override_sat[u],
+        lum: e.color_override_lum[u],
+        amount: e.color_override_amount[u],
+        start_cycle: e.color_override_start_cycle[u],
+        end_cycle: e.color_override_end_cycle[u],
+    }
+}
+
+pub fn PlayerEcs.set_color_override(
+    mut e: PlayerEcs,
+    i: i32,
+    hue: i32,
+    sat: i32,
+    lum: i32,
+    amount: i32,
+    start_cycle: i32,
+    end_cycle: i32,
+) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.color_override_hue[u] = hue & 127
+    e.color_override_sat[u] = sat & 127
+    e.color_override_lum[u] = lum & 127
+    e.color_override_amount[u] = amount & 255
+    e.color_override_start_cycle[u] = start_cycle
+    e.color_override_end_cycle[u] = end_cycle
+}
+
+pub fn PlayerEcs.clear_color_override(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) { e.color_override_amount[i.to_u64()] = 0 }
+}
+
+/// Apply color override from ECS to a model object, checking cycle timing.
+pub fn PlayerEcs.apply_color_override_to_model(mut e: PlayerEcs, i: i32, mut model: rs.model.Model, current_cycle: i32) {
+    let ovr: NpcColorOverride = e.get_color_override(i)
+    // Check if override is active and within timing window
+    if ovr.amount != 0 && current_cycle >= ovr.start_cycle && current_cycle < ovr.end_cycle {
+        model.override_hue = ovr.hue
+        model.override_saturation = ovr.sat
+        model.override_luminance = ovr.lum
+        model.override_amount = ovr.amount
+    } else {
+        // Clear override if not active
+        model.override_amount = 0
+    }
+}
+
+pub fn PlayerEcs.get_anim_tick(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.anim_tick[i.to_u64()] }
+}
+
+// Animation state accessors
+
+pub fn PlayerEcs.get_anim_seq_id(e: PlayerEcs, i: i32) -> i32 {
+    // seatedAction's seated branch needs the dropped seated-pose plugin
+    // hook, so the action sequence is returned as stored.
+    if !pin_range(e, i) { 0 } else { e.anim_seq_id[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_anim_seq_id(mut e: PlayerEcs, i: i32, seq_id: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    let next: i32 = seq_id
+    let old: i32 = e.anim_seq_id[u]
+    e.anim_seq_id[u] = next
+    if old != next {
+        e.notify_mutation(ActorMutation { index: i, kind: .Animation })
+    }
+    // Keep the action-channel mirror in sync; rendering uses action+movement layering.
+    e.anim_action_seq_id[u] = next
+    // when assigning an action sequence, snapshot current pathLength.
+    if next >= 0 {
+        let idle_seq: i32 = e.anim_idle_seq[u]
+        let walk_seq: i32 = e.anim_walk_seq[u]
+        let walk_back_seq: i32 = e.anim_walk_back_seq[u]
+        let walk_left_seq: i32 = e.anim_walk_left_seq[u]
+        let walk_right_seq: i32 = e.anim_walk_right_seq[u]
+        let run_seq: i32 = e.anim_run_seq[u]
+        let run_back_seq: i32 = e.anim_run_back_seq[u]
+        let run_left_seq: i32 = e.anim_run_left_seq[u]
+        let run_right_seq: i32 = e.anim_run_right_seq[u]
+        let crawl_seq: i32 = e.anim_crawl_seq[u]
+        let crawl_back_seq: i32 = e.anim_crawl_back_seq[u]
+        let crawl_left_seq: i32 = e.anim_crawl_left_seq[u]
+        let crawl_right_seq: i32 = e.anim_crawl_right_seq[u]
+        let is_movement_seq: bool = next == idle_seq || next == walk_seq || next == walk_back_seq || next == walk_left_seq || next == walk_right_seq || next == run_seq || next == run_back_seq || next == run_left_seq || next == run_right_seq || next == crawl_seq || next == crawl_back_seq || next == crawl_left_seq || next == crawl_right_seq
+        if !is_movement_seq {
+            // Reset animTick when a new action sequence starts.
+            // This ensures animations always start from frame 0, preventing
+            // "partial playback" where animations appear to start mid-way.
+            e.anim_tick[u] = 0
+            let path_length: i32 = 0
+            if e.srv_t[u] < 1.0f32 { path_length += 1 }
+            path_length += e.queue_len(i)
+            e.forced_movement_steps[u] = clamp_i32(path_length, 0, 255) & 255
+        }
+    } else {
+        // Clearing the sequence clears the "sequence started moving" counter.
+        e.forced_movement_steps[u] = 0
+        e.anim_seq_delay[u] = 0
+        e.anim_action_seq_id[u] = -1
+        // Reset animTick when clearing to ensure next animation starts from frame 0
+        e.anim_tick[u] = 0
+        e.anim_seq_frame[u] = 0
+        e.anim_seq_frame_cycle[u] = 0
+    }
+}
+
+// Action sequence frame state (mirrors Actor.sequenceFrame/sequenceFrameCycle)
+
+pub fn PlayerEcs.get_anim_seq_frame(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.anim_seq_frame[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_anim_seq_frame(mut e: PlayerEcs, i: i32, frame: i32) {
+    if pin_range(e, i) { e.anim_seq_frame[i.to_u64()] = frame }
+}
+
+pub fn PlayerEcs.get_anim_seq_frame_cycle(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.anim_seq_frame_cycle[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_anim_seq_frame_cycle(mut e: PlayerEcs, i: i32, cycle: i32) {
+    if pin_range(e, i) { e.anim_seq_frame_cycle[i.to_u64()] = cycle }
+}
+
+// Dual-sequence tracking for animation blending
+
+pub fn PlayerEcs.get_anim_action_seq_id(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.anim_action_seq_id[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_anim_action_seq_id(mut e: PlayerEcs, i: i32, seq_id: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    let next: i32 = seq_id
+    let old: i32 = e.anim_action_seq_id[u]
+    e.anim_action_seq_id[u] = next
+    if old != next {
+        e.notify_mutation(ActorMutation { index: i, kind: .Animation })
+    }
+    // Keep legacy `animSeqId` (action `sequence`) in sync for movement blocking/parity logic.
+    e.anim_seq_id[u] = next
+}
+
+pub fn PlayerEcs.get_anim_movement_seq_id(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.anim_movement_seq_id[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_anim_movement_seq_id(mut e: PlayerEcs, i: i32, seq_id: i32) {
+    if pin_range(e, i) { e.anim_movement_seq_id[i.to_u64()] = seq_id }
+}
+
+/// Check if two sequences can be blended based on their skeleton masks.
+/// Returns true if masks are non-overlapping (compatible for blending).
+///
+/// OSRS blending rules:
+/// - If either sequence has no masks (undefined/null), it affects ALL bones → cannot blend
+/// - If masks are defined but don't overlap, sequences can blend
+pub fn PlayerEcs.can_blend_sequences(
+    e: PlayerEcs,
+    action_masks: Option<[i32]>,
+    movement_masks: Option<[i32]>,
+) -> bool {
+    let _ = e
+    // If either sequence has no masks, it affects all bones → cannot blend
+    let action: [i32] = match action_masks {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let movement: [i32] = match movement_masks {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if action.is_empty() || movement.is_empty() { return false }
+    let action_len: u64 = action.len()
+    let movement_len: u64 = movement.len()
+    // Optimized for small arrays (common case: masks have 2-5 elements)
+    if action_len <= 4 && movement_len <= 4 {
+        // Fast path: nested loop for small arrays (faster than Set for n <= 4)
+        for action_mask in action {
+            for movement_mask in movement {
+                if action_mask == movement_mask {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    // Slow path: use Set for larger arrays
+    let action_set: std.Set<i32> = std.Set.new()
+    for mask in action {
+        action_set.insert(mask)
+    }
+    for mask_group in movement {
+        if action_set.contains(mask_group) {
+            return false
+        }
+    }
+    true
+}
+
+// Increment forced movement counter (used when animations delay movement)
+// When >0, speeds up to 8 pixels to catch up after animation-induced delays
+
+pub fn PlayerEcs.increment_forced_movement(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) {
+        let u: u64 = i.to_u64()
+        e.forced_movement_counter[u] = if e.forced_movement_counter[u] < 255 { e.forced_movement_counter[u] + 1 } else { 255 }
+    }
+}
+
+pub fn PlayerEcs.get_anim_frame_count(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.anim_frame_count[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_anim_frame_count(mut e: PlayerEcs, i: i32, count: i32) {
+    if pin_range(e, i) {
+        e.anim_frame_count[i.to_u64()] = if count > 1 { count } else { 1 }
+    }
+}
+
+pub fn PlayerEcs.is_anim_skeletal(e: PlayerEcs, i: i32) -> bool {
+    pin_range(e, i) && e.anim_is_skeletal[i.to_u64()] == 1
+}
+
+pub fn PlayerEcs.set_anim_skeletal(mut e: PlayerEcs, i: i32, skeletal: bool) {
+    if pin_range(e, i) { e.anim_is_skeletal[i.to_u64()] = if skeletal { 1 } else { 0 } }
+}
+
+pub fn PlayerEcs.get_anim_base_pivot(e: PlayerEcs, i: i32) -> (i32, i32) {
+    if !pin_range(e, i) { return (0, 0) }
+    let u: u64 = i.to_u64()
+    (e.anim_base_center_x[u], e.anim_base_center_z[u])
+}
+
+pub fn PlayerEcs.set_anim_base_pivot(mut e: PlayerEcs, i: i32, x: i32, z: i32) {
+    if pin_range(e, i) {
+        let u: u64 = i.to_u64()
+        e.anim_base_center_x[u] = x
+        e.anim_base_center_z[u] = z
+    }
+}
+
+pub fn PlayerEcs.get_anim_phase_bias(e: PlayerEcs, i: i32) -> f32 {
+    if !pin_range(e, i) { 0.0 } else { e.anim_phase_bias[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_anim_phase_bias(mut e: PlayerEcs, i: i32, bias: f64) {
+    if pin_range(e, i) {
+        let clamped: f64 = if bias > 0.0 {
+            if bias < 1.0 { bias } else { 1.0 }
+        } else {
+            0.0
+        }
+        e.anim_phase_bias[i.to_u64()] = clamped.to_f32()
+    }
+}
+
+pub fn PlayerEcs.set_overhead_chat(mut e: PlayerEcs, index: i32, opts: OverheadChatOpts) {
+    if !pin_range(e, index) { return }
+    let u: u64 = index.to_u64()
+    let old: Option<str> = e.overhead_text[u].clone()
+    e.overhead_text[u] = .Some(opts.text.clone())
+    let color_id: i32 = clamp_i32(match opts.color { .Some(v) => v, .None => 0 }, 0, 255)
+    let effect_id: i32 = clamp_i32(match opts.effect { .Some(v) => v, .None => 0 }, 0, 255)
+    let duration: i32 = clamp_i32(match opts.duration { .Some(v) => v, .None => 150 }, 1, 65535)
+    let mod_icon: i32 = match opts.mod_icon {
+        .Some(v) => v,
+        .None => -1,
+    }
+    e.overhead_color_id[u] = color_id
+    e.overhead_effect[u] = effect_id
+    e.overhead_duration[u] = duration
+    e.overhead_cycle[u] = duration
+    e.overhead_mod_icon[u] = mod_icon
+    e.overhead_pattern[u] = opts.pattern.clone()
+    if old != .Some(opts.text.clone()) {
+        e.notify_mutation(ActorMutation { index, kind: .Overhead, text: .Some(opts.text.clone()) })
+    }
+}
+
+pub fn PlayerEcs.clear_overhead_chat(mut e: PlayerEcs, index: i32) {
+    if !pin_range(e, index) { return }
+    let u: u64 = index.to_u64()
+    let old: Option<str> = e.overhead_text[u].clone()
+    e.overhead_text[u] = .None
+    match old.clone() {
+        .Some(_) => e.notify_mutation(ActorMutation { index, kind: .Overhead, text: .Some("") }),
+        .None => {},
+    }
+    e.overhead_color_id[u] = 0
+    e.overhead_effect[u] = 0
+    e.overhead_duration[u] = 0
+    e.overhead_cycle[u] = 0
+    e.overhead_mod_icon[u] = -1
+    e.overhead_pattern[u] = .None
+}
+
+pub fn PlayerEcs.get_overhead_chat(e: PlayerEcs, index: i32) -> Option<OverheadChat> {
+    if !pin_range(e, index) { return .None }
+    let u: u64 = index.to_u64()
+    let text: str = match e.overhead_text[u].clone() {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    if text.is_empty() { return .None }
+    let remaining: i32 = e.overhead_cycle[u]
+    if remaining <= 0 { return .None }
+    let stored_duration: i32 = e.overhead_duration[u]
+    let duration: i32 = if stored_duration > 0 { stored_duration } else { remaining }
+    .Some(OverheadChat {
+        text,
+        color: e.overhead_color_id[u],
+        effect: e.overhead_effect[u],
+        mod_icon: e.overhead_mod_icon[u],
+        remaining,
+        duration,
+        pattern: e.overhead_pattern[u].clone(),
+    })
+}
+
+pub fn PlayerEcs.get_overhead_text_raw(e: PlayerEcs, index: i32) -> Option<str> {
+    if !pin_range(e, index) { .None } else { e.overhead_text[index.to_u64()].clone() }
+}
+
+pub fn PlayerEcs.set_overhead_text_raw(mut e: PlayerEcs, index: i32, text: Option<str>) {
+    if !pin_range(e, index) { return }
+    let u: u64 = index.to_u64()
+    let old: Option<str> = e.overhead_text[u].clone()
+    e.overhead_text[u] = text.clone()
+    if old != text {
+        let shown: str = match text.clone() {
+            .Some(t) => t,
+            .None => "",
+        }
+        e.notify_mutation(ActorMutation { index, kind: .Overhead, text: .Some(shown) })
+    }
+}
+
+pub fn PlayerEcs.get_overhead_cycle(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.overhead_cycle[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_overhead_cycle(mut e: PlayerEcs, i: i32, cycles: i32) {
+    if pin_range(e, i) {
+        e.overhead_cycle[i.to_u64()] = if cycles > 0 { cycles } else { 0 }
+    }
+}
+
+// Head icon (prayer/pk overhead) getters and setters
+
+pub fn PlayerEcs.get_head_icon_prayer(e: PlayerEcs, index: i32) -> i32 {
+    // First check appearance headIcons (synced from server appearance updates)
+    if pin_range(e, index) {
+        match e.appearances[index.to_u64()] {
+            .Some(appearance) => return appearance.prayer_head_icon,
+            .None => {},
+        }
+    }
+    if !pin_range(e, index) { -1 } else { e.head_icon_prayer[index.to_u64()] }
+}
+
+pub fn PlayerEcs.set_head_icon_prayer(mut e: PlayerEcs, index: i32, icon_id: i32) {
+    if !pin_range(e, index) { return }
+    let u: u64 = index.to_u64()
+    let normalized: i32 = if icon_id < 0 { -1 } else { icon_id & 127 }
+    e.head_icon_prayer[u] = normalized
+    // Appearance is the authoritative source used by get_head_icon_prayer.
+    // Mirror local combat-state updates here so self icons do not wait for
+    // a self player-sync appearance block.
+    let cloned: Option<rs.config.player.PlayerAppearance> = match e.appearances[u] {
+        .Some(stored) => .Some(stored.clone_appearance()),
+        .None => .None,
+    }
+    match cloned {
+        .Some(appearance) => {
+            appearance.prayer_head_icon = normalized
+            e.appearances[u] = .Some(move appearance)
+        },
+        .None => {},
+    }
+}
+
+pub fn PlayerEcs.get_head_icon_pk(e: PlayerEcs, index: i32) -> i32 {
+    if pin_range(e, index) {
+        match e.appearances[index.to_u64()] {
+            .Some(appearance) => return appearance.skull_head_icon,
+            .None => {},
+        }
+    }
+    if !pin_range(e, index) { -1 } else { e.head_icon_pk[index.to_u64()] }
+}
+
+pub fn PlayerEcs.set_head_icon_pk(mut e: PlayerEcs, index: i32, icon_id: i32) {
+    if !pin_range(e, index) { return }
+    let u: u64 = index.to_u64()
+    let normalized: i32 = if icon_id < 0 { -1 } else { icon_id & 127 }
+    e.head_icon_pk[u] = normalized
+    let cloned: Option<rs.config.player.PlayerAppearance> = match e.appearances[u] {
+        .Some(stored) => .Some(stored.clone_appearance()),
+        .None => .None,
+    }
+    match cloned {
+        .Some(appearance) => {
+            appearance.skull_head_icon = normalized
+            e.appearances[u] = .Some(move appearance)
+        },
+        .None => {},
+    }
+}
+
+/// Get animation phase based on distance traveled (0..1 cycles per tile)
+/// This creates smooth foot-planting that matches actual movement speed
+pub fn PlayerEcs.get_anim_phase_from_distance(e: PlayerEcs, i: i32) -> f64 {
+    if !pin_range(e, i) { return 0.0 }
+    let dist: f64 = e.anim_dist_traveled[i.to_u64()].to_f64()
+    // OSRS uses consistent cycle lengths for walk/run
+    // Walking: 1 cycle per tile (128 units)
+    // Running: 1 cycle per tile (128 units) with faster playback
+    // The speed difference is handled by animation frame rate, not cycle length
+    let cycle_length: f64 = 128.0
+    let phase: f64 = dist / cycle_length
+    phase - phase.floor()
+}
+
+/// Update distance traveled for animation phase calculation
+/// Improved to handle diagonal movement correctly
+fn PlayerEcs.update_anim_distance(mut e: PlayerEcs, i: i32, delta_x: i32, delta_y: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    // Use euclidean distance for accurate diagonal foot planting
+    let dx: f64 = delta_x.to_f64()
+    let dy: f64 = delta_y.to_f64()
+    let euclid_delta: f64 = (dx * dx + dy * dy).sqrt()
+    let total: f64 = e.anim_dist_traveled[u].to_f64() + euclid_delta
+    e.anim_dist_traveled[u] = (total - (total / 256.0).floor() * 256.0).to_f32()
+}
+
+fn PlayerEcs.reset_anim_set(mut e: PlayerEcs, i: i32) {
+    if i < 0 || i >= e.capacity { return }
+    let u: u64 = i.to_u64()
+    e.anim_idle_seq[u] = -1
+    e.anim_walk_seq[u] = -1
+    e.anim_walk_back_seq[u] = -1
+    e.anim_walk_left_seq[u] = -1
+    e.anim_walk_right_seq[u] = -1
+    e.anim_run_seq[u] = -1
+    e.anim_run_back_seq[u] = -1
+    e.anim_run_left_seq[u] = -1
+    e.anim_run_right_seq[u] = -1
+    e.anim_crawl_seq[u] = -1
+    e.anim_crawl_back_seq[u] = -1
+    e.anim_crawl_left_seq[u] = -1
+    e.anim_crawl_right_seq[u] = -1
+    e.anim_turn_left_seq[u] = -1
+    e.anim_turn_right_seq[u] = -1
+}
+
+fn PlayerEcs.apply_anim_set_values(mut e: PlayerEcs, i: i32, set: Option<PlayerAnimSet>) {
+    let set: PlayerAnimSet = match set {
+        .Some(v) => v,
+        .None => return,
+    }
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    match set.idle {
+        .Some(v) => if v >= 0 { e.anim_idle_seq[u] = v },
+        .None => {},
+    }
+    match set.walk {
+        .Some(v) => if v >= 0 { e.anim_walk_seq[u] = v },
+        .None => {},
+    }
+    match set.walk_back {
+        .Some(v) => if v >= 0 { e.anim_walk_back_seq[u] = v },
+        .None => {},
+    }
+    match set.walk_left {
+        .Some(v) => if v >= 0 { e.anim_walk_left_seq[u] = v },
+        .None => {},
+    }
+    match set.walk_right {
+        .Some(v) => if v >= 0 { e.anim_walk_right_seq[u] = v },
+        .None => {},
+    }
+    match set.run {
+        .Some(v) => if v >= 0 { e.anim_run_seq[u] = v },
+        .None => {},
+    }
+    match set.run_back {
+        .Some(v) => if v >= 0 { e.anim_run_back_seq[u] = v },
+        .None => {},
+    }
+    match set.run_left {
+        .Some(v) => if v >= 0 { e.anim_run_left_seq[u] = v },
+        .None => {},
+    }
+    match set.run_right {
+        .Some(v) => if v >= 0 { e.anim_run_right_seq[u] = v },
+        .None => {},
+    }
+    match set.crawl {
+        .Some(v) => if v >= 0 { e.anim_crawl_seq[u] = v },
+        .None => {},
+    }
+    match set.crawl_back {
+        .Some(v) => if v >= 0 { e.anim_crawl_back_seq[u] = v },
+        .None => {},
+    }
+    match set.crawl_left {
+        .Some(v) => if v >= 0 { e.anim_crawl_left_seq[u] = v },
+        .None => {},
+    }
+    match set.crawl_right {
+        .Some(v) => if v >= 0 { e.anim_crawl_right_seq[u] = v },
+        .None => {},
+    }
+    match set.turn_left {
+        .Some(v) => if v >= 0 { e.anim_turn_left_seq[u] = v },
+        .None => {},
+    }
+    match set.turn_right {
+        .Some(v) => if v >= 0 { e.anim_turn_right_seq[u] = v },
+        .None => {},
+    }
+}
+
+pub fn PlayerEcs.set_anim_set(mut e: PlayerEcs, i: i32, set: Option<PlayerAnimSet>, merge_with_default: bool = true) needs { host.Cache, host.Log, host.Clock } {
+    if !(i >= 0 && i < e.capacity) { return }
+    e.reset_anim_set(i)
+    if merge_with_default {
+        let defaults: PlayerAnimSet = e.default_anim_set.clone()
+        e.apply_anim_set_values(i, .Some(defaults))
+    }
+    e.apply_anim_set_values(i, set)
+    // Appearance metadata can arrive between movement and render ticks.
+    // Preserve the active pose; the next movement tick selects the new sequence.
+    if !e.is_moving(i) {
+        let u: u64 = i.to_u64()
+        let idle: i32 = e.anim_idle_seq[u]
+        if idle >= 0 {
+            e.anim_movement_seq_id[u] = idle
+        }
+    }
+}
+
+pub fn PlayerEcs.set_default_anim_set(mut e: PlayerEcs, set: PlayerAnimSet) needs { host.Cache, host.Log, host.Clock } {
+    e.default_anim_set = set.clone()
+    let i: i32 = 0
+    while i < e.count {
+        e.set_anim_set(i, .None, true)
+        i += 1
+    }
+}
+
+pub fn PlayerEcs.set_anim_sequence(mut e: PlayerEcs, i: i32, key: PlayerAnimKey, value: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    match key {
+        .Idle => e.anim_idle_seq[u] = value,
+        .Walk => e.anim_walk_seq[u] = value,
+        .WalkBack => e.anim_walk_back_seq[u] = value,
+        .WalkLeft => e.anim_walk_left_seq[u] = value,
+        .WalkRight => e.anim_walk_right_seq[u] = value,
+        .Run => e.anim_run_seq[u] = value,
+        .RunBack => e.anim_run_back_seq[u] = value,
+        .RunLeft => e.anim_run_left_seq[u] = value,
+        .RunRight => e.anim_run_right_seq[u] = value,
+        .Crawl => e.anim_crawl_seq[u] = value,
+        .CrawlBack => e.anim_crawl_back_seq[u] = value,
+        .CrawlLeft => e.anim_crawl_left_seq[u] = value,
+        .CrawlRight => e.anim_crawl_right_seq[u] = value,
+        .TurnLeft => e.anim_turn_left_seq[u] = value,
+        .TurnRight => e.anim_turn_right_seq[u] = value,
+    }
+}
+
+pub fn PlayerEcs.get_anim_seq(e: PlayerEcs, i: i32, key: PlayerAnimKey) -> i32 {
+    if !(i >= 0 && i < e.capacity) { return -1 }
+    let u: u64 = i.to_u64()
+    match key {
+        .Idle => {
+            // Who sits goes on sitting during an action, so it doesn't count as standing still then.
+            // (The seated-pose plugin hook is dropped, so this never triggers.)
+            e.anim_idle_seq[u]
+        },
+        .Walk => e.anim_walk_seq[u],
+        .WalkBack => e.anim_walk_back_seq[u],
+        .WalkLeft => e.anim_walk_left_seq[u],
+        .WalkRight => e.anim_walk_right_seq[u],
+        .Run => e.anim_run_seq[u],
+        .RunBack => e.anim_run_back_seq[u],
+        .RunLeft => e.anim_run_left_seq[u],
+        .RunRight => e.anim_run_right_seq[u],
+        .Crawl => e.anim_crawl_seq[u],
+        .CrawlBack => e.anim_crawl_back_seq[u],
+        .CrawlLeft => e.anim_crawl_left_seq[u],
+        .CrawlRight => e.anim_crawl_right_seq[u],
+        .TurnLeft => e.anim_turn_left_seq[u],
+        .TurnRight => e.anim_turn_right_seq[u],
+    }
+}
+
+// Player metadata accessors
+
+pub fn PlayerEcs.get_name(e: PlayerEcs, i: i32) -> Option<str> {
+    if !pin_range(e, i) { .None } else { e.names[i.to_u64()].clone() }
+}
+
+pub fn PlayerEcs.set_name(mut e: PlayerEcs, i: i32, name: Option<str>) {
+    if !pin_range(e, i) { return }
+    e.remove_name_mapping(i)
+    e.names[i.to_u64()] = name.clone()
+    match name {
+        .Some(n) => {
+            if !n.is_empty() {
+                e.name_to_index.insert(std.text.lower(n), i)
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn PlayerEcs.find_index_by_name(e: PlayerEcs, name: Option<str>) -> Option<i32> {
+    let name: str = match name {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if name.is_empty() { return .None }
+    e.name_to_index.get_cloned(std.text.lower(name))
+}
+
+pub fn PlayerEcs.get_appearance(e: PlayerEcs, i: i32) -> Option<rs.config.player.PlayerAppearance> {
+    if !pin_range(e, i) { .None } else {
+        match e.appearances[i.to_u64()] {
+            .Some(stored) => .Some(stored.clone_appearance()),
+            .None => .None,
+        }
+    }
+}
+
+pub fn PlayerEcs.set_appearance(mut e: PlayerEcs, i: i32, move appearance: Option<rs.config.player.PlayerAppearance>) {
+    if !pin_range(e, i) { return }
+    e.appearances[i.to_u64()] = appearance
+    let _ = e.animated_heights.remove(i)
+    e.notify_mutation(ActorMutation { index: i, kind: .Appearance })
+}
+
+pub fn PlayerEcs.get_combat_level(e: PlayerEcs, i: i32) -> i32 {
+    if !(i >= 0 && i < e.capacity) { return 0 }
+    e.combat_levels[i.to_u64()]
+}
+
+pub fn PlayerEcs.set_combat_level(mut e: PlayerEcs, i: i32, level: i32) {
+    if !(i >= 0 && i < e.capacity) { return }
+    e.combat_levels[i.to_u64()] = clamp_i32(level, 0, 255)
+}
+
+pub fn PlayerEcs.get_team(e: PlayerEcs, i: i32) -> i32 {
+    if !(i >= 0 && i < e.capacity) { return 0 }
+    e.teams[i.to_u64()]
+}
+
+pub fn PlayerEcs.set_team(mut e: PlayerEcs, i: i32, team: i32) {
+    if !(i >= 0 && i < e.capacity) { return }
+    e.teams[i.to_u64()] = if team > 0 { team & 255 } else { 0 }
+}
+
+pub fn PlayerEcs.get_is_hidden(e: PlayerEcs, i: i32) -> bool {
+    if !(i >= 0 && i < e.capacity) { return false }
+    e.hidden[i.to_u64()] == 1
+}
+
+pub fn PlayerEcs.set_is_hidden(mut e: PlayerEcs, i: i32, is_hidden: bool) {
+    if !(i >= 0 && i < e.capacity) { return }
+    e.hidden[i.to_u64()] = if is_hidden { 1 } else { 0 }
+}
+
+pub fn PlayerEcs.set_animated_height(mut e: PlayerEcs, index: i32, height: i32) {
+    e.animated_heights.insert(index, height)
+}
+
+pub fn PlayerEcs.get_model_height_override(e: PlayerEcs, index: i32) -> Option<i32> {
+    e.model_height_overrides.get_cloned(index)
+}
+
+pub fn PlayerEcs.set_model_height_override(mut e: PlayerEcs, index: i32, height: i32) {
+    e.model_height_overrides.insert(index, height)
+}
+
+fn PlayerEcs.remove_name_mapping(mut e: PlayerEcs, index: i32) {
+    if !pin_range(e, index) { return }
+    let current: Option<str> = e.names[index.to_u64()].clone()
+    match current {
+        .Some(name) => {
+            if !name.is_empty() {
+                let _ = e.name_to_index.remove(std.text.lower(name))
+            }
+        },
+        .None => {},
+    }
+}
+
+// Model cache accessors
+
+pub fn PlayerEcs.get_base_model(e: PlayerEcs, i: i32) -> Option<rs.model.Model> {
+    if !pin_range(e, i) { .None } else { e.base_models[i.to_u64()].clone() }
+}
+
+pub fn PlayerEcs.set_base_model(mut e: PlayerEcs, i: i32, move model: Option<rs.model.Model>) {
+    if pin_range(e, i) { e.base_models[i.to_u64()] = model }
+}
+
+pub fn PlayerEcs.get_model_indices_count(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.model_indices_count[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_model_indices_count(mut e: PlayerEcs, i: i32, count: i32) {
+    if pin_range(e, i) { e.model_indices_count[i.to_u64()] = count }
+}
+
+pub fn PlayerEcs.get_model_indices_count_alpha(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.model_indices_count_alpha[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_model_indices_count_alpha(mut e: PlayerEcs, i: i32, count: i32) {
+    if pin_range(e, i) { e.model_indices_count_alpha[i.to_u64()] = count }
+}
+
+pub fn PlayerEcs.get_step_parity(e: PlayerEcs, i: i32) -> i32 {
+    if pin_range(e, i) && e.step_parity[i.to_u64()] != 0 { 1 } else { 0 }
+}
+
+pub fn PlayerEcs.get_target_x(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.target_x[i.to_u64()] }
+}
+
+pub fn PlayerEcs.get_target_y(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.target_y[i.to_u64()] }
+}
+
+pub fn PlayerEcs.reset_anim(mut e: PlayerEcs, i: i32) {
+    if pin_range(e, i) { e.anim_tick[i.to_u64()] = 0 }
+}
+
+pub fn PlayerEcs.set_target_xy(mut e: PlayerEcs, i: i32, x: i32, y: i32) {
+    if pin_range(e, i) {
+        let u: u64 = i.to_u64()
+        e.target_x[u] = x
+        e.target_y[u] = y
+    }
+}
+
+// Occupancy state accessors
+
+pub fn PlayerEcs.get_occ_tile_x(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.occ_tile_x[i.to_u64()] }
+}
+
+pub fn PlayerEcs.get_occ_tile_y(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.occ_tile_y[i.to_u64()] }
+}
+
+pub fn PlayerEcs.get_occ_plane(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.occ_plane[i.to_u64()] }
+}
+
+pub fn PlayerEcs.get_occ_map_x(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.occ_map_x[i.to_u64()] }
+}
+
+pub fn PlayerEcs.get_occ_map_y(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.occ_map_y[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_occ_tile(mut e: PlayerEcs, i: i32, x: i32, y: i32, plane: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.occ_tile_x[u] = x & 63
+    e.occ_tile_y[u] = y & 63
+    e.occ_plane[u] = plane & 255
+}
+
+pub fn PlayerEcs.set_occ_tile_with_map(mut e: PlayerEcs, i: i32, map_x: i32, map_y: i32, x: i32, y: i32, plane: i32) {
+    e.set_occ_tile(i, x, y, plane)
+    if pin_range(e, i) {
+        let u: u64 = i.to_u64()
+        e.occ_map_x[u] = map_x & 255
+        e.occ_map_y[u] = map_y & 255
+    }
+}
+
+// Interaction API
+
+pub fn PlayerEcs.set_interaction_index(mut e: PlayerEcs, i: i32, index: Option<i32>) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    let next: i32 = match index {
+        .Some(v) => if v >= 0 { v } else { rs.interaction.NO_INTERACTION },
+        .None => rs.interaction.NO_INTERACTION,
+    }
+    let old: i32 = e.interaction_index[u]
+    e.interaction_index[u] = next
+    if old != next {
+        e.notify_mutation(ActorMutation { index: i, kind: .Interacting })
+    }
+}
+
+pub fn PlayerEcs.get_interaction_index(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { rs.interaction.NO_INTERACTION } else { e.interaction_index[i.to_u64()] }
+}
+
+pub fn PlayerEcs.get_interacting_id(e: PlayerEcs, i: i32) -> Option<i32> {
+    match rs.interaction.decode_interaction_index(e.get_interaction_index(i)) {
+        .Some(t) => .Some(t.id),
+        .None => .None,
+    }
+}
+
+/// The `game.PlayerAnimEcs` facet the animation controller drives.
+impl game.PlayerAnimEcs for PlayerEcs {
+    fn pac_index_for_server_id(ecs: PlayerEcs, server_id: i32) -> Option<i32> {
+        ecs.get_index_for_server_id(server_id)
+    }
+    fn pac_all_server_ids(ecs: PlayerEcs) -> Vec<i32> {
+        ecs.get_all_server_ids()
+    }
+    fn pac_set_anim_seq_frame(mut ecs: PlayerEcs, idx: i32, frame: i32) {
+        ecs.set_anim_seq_frame(idx, frame)
+    }
+    fn pac_set_anim_seq_frame_cycle(mut ecs: PlayerEcs, idx: i32, frame_cycle: i32) {
+        ecs.set_anim_seq_frame_cycle(idx, frame_cycle)
+    }
+    fn pac_set_anim_seq_delay(mut ecs: PlayerEcs, idx: i32, delay: i32) {
+        ecs.set_anim_seq_delay(idx, delay)
+    }
+    fn pac_set_anim_loop_counter(mut ecs: PlayerEcs, idx: i32, count: i32) {
+        ecs.set_anim_loop_counter(idx, count)
+    }
+    fn pac_set_anim_seq_id(mut ecs: PlayerEcs, idx: i32, seq_id: i32) {
+        ecs.set_anim_seq_id(idx, seq_id)
+    }
+    fn pac_set_anim_action_seq_id(mut ecs: PlayerEcs, idx: i32, seq_id: i32) {
+        ecs.set_anim_action_seq_id(idx, seq_id)
+    }
+    fn pac_get_anim_seq_frame(ecs: PlayerEcs, idx: i32) -> i32 {
+        ecs.get_anim_seq_frame(idx)
+    }
+    fn pac_get_anim_seq_frame_cycle(ecs: PlayerEcs, idx: i32) -> i32 {
+        ecs.get_anim_seq_frame_cycle(idx)
+    }
+    fn pac_get_anim_seq_delay(ecs: PlayerEcs, idx: i32) -> i32 {
+        ecs.get_anim_seq_delay(idx)
+    }
+    fn pac_get_anim_seq_id(ecs: PlayerEcs, idx: i32) -> i32 {
+        ecs.get_anim_seq_id(idx)
+    }
+    fn pac_get_anim_movement_seq_id(ecs: PlayerEcs, idx: i32) -> i32 {
+        ecs.get_anim_movement_seq_id(idx)
+    }
+    fn pac_get_forced_movement_steps(ecs: PlayerEcs, idx: i32) -> i32 {
+        ecs.get_forced_movement_steps(idx)
+    }
+    fn pac_get_client_cycle(ecs: PlayerEcs) -> i32 {
+        ecs.get_client_cycle()
+    }
+    fn pac_get_forced_move_start_cycle(ecs: PlayerEcs, idx: i32) -> i32 {
+        ecs.get_forced_move_start_cycle(idx)
+    }
+    fn pac_get_forced_move_end_cycle(ecs: PlayerEcs, idx: i32) -> i32 {
+        ecs.get_forced_move_end_cycle(idx)
+    }
+}

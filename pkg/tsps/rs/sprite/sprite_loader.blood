@@ -1,0 +1,162 @@
+namespace rs.sprite
+
+// One decoded sprite group. Its palette is stored once while the frames are
+// transferred to consumers (font glyphs in particular share the same palette).
+pub struct SpriteLoader {
+    pub sprite_count: i32,
+    pub width: i32,
+    pub height: i32,
+    pub x_offsets: Vec<i32>,
+    pub y_offsets: Vec<i32>,
+    pub widths: Vec<i32>,
+    pub heights: Vec<i32>,
+    pub pixels: Vec<Vec<u8>>,
+    pub alphas: Vec<Option<Vec<u8>>>,
+    pub palette: Vec<i32>
+}
+
+priv fn read_offsets(data: [u8], at: u64, count: u64) -> Vec<i32> {
+    let result: Vec<i32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        result.push(std.bytes.load_u16_be(data, at + i * 2u64).to_i32())
+    }
+    result
+}
+
+priv fn sprite_plane(bytes: [u8], width: u64, height: u64, column_wise: bool) -> Vec<u8> {
+    if !column_wise { return bytes.to_vec() }
+    let result: Vec<u8> = Vec.filled(bytes.len(), 0u8)
+    let src: u64 = 0
+    for x in 0u64..width {
+        for y in 0u64..height {
+            result[y * width + x] = bytes[src]
+            src += 1
+        }
+    }
+    result
+}
+
+pub fn SpriteLoader.load(data: [u8]) -> SpriteLoader fails { rs.io.DataError } {
+    let len = data.len()
+    if len < 7 { fail .Truncated }
+    let count = std.bytes.load_u16_be(data, len - 2u64).to_u64()
+    let metadata_len = 7u64 + count * 8u64
+    if metadata_len > len { fail .Truncated }
+    let metadata = len - metadata_len
+    let width = std.bytes.load_u16_be(data, metadata).to_i32()
+    let height = std.bytes.load_u16_be(data, metadata + 2u64).to_i32()
+    // A sprite may be padded back to the full frame. Its RGBA length must be
+    // representable as a signed 32-bit wasm/DOM buffer size.
+    if width.to_u64() * height.to_u64() > 536870911u64 { fail .BadFormat }
+    let palette_size = data[metadata + 4u64].to_u64() + 1u64
+    let palette_len = (palette_size - 1u64) * 3u64
+    if metadata < palette_len { fail .Truncated }
+    let palette_start = metadata - palette_len
+    let x_offsets = read_offsets(data, metadata + 5u64, count)
+    let y_offsets = read_offsets(data, metadata + 5u64 + count * 2u64, count)
+    let widths = read_offsets(data, metadata + 5u64 + count * 4u64, count)
+    let heights = read_offsets(data, metadata + 5u64 + count * 6u64, count)
+    let palette: Vec<i32> = Vec.with_capacity(palette_size)
+    palette.push(0)
+    for pi in 1u64..palette_size {
+        let at = palette_start + (pi - 1u64) * 3u64
+        let rgb = (data[at].to_i32() << 16) | (data[at + 1u64].to_i32() << 8) | data[at + 2u64].to_i32()
+        palette.push(if rgb == 0 { 1 } else { rgb })
+    }
+    let pixels: Vec<Vec<u8>> = Vec.with_capacity(count)
+    let alphas: Vec<Option<Vec<u8>>> = Vec.with_capacity(count)
+    let reader = std.bytes.Reader.new(data[0u64..palette_start])
+    for frame in 0u64..count {
+        let w = widths[frame]
+        let h = heights[frame]
+        let pixel_count = w.to_u64() * h.to_u64()
+        let .Some(flags) = reader.u8() else { fail .Truncated }
+        let column_wise = (flags & 1u8) != 0u8
+        let .Some(plane) = reader.take(pixel_count) else { fail .Truncated }
+        // An index past the palette is not an error: the original reads
+        // `palette[index]` as undefined, which lands as 0 (black) in the
+        // typed-array results; consumers map it back to 0.
+        pixels.push(sprite_plane(plane, w.to_u64(), h.to_u64(), column_wise))
+        if (flags & 2u8) != 0u8 {
+            let .Some(alpha) = reader.take(pixel_count) else { fail .Truncated }
+            alphas.push(.Some(sprite_plane(alpha, w.to_u64(), h.to_u64(), column_wise)))
+        } else {
+            alphas.push(.None)
+        }
+    }
+    SpriteLoader { sprite_count: count.to_i32(), width, height, x_offsets, y_offsets, widths, heights, pixels, alphas, palette }
+}
+
+pub fn SpriteLoader.reset(mut s: SpriteLoader) {
+    s.x_offsets.clear()
+    s.y_offsets.clear()
+    s.widths.clear()
+    s.heights.clear()
+    s.pixels.clear()
+    s.alphas.clear()
+    s.palette.clear()
+}
+
+/// Resolve an exact cache archive/file path (as opposed to an IF3 packed id).
+pub fn SpriteLoader.load_file(index: rs.cache.CacheIndex, archive_id: i32, file_id: i32) -> Option<SpriteLoader> needs { host.Cache } fails { rs.cache.CacheError } {
+    let .Some(file_ids) = index.get_file_ids(archive_id) else { return .None }
+    let present: bool = false
+    for fid in file_ids {
+        if fid == file_id { present = true }
+    }
+    if !present { return .None }
+    let archive = index.get_archive(archive_id, [])?
+    let .Some(data) = archive.file_data(file_id) else { return .None }
+    match try SpriteLoader.load(data) {
+        .Ok(sprites) => .Some(sprites),
+        .Err(err) => fail .Data(err),
+    }
+}
+
+pub fn SpriteLoader.load_from_index(sprite_index: rs.cache.CacheIndex, id: i32) -> Option<SpriteLoader> needs { host.Cache } fails { rs.cache.CacheError } {
+    if id < 0 { return .None }
+    let archive_id = js.ushr(id, 16)
+    let file_id = id & 65535
+    // An IF3 packed id takes precedence. A not-yet-present group must be
+    // retried, not silently replaced with a different sprite from the fallback.
+    if archive_id != 0 || file_id != 0 {
+        let combined = SpriteLoader.load_file(sprite_index, archive_id, file_id)?
+        if combined.is_some() { return combined }
+    }
+    SpriteLoader.load_file(sprite_index, id, 0)?
+}
+
+priv fn take_frame(mut s: SpriteLoader, i: u64, move palette: Vec<i32>) -> IndexedSprite {
+    IndexedSprite {
+        pixels: std.mem.take(mut s.pixels[i]),
+        alpha: std.mem.take(mut s.alphas[i]),
+        palette,
+        sub_width: s.widths[i],
+        sub_height: s.heights[i],
+        x_offset: s.x_offsets[i],
+        y_offset: s.y_offsets[i],
+        width: s.width,
+        height: s.height,
+        cache_id: 0u32
+    }
+}
+
+pub fn SpriteLoader.load_into_indexed_sprite(sprite_index: rs.cache.CacheIndex, id: i32) -> Option<IndexedSprite> needs { host.Cache } fails { rs.cache.CacheError } {
+    let .Some(group) = SpriteLoader.load_from_index(sprite_index, id)? else { return .None }
+    let s = group
+    if s.sprite_count == 0 { return .None }
+    let palette = std.mem.take(mut s.palette)
+    .Some(take_frame(mut s, 0u64, move palette))
+}
+
+pub fn SpriteLoader.load_into_indexed_sprites(sprite_index: rs.cache.CacheIndex, id: i32) -> Option<Vec<IndexedSprite>> needs { host.Cache } fails { rs.cache.CacheError } {
+    let .Some(group) = SpriteLoader.load_from_index(sprite_index, id)? else { return .None }
+    let s = group
+    let count = s.sprite_count.to_u64()
+    let result: Vec<IndexedSprite> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let palette = if i + 1u64 == count { std.mem.take(mut s.palette) } else { s.palette.clone() }
+        result.push(take_frame(mut s, i, move palette))
+    }
+    .Some(result)
+}

@@ -1,0 +1,308 @@
+namespace rs.cs2.handlers
+
+// 64-bit operations added in rev 241: long client/player variables, long maths and long
+// formatting. Names and signatures from zwyz/osrs-cache (data/commands).
+// A sum, difference, product or scale that leaves the 64-bit range is a script error, not
+// a wrapped value (the VM's pushLong wraps, but these ops check first, as the original).
+
+pub const LONG_MIN: i64 = -9223372036854775808
+pub const LONG_MAX: i64 = 9223372036854775807
+
+/// Digits grouped in threes with `separator` ("1,234,567"), keeping a leading minus.
+pub fn spaced_long(value: i64, separator: str) -> str {
+    let negative = value < 0
+    let digits = "${long_magnitude(value)}"
+    let n = digits.len()
+    let out: str = ""
+    let at: u64 = 0
+    for ch: u32 in digits.chars() {
+        if at > 0 && (n - at) % 3 == 0 { out = "${out}${separator}" }
+        out.push_scalar(ch)
+        at += 1
+    }
+    if negative { "-${out}" } else { out }
+}
+
+fn long_magnitude(value: i64) -> u64 {
+    if value >= 0 { value.to_u64() } else { 0u64.wrapping_sub(value.to_u64()) }
+}
+
+fn long_fail_result(mut vm: rs.cs2.Cs2Vm) -> rs.cs2.HandlerResult {
+    vm.fail_runtime()
+    rs.cs2.HandlerResult.new()
+}
+
+fn in_range_long(value: Option<i64>) -> i64 fails { rs.cs2.Cs2Error } {
+    match value {
+        .Some(v) => v,
+        .None => fail .Runtime,
+    }
+}
+
+fn long_binary_result(a: i64, b: i64, mode: i32) -> Option<i64> {
+    if mode == 0 {
+        let r: i64 = try { a.checked_add(b)? } catch { std.Overflow { .. } => return .None }
+        return .Some(r)
+    }
+    if mode == 1 {
+        let r: i64 = try { a.checked_sub(b)? } catch { std.Overflow { .. } => return .None }
+        return .Some(r)
+    }
+    if mode == 2 {
+        if a == LONG_MIN && b == -1 { return .Some(LONG_MIN) }
+        let r: i64 = try { a.checked_mul(b)? } catch { std.Overflow { .. } => return .None }
+        return .Some(r)
+    }
+    if mode == 3 {
+        if b == 0 { return .None }
+        if a == LONG_MIN && b == -1 { return .Some(LONG_MIN) }
+        return .Some(a / b)
+    }
+    if mode == 4 {
+        if b == 0 { return .None }
+        if a == LONG_MIN && b == -1 { return .Some(0) }
+        return .Some(a % b)
+    }
+    if mode == 5 { return .Some(if a < b { a } else { b }) }
+    .Some(if a > b { a } else { b })
+}
+
+fn long_binary_op(mut vm: rs.cs2.Cs2Vm, mode: i32) -> rs.cs2.HandlerResult {
+    try {
+        let b = vm.pop_long()?
+        let a = vm.pop_long()?
+        let r = in_range_long(long_binary_result(a, b, mode))?
+        vm.push_long(r)?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+/// x3 * x1 / x2 as the int scale does, with the 128-bit intermediate the bigint original
+/// has: (hi, lo) = |x3| * |x1|, divided by |x2|; out of i64 range is a script error.
+fn long_scale_value(c: i64, a: i64, b: i64) -> Option<i64> {
+    if b == 0 { return .None }
+    let (hi, lo) = mul_u64x64(long_magnitude(c), long_magnitude(a))
+    let (qhi, qlo) = divmod_128_64(hi, lo, long_magnitude(b))
+    let negative = (c < 0) != ((a < 0) != (b < 0))
+    if qhi != 0 { return .None }
+    if negative {
+        if qlo > 9223372036854775808u64 { return .None }
+        if qlo == 9223372036854775808u64 { return .Some(LONG_MIN) }
+        return .Some(-qlo.to_i64())
+    }
+    if qlo > 9223372036854775807u64 { return .None }
+    .Some(qlo.to_i64())
+}
+
+fn mul_u64x64(x: u64, y: u64) -> (u64, u64) {
+    let xlo = x & 4294967295u64
+    let xhi = x >> 32u64
+    let ylo = y & 4294967295u64
+    let yhi = y >> 32u64
+    let p0 = xlo * ylo
+    let p1 = xlo * yhi
+    let p2 = xhi * ylo
+    let p3 = xhi * yhi
+    let t = (p0 >> 32u64) + (p1 & 4294967295u64) + (p2 & 4294967295u64)
+    let lo = ((t & 4294967295u64) << 32u64) | (p0 & 4294967295u64)
+    let hi = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (t >> 32u64)
+    (hi, lo)
+}
+
+fn divmod_128_64(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    let rem: u64 = 0
+    let qhi: u64 = 0
+    let qlo: u64 = 0
+    let i: i32 = 127
+    while i >= 0 {
+        let bit: u64 = if i >= 64 { (hi >> (i - 64).to_u64()) & 1 } else { (lo >> i.to_u64()) & 1 }
+        rem = (rem << 1u64) | bit
+        if rem >= d {
+            rem -= d
+            if i >= 64 { qhi |= 1u64 << (i - 64).to_u64() } else { qlo |= 1u64 << i.to_u64() }
+        }
+        i -= 1
+    }
+    (qhi, qlo)
+}
+
+pub fn push_varc_long(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        // A client variable never set as a long reads as its int value if it has one, else -1.
+        match app.var_manager.varc_longs.get_cloned(int_op) {
+            .Some(value) => vm.push_long(value)?,
+            .None => match app.var_manager.varc_ints.get_cloned(int_op) {
+                .Some(as_int) => vm.push_long(as_int.to_i64())?,
+                .None => vm.push_long(-1)?,
+            },
+        }
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+pub fn pop_varc_long(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        let value = vm.pop_long()?
+        app.var_manager.varc_longs.insert(int_op, value)
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+pub fn push_var_long(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        match app.var_manager.varp_longs.get_cloned(int_op) {
+            .Some(value) => vm.push_long(value)?,
+            .None => vm.push_long(0)?,
+        }
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+pub fn pop_var_long(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        let value = vm.pop_long()?
+        app.var_manager.varp_longs.insert(int_op, value)
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+pub fn long_add(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    long_binary_op(mut vm, 0)
+}
+
+pub fn long_sub(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    long_binary_op(mut vm, 1)
+}
+
+pub fn long_multiply(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    long_binary_op(mut vm, 2)
+}
+
+pub fn long_divide(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    long_binary_op(mut vm, 3)
+}
+
+pub fn long_modulo(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    long_binary_op(mut vm, 4)
+}
+
+pub fn long_min(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    long_binary_op(mut vm, 5)
+}
+
+pub fn long_max(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    long_binary_op(mut vm, 6)
+}
+
+/// long_scale(x1, x2, x3): x3 * x1 / x2, as the int scale (4018) does.
+pub fn long_scale(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        let c = vm.pop_long()?
+        let b = vm.pop_long()?
+        let a = vm.pop_long()?
+        let r = in_range_long(long_scale_value(c, a, b))?
+        vm.push_long(r)?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+pub fn int_to_long(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        let v = vm.pop_int()?
+        vm.push_long(v.to_i64())?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+/// long_pack(int $high, int $low) / long_unpack(long)(int $high, int $low) / long_low(long)(int).
+pub fn long_pack(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        let low = vm.pop_int()?
+        let high = vm.pop_int()?
+        vm.push_long((high.to_i64() << 32) | (low.to_u32().to_u64() & 4294967295u64).to_i64())?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+pub fn long_unpack(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        let value = vm.pop_long()?
+        vm.push_int((value >> 32).to_i32())?
+        vm.push_int(value.to_i32())?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+pub fn long_low(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        vm.push_int(vm.pop_long()?.to_i32())?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+pub fn tostring_long(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        let value = vm.pop_long()?
+        vm.push_string("${value}")?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+pub fn tostring_spacer_long(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        let raw_separator = vm.pop_string()?
+        let separator = raw_separator.as_text()
+        let value = vm.pop_long()?
+        vm.push_string(spaced_long(value, separator.clone()))?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        _ => long_fail_result(mut vm),
+    }
+}
+
+/// Runs `opcode` if this module implements it; `None` otherwise.
+pub fn dispatch_long_ops(mut app: game.App, mut vm: rs.cs2.Cs2Vm, opcode: i32, int_op: i32, string_op: Option<str>) -> Option<rs.cs2.HandlerResult> fails { rs.cs2.Cs2Error } {
+    match opcode {
+        rs.cs2.opcodes.PUSH_VARC_LONG => .Some(push_varc_long(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.POP_VARC_LONG => .Some(pop_varc_long(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.PUSH_VAR_LONG => .Some(push_var_long(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.POP_VAR_LONG => .Some(pop_var_long(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.LONG_ADD => .Some(long_add(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.LONG_SUB => .Some(long_sub(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.LONG_MULTIPLY => .Some(long_multiply(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.LONG_DIVIDE => .Some(long_divide(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.LONG_MODULO => .Some(long_modulo(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.LONG_MIN => .Some(long_min(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.LONG_MAX => .Some(long_max(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.LONG_SCALE => .Some(long_scale(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.INT_TO_LONG => .Some(int_to_long(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.LONG_PACK => .Some(long_pack(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.LONG_UNPACK => .Some(long_unpack(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.LONG_LOW => .Some(long_low(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.TOSTRING_LONG => .Some(tostring_long(mut app, mut vm, int_op, string_op)),
+        rs.cs2.opcodes.TOSTRING_SPACER_LONG => .Some(tostring_spacer_long(mut app, mut vm, int_op, string_op)),
+        _ => .None,
+    }
+}

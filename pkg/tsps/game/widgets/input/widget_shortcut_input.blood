@@ -1,0 +1,137 @@
+namespace game.widgets.input
+
+// Cache opkey shortcuts from `game/widgets/input/widgetShortcutInput.ts`
+// (native updateInterface key scheduling, revision 241). Runs before onKey
+// listeners: their queued native scripts cannot change this input's scope.
+
+/// Cache key pairs use internal key codes and Ctrl/Alt/Shift/no-modifier mask bits.
+fn modifiers_match(mask: i32, input: game.InputManager) -> bool {
+    let ctrl = input.is_key_held(82)
+    let alt = input.is_key_held(86)
+    let shift = input.is_key_held(81)
+    (mask & 8 == 0 || !(ctrl || alt || shift)) &&
+        (mask & 1 == 0 || ctrl) && (mask & 2 == 0 || alt) && (mask & 4 == 0 || shift)
+}
+
+fn group_is_open(app: game.App, group: i32) -> bool {
+    if group == app.widget_manager.root_interface { return true }
+    for (_, parent) in app.widget_manager.interface_parents.entries() {
+        if parent.group == group { return true }
+    }
+    false
+}
+
+/// Returns the set of key codes this pass consumed.
+pub fn process_widget_shortcut_input(mut app: game.App, frame: WidgetInputFrame) -> std.Set<i32> needs { host.Cache, host.Clock, host.Log, host.Net, host.Http, host.Storage, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let consumed: std.Set<i32> = std.Set.new()
+    // Bounds and mouse position do not gate shortcuts: e.g. worldmap:esckey is a zero-size layer.
+    let widgets = app.widget_manager.get_active_shortcut_widgets()
+    if widgets.is_empty() { return consumed }
+    let cycle = app.transmit_cycles.cycle_cntr
+    for uid in widgets.view_of() {
+        let widget = match app.widget_manager.widget_cloned(uid) {
+            .Some(w) => w,
+            .None => continue,
+        }
+        let generation = widget.generation
+        let group = js.ushr(uid, 16)
+        // A previous operation can close this group or replace this dynamic child.
+        if app.widget_manager.widget_generation(uid) != generation || app.widget_manager.is_effectively_hidden(uid) { continue }
+        if !group_is_open(app, group) { continue }
+        // onOp runs synchronously and may change eligibility for the next widget.
+        let mode: i32 = if app.cs2_vms.is_empty() { 0 } else { app.cs2_vms[app.cs2_vms.len() - 1].widget_key_input_mode }
+        let target: i32 = if app.cs2_vms.is_empty() { -1 } else { app.cs2_vms[app.cs2_vms.len() - 1].widget_key_input_target }
+        let component = if widget.file_id == -1 { widget.parent_uid } else { uid }
+        if mode == 1 || (mode == 2 && js.ushr(component, 16) != target) || (mode == 3 && component != target) { continue }
+        let slot_count: u64 = widget.op_keys.len()
+        let slot: u64 = 0
+        while slot < slot_count {
+            let binding = match widget.op_keys[slot].clone() {
+                .Some(b) => b,
+                .None => {
+                    slot += 1
+                    continue
+                }
+            }
+            let active = false
+            let matched_key: i32 = -1
+            let alt_idx: u64 = 0
+            while alt_idx < binding.key_chars.len() {
+                let key = binding.key_chars[alt_idx]
+                let held_repeat = !widget.key_timers.is_empty() && app.input_manager.is_key_held(key)
+                if !app.input_manager.was_key_pressed(key) && !held_repeat {
+                    alt_idx += 1
+                    continue
+                }
+                active = true
+                let timer: i32 = if widget.key_timers.len() > slot { widget.key_timers[slot] } else { 0 }
+                let mask: i32 = if alt_idx < binding.key_codes.len() { binding.key_codes[alt_idx] } else { 0 }
+                if timer > cycle {
+                    // A held cache shortcut still owns its key while cooling down. In particular,
+                    // Escape must not fall through to the generic modal-close fallback.
+                    if modifiers_match(mask, app.input_manager) {
+                        consumed.insert(key)
+                    }
+                    break
+                }
+                if modifiers_match(mask, app.input_manager) {
+                    matched_key = key
+                    break
+                }
+                alt_idx += 1
+            }
+            if matched_key >= 0 {
+                consumed.insert(matched_key)
+                let is_target_slot = slot == 10
+                let option: std.Option<str> = if is_target_slot {
+                    widget.target_verb.clone()
+                } else if slot < widget.actions.len() {
+                    widget.actions[slot].clone()
+                } else {
+                    .None
+                }
+                let event = game.widgets.WidgetActionEvent {
+                    widget_uid: uid,
+                    option: option,
+                    target: .Some(""),
+                    source: .Shortcut,
+                    cursor_x: .None,
+                    cursor_y: .None,
+                    slot: .None,
+                    item_id: .Some(widget.item_id),
+                    op_index: .Some(if is_target_slot { 0 } else { slot.to_i32() + 1 }),
+                    op_sub_index: .None,
+                    press_ended: false,
+                }
+                game.widgets.WidgetActionRouter.handle_widget_action(mut app, event)
+                // An onOp can rebuild its own tree. Never dispatch another binding on the old instance.
+                if app.widget_manager.widget_generation(uid) != generation { break }
+                // Native scheduling observes callback changes to rates and ignore-held timers.
+                while widget.key_timers.len() <= slot {
+                    widget.key_timers.push(0)
+                }
+                let (rate, delay): (i32, i32) = if slot < widget.op_key_rates.len() {
+                    match widget.op_key_rates[slot].clone() {
+                        .Some(r) => (r.rate, r.delay),
+                        .None => (0, 0),
+                    }
+                } else {
+                    (0, 0)
+                }
+                if rate != 0 {
+                    let extra: i32 = if widget.key_timers[slot] == 0 { delay } else { 0 }
+                    widget.key_timers[slot] = cycle + rate + extra
+                } else {
+                    widget.key_timers[slot] = 2147483647
+                }
+                let _ = app.widget_manager.replace_widget(widget.clone())
+            }
+            if !active && !widget.key_timers.is_empty() && slot < widget.key_timers.len() {
+                widget.key_timers[slot] = 0
+                let _ = app.widget_manager.replace_widget(widget.clone())
+            }
+            slot += 1
+        }
+    }
+    consumed
+}

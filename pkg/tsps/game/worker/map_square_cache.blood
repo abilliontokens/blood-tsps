@@ -1,0 +1,582 @@
+namespace game.worker
+
+/// Persistent map-square cache format version (`CACHE_FORMAT`).
+pub const CACHE_FORMAT: i32 = 39
+
+/// Default retained squares (`MAX_SQUARES`): desktop HD scenes can cover
+/// 64 squares before walking into the next scene, so several scene windows
+/// are retained rather than evicting the previous login's squares.
+pub const DEFAULT_MAX_SQUARES: i32 = 256
+
+/// Clamps a requested square limit to the original's 1..256 range
+/// (`setMapSquareCacheLimit`).
+pub fn clamp_square_limit(limit: i32) -> i32 {
+    std.num.min(std.num.max(js.to_int32(limit.to_f64()), 1), 256)
+}
+
+/// Applies a square-cache limit to a worker state (the original's
+/// module-level `setMapSquareCacheLimit`, worker side). The main thread
+/// reaches this only through `JOB_SET_PERFORMANCE` (see
+/// `RenderDataWorkerPool.set_performance_policy`): a main-thread call
+/// would set a copy nobody reads, exactly as the TS plugin's import did.
+pub fn set_map_square_cache_limit(mut state: WorkerState, limit: i32) {
+    state.square_saves.set_limit(limit)
+}
+
+// One var read made while building is a `(kind, id, value)` tuple
+// (kind 0 = varbit, 1 = varp); a stored square hits only when every read
+// still matches. No alias: tuples keep this identical to
+// `SdMapData.var_reads`.
+
+/// 53-bit hash (cyrb53): region data and change lists are too varied for
+/// the 32-bit `fnv`. Returns "<hash36>.<length36>".
+pub fn hash53(values: [u8]) -> str {
+    let mut_a: i32 = -559038737
+    let mut_b: i32 = 1107161671
+    let a: i32 = mut_a
+    let b: i32 = mut_b
+    for v in values {
+        let byte: i32 = v.to_i32()
+        a = js.imul(a ^ byte, -1640531535)
+        b = js.imul(b ^ byte, 1597334677)
+    }
+    let a2: i32 = js.imul(a ^ js.ushr(a, 16), -2048144789) ^ js.imul(b ^ js.ushr(b, 13), -1028477387)
+    let b2: i32 = js.imul(b ^ js.ushr(b, 16), -2048144789) ^ js.imul(a ^ js.ushr(a, 13), -1028477387)
+    let hi: u64 = (b2.to_u32() & 2097151u32).to_u64()
+    let total: u64 = (hi << 32u64) | a2.to_u32().to_u64()
+    "${uint36(total)}.${uint36(values.len())}"
+}
+
+priv fn uint36(v0: u64) -> str {
+    let v: u64 = v0
+    if v == 0u64 { return "0" }
+    let digits: [u8] = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out: Vec<u8> = []
+    while v > 0u64 {
+        let d: u64 = v % 36u64
+        out.push(digits[d])
+        v = v / 36u64
+    }
+    let reversed: Vec<u8> = []
+    let i: u64 = out.len()
+    while i > 0u64 {
+        reversed.push(out[i - 1u64])
+        i -= 1u64
+    }
+    std.text.from_utf8_lossy(reversed.view_of())
+}
+
+priv fn region_hash(bytes: Option<Vec<i8>>) -> str {
+    match bytes {
+        .Some(data) => {
+            let normalized: Vec<u8> = []
+            for v in data.view_of() {
+                normalized.push(v.to_i32().to_u8())
+            }
+            hash53(normalized.view_of())
+        }
+        .None => "",
+    }
+}
+
+priv fn json_number(v: i32) -> str {
+    js.int_to_string_radix(v, 10)
+}
+
+priv fn json_opt_int(name: str, value: Option<i32>) -> str {
+    match value {
+        .Some(v) => "\"${name}\":${v},",
+        .None => "",
+    }
+}
+
+priv fn loc_override_json(value: render.LocOverride) -> str {
+    let body: str = ""
+    body = "${body}${json_opt_int("matchRotation", value.match_rotation)}"
+    match value.match_type {
+        .Some(m) => { body = "${body}\"matchType\":${m}," }
+        .None => {}
+    }
+    body = "${body}${json_opt_int("moveToX", value.move_to_x)}"
+    body = "${body}${json_opt_int("moveToY", value.move_to_y)}"
+    body = "${body}\"newId\":${value.new_id},"
+    body = "${body}${json_opt_int("newRotation", value.new_rotation)}"
+    body = "${body}${json_opt_int("seqId", value.seq_id)}"
+    match value.seq_random_start {
+        .Some(flag) => { body = "${body}\"seqRandomStart\":${flag}," }
+        .None => {}
+    }
+    // Drop the trailing comma added per field (JSON.stringify has none).
+    let trimmed: str = if body.len() > 0u64 { body[0u64..body.len() - 1u64].clone() } else { body }
+    "{${trimmed}}"
+}
+
+priv fn loc_spawn_json(value: render.LocSpawn) -> str {
+    "{\"id\":${value.id},\"rotation\":${value.rotation},\"type\":${value.type_}}"
+}
+
+priv fn terrain_override_json(value: render.TerrainOverride) -> str {
+    let body: str = ""
+    body = "${body}${json_opt_int("overlay", value.overlay)}"
+    body = "${body}${json_opt_int("renderFlags", value.render_flags)}"
+    body = "${body}${json_opt_int("rotation", value.rotation)}"
+    body = "${body}${json_opt_int("shape", value.shape)}"
+    body = "${body}${json_opt_int("underlay", value.underlay)}"
+    let trimmed: str = if body.len() > 0u64 { body[0u64..body.len() - 1u64].clone() } else { body }
+    "{${trimmed}}"
+}
+
+priv fn parse_key_ints(key: str) -> Option<(i32, i32, i32)> {
+    let parts: Vec<str> = std.text.split(key, ",")
+    if parts.len() < 3u64 { return .None }
+    let x: i32 = match int_parse(parts[0u64].clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let y: i32 = match int_parse(parts[1u64].clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let level: i32 = match int_parse(parts[2u64].clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some((x, y, level))
+}
+
+priv fn int_parse(text: str) -> Option<i32> {
+    if text.len() == 0u64 { return .None }
+    let value: i32 = 0
+    let negative: bool = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if i == 0u64 && c == 45u8 {
+            negative = true
+        } else if c >= 48u8 && c <= 57u8 {
+            value = value * 10 + (c - 48u8).to_i32()
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    if negative { value = -value }
+    .Some(value)
+}
+
+priv fn is_integer(v: f64) -> bool {
+    v == v.to_i32().to_f64() && v.is_finite()
+}
+
+/// The runtime changes (loc overrides, spawned and added locs, terrain
+/// edits, replaced regions) that can affect this square's build, as key
+/// fields. The builder looks overrides/terrain/regions up by tile or
+/// region (order-free); spawns and extra locs are placed in arrival order.
+/// `None` when a change can't be placed: never cache that.
+pub fn scene_changes(input: render.loader.SdMapLoaderInput) -> Option<Vec<str>> {
+    let min_x: i32 = input.map_x * rs.scene.MAP_SQUARE_SIZE - 6
+    let min_y: i32 = input.map_y * rs.scene.MAP_SQUARE_SIZE - 6
+    let max_x: i32 = min_x + rs.scene.MAP_SQUARE_SIZE + 12
+    let max_y: i32 = min_y + rs.scene.MAP_SQUARE_SIZE + 12
+    let looked_up: Vec<str> = []
+    let placed: Vec<str> = []
+    for entry in input.loc_overrides.entries().view_of() {
+        let (x, y, level): (i32, i32, i32) = match parse_key_ints(entry.0.clone()) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if !is_integer(x.to_f64()) || !is_integer(y.to_f64()) || !is_integer(level.to_f64()) || level < 0 || level >= rs.scene.MAX_LEVELS {
+            return .None
+        }
+        let affects: bool = x >= min_x && x < max_x && y >= min_y && y < max_y
+        match (entry.1.move_to_x, entry.1.move_to_y) {
+            (.Some(mx), .Some(my)) => {
+                if mx >= min_x && mx < max_x && my >= min_y && my < max_y { affects = true }
+            }
+            (.Some(_), .None) => return .None,
+            (.None, .Some(_)) => return .None,
+            (.None, .None) => {}
+        }
+        if affects {
+            looked_up.push("o${entry.0}=${loc_override_json(entry.1.clone())}")
+        }
+    }
+    for entry in input.loc_spawns.entries().view_of() {
+        let (x, y, level): (i32, i32, i32) = match parse_key_ints(entry.0.clone()) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if level < 0 || level >= rs.scene.MAX_LEVELS {
+            return .None
+        }
+        if x >= min_x && x < max_x && y >= min_y && y < max_y {
+            placed.push("s${entry.0}=${loc_spawn_json(entry.1.clone())}")
+        }
+    }
+    for entry in input.terrain_overrides.entries().view_of() {
+        let (x, y, level): (i32, i32, i32) = match parse_key_ints(entry.0.clone()) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if level < 0 || level >= rs.scene.MAX_LEVELS {
+            return .None
+        }
+        if x >= min_x && x < max_x && y >= min_y && y < max_y {
+            looked_up.push("t${entry.0}=${terrain_override_json(entry.1.clone())}")
+        }
+    }
+    for loc in input.extra_locs.view_of() {
+        placed.push("x${loc.id},${loc.x},${loc.y},${loc.level},${loc.shape},${loc.rotation}")
+    }
+    for entry in input.map_region_replacements.entries().view_of() {
+        let region_id: i32 = entry.0
+        if region_id < 0 || region_id > 65535 {
+            return .None
+        }
+        let x: i32 = (region_id >> 8) * rs.scene.MAP_SQUARE_SIZE
+        let y: i32 = (region_id & 255) * rs.scene.MAP_SQUARE_SIZE
+        if x < max_x && x + rs.scene.MAP_SQUARE_SIZE > min_x && y < max_y && y + rs.scene.MAP_SQUARE_SIZE > min_y {
+            looked_up.push("r${region_id}=${region_hash(.Some(entry.1.terrain_data.clone()))}/${region_hash(entry.1.object_data.clone())}")
+        }
+    }
+    let sort_i: u64 = 1
+    while sort_i < looked_up.len() {
+        let current_change: str = looked_up[sort_i].clone()
+        let sort_j: u64 = sort_i
+        while sort_j > 0u64 && std.text.cmp(looked_up[sort_j - 1u64].clone(), current_change.clone()) == .Greater {
+            looked_up[sort_j] = looked_up[sort_j - 1u64].clone()
+            sort_j -= 1u64
+        }
+        looked_up[sort_j] = current_change
+        sort_i += 1u64
+    }
+    for change in placed.view_of() {
+        looked_up.push(change.clone())
+    }
+    .Some(looked_up)
+}
+
+/// Whole squares of the world map can be stored; the changes inside them
+/// are part of the key.
+pub fn is_cacheable(input: render.loader.SdMapLoaderInput) -> bool {
+    input.persistent_cache
+        && is_integer(input.map_x.to_f64())
+        && is_integer(input.map_y.to_f64())
+        && !input.door_only
+        && !input.loc_only
+        && !input.minimap_only
+        && input.instance.is_none()
+        && input.override_render_pos.is_none()
+        && input.extra_npcs.len() == 0u64
+        && scene_changes(input.clone()).is_some()
+}
+
+/// A build is storable only if its final pass hit no missing groups (those
+/// render as gaps), and while no config type has failed to decode in this
+/// worker: a failed type stays cached half-decoded, so its locs, NPCs or
+/// items are missing from the geometry, and a stored square would keep
+/// them missing after the decoder is fixed.
+pub fn should_store(complete: bool, has_data: bool, any_decode_failure: bool) -> bool {
+    complete && has_data && !any_decode_failure
+}
+
+/// FNV-1a (32-bit) as base36, as the original's cache-key hash.
+pub fn fnv(text: str) -> str {
+    let mut_h: i32 = -2128831035
+    let h: i32 = mut_h
+    let i: u64 = 0
+    while i < text.len() {
+        h = js.imul(h ^ text.byte(i).to_i32(), 16777619)
+    }
+    js.uint_to_string_radix(h.to_u32(), 36)
+}
+
+/// Between a square's own key and the hash of the runtime changes built
+/// into it.
+pub const CHANGED_MARKER: str = "~"
+
+/// "<cache identity>|<hash of every input that changes the output>".
+pub fn cache_key(info: rs.cache.CacheInfo, input: render.loader.SdMapLoaderInput, npcs_hash: str, definition_archive_key: str, custom_definition_key: str) -> str {
+    let prefix: str = "${info.game.value()}/${info.environment}/${info.name}/${info.revision}/${info.timestamp}/${info.size}/v${CACHE_FORMAT}"
+    "${prefix}|${square_key(input, npcs_hash, definition_archive_key, custom_definition_key)}"
+}
+
+priv fn json_field(value: str) -> str {
+    value.clone()
+}
+
+/// Everything but the cache itself that decides what a square's build
+/// looks like. HD-material and weather-ground key fields are dropped with
+/// those features.
+pub fn square_key(input: render.loader.SdMapLoaderInput, npcs_hash: str, definition_archive_key: str, custom_definition_key: str) -> str {
+    let fields: Vec<str> = [
+        "${input.map_x}",
+        "${input.map_y}",
+        "${input.max_level}",
+        "${input.load_npcs}",
+        "${input.smooth_terrain}",
+        "${input.minimize_draw_calls}",
+    ]
+    if input.far_only {
+        fields.push("\"farOnly:v2\"")
+    }
+    fields.push(if input.load_npcs { "\"${npcs_hash}\"" } else { "\"\"" })
+    if custom_definition_key.len() > 0u64 {
+        fields.push("\"customDefinitions:${custom_definition_key}\"")
+    }
+    if definition_archive_key.len() > 0u64 {
+        fields.push("\"definitionArchives:${definition_archive_key}\"")
+    }
+    let joined: str = ""
+    let first: bool = true
+    for field in fields.view_of() {
+        if first { first = false } else { joined = "${joined}," }
+        joined = "${joined}${field}"
+    }
+    let changes: Vec<str> = match scene_changes(input.clone()) {
+        .Some(list) => list,
+        .None => [],
+    }
+    let changed_part: str = if changes.len() > 0u64 {
+        let changes_json: str = "[${changes_json_array(changes.clone())}]"
+        "${CHANGED_MARKER}${hash53(changes_json)}"
+    } else { "" }
+    "${fnv("[${joined}]")}-${input.map_x},${input.map_y}${changed_part}"
+}
+
+priv fn changes_json_array(changes: Vec<str>) -> str {
+    let out: str = ""
+    let first: bool = true
+    for change in changes.view_of() {
+        if first { first = false } else { out = "${out}," }
+        out = "${out}\"${change}\""
+    }
+    out
+}
+
+/// What the keys of all changed builds of `key`'s square start with;
+/// `None` for an unchanged build.
+pub fn changed_variants(key: str) -> Option<str> {
+    let start: u64 = match try std.text.find(key, "|") {
+        .Ok(at) => at + 1u64,
+        .Err(_) => return .None,
+    }
+    match try std.text.find_from(key, CHANGED_MARKER, start) {
+        .Ok(end) => .Some(key[0u64..end + CHANGED_MARKER.len()].clone()),
+        .Err(_) => .None,
+    }
+}
+
+pub fn cache_prefix(key: str) -> str {
+    match try std.text.find(key, "|") {
+        .Ok(at) => key[0u64..at + 1u64].clone(),
+        .Err(_) => key.clone(),
+    }
+}
+
+/// Starts recording var reads on `vm`; pair with `end_var_read_recording`.
+/// The recorder type and the shared list live on `VarManager`
+/// (`rs.config.vartype`), whose `get_varbit`/`get_varp` report every
+/// read to all active recorders — the original's one-time
+/// `trackVarReads` monkey-patch as a consulted list. The list handle
+/// is `Shared`, so clones of the manager (the loaders' copies) report
+/// into the same sessions.
+pub fn begin_var_read_recording(vm: rs.config.vartype.VarManager) -> Shared<Mutex<rs.config.vartype.VarReadRecorder>> {
+    let recorder: Shared<Mutex<rs.config.vartype.VarReadRecorder>> = Shared.new_mutex(rs.config.vartype.VarReadRecorder.new())
+    vm.push_read_recorder(recorder.share())
+    recorder
+}
+
+/// Stops recording and returns the reads in first-read order.
+pub fn end_var_read_recording(vm: rs.config.vartype.VarManager, recorder: Shared<Mutex<rs.config.vartype.VarReadRecorder>>) -> Vec<(i32, i32, i32)> {
+    vm.pop_read_recorder()
+    recorder.with_mutex() { mut r => r.values() }
+}
+
+/// Registers `recorder` on `vm` (the original's one-time `trackVarReads`
+/// patch, split by recorder so concurrent builds stay independent).
+pub fn track_var_reads(vm: rs.config.vartype.VarManager, recorder: Shared<Mutex<rs.config.vartype.VarReadRecorder>>) {
+    vm.push_read_recorder(recorder.share())
+}
+
+pub fn var_reads_match(vm: rs.config.vartype.VarManager, reads: [(i32, i32, i32)]) -> bool {
+    for read in reads {
+        let current: i32 = if read.0 == 0 { vm.get_varbit(read.1) } else { vm.get_varp(read.1) }
+        if current != read.2 { return false }
+    }
+    true
+}
+
+/// A stored square: its packed build (head plus sections), the var reads
+/// it depended on, and its scene-chunk snapshots (metadata only;
+/// geometry stays in the packed sections).
+pub struct SquareEntry {
+    pub packed: render.loader.PackedSdMapData,
+    pub reads: Vec<(i32, i32, i32)>,
+    pub chunks: Option<Vec<render.loader.SceneChunkSnapshot>>,
+}
+
+@derive(bind.Pack)
+pub struct SquareEntryHead {
+    pub data_header: Vec<u8>,
+    pub reads: Vec<(i32, i32, i32)>,
+    pub chunks: Option<Vec<render.loader.SceneChunkSnapshot>>,
+}
+
+priv fn pack_entry_frame(entry: SquareEntry) -> Vec<u8> {
+    let packed: render.loader.WorkerResult = entry.packed.clone().pack()
+    let head = SquareEntryHead {
+        data_header: packed.header.clone(),
+        reads: entry.reads.clone(),
+        chunks: entry.chunks.clone(),
+    }
+    let head_bytes: Vec<u8> = []
+    bind.Pack.pack(head, mut head_bytes.items)
+    let frame: Vec<u8> = []
+    frame.push_u32_le(head_bytes.len().to_u32())
+    frame.push_bytes(head_bytes.view_of())
+    frame.push_bytes(packed.sections.view_of())
+    frame
+}
+
+priv fn unpack_entry_frame(bytes: [u8]) -> Option<SquareEntry> {
+    if bytes.len() < 4u64 { return .None }
+    let head_len: u64 = bytes[0u64].to_u64()
+        | (bytes[1u64].to_u64() << 8u64)
+        | (bytes[2u64].to_u64() << 16u64)
+        | (bytes[3u64].to_u64() << 24u64)
+    if 4u64 + head_len > bytes.len() { return .None }
+    let head_bytes: [u8] = bytes[4u64..4u64 + head_len]
+    let sections: [u8] = bytes[4u64 + head_len..bytes.len()]
+    let head: SquareEntryHead = match try bind.reader(head_bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try SquareEntryHead.unpack(head_bytes, mut reader) {
+                .Ok(h) => h,
+                .Err(_) => return .None,
+            }
+        }
+        .Err(_) => return .None,
+    }
+    let packed: render.loader.PackedSdMapData = match try render.loader.PackedSdMapData.decode(head.data_header.view_of(), sections.to_vec()) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    .Some(SquareEntry {
+        packed,
+        reads: head.reads,
+        chunks: head.chunks,
+    })
+}
+
+/// The original slices oversized views so IndexedDB clones don't retain
+/// whole buffers. Storage here copies exact framed bytes on write and
+/// the packed head references sections by offset, so entries are always
+/// compact; this reports no change.
+pub fn compact_square_geometry(packed: render.loader.PackedSdMapData) -> bool {
+    false
+}
+
+/// Every failure resolves to "no cache": map loading must never depend
+/// on storage.
+pub fn read_square(key: str) -> Option<SquareEntry> needs { host.Squares, host.Clock } {
+    let size: i32 = host.Squares.size(key.clone())
+    if size < 0 { return .None }
+    let bytes: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+    host.Squares.read(key.clone(), mut bytes)
+    let entry: SquareEntry = match unpack_entry_frame(bytes.view_of()) {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    host.Squares.touch(key.clone(), host.Clock.now_ms().to_i64())
+    .Some(entry)
+}
+
+/// Stores one square, purging other cache revisions' entries on first
+/// write of a prefix, dropping sibling variants, and evicting
+/// least-recently-used squares past `max_squares`. Every failure is
+/// swallowed: writing the cache must never break map loading.
+pub fn write_square(key: str, entry: SquareEntry, max_squares: i32, mut purged: std.Set<str>, now_ms: f64) needs { host.Squares } {
+    let frame: Vec<u8> = pack_entry_frame(entry)
+    host.Squares.write(key.clone(), frame.view_of(), now_ms.to_i64())
+    let prefix: str = cache_prefix(key.clone())
+    let keys: Vec<(str, i64)> = parse_square_keys(host.Squares.keys())
+    if !purged.contains_str(prefix.clone()) {
+        purged.insert(prefix.clone())
+        let kept: Vec<(str, i64)> = []
+        for k in keys.view_of() {
+            if std.text.starts_with(k.0.clone(), prefix.clone()) {
+                kept.push(k.clone())
+            } else {
+                host.Squares.remove(k.0.clone())
+            }
+        }
+        keys = kept
+    }
+    match changed_variants(key.clone()) {
+        .Some(variants) => {
+            let kept2: Vec<(str, i64)> = []
+            for k in keys.view_of() {
+                if k.0 != key && std.text.starts_with(k.0.clone(), variants.clone()) {
+                    host.Squares.remove(k.0.clone())
+                } else {
+                    kept2.push(k.clone())
+                }
+            }
+            keys = kept2
+        }
+        .None => {}
+    }
+    if keys.len().to_i32() > max_squares {
+        let excess: i32 = keys.len().to_i32() - max_squares
+        // Evict least-recently-used first, never the just-written square.
+        let sorted: Vec<(str, i64)> = keys.clone()
+        sort_by_last_used(mut sorted)
+        for k in sorted.view_of() {
+            if excess <= 0 { return }
+            if k.0 != key {
+                host.Squares.remove(k.0.clone())
+                excess -= 1
+            }
+        }
+    }
+}
+
+priv fn parse_square_keys(bytes: Vec<u8>) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    let at: u64 = 0u64
+    while at + 4u64 <= bytes.len() {
+        let len: u64 = bytes[at].to_u64()
+            | (bytes[at + 1u64].to_u64() << 8u64)
+            | (bytes[at + 2u64].to_u64() << 16u64)
+            | (bytes[at + 3u64].to_u64() << 24u64)
+        at += 4u64
+        if at + len + 8u64 > bytes.len() { return out }
+        let key: str = std.text.from_utf8_lossy(bytes[at..at + len])
+        at += len
+        let last_used: i64 = 0i64
+        let shift: u64 = 0u64
+        while shift < 8u64 {
+            last_used = last_used | ((bytes[at + shift].to_i64()) << (shift * 8u64).to_i64())
+            shift += 1u64
+        }
+        at += 8u64
+        out.push((key, last_used))
+    }
+    out
+}
+
+priv fn sort_by_last_used(mut keys: Vec<(str, i64)>) {
+    // Insertion sort by last-used ascending (key counts are small).
+    let i: u64 = 1u64
+    while i < keys.len() {
+        let current: (str, i64) = keys[i].clone()
+        let j: u64 = i
+        while j > 0u64 && keys[j - 1u64].1 > current.1 {
+            keys[j] = keys[j - 1u64].clone()
+            j -= 1u64
+        }
+        keys[j] = current
+        i += 1u64
+    }
+}

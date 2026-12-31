@@ -1,0 +1,1833 @@
+// Port of render/render/interact/check.ts: the world interaction pass that
+// builds the menu under the pointer (Walk here, actors, locs, ground items)
+// and dispatches left clicks. TS `host.x` is `r.x`; `host.osrsClient.x` is
+// `app.x` (second parameter). Menu entries carry data only (the original's
+// `onClick` closures are dropped — dispatch is `MenuState.invoke` /
+// `invoke_menu_handler` over the entry fields, and the click-cross wrapping
+// of `performWorldEntryAction`/`wrapExamineWithClickCross` happens in
+// `build_simple_menu_entries`). Plugin hooks are dropped with the plugins:
+// the ground-item name/target transforms and `shouldKeepWorldMenuOpen` keep
+// their off branches (identity / false).
+namespace render.render.interact
+
+/// OSRS adds no further player or NPC once the menu holds this many entries.
+const MAX_ACTOR_MENU_ENTRIES: i32 = 400
+
+/// RuneLite's checkClickbox leaves out locs and ground items more than this
+/// many tiles from the player on either axis, however far the world is
+/// drawn. NPCs and players have no such limit.
+pub const SCENERY_PICK_RANGE: i32 = 50
+
+/// A moving camera alone (following a running player, the orbit) re-runs the
+/// pass at most this often, a client cycle, rather than at the display's
+/// frame rate. A change the pass has not seen yet is kept, so the hover
+/// catches up within this time once the camera stops.
+pub const CAMERA_ONLY_PASS_INTERVAL_MS: f64 = 20.0
+
+/// Mutable state shared by the pass's entry builders.
+priv struct InteractionPassState {
+    /// Index of the Walk here entry in the entries vec (-1 = none yet).
+    pub walk_entry_index: i32 = -1,
+    /// The world view the player stands in (-1 = the main world).
+    pub aboard: i32 = -1,
+    /// The world the entries since `world_entries_from` were built for.
+    pub entries_world: i32 = -1,
+    /// Entries index the current world segment starts at.
+    pub world_entries_from: i32 = 0,
+    /// The fighting player, deferred until after the hit loop's other entries.
+    pub has_deferred_combat: bool = false,
+    pub deferred_combat_ecs: i32 = 0,
+    pub deferred_combat_tile_x: i32 = 0,
+    pub deferred_combat_tile_y: i32 = 0,
+}
+
+/// True when nothing the world menu depends on changed since the last pass:
+/// the pointer, the camera, the client cycle (the world itself only changes
+/// on cycles) and the menu. Without this the scene is raycast at the
+/// display's frame rate under a still pointer. A camera change alone counts
+/// once CAMERA_ONLY_PASS_INTERVAL_MS has passed since the last pass.
+pub fn render.WebGLOsrsRenderer.is_interaction_pass_unchanged(mut r: render.WebGLOsrsRenderer, mut app: game.App, mouse_x: f64, mouse_y: f64, clicked: bool, now_ms: f64) -> bool needs { host.Clock } {
+    let client_cycle: i32 = network.server_connection.timing.get_client_cycle(mut app)
+    let menu_open: bool = app.menu_open
+    if !r.last_interaction_pass_seen {
+        r.last_interaction_pass_seen = true
+        r.last_interaction_camera = Vec.filled(18u64, 0.0f32)
+        r.last_interaction_pass_time_ms = 0.0
+        r.last_interaction_mouse_x = mouse_x
+        r.last_interaction_mouse_y = mouse_y
+        r.last_interaction_client_cycle = client_cycle
+        r.last_interaction_menu_open = menu_open
+    }
+    let unchanged: bool = !clicked && r.last_interaction_mouse_x == mouse_x && r.last_interaction_mouse_y == mouse_y && r.last_interaction_client_cycle == client_cycle && r.last_interaction_menu_open == menu_open
+    let camera: game.Camera = app.camera.clone()
+    let camera_changed: bool = false
+    if r.last_interaction_camera.len() >= 18 {
+        camera_changed = r.last_interaction_camera[16] != camera.projection_matrix.m[0] || r.last_interaction_camera[17] != camera.projection_matrix.m[5]
+        let i: u64 = 0
+        while i < 16 && !camera_changed {
+            camera_changed = r.last_interaction_camera[i] != camera.view_matrix.m[i]
+            i += 1
+        }
+    } else {
+        camera_changed = true
+    }
+    if unchanged && camera_changed && now_ms - r.last_interaction_pass_time_ms < CAMERA_ONLY_PASS_INTERVAL_MS {
+        return true
+    }
+    if camera_changed {
+        if r.last_interaction_camera.len() < 18 {
+            r.last_interaction_camera = Vec.filled(18u64, 0.0f32)
+        }
+        let i: u64 = 0
+        while i < 16 {
+            r.last_interaction_camera[i] = camera.view_matrix.m[i]
+            i += 1
+        }
+        r.last_interaction_camera[16] = camera.projection_matrix.m[0]
+        r.last_interaction_camera[17] = camera.projection_matrix.m[5]
+        unchanged = false
+    }
+    r.last_interaction_mouse_x = mouse_x
+    r.last_interaction_mouse_y = mouse_y
+    r.last_interaction_client_cycle = client_cycle
+    r.last_interaction_menu_open = menu_open
+    if !unchanged {
+        r.last_interaction_pass_time_ms = now_ms
+    }
+    unchanged
+}
+
+/// OSRS draws one actor per tile centre, so a stack is in the menu once: the
+/// drawn actor lists its tile-mates, which are never hit on their own.
+/// Owners are player ECS indices, and NPCs as -1 - server id.
+fn claim_stacked_tile(mut owners: std.Map<i32, i32>, world_sub_x: i32, world_sub_y: i32, owner: i32) -> bool {
+    let key: i32 = js.shl(js.sar(world_sub_x, 7), 15) | js.sar(world_sub_y, 7)
+    match owners.get_cloned(key) {
+        .Some(current) => current == owner,
+        .None => {
+            owners.insert(key, owner)
+            true
+        }
+    }
+}
+
+/// `String(name).replace(/<[^>]*>/g, "").trim().toLowerCase()`.
+fn normalize_player_name(name: str) -> str {
+    let out: str = "".clone()
+    let in_tag: bool = false
+    for ch in name.chars() {
+        if in_tag {
+            if ch == 62 {
+                in_tag = false
+            }
+        } else if ch == 60 {
+            in_tag = true
+        } else {
+            out.push_scalar(ch)
+        }
+    }
+    std.text.lower(out.trim())
+}
+
+fn opt_i32_str(value: Option<i32>) -> str {
+    match value {
+        .Some(v) => "${v}".clone(),
+        .None => "".clone(),
+    }
+}
+
+fn menu_tile_of(tile: render.render.terrain.TerrainTile) -> rs.MenuTile {
+    rs.MenuTile { tile_x: tile.tile_x, tile_y: tile.tile_y, plane: .Some(tile.plane) }
+}
+
+/// The cached active spell's runes as menu metadata.
+fn spell_runes_of(r: render.WebGLOsrsRenderer) -> Vec<rs.SpellRune> {
+    let runes: Vec<rs.SpellRune> = []
+    match r.cached_active_spell.clone() {
+        .Some(active) => {
+            for rune in active.runes.view_of() {
+                runes.push(rs.SpellRune { item_id: rune.item_id, quantity: rune.quantity })
+            }
+        }
+        .None => {}
+    }
+    runes
+}
+
+fn add_player_menu_entries(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut entries: Vec<rs.OsrsMenuEntry>, pass: InteractionPassState, ecs_index: i32, world_tile_x: i32, world_tile_y: i32, selected_item_name: str, has_active_spell: bool) {
+    let idx: i32 = ecs_index
+    if idx < 0 {
+        return
+    }
+    // OSRS stops adding actors at 400 entries.
+    if entries.len().to_i32() >= MAX_ACTOR_MENU_ENTRIES {
+        return
+    }
+    let sid: i32 = match app.player_ecs.get_server_id_for_index(idx) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let my_id: i32 = app.controlled_player_server_id
+    if sid == my_id {
+        return
+    }
+    let display_name: str = match app.player_ecs.get_name(idx) {
+        .Some(name) => name,
+        .None => "".clone(),
+    }
+    let player_label: str = if display_name.is_empty() { "Player".clone() } else { display_name.clone() }
+    let base_x: i32 = app.client_state.base_x
+    let base_y: i32 = app.client_state.base_y
+    let local_x: i32 = world_tile_x - base_x
+    let local_y: i32 = world_tile_y - base_y
+    let player_plane: i32 = app.player_ecs.get_level(idx)
+    let target_combat_level: i32 = app.player_ecs.get_combat_level(idx)
+    let target_team: i32 = app.player_ecs.get_team(idx)
+    let local_ecs_index: Option<i32> = app.player_ecs.get_index_for_server_id(my_id)
+    let local_combat_level_from_ecs: i32 = match local_ecs_index {
+        .Some(li) => app.player_ecs.get_combat_level(li),
+        .None => 0,
+    }
+    let local_combat_level: i32 = if local_combat_level_from_ecs > 0 { local_combat_level_from_ecs } else { app.client_state.local_player_combat_level }
+    // Plain name for PLAYER menu rows; the level label is appended for the
+    // Walk here row, whose target type carries no level of its own.
+    let player_walk_label: str = render.format_player_combat_label(player_label.clone(), local_combat_level, target_combat_level)
+    let local_team: i32 = match local_ecs_index {
+        .Some(li) => app.player_ecs.get_team(li),
+        .None => 0,
+    }
+    // The server enables attacks through PvP zones or an active player option.
+    let attack_option_entry: bool = match app.client_state.player_options.get_cloned(1) {
+        .Some(e) => e.option == "Attack",
+        .None => false,
+    }
+    let can_attack_players: bool = app.var_manager.get_varbit(common.VARBIT_IN_WILDERNESS) == 1 || attack_option_entry
+    let target_is_clan_member: bool = {
+        let normalized: str = normalize_player_name(player_label.clone())
+        !normalized.is_empty() && r.cached_clan_member_names.contains(normalized)
+    }
+    // When hovering a player, Walk here target becomes the player's label.
+    if pass.walk_entry_index >= 0 && pass.walk_entry_index.to_u64() < entries.len() {
+        entries[pass.walk_entry_index.to_u64()].target_name = "<col=ffffff>${player_walk_label}".clone()
+    }
+    // Item selection: Use only.
+    if app.client_state.is_item_selected == 1 {
+        let item_name: str = if !selected_item_name.is_empty() { selected_item_name.clone() } else { "Item ${app.client_state.selected_item_id}".clone() }
+        entries.push(rs.OsrsMenuEntry {
+            option: "Use".clone(),
+            target_id: -1,
+            target_type: .Player,
+            target_name: "${item_name} -> ${player_label}".clone(),
+            target_level: target_combat_level,
+            map_x: .Some(local_x),
+            map_y: .Some(local_y),
+            player_server_id: .Some(sid),
+            tile: .Some(rs.MenuTile { tile_x: world_tile_x, tile_y: world_tile_y, plane: .Some(player_plane) }),
+        })
+        return
+    }
+    // Spell selection: Cast only when targetable.
+    if app.client_state.is_spell_selected {
+        if has_active_spell {
+            match r.cached_active_spell.clone() {
+                .Some(active) => {
+                    if widgets.can_target_player(active.target_mask) {
+                        entries.push(rs.OsrsMenuEntry {
+                            option: if active.action_name.is_empty() { "Cast".clone() } else { active.action_name.clone() },
+                            target_id: -1,
+                            target_type: .Player,
+                            target_name: "${active.spell_name} -> ${player_label}".clone(),
+                            target_level: target_combat_level,
+                            map_x: .Some(local_x),
+                            map_y: .Some(local_y),
+                            player_server_id: .Some(sid),
+                            spell_cast: .Some(rs.SpellCastMetadata {
+                                spell_id: active.spell_id,
+                                spell_name: active.spell_name.clone(),
+                                spell_level: .Some(active.spell_level),
+                                runes: spell_runes_of(r),
+                                player_server_id: .Some(sid),
+                            }),
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+        return
+    }
+    let built: Vec<rs.OsrsMenuEntry> = build_player_action_entries(mut app, PlayerActionContext {
+        sid,
+        player_label: player_label.clone(),
+        target_combat_level,
+        local_combat_level,
+        target_team,
+        local_team,
+        target_is_clan_member,
+        can_attack_players,
+        show_trade_option: .Some(app.var_manager.get_varbit(common.VARBIT_TRADE_OPTION_DISABLED) == 0),
+        local_x,
+        local_y,
+    })
+    for entry in built.view_of() {
+        entries.push(entry.clone())
+    }
+}
+
+fn add_npc_menu_entries(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut entries: Vec<rs.OsrsMenuEntry>, npc_type_id: i32, npc_server_id: i32, npc_ecs_id: i32, world_tile_x: i32, world_tile_y: i32, selected_item_name: str, has_active_spell: bool) needs { host.Cache, host.Log, host.Clock } {
+    let sid: i32 = npc_server_id
+    let ecs_id: i32 = npc_ecs_id
+    if sid <= 0 || ecs_id <= 0 {
+        return
+    }
+    if entries.len().to_i32() >= MAX_ACTOR_MENU_ENTRIES {
+        return
+    }
+    let base_x: i32 = app.client_state.base_x
+    let base_y: i32 = app.client_state.base_y
+    // The pick carries the cache type; a server type customisation lives on
+    // the NPC's synthetic ECS type for that same base. The menu shows the
+    // customised type under the cache id.
+    let ecs_type_id: i32 = app.npc_ecs.get_npc_type_id(ecs_id)
+    let base_id: i32 = app.npc_type_loader.overrides.base_npc_type_id(npc_type_id)
+    let npc_type: rs.config.npctype.NpcType = app.npc_type_loader.load_cloned(npc_type_id) catch { _ => return }
+    if ecs_type_id != base_id && app.npc_type_loader.overrides.base_npc_type_id(ecs_type_id) == base_id {
+        match try app.npc_type_loader.load_cloned(ecs_type_id) {
+            .Ok(custom) => {
+                let custom: rs.config.npctype.NpcType = custom
+                custom.id = base_id
+                npc_type = custom
+            }
+            .Err(_) => {}
+        }
+    }
+    if npc_type.transforms.is_some() {
+        let transform_src: rs.config.npctype.NpcType = npc_type.clone()
+        let transformed_opt: Option<rs.config.npctype.NpcType> = app.npc_type_loader.load_transformed(mut transform_src, app.var_manager) catch { _ => .None }
+        match transformed_opt {
+            .Some(t) => npc_type = t,
+            .None => return,
+        }
+    }
+    if npc_type.name == "null" && !app.debug_id {
+        return
+    }
+    // A non-interactable NPC adds nothing to the menu, not even Examine.
+    if !npc_type.is_interactable && !app.debug_id {
+        return
+    }
+    if npc_type.is_follower && app.client_state.follower_index != sid {
+        return
+    }
+    let local_x: i32 = world_tile_x - base_x
+    let local_y: i32 = world_tile_y - base_y
+    let npc_plane: i32 = app.npc_ecs.get_level(ecs_id)
+    let is_follower_low_priority: bool = npc_type.low_priority_follower_ops && app.client_state.follower_ops_low_priority
+    // OSRS: For followers with low priority, insert Examine first (opcode 1003).
+    if is_follower_low_priority {
+        entries.push(rs.OsrsMenuEntry {
+            option: "Examine".clone(),
+            target_id: npc_type.id,
+            target_type: .Npc,
+            npc_server_id: .Some(sid),
+            target_name: npc_type.name.clone(),
+            target_level: npc_type.combat_level,
+            map_x: .Some(local_x),
+            map_y: .Some(local_y),
+        })
+    }
+    // set_hide_npc_actions: no Use, Cast, actions or Attack; Examine stays
+    // unless a spell is selected or a low-priority follower already added it.
+    if app.npc_ops_visibility.hidden {
+        if game.npc_examine_visible_while_hidden(app.client_state.is_spell_selected, is_follower_low_priority) {
+            entries.push(rs.OsrsMenuEntry {
+                option: "Examine".clone(),
+                target_id: npc_type.id,
+                target_type: .Npc,
+                npc_server_id: .Some(sid),
+                target_name: npc_type.name.clone(),
+                target_level: npc_type.combat_level,
+                map_x: .Some(local_x),
+                map_y: .Some(local_y),
+            })
+        }
+        return
+    }
+    // Item selection: Use only (opcode 7), except follower examine above remains.
+    if app.client_state.is_item_selected == 1 {
+        let item_name: str = if !selected_item_name.is_empty() { selected_item_name.clone() } else { "Item ${app.client_state.selected_item_id}".clone() }
+        entries.push(rs.OsrsMenuEntry {
+            option: "Use".clone(),
+            target_id: npc_type.id,
+            target_type: .Npc,
+            npc_server_id: .Some(sid),
+            target_name: "${item_name} -> ${npc_type.name}".clone(),
+            target_level: npc_type.combat_level,
+            map_x: .Some(local_x),
+            map_y: .Some(local_y),
+            tile: .Some(rs.MenuTile { tile_x: world_tile_x, tile_y: world_tile_y, plane: .Some(npc_plane) }),
+        })
+        return
+    }
+    // Spell selection: Cast only when targetable (opcode 8).
+    if app.client_state.is_spell_selected {
+        if has_active_spell {
+            match r.cached_active_spell.clone() {
+                .Some(active) => {
+                    if widgets.can_target_npc(active.target_mask) {
+                        entries.push(rs.OsrsMenuEntry {
+                            option: if active.action_name.is_empty() { "Cast".clone() } else { active.action_name.clone() },
+                            target_id: npc_type.id,
+                            target_type: .Npc,
+                            npc_server_id: .Some(sid),
+                            target_name: "${active.spell_name} -> ${npc_type.name}".clone(),
+                            target_level: npc_type.combat_level,
+                            map_x: .Some(local_x),
+                            map_y: .Some(local_y),
+                            spell_cast: .Some(rs.SpellCastMetadata {
+                                spell_id: active.spell_id,
+                                spell_name: active.spell_name.clone(),
+                                spell_level: .Some(active.spell_level),
+                                runes: spell_runes_of(r),
+                                npc_server_id: .Some(sid),
+                                map_x: .Some(local_x),
+                                map_y: .Some(local_y),
+                            }),
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+        return
+    }
+    let enabled_ops: Option<i32> = app.npc_ecs.get_enabled_ops(ecs_id)
+    let dup_opt: Option<rs.config.vartype.VarManager> = .Some(app.var_manager.duplicate())
+    let actions: Vec<Option<str>> = game.menu.get_npc_menu_actions(npc_type.clone(), dup_opt, enabled_ops)
+    match move dup_opt {
+        .Some(vm) => rs.config.vartype.VarManager.release(move vm),
+        .None => {}
+    }
+    // The NPC 'Attack' options setting moves only Attack: a higher-level
+    // NPC's other options (Pickpocket, Talk-to) stay the left click.
+    let follower_deprioritized: bool = is_follower_low_priority
+    // Tag / Tag-All sit under the NPC's own ops (inserted before them).
+    game.menu.client_owned_ops.append_npc_client_ops(mut entries, game.menu.client_owned_ops.ClientOpNpcInput {
+        uid: sid,
+        type_id: npc_type.id,
+        name: npc_type.name.clone(),
+        combat_level: npc_type.combat_level,
+        local_x,
+        local_y,
+        tile_x: world_tile_x,
+        tile_y: world_tile_y,
+        plane: npc_plane,
+    }, mut app)
+    // OSRS: Non-attack options first (4..0).
+    let action_idx: i32 = 4
+    while action_idx >= 0 {
+        let option: Option<str> = if action_idx.to_u64() < actions.len() { actions[action_idx.to_u64()].clone() } else { .None }
+        match option.clone() {
+            .Some(opt) => {
+                if std.text.lower(opt.clone()) != "attack" {
+                    entries.push(rs.OsrsMenuEntry {
+                        option: opt.clone(),
+                        target_id: npc_type.id,
+                        target_type: .Npc,
+                        npc_server_id: .Some(sid),
+                        target_name: npc_type.name.clone(),
+                        target_level: npc_type.combat_level,
+                        map_x: .Some(local_x),
+                        map_y: .Some(local_y),
+                        action_index: .Some(action_idx),
+                        deprioritized: follower_deprioritized,
+                    })
+                }
+            }
+            .None => {}
+        }
+        action_idx -= 1
+    }
+    // OSRS: Attack options after non-attack (4..0) with npcAttackOption deprioritization.
+    let action_idx: i32 = 4
+    while action_idx >= 0 {
+        let option: Option<str> = if action_idx.to_u64() < actions.len() { actions[action_idx.to_u64()].clone() } else { .None }
+        match option.clone() {
+            .Some(opt) => {
+                if std.text.lower(opt.clone()) == "attack" && app.client_state.npc_attack_option != 3 {
+                    let attack_option: i32 = app.client_state.npc_attack_option
+                    let deprioritized: bool = false
+                    if attack_option == 1 {
+                        deprioritized = true
+                    } else if attack_option == 0 {
+                        deprioritized = npc_type.combat_level > app.client_state.local_player_combat_level
+                    }
+                    entries.push(rs.OsrsMenuEntry {
+                        option: opt.clone(),
+                        target_id: npc_type.id,
+                        target_type: .Npc,
+                        npc_server_id: .Some(sid),
+                        target_name: npc_type.name.clone(),
+                        target_level: npc_type.combat_level,
+                        map_x: .Some(local_x),
+                        map_y: .Some(local_y),
+                        action_index: .Some(action_idx),
+                        deprioritized,
+                    })
+                }
+            }
+            .None => {}
+        }
+        action_idx -= 1
+    }
+    // OSRS: Examine at the bottom for non-followers / normal priority followers.
+    if !is_follower_low_priority {
+        entries.push(rs.OsrsMenuEntry {
+            option: "Examine".clone(),
+            target_id: npc_type.id,
+            target_type: .Npc,
+            npc_server_id: .Some(sid),
+            target_name: npc_type.name.clone(),
+            target_level: npc_type.combat_level,
+            map_x: .Some(local_x),
+            map_y: .Some(local_y),
+        })
+    }
+}
+
+/// A boat's own options (Board, Attack, Examine), once however much of it is
+/// under the pointer.
+fn add_world_entity_entries(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut entries: Vec<rs.OsrsMenuEntry>, pass: InteractionPassState, we_index: i32, map_x: i32, map_y: i32) needs { host.Cache, host.Log, host.Clock } {
+    if r.cached_world_entity_ids.contains(we_index) {
+        return
+    }
+    r.cached_world_entity_ids.insert(we_index)
+    let entity: Option<game.worldview.WorldEntity> = app.world_view_manager.get_world_entity(we_index)
+    let we_type: Option<rs.config.worldentitytype.WorldEntityType> = match entity.clone() {
+        .Some(e) => {
+            if e.config_id < 0 {
+                .None
+            } else {
+                match move app.world_entity_type_loader {
+                    .Some(loader) => {
+                        let loaded: Option<rs.config.worldentitytype.WorldEntityType> = match try loader.load_cloned(e.config_id) {
+                            .Ok(v) => .Some(v),
+                            .Err(_) => .None,
+                        }
+                        app.world_entity_type_loader = .Some(move loader)
+                        loaded
+                    }
+                    .None => {
+                        app.world_entity_type_loader = .None
+                        .None
+                    }
+                }
+            }
+        }
+        .None => .None,
+    }
+    // An item or spell in hand leaves them out, as the client does for a spell.
+    let (entity, we_type): (game.worldview.WorldEntity, rs.config.worldentitytype.WorldEntityType) = match (entity, we_type) {
+        (.Some(e), .Some(t)) => {
+            if app.client_state.is_item_selected == 1 || app.client_state.is_spell_selected {
+                return
+            }
+            (e, t)
+        }
+        _ => return,
+    }
+    let index: i32 = we_type.actions.len().to_i32() - 1
+    while index >= 0 {
+        let action_opt: Option<str> = if index.to_u64() < we_type.actions.len() { we_type.actions[index.to_u64()].clone() } else { .None }
+        let option: str = match action_opt {
+            .Some(v) => v,
+            .None => {
+                index -= 1
+                continue
+            }
+        }
+        if !entity.is_action_enabled_at(index) {
+            index -= 1
+            continue
+        }
+        if we_index == pass.aboard {
+            if std.text.lower(option.clone()) != "board" {
+                index -= 1
+                continue
+            }
+            option = "Disembark".clone()
+        }
+        entries.push(rs.OsrsMenuEntry {
+            option,
+            target_id: we_index,
+            target_type: .WorldEntity,
+            target_name: we_type.name.clone(),
+            target_level: -1,
+            map_x: .Some(map_x),
+            map_y: .Some(map_y),
+            opcode: .Some(ui.menu.MenuOpcode.Custom.value()),
+        })
+        index -= 1
+    }
+    if we_index == pass.aboard {
+        return
+    }
+    entries.push(rs.OsrsMenuEntry {
+        option: "Examine".clone(),
+        target_id: we_index,
+        target_type: .WorldEntity,
+        target_name: we_type.name.clone(),
+        target_level: -1,
+        map_x: .Some(map_x),
+        map_y: .Some(map_y),
+        // Unlike the other options this one names the config, not the boat.
+        opcode: .Some(ui.menu.MenuOpcode.ExamineWorldEntity.value()),
+    })
+}
+
+/// Drop the entries built for the previous world when the hit world changes:
+/// what stands on another boat may add only what that boat and the server's
+/// mode allow.
+fn enter_world(mut app: game.App, mut entries: Vec<rs.OsrsMenuEntry>, mut pass: InteractionPassState, world_id: i32) needs { host.Cache, host.Log, host.Clock } {
+    let i: i32 = entries.len().to_i32() - 1
+    while i >= pass.world_entries_from {
+        let entry: rs.OsrsMenuEntry = entries[i.to_u64()].clone()
+        let examine: bool = entry.option == "Examine"
+        let permitted: bool = match try game.worldview.is_menu_entry_permitted_in_world(mut app, pass.entries_world, pass.aboard, entry.target_type, examine) {
+            .Ok(v) => v,
+            .Err(_) => true,
+        }
+        if !permitted {
+            let _removed: rs.OsrsMenuEntry = entries.remove(i.to_u64()) catch { _ => entry.clone() }
+        }
+        i -= 1
+    }
+    pass.world_entries_from = entries.len().to_i32()
+    pass.entries_world = world_id
+}
+
+/// A picked menu entry converted for the Choose Option overlay state.
+fn overlay_entry_of(entry: ui.menu.SimpleMenuEntry) -> widgets.gl.MenuEntry {
+    let sub_entries: Vec<widgets.gl.MenuEntry> = []
+    match entry.sub_entries.clone() {
+        .Some(subs) => {
+            for sub in subs.view_of() {
+                sub_entries.push(overlay_entry_of(sub.clone()))
+            }
+        }
+        .None => {}
+    }
+    widgets.gl.MenuEntry {
+        option: entry.option.clone(),
+        option_text: entry.option_text.clone(),
+        target: match entry.target.clone() {
+            .Some(t) => t,
+            .None => "".clone(),
+        },
+        menu_state_index: entry.menu_state_index,
+        sub_entries,
+    }
+}
+
+pub fn render.WebGLOsrsRenderer.check_interactions(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { gl.Gl, host.Cache, host.Clock, host.Dom, host.Log, host.Net, host.Storage, host.Random, host.Http, host.Jobs, host.Audio, host.Timer } {
+    let mouse_x: f64 = app.input_manager.get_interaction_mouse_x()
+    let mouse_y: f64 = app.input_manager.get_interaction_mouse_y()
+    let is_mouse_down: bool = app.input_manager.drag_x != -1.0 || app.input_manager.drag_y != -1.0
+    let pick_x: f64 = app.input_manager.pick_x
+    let pick_y: f64 = app.input_manager.pick_y
+    let picked: bool = pick_x != -1.0 && pick_y != -1.0
+    let left_click_x: f64 = app.input_manager.left_click_x
+    let left_click_y: f64 = app.input_manager.left_click_y
+    let left_clicked: bool = left_click_x != -1.0 && left_click_y != -1.0
+    if r.is_interaction_pass_unchanged(mut app, mouse_x, mouse_y, picked || left_clicked || is_mouse_down, host.Clock.now_ms()) {
+        return
+    }
+    let frame_count: i32 = r.stats.frame_count
+    r.last_interaction_raycast_hit_count = 0
+    r.last_interaction_menu_option_count = 0
+    let raycast_hit_count: i32 = 0
+    // Touch-menu rules follow the main pointer, not touch hardware: a
+    // mouse-driven PC with a touchscreen reports maxTouchPoints > 0, and
+    // treating it as a phone dropped right-clicks and kept stale menus open.
+    let touch_menu: bool = common.utils.DeviceInfo.capture().coarse_pointer
+    let menu_cooldown: i32 = if touch_menu { 50 } else { 10 }
+    if menu_cooldown_blocks_pass(MenuCooldownInput {
+        mouse_x: mouse_x.to_i32(),
+        mouse_y: mouse_y.to_i32(),
+        frame_count,
+        menu_opened_frame: app.menu_opened_frame,
+        cooldown_frames: menu_cooldown,
+        left_clicked,
+        picked,
+        touch: touch_menu,
+    }) {
+        if mouse_x == -1.0 || mouse_y == -1.0 {
+            r.clear_interact_highlight_hover_target()
+        } else {
+            // Nothing was built during the cooldown: run again as soon as it ends.
+            r.last_interaction_pass_seen = false
+        }
+        return
+    }
+    // Don't auto close menu on touch devices.
+    if app.menu_open && !picked && !is_mouse_down && touch_menu {
+        return
+    }
+    // Mobile layout turns hover tooltips off.
+    if !app.menu_open && !picked && !left_clicked && !app.tooltips {
+        app.close_menu()
+        r.clear_interact_highlight_hover_target()
+        return
+    }
+    let using_pinned_menu: bool = app.menu_open && match app.menu_pinned_entries.clone() {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    // PERF: Reuse cached array and copy entries in-place instead of .slice().
+    let menu_entries: Vec<rs.OsrsMenuEntry> = std.mem.take(mut r.cached_menu_entries)
+    menu_entries.clear()
+    if using_pinned_menu {
+        match app.menu_pinned_entries.clone() {
+            .Some(pinned) => {
+                for entry in pinned.view_of() {
+                    menu_entries.push(entry.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    let has_active_spell: bool = app.client_state.is_spell_selected
+    // PERF: Reuse cached spell object instead of creating new one each frame.
+    if has_active_spell {
+        let active: render.CachedActiveSpell = match r.cached_active_spell.clone() {
+            .Some(a) => a,
+            .None => render.CachedActiveSpell {
+                spell_id: 0,
+                spell_name: "".clone(),
+                action_name: "".clone(),
+                spell_level: 0,
+                runes: [],
+                target_mask: 0,
+            },
+        }
+        active.spell_id = app.client_state.selected_spell_id
+        active.spell_name = app.client_state.selected_spell_name.clone()
+        active.action_name = app.client_state.selected_spell_action_name.clone()
+        active.spell_level = app.client_state.selected_spell_level
+        active.runes.clear()
+        for rune in app.client_state.selected_spell_runes.view_of() {
+            active.runes.push(render.SpellRune { item_id: rune.item_id, quantity: rune.quantity, name: rune.name.clone() })
+        }
+        active.target_mask = app.client_state.selected_spell_target_mask
+        r.cached_active_spell = .Some(active)
+    }
+    // World "Use" targeting is driven by ClientState.isItemSelected.
+    let has_selected_item: bool = app.client_state.is_item_selected == 1 && app.client_state.selected_item_id > 0
+    let _ = has_selected_item
+    let selected_item_name: str = app.client_state.selected_spell_name.clone()
+    let anchor_x: f64 = if picked { pick_x } else { mouse_x }
+    let anchor_y: f64 = if picked { pick_y } else { mouse_y }
+    let anchor_in_scene_viewport: bool = app.camera.contains_screen_point(anchor_x, anchor_y)
+    // Only build world menu entries when the mouse is NOT over an
+    // interactive widget (resizable mode layers widgets over the viewport).
+    let mouse_in_ui_region: bool = r.is_mouse_in_ui_region(mut app, anchor_x, anchor_y)
+    let mouse_over_widget: bool = if anchor_x != -1.0 && anchor_y != -1.0 {
+        app.is_point_over_widget(anchor_x, anchor_y)
+    } else {
+        false
+    }
+    // Build world menu entries only with no pinned menu and no UI capture.
+    if !using_pinned_menu && !mouse_in_ui_region && !mouse_over_widget {
+        // Base menu always starts with Cancel.
+        menu_entries.push(rs.OsrsMenuEntry {
+            option: "Cancel".clone(),
+            target_id: -1,
+            target_type: .None,
+            target_name: "".clone(),
+            target_level: -1,
+        })
+    }
+    // RuneLite's getSelectedSceneTile: the scene tile under the mouse (kept while a menu is open).
+    if !using_pinned_menu {
+        app.selected_scene_tile = .None
+    }
+    let pass: InteractionPassState = InteractionPassState { world_entries_from: menu_entries.len().to_i32() }
+    if !using_pinned_menu && !mouse_in_ui_region && !mouse_over_widget && anchor_in_scene_viewport {
+        r.cached_loc_ids.clear()
+        r.cached_world_entity_ids.clear()
+        r.cached_obj_ids.clear()
+        r.cached_npc_ids.clear()
+        r.cached_player_ids.clear()
+        r.cached_stacked_tile_owners.clear()
+        let hovered_tile: Option<rs.MenuTile> = app.hovered_tile.clone()
+        // Add Walk here only when no item/spell is selected.
+        let base_x: i32 = app.client_state.base_x
+        let base_y: i32 = app.client_state.base_y
+        let anchor_tile: Option<render.render.terrain.TerrainTile> = r.compute_tile_at(mut app, anchor_x, anchor_y)
+        app.selected_scene_tile = match anchor_tile.clone() {
+            .Some(t) => .Some(menu_tile_of(t)),
+            .None => .None,
+        }
+        if app.client_state.is_item_selected == 0 && !app.client_state.is_spell_selected {
+            let walk_tile: Option<render.render.terrain.TerrainTile> = match anchor_tile.clone() {
+                .Some(t) => .Some(t),
+                .None => match app.menu_tile.clone() {
+                    .Some(m) => .Some(render.render.terrain.TerrainTile { tile_x: m.tile_x, tile_y: m.tile_y, plane: match m.plane {
+                        .Some(p) => p,
+                        .None => 0,
+                    } }),
+                    .None => match hovered_tile.clone() {
+                        .Some(m) => .Some(render.render.terrain.TerrainTile { tile_x: m.tile_x, tile_y: m.tile_y, plane: match m.plane {
+                            .Some(p) => p,
+                            .None => 0,
+                        } }),
+                        .None => .None,
+                    },
+                },
+            }
+            let (tile_x, tile_y): (i32, i32) = match walk_tile.clone() {
+                .Some(t) => (t.tile_x, t.tile_y),
+                .None => (0, 0),
+            }
+            let local_x: i32 = tile_x - base_x
+            let local_y: i32 = tile_y - base_y
+            // At a helm the sea is in heading mode: the tile's option is
+            // "Set heading", and it's the left-click above any loc under the
+            // cursor (the sail cloth included), as live.
+            let heading: bool = tile_x > 0 && tile_y > 0 && app.is_heading_tile(tile_x, tile_y)
+            pass.walk_entry_index = menu_entries.len().to_i32()
+            menu_entries.push(rs.OsrsMenuEntry {
+                option: if heading { "Set heading".clone() } else { "Walk here".clone() },
+                target_id: -1,
+                target_type: .None,
+                target_name: "".clone(),
+                target_level: -1,
+                map_x: .Some(local_x),
+                map_y: .Some(local_y),
+                tile: match walk_tile.clone() {
+                    .Some(t) => .Some(menu_tile_of(t)),
+                    .None => .None,
+                },
+                swap_pinned: heading,
+            })
+            game.menu.client_owned_ops.append_tile_client_ops(mut menu_entries, match walk_tile.clone() {
+                .Some(t) => .Some(game.menu.client_owned_ops.ClientOpTileInput { tile_x: t.tile_x, tile_y: t.tile_y, plane: .Some(t.plane) }),
+                .None => .None,
+            }, mut app)
+        }
+        let ray_opt: Option<game.math.Ray> = r.screen_to_ray(app, anchor_x, anchor_y)
+        // Scene interactions are filtered by the current client plane
+        // (raw server plane), not the bridge-promoted render plane.
+        let interaction_plane: i32 = r.get_player_raw_plane(mut app)
+        let raycast_hits: Vec<game.scene.SceneRaycastHit> = match ray_opt.clone() {
+            .Some(ray) => match move r.scene_raycaster {
+                .Some(raycaster) => {
+                    let hits = raycaster.raycast(mut app, ray, game.scene.SceneRaycastOptions { max_hits: .Some(1000), base_plane: .Some(interaction_plane), scenery_range: .Some(SCENERY_PICK_RANGE.to_f64()) })
+                    r.scene_raycaster = .Some(raycaster)
+                    hits
+                }
+                .None => {
+                    r.scene_raycaster = .None
+                    []
+                }
+            },
+            .None => [],
+        }
+        raycast_hit_count = raycast_hits.len().to_i32()
+        // Clan member names for the player Attack deprioritization.
+        r.cached_clan_member_names.clear()
+        for member in app.clan_members.view_of() {
+            let normalized: str = normalize_player_name(member.name.clone())
+            if !normalized.is_empty() {
+                r.cached_clan_member_names.insert(normalized)
+            }
+        }
+        match app.listened_clan_settings.clone() {
+            .Some(settings) => {
+                for name in settings.member_names.view_of() {
+                    let normalized: str = normalize_player_name(name.clone())
+                    if !normalized.is_empty() {
+                        r.cached_clan_member_names.insert(normalized)
+                    }
+                }
+            }
+            .None => {}
+        }
+        match app.clan_channel.clone() {
+            .Some(channel) => {
+                for name in channel.user_names.view_of() {
+                    let normalized: str = normalize_player_name(name.clone())
+                    if !normalized.is_empty() {
+                        r.cached_clan_member_names.insert(normalized)
+                    }
+                }
+            }
+            .None => {}
+        }
+        // The player you are fighting is drawn before other actors, so a
+        // stack they are in is theirs.
+        let fighting_sid: i32 = app.client_state.combat_target_player_index
+        if fighting_sid != -1 {
+            match app.player_ecs.get_index_for_server_id(fighting_sid) {
+                .Some(fighting_idx) => {
+                    if fighting_idx >= 0 {
+                        let fighting_hit: bool = false
+                        for hit in raycast_hits.view_of() {
+                            if hit.player_ecs_index == .Some(fighting_idx) {
+                                fighting_hit = true
+                            }
+                        }
+                        if fighting_hit {
+                            let sub_x: i32 = app.player_ecs.get_x(fighting_idx)
+                            let sub_y: i32 = app.player_ecs.get_y(fighting_idx)
+                            if (sub_x & 127) == 64 && (sub_y & 127) == 64 {
+                                claim_stacked_tile(mut r.cached_stacked_tile_owners, sub_x, sub_y, fighting_idx)
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        // What stands on another boat may add only what that boat and the
+        // server's mode allow.
+        pass.aboard = r.get_controlled_player_world_view_id(mut app)
+        let last_tag_key: Option<str> = .None
+        let hit_index: i32 = raycast_hits.len().to_i32() - 1
+        while hit_index >= 0 {
+            let hit: game.scene.SceneRaycastHit = raycast_hits[hit_index.to_u64()].clone()
+            hit_index -= 1
+            let interact_id: i32 = hit.interact_id
+            let interact_type: render.InteractType = hit.interact_type
+            let tag_key: str = "${interact_type.value()}|${interact_id}|${opt_i32_str(hit.tile_x)}|${opt_i32_str(hit.tile_y)}|${opt_i32_str(hit.npc_server_id)}|${opt_i32_str(hit.player_ecs_index)}".clone()
+            if last_tag_key == .Some(tag_key.clone()) {
+                continue
+            }
+            last_tag_key = .Some(tag_key)
+            let hit_world: i32 = match r.get_world_entity_index_for_map_id(hit.map_id) {
+                .Some(v) => v,
+                .None => -1,
+            }
+            enter_world(mut app, mut menu_entries, mut pass, hit_world)
+            let pick_target: Option<game.worldview.WorldEntityPickTarget> = match app.world_view_manager.get_world_entity(pass.entries_world) {
+                .Some(e) => .Some(game.worldview.WorldEntityPickTarget { world_view_id: pass.entries_world, config_id: e.config_id }),
+                .None => .None,
+            }
+            let boat_picked: bool = hit.hull || (pass.entries_world >= 0 && (game.worldview.world_entity_picking(mut app, pick_target, pass.aboard) catch { _ => .Contents }) == .Boat)
+            if boat_picked {
+                let hit_tile_x: i32 = match hit.tile_x {
+                    .Some(v) => v,
+                    .None => 0,
+                }
+                let hit_tile_y: i32 = match hit.tile_y {
+                    .Some(v) => v,
+                    .None => 0,
+                }
+                add_world_entity_entries(mut r, mut app, mut menu_entries, pass.clone(), pass.entries_world, hit_tile_x - base_x, hit_tile_y - base_y)
+                continue
+            }
+            if interact_type == .Loc {
+                let resolved_loc_type: rs.config.loctype.LocType = match try app.loc_type_loader.load_cloned(interact_id) {
+                    .Ok(v) => v,
+                    .Err(_) => continue,
+                }
+                if resolved_loc_type.transforms.is_some() {
+                    match resolved_loc_type.transform_id(app.var_manager) {
+                        .Some(form_id) => {
+                            match try app.loc_type_loader.load_cloned(form_id) {
+                                .Ok(t) => resolved_loc_type = t,
+                                .Err(_) => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                let world_tile_x: i32 = match hit.tile_x {
+                    .Some(v) => v,
+                    .None => 0,
+                }
+                let world_tile_y: i32 = match hit.tile_y {
+                    .Some(v) => v,
+                    .None => 0,
+                }
+                let local_x: i32 = world_tile_x - base_x
+                let local_y: i32 = world_tile_y - base_y
+                let we_index: Option<i32> = r.get_world_entity_index_for_map_id(hit.map_id)
+                let loc_level: i32 = match hit.loc_level {
+                    .Some(v) => v,
+                    .None => interaction_plane,
+                }
+                let warp_actions: Option<std.OrderedMap<i32, str>> = if !r.instance_active && pass.aboard < 0 && match we_index {
+                    .Some(v) => v < 0,
+                    .None => true,
+                } {
+                    app.gamemode_content_store.get_map_warp_actions(interact_id, world_tile_x, world_tile_y, loc_level)
+                } else {
+                    .None
+                }
+                let warp_count: u64 = match warp_actions.clone() {
+                    .Some(m) => m.len(),
+                    .None => 0u64,
+                }
+                if resolved_loc_type.name == "null" && !app.debug_id && warp_count == 0 {
+                    continue
+                }
+                let target_name: str = if resolved_loc_type.name == "null" && warp_count > 0 { "Scenery".clone() } else { resolved_loc_type.name.clone() }
+                let dedupe_key: str = "${interact_id}|${local_x}|${local_y}".clone()
+                if r.cached_loc_ids.contains(dedupe_key.clone()) {
+                    continue
+                }
+                r.cached_loc_ids.insert(dedupe_key)
+                // A ship you can board is left the same way.
+                match we_index {
+                    .Some(wi) => {
+                        if wi == pass.aboard {
+                            add_world_entity_entries(mut r, mut app, mut menu_entries, pass.clone(), wi, local_x, local_y)
+                        }
+                    }
+                    .None => {}
+                }
+                // Item selection suppresses normal actions/examine.
+                if app.client_state.is_item_selected == 1 {
+                    let item_name: str = if !selected_item_name.is_empty() { selected_item_name.clone() } else { "Item ${app.client_state.selected_item_id}".clone() }
+                    menu_entries.push(rs.OsrsMenuEntry {
+                        option: "Use".clone(),
+                        target_id: interact_id,
+                        target_type: .Loc,
+                        target_name: "${item_name} -> ${resolved_loc_type.name}".clone(),
+                        target_level: -1,
+                        map_x: .Some(local_x),
+                        map_y: .Some(local_y),
+                    })
+                    continue
+                }
+                // Spell selection suppresses normal actions/examine.
+                if app.client_state.is_spell_selected {
+                    if has_active_spell {
+                        match r.cached_active_spell.clone() {
+                            .Some(active) => {
+                                if widgets.can_target_object(active.target_mask) {
+                                    menu_entries.push(rs.OsrsMenuEntry {
+                                        option: if active.action_name.is_empty() { "Cast".clone() } else { active.action_name.clone() },
+                                        target_id: interact_id,
+                                        target_type: .Loc,
+                                        target_name: "${active.spell_name} -> ${resolved_loc_type.name}".clone(),
+                                        target_level: -1,
+                                        map_x: .Some(local_x),
+                                        map_y: .Some(local_y),
+                                        spell_cast: .Some(rs.SpellCastMetadata {
+                                            spell_id: active.spell_id,
+                                            spell_name: active.spell_name.clone(),
+                                            spell_level: .Some(active.spell_level),
+                                            runes: spell_runes_of(r),
+                                            map_x: .Some(local_x),
+                                            map_y: .Some(local_y),
+                                        }),
+                                    })
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    continue
+                }
+                // LOC actions inserted 4..0, then Examine; op flags from the server hide ops.
+                let op_flags: Option<i32> = app.loc_op_flags_at(world_tile_x, world_tile_y, interact_id)
+                let action_idx: i32 = 4
+                while action_idx >= 0 {
+                    let warp_option: Option<str> = match warp_actions.clone() {
+                        .Some(m) => m.get_cloned(action_idx),
+                        .None => .None,
+                    }
+                    let custom_action: Option<str> = match warp_option {
+                        .Some(v) => .Some(v),
+                        .None => app.loc_op_override_at(world_tile_x, world_tile_y, interact_id, action_idx),
+                    }
+                    let base_action: Option<str> = if action_idx.to_u64() < resolved_loc_type.actions.len() {
+                        resolved_loc_type.actions[action_idx.to_u64()].clone()
+                    } else {
+                        .None
+                    }
+                    let option: Option<str> = match custom_action.clone() {
+                        .Some(v) => .Some(v),
+                        .None => {
+                            let vm_copy = app.var_manager.duplicate()
+                            let vm_opt: Option<rs.config.vartype.VarManager> = .Some(vm_copy)
+                            let named: Option<str> = resolved_loc_type.entity_ops.op_name(action_idx, base_action.clone(), vm_opt)
+                            match move vm_opt {
+                                .Some(vm_owned) => rs.config.vartype.VarManager.release(move vm_owned),
+                                .None => {}
+                            }
+                            match named {
+                                .Some(v) => .Some(v),
+                                .None => base_action.clone(),
+                            }
+                        }
+                    }
+                    match option.clone() {
+                        .Some(opt) => {
+                            let hidden_by_flags: bool = custom_action.is_none() && match op_flags {
+                                .Some(flags) => (flags & js.shl(1, action_idx)) == 0,
+                                .None => false,
+                            }
+                            if !hidden_by_flags {
+                                let entry: rs.OsrsMenuEntry = rs.OsrsMenuEntry {
+                                    option: opt.clone(),
+                                    target_id: interact_id,
+                                    target_type: .Loc,
+                                    target_name: target_name.clone(),
+                                    target_level: -1,
+                                    map_x: .Some(local_x),
+                                    map_y: .Some(local_y),
+                                    action_index: .Some(action_idx),
+                                }
+                                // The option's cache sub-ops open a nested menu; picking a row
+                                // answers the option with that 1-based row.
+                                if custom_action.is_none() {
+                                    let vm_copy = app.var_manager.duplicate()
+                                    let vm_opt: Option<rs.config.vartype.VarManager> = .Some(vm_copy)
+                                    let subs: Vec<game.menu.BuiltMenuEntry> = game.menu.build_loc_sub_entries(resolved_loc_type.clone(), action_idx, interact_id, target_name.clone(), local_x, local_y, vm_opt)
+                                    match move vm_opt {
+                                        .Some(vm_owned) => rs.config.vartype.VarManager.release(move vm_owned),
+                                        .None => {}
+                                    }
+                                    for sub in subs.view_of() {
+                                        entry.sub_entries.push(sub.entry.clone())
+                                    }
+                                }
+                                menu_entries.push(entry)
+                                // A loc's first option stays the left-click over "Set heading".
+                                if action_idx == 0 && pass.walk_entry_index >= 0 && pass.walk_entry_index.to_u64() < menu_entries.len() {
+                                    if menu_entries[pass.walk_entry_index.to_u64()].swap_pinned {
+                                        menu_entries[pass.walk_entry_index.to_u64()].swap_pinned = false
+                                    }
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    action_idx -= 1
+                }
+                menu_entries.push(rs.OsrsMenuEntry {
+                    option: "Examine".clone(),
+                    target_id: interact_id,
+                    target_type: .Loc,
+                    target_name,
+                    target_level: -1,
+                    map_x: .Some(local_x),
+                    map_y: .Some(local_y),
+                })
+            } else if interact_type == .Obj {
+                // Ground items: build options for all stacks at the hovered tile.
+                let world_tile_x: i32 = match hit.tile_x {
+                    .Some(v) => v,
+                    .None => 0,
+                }
+                let world_tile_y: i32 = match hit.tile_y {
+                    .Some(v) => v,
+                    .None => 0,
+                }
+                let local_x: i32 = world_tile_x - base_x
+                let local_y: i32 = world_tile_y - base_y
+                // Ground items stay indexed by the raw client plane; bridge promotion is render-only.
+                let plane: i32 = game.scene.resolve_ground_item_stack_plane(r.get_player_raw_plane(mut app))
+                // Entries added later sit higher, so the pile is walked from its
+                // back: the most valuable item ends on top and takes the left click.
+                let pile: Vec<game.data.ground.ClientGroundItemStack> = app.ground_items.get_pile_at(world_tile_x, world_tile_y, plane)
+                if pile.is_empty() {
+                    continue
+                }
+                let stacks: Vec<game.data.ground.ClientGroundItemStack> = []
+                let si: i32 = pile.len().to_i32() - 1
+                while si >= 0 {
+                    stacks.push(pile[si.to_u64()].clone())
+                    si -= 1
+                }
+                let tile_key: str = "${local_x}:${local_y}".clone()
+                if r.cached_obj_ids.contains(tile_key.clone()) {
+                    continue
+                }
+                r.cached_obj_ids.insert(tile_key)
+                // set_item_ops_disabled: no Use, Cast, ground actions or Take;
+                // Examine stays unless a spell is selected.
+                if app.ground_obj_ops_visibility.hidden {
+                    if !app.client_state.is_spell_selected {
+                        for stack in stacks.view_of() {
+                            match try app.obj_type_loader.load_cloned(stack.item_id) {
+                                .Ok(obj_type) => {
+                                    if obj_type.name != "null" {
+                                        menu_entries.push(rs.OsrsMenuEntry {
+                                            option: "Examine".clone(),
+                                            target_id: stack.item_id,
+                                            target_type: .Obj,
+                                            target_name: obj_type.name.clone(),
+                                            target_level: -1,
+                                            map_x: .Some(local_x),
+                                            map_y: .Some(local_y),
+                                        })
+                                    }
+                                }
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    continue
+                }
+                // Item selection: Use only (OSRS: opcode 16 per item).
+                if app.client_state.is_item_selected == 1 {
+                    let item_name: str = if !selected_item_name.is_empty() { selected_item_name.clone() } else { "Item ${app.client_state.selected_item_id}".clone() }
+                    for stack in stacks.view_of() {
+                        match try app.obj_type_loader.load_cloned(stack.item_id) {
+                            .Ok(obj_type) => {
+                                if obj_type.name != "null" {
+                                    menu_entries.push(rs.OsrsMenuEntry {
+                                        option: "Use".clone(),
+                                        target_id: stack.item_id,
+                                        target_type: .Obj,
+                                        target_name: "${item_name} -> ${obj_type.name}".clone(),
+                                        target_level: -1,
+                                        map_x: .Some(local_x),
+                                        map_y: .Some(local_y),
+                                        tile: .Some(rs.MenuTile { tile_x: world_tile_x, tile_y: world_tile_y, plane: .Some(plane) }),
+                                    })
+                                }
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    continue
+                }
+                // Spell selection: Cast only when targetable (OSRS: opcode 17 per item).
+                if app.client_state.is_spell_selected {
+                    if has_active_spell {
+                        match r.cached_active_spell.clone() {
+                            .Some(active) => {
+                                if widgets.can_target_ground_item(active.target_mask) {
+                                    for stack in stacks.view_of() {
+                                        match try app.obj_type_loader.load_cloned(stack.item_id) {
+                                            .Ok(obj_type) => {
+                                                if obj_type.name != "null" {
+                                                    menu_entries.push(rs.OsrsMenuEntry {
+                                                        option: if active.action_name.is_empty() { "Cast".clone() } else { active.action_name.clone() },
+                                                        target_id: stack.item_id,
+                                                        target_type: .Obj,
+                                                        target_name: "${active.spell_name} -> ${obj_type.name}".clone(),
+                                                        target_level: -1,
+                                                        map_x: .Some(local_x),
+                                                        map_y: .Some(local_y),
+                                                        tile: .Some(rs.MenuTile { tile_x: world_tile_x, tile_y: world_tile_y, plane: .Some(plane) }),
+                                                        spell_cast: .Some(rs.SpellCastMetadata {
+                                                            spell_id: active.spell_id,
+                                                            spell_name: active.spell_name.clone(),
+                                                            spell_level: .Some(active.spell_level),
+                                                            runes: spell_runes_of(r),
+                                                            map_x: .Some(local_x),
+                                                            map_y: .Some(local_y),
+                                                        }),
+                                                    })
+                                                }
+                                            }
+                                            .Err(_) => {}
+                                        }
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    continue
+                }
+                // No selection: insert ground actions 4..0 with Take fallback at index 2, then Examine.
+                for stack in stacks.view_of() {
+                    let obj_type: rs.config.objtype.ObjType = match try app.obj_type_loader.load_cloned(stack.item_id) {
+                        .Ok(v) => v,
+                        .Err(_) => continue,
+                    }
+                    if obj_type.name == "null" {
+                        continue
+                    }
+                    let actions: Vec<Option<str>> = obj_type.ground_actions.clone()
+                    let action_idx: i32 = 4
+                    while action_idx >= 0 {
+                        if game.data.ground.is_ground_item_operation_enabled(stack.enabled_ops, action_idx) {
+                            let base_action: Option<str> = if action_idx.to_u64() < actions.len() {
+                                actions[action_idx.to_u64()].clone()
+                            } else {
+                                .None
+                            }
+                            let vm_copy = app.var_manager.duplicate()
+                            let vm_opt: Option<rs.config.vartype.VarManager> = .Some(vm_copy)
+                            let named: Option<str> = obj_type.entity_ops.op_name(action_idx, base_action.clone(), vm_opt)
+                            match move vm_opt {
+                                .Some(vm_owned) => rs.config.vartype.VarManager.release(move vm_owned),
+                                .None => {}
+                            }
+                            let option: Option<str> = match named {
+                                .Some(v) => .Some(v),
+                                .None => base_action.clone(),
+                            }
+                            match option.clone() {
+                                .Some(opt) => {
+                                    menu_entries.push(rs.OsrsMenuEntry {
+                                        option: opt.clone(),
+                                        target_id: stack.item_id,
+                                        target_type: .Obj,
+                                        target_name: obj_type.name.clone(),
+                                        target_level: -1,
+                                        map_x: .Some(local_x),
+                                        map_y: .Some(local_y),
+                                        action_index: .Some(action_idx),
+                                        // Only Take (the third option) is deprioritized, and
+                                        // only by the dropped ground-items plugin.
+                                        deprioritized: false,
+                                    })
+                                }
+                                .None => {
+                                    // The Take fallback at index 2 when the cache names no third option.
+                                    if action_idx == 2 {
+                                        menu_entries.push(rs.OsrsMenuEntry {
+                                            option: "Take".clone(),
+                                            target_id: stack.item_id,
+                                            target_type: .Obj,
+                                            target_name: obj_type.name.clone(),
+                                            target_level: -1,
+                                            map_x: .Some(local_x),
+                                            map_y: .Some(local_y),
+                                            action_index: .Some(2),
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        action_idx -= 1
+                    }
+                    menu_entries.push(rs.OsrsMenuEntry {
+                        option: "Examine".clone(),
+                        target_id: stack.item_id,
+                        target_type: .Obj,
+                        target_name: obj_type.name.clone(),
+                        target_level: -1,
+                        map_x: .Some(local_x),
+                        map_y: .Some(local_y),
+                    })
+                }
+            } else if interact_type == .Npc {
+                // Player hits carry their ECS index; custom NPC IDs can also exceed 0x8000.
+                match hit.player_ecs_index {
+                    .Some(ecs_index) => {
+                        if r.cached_player_ids.contains(ecs_index) {
+                            continue
+                        }
+                        r.cached_player_ids.insert(ecs_index)
+                        let first_npcs: Vec<i32> = []
+                        let player_sub_x: i32 = app.player_ecs.get_x(ecs_index)
+                        let player_sub_y: i32 = app.player_ecs.get_y(ecs_index)
+                        let world_tile_x: i32 = match hit.tile_x {
+                            .Some(v) => v,
+                            .None => js.sar(player_sub_x, 7),
+                        }
+                        let world_tile_y: i32 = match hit.tile_y {
+                            .Some(v) => v,
+                            .None => js.sar(player_sub_y, 7),
+                        }
+                        // OSRS X-ray menu: when centered on a tile, also add all entities at same coords.
+                        if (player_sub_x & 127) == 64 && (player_sub_y & 127) == 64 {
+                            if !claim_stacked_tile(mut r.cached_stacked_tile_owners, player_sub_x, player_sub_y, ecs_index) {
+                                continue
+                            }
+                            // NPCs at same coords (size=1)
+                            let npcs_at_tile: Vec<i32> = app.npc_ecs.query_by_tile(world_tile_x, world_tile_y)
+                            for other_npc_ecs_id in npcs_at_tile.view_of() {
+                                let other_id: i32 = other_npc_ecs_id
+                                if other_id <= 0 {
+                                    continue
+                                }
+                                if !app.npc_ecs.is_active(other_id) || !app.npc_ecs.is_linked(other_id) {
+                                    continue
+                                }
+                                if app.npc_ecs.get_size(other_id) != 1 {
+                                    continue
+                                }
+                                let other_map_id: i32 = app.npc_ecs.get_map_id(other_id)
+                                let other_world_sub_x: i32 = js.shl((other_map_id >> 8) & 0xff, 13) + app.npc_ecs.get_x(other_id)
+                                let other_world_sub_y: i32 = js.shl(other_map_id & 0xff, 13) + app.npc_ecs.get_y(other_id)
+                                if other_world_sub_x != player_sub_x || other_world_sub_y != player_sub_y {
+                                    continue
+                                }
+                                let npc_type_opt: Option<rs.config.npctype.NpcType> = r.get_effective_npc_type(mut app, app.npc_ecs.get_npc_type_id(other_id))
+                                let is_first: bool = match npc_type_opt {
+                                    .Some(t) => t.draw_priority == .First,
+                                    .None => false,
+                                }
+                                if is_first {
+                                    first_npcs.push(other_id)
+                                    continue
+                                }
+                                add_npc_menu_entries(mut r, mut app, mut menu_entries, app.npc_ecs.get_npc_type_id(other_id), app.npc_ecs.get_server_id(other_id), other_id, world_tile_x, world_tile_y, selected_item_name.clone(), has_active_spell)
+                            }
+                            // Other players at same coords
+                            for other_player_index in app.player_ecs.get_all_active_indices().view_of() {
+                                let other_idx: i32 = other_player_index
+                                if other_idx == ecs_index {
+                                    continue
+                                }
+                                if app.player_ecs.get_x(other_idx) != player_sub_x {
+                                    continue
+                                }
+                                if app.player_ecs.get_y(other_idx) != player_sub_y {
+                                    continue
+                                }
+                                add_player_menu_entries(mut r, mut app, mut menu_entries, pass.clone(), other_idx, world_tile_x, world_tile_y, selected_item_name.clone(), has_active_spell)
+                            }
+                        }
+                        // The player you are fighting is added after everything else, so
+                        // their options are on top of a stack.
+                        let combat_target: i32 = app.client_state.combat_target_player_index
+                        let this_sid: i32 = match app.player_ecs.get_server_id_for_index(ecs_index) {
+                            .Some(v) => v,
+                            .None => -2,
+                        }
+                        if combat_target != -1 && this_sid == combat_target {
+                            pass.has_deferred_combat = true
+                            pass.deferred_combat_ecs = ecs_index
+                            pass.deferred_combat_tile_x = world_tile_x
+                            pass.deferred_combat_tile_y = world_tile_y
+                        } else {
+                            add_player_menu_entries(mut r, mut app, mut menu_entries, pass.clone(), ecs_index, world_tile_x, world_tile_y, selected_item_name.clone(), has_active_spell)
+                        }
+                        // Later entries win the menu order, including when the ray hit the player first.
+                        for npc in first_npcs.view_of() {
+                            add_npc_menu_entries(mut r, mut app, mut menu_entries, app.npc_ecs.get_npc_type_id(npc), app.npc_ecs.get_server_id(npc), npc, world_tile_x, world_tile_y, selected_item_name.clone(), has_active_spell)
+                        }
+                    }
+                    .None => {
+                        let npc_server_id: i32 = match hit.npc_server_id {
+                            .Some(v) => v,
+                            .None => continue,
+                        }
+                        let npc_ecs_id: i32 = match hit.npc_ecs_id {
+                            .Some(v) => v,
+                            .None => continue,
+                        }
+                        if r.cached_npc_ids.contains(npc_server_id) {
+                            continue
+                        }
+                        r.cached_npc_ids.insert(npc_server_id)
+                        let self_added: bool = false
+                        let world_tile_x: i32 = match hit.tile_x {
+                            .Some(v) => v,
+                            .None => 0,
+                        }
+                        let world_tile_y: i32 = match hit.tile_y {
+                            .Some(v) => v,
+                            .None => 0,
+                        }
+                        let ecs_id: i32 = npc_ecs_id
+                        let local_sub_x: i32 = app.npc_ecs.get_x(ecs_id)
+                        let local_sub_y: i32 = app.npc_ecs.get_y(ecs_id)
+                        let npc_size: i32 = app.npc_ecs.get_size(ecs_id)
+                        // OSRS X-ray menu: when a size-1 NPC is centered on a tile, add
+                        // all entities at same coords.
+                        if npc_size == 1 && (local_sub_x & 127) == 64 && (local_sub_y & 127) == 64 {
+                            let hit_map_id: i32 = app.npc_ecs.get_map_id(ecs_id)
+                            let npc_world_sub_x: i32 = js.shl(js.sar(hit_map_id, 8) & 0xff, 13) + local_sub_x
+                            let npc_world_sub_y: i32 = js.shl(hit_map_id & 0xff, 13) + local_sub_y
+                            if !claim_stacked_tile(mut r.cached_stacked_tile_owners, npc_world_sub_x, npc_world_sub_y, -1 - npc_server_id) {
+                                continue
+                            }
+                            // Other NPCs on the same coords
+                            let npcs_at_tile: Vec<i32> = app.npc_ecs.query_by_tile(world_tile_x, world_tile_y)
+                            for other_npc_ecs_id in npcs_at_tile.view_of() {
+                                let other_id: i32 = other_npc_ecs_id
+                                if other_id <= 0 || other_id == ecs_id {
+                                    continue
+                                }
+                                if !app.npc_ecs.is_active(other_id) || !app.npc_ecs.is_linked(other_id) {
+                                    continue
+                                }
+                                if app.npc_ecs.get_size(other_id) != 1 {
+                                    continue
+                                }
+                                if app.npc_ecs.get_x(other_id) != local_sub_x || app.npc_ecs.get_y(other_id) != local_sub_y {
+                                    continue
+                                }
+                                add_npc_menu_entries(mut r, mut app, mut menu_entries, app.npc_ecs.get_npc_type_id(other_id), app.npc_ecs.get_server_id(other_id), other_id, world_tile_x, world_tile_y, selected_item_name.clone(), has_active_spell)
+                            }
+                            // Lower-priority NPCs sit beneath overlapping player actions.
+                            let npc_type_opt: Option<rs.config.npctype.NpcType> = r.get_effective_npc_type(mut app, interact_id)
+                            let is_first: bool = match npc_type_opt {
+                                .Some(t) => t.draw_priority == .First,
+                                .None => false,
+                            }
+                            if !is_first {
+                                add_npc_menu_entries(mut r, mut app, mut menu_entries, interact_id, npc_server_id, npc_ecs_id, world_tile_x, world_tile_y, selected_item_name.clone(), has_active_spell)
+                                self_added = true
+                            }
+                            // Players on the same coords
+                            for other_player_index in app.player_ecs.get_all_active_indices().view_of() {
+                                let other_idx: i32 = other_player_index
+                                if app.player_ecs.get_x(other_idx) != npc_world_sub_x {
+                                    continue
+                                }
+                                if app.player_ecs.get_y(other_idx) != npc_world_sub_y {
+                                    continue
+                                }
+                                add_player_menu_entries(mut r, mut app, mut menu_entries, pass.clone(), other_idx, world_tile_x, world_tile_y, selected_item_name.clone(), has_active_spell)
+                            }
+                        }
+                        if !self_added {
+                            add_npc_menu_entries(mut r, mut app, mut menu_entries, interact_id, npc_server_id, npc_ecs_id, world_tile_x, world_tile_y, selected_item_name.clone(), has_active_spell)
+                        }
+                    }
+                }
+            }
+        }
+        enter_world(mut app, mut menu_entries, mut pass, if pass.has_deferred_combat { app.player_ecs.get_world_view_id(pass.deferred_combat_ecs) } else { -1 })
+        if pass.has_deferred_combat {
+            add_player_menu_entries(mut r, mut app, mut menu_entries, pass.clone(), pass.deferred_combat_ecs, pass.deferred_combat_tile_x, pass.deferred_combat_tile_y, selected_item_name.clone(), has_active_spell)
+            enter_world(mut app, mut menu_entries, mut pass, -1)
+        }
+    }
+    r.cached_menu_entries = menu_entries.clone()
+    let pinned_nonempty: bool = match app.menu_pinned_entries.clone() {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    let effective_entries: Vec<rs.OsrsMenuEntry> = if app.menu_open && pinned_nonempty {
+        match app.menu_pinned_entries.clone() {
+            .Some(v) => v,
+            .None => menu_entries.clone(),
+        }
+    } else {
+        menu_entries.clone()
+    }
+    r.last_interaction_raycast_hit_count = raycast_hit_count
+    r.last_interaction_menu_option_count = effective_entries.len().to_i32()
+    // Copy entries into the cached array the client reads its menu from.
+    r.cached_client_menu_entries = effective_entries.clone()
+    app.menu_entries = r.cached_client_menu_entries.clone()
+    let should_freeze: bool = app.menu_open && pinned_nonempty
+    r.current_frame_count = frame_count
+    let simple_entries: Vec<ui.menu.SimpleMenuEntry> = r.build_simple_menu_entries(mut app, effective_entries.clone(), should_freeze)
+    // Left-click menu toggle (the Settings option, or a low-priority top row).
+    let left_click_menu_toggle: bool = left_clicked && !app.menu_open && ui.menu.should_left_click_open_menu(simple_entries.clone(), app.settings_left_click_opens_menu)
+    if left_click_menu_toggle {
+        // The press that opens the menu is spent, as a right click's is.
+        app.input_manager.click_mode3 = game.CLICK_MODE_NONE
+        app.input_manager.save_click_x = -1.0
+        app.input_manager.save_click_y = -1.0
+        app.menu_open = true
+        app.menu_opened_frame = frame_count
+        app.menu_x = app.input_manager.left_click_x.to_i32()
+        app.menu_y = app.input_manager.left_click_y.to_i32()
+        match r.compute_tile_at(mut app, left_click_x, left_click_y) {
+            .Some(clicked_from_left) => {
+                app.menu_tile = .Some(menu_tile_of(clicked_from_left))
+                r.hover_tile_x = clicked_from_left.tile_x
+                r.hover_tile_y = clicked_from_left.tile_y
+                let cx: f64 = clicked_from_left.tile_x.to_f64() + 0.5
+                let cy: f64 = clicked_from_left.tile_y.to_f64() + 0.5
+                let h: f64 = r.sample_height_at_exact_plane(mut app, cx, cy, clicked_from_left.plane)
+                match r.world_to_screen(mut app, cx, h - 0.1, cy) {
+                    .Some(scr) => {
+                        app.hovered_tile = .Some(menu_tile_of(clicked_from_left))
+                        app.hovered_tile_screen = .Some(game.ScreenPoint { x: scr.v[0].to_f64(), y: scr.v[1].to_f64() })
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        app.menu_pinned_entries = .Some(menu_entries.clone())
+        app.menu_pinned_entries_version += 1
+        app.menu_entries = menu_entries.clone()
+        should_freeze = true
+        simple_entries = r.build_simple_menu_entries(mut app, menu_entries.clone(), true)
+    }
+    let _ = should_freeze
+    r.update_interact_highlight_hover_target(app, simple_entries.clone())
+    // Handle the left-click default action via the same menu interface as right-click.
+    let left_click_in_ui_region: bool = if left_clicked {
+        r.is_mouse_in_ui_region(mut app, left_click_x, left_click_y)
+    } else {
+        false
+    }
+    // Block world interaction when a widget at the click point captures input.
+    let has_ui_click_target: bool = if left_clicked {
+        app.is_point_over_widget(left_click_x, left_click_y)
+    } else {
+        false
+    }
+    let widget_menu_open: bool = match app.choose_option_state.menu.clone() {
+        .Some(m) => m.open,
+        .None => false,
+    }
+    if left_clicked && !left_click_menu_toggle && !app.menu_open && !widget_menu_open && !left_click_in_ui_region && !has_ui_click_target {
+        // Main and side modals close when the click lands on the world outside
+        // them (OSRS sends IF_CLOSE for it). The click still runs its world action.
+        if app.has_close_on_outside_click_modal() {
+            app.close_modal_interface()
+        }
+        let clicked: Option<render.render.terrain.TerrainTile> = r.compute_tile_at(mut app, left_click_x, left_click_y)
+        match clicked.clone() {
+            .Some(tile) => {
+                app.menu_tile = .Some(menu_tile_of(tile))
+                r.hover_tile_x = tile.tile_x
+                r.hover_tile_y = tile.tile_y
+            }
+            .None => {}
+        }
+        let default_entry: Option<ui.menu.SimpleMenuEntry> = ui.menu.choose_default_menu_entry(simple_entries.clone(), ui.menu.DefaultChoiceState {
+            has_selected_spell: app.client_state.is_spell_selected,
+            has_selected_item: app.client_state.is_item_selected == 1,
+        })
+        let act: Option<ui.menu.MenuAction> = match default_entry.clone() {
+            .Some(e) => e.action,
+            .None => .None,
+        }
+        // Cancel item selection if the default action is not Use/Cast.
+        if app.client_state.is_item_selected == 1 && act != .Some(ui.menu.MenuAction.Use) && act != .Some(ui.menu.MenuAction.Cast) {
+            app.inventory.set_selected_slot(.None)
+            app.client_state.clear_item_selection()
+        }
+        // Cancel spell selection if the default action is not Cast.
+        if app.client_state.is_spell_selected && act != .Some(ui.menu.MenuAction.Cast) {
+            app.clear_selected_spell()
+        }
+        match default_entry.clone() {
+            .Some(entry) => {
+                let clicked_menu_tile: Option<rs.MenuTile> = match clicked.clone() {
+                    .Some(t) => .Some(menu_tile_of(t)),
+                    .None => .None,
+                }
+                r.on_interact_highlight_entry_invoked(app, .Some(entry.clone()), clicked_menu_tile)
+                let xy: render.render.terrain.ClickXY = r.to_gl_click_xy(app, .None)
+                let is_walk: bool = entry.option == "Walk here"
+                if is_walk && clicked.is_some() {
+                    let tile: render.render.terrain.TerrainTile = match clicked.clone() {
+                        .Some(t) => t,
+                        .None => {
+                            app.close_menu()
+                            app.menu_open = false
+                            app.menu_pinned_entries = .None
+                            app.menu_entries = []
+                            return
+                        }
+                    }
+                    if network.server_connection.outgoing.connection_info.is_server_connected(app) {
+                        network.server_connection.outgoing.interact.send_interact_stop(mut app)
+                    }
+                    let action_state = std.mem.replace(mut app.menu_action_state, ui.menu.MenuActionState.new())
+                    ui.menu.menu_action(mut app, mut action_state, tile.tile_x - app.client_state.base_x, tile.tile_y - app.client_state.base_y, ui.menu.MenuOpcode.WalkHere.value(), 0, -1, "Walk here".clone(), "".clone(), xy.sx, xy.sy)
+                    let action_fresh = std.mem.replace(mut app.menu_action_state, action_state)
+                    let _ = move action_fresh
+                    // No client prediction on click - wait for server.
+                    r.spawn_click_cross(mut app, .Some(menu_tile_of(tile)), xy, ui.ClickCrossColour.Yellow)
+                    app.close_menu()
+                } else if is_walk {
+                    // No tile under the click (the void around a dungeon): nothing is sent.
+                    app.close_menu()
+                } else if entry.menu_state_index.is_some() {
+                    let idx: i32 = match entry.menu_state_index {
+                        .Some(v) => v,
+                        .None => -1,
+                    }
+                    let menu_state: ui.menu.MenuState = app.menu_state.clone()
+                    let action_state = std.mem.replace(mut app.menu_action_state, ui.menu.MenuActionState.new())
+                    menu_state.invoke(mut app, mut action_state, idx, .Some(xy.sx), .Some(xy.sy), .Some(ui.menu.MenuClickContext { source: .Some(ui.menu.MenuClickSource.Primary) }))
+                    let action_fresh = std.mem.replace(mut app.menu_action_state, action_state)
+                    let _ = move action_fresh
+                    app.menu_state = menu_state
+                } else if match entry.handler.clone() {
+                    .None => false,
+                    _ => true,
+                } {
+                    let action_state = std.mem.replace(mut app.menu_action_state, ui.menu.MenuActionState.new())
+                    ui.menu.invoke_menu_handler(entry.handler.clone(), xy.sx, xy.sy, ui.menu.MenuClickContext {}, mut app, mut action_state)
+                    let action_fresh = std.mem.replace(mut app.menu_action_state, action_state)
+                    let _ = move action_fresh
+                }
+            }
+            .None => {
+                match clicked.clone() {
+                    .Some(tile) => {
+                        r.clear_interact_highlight_active_target()
+                        // Tile highlighting sets walk block mode 4, so a tap marks instead of walking.
+                        let walk_block_slot: u64 = ui.menu.MINIMENU_BLOCK_WALK.to_u64()
+                        let walk_blocked_off: bool = walk_block_slot < app.minimenu_block_modes.len() && app.minimenu_block_modes[walk_block_slot] == 0
+                        if walk_blocked_off {
+                            app.close_menu()
+                        } else {
+                            // Fallback: route like Walk here.
+                            let action_state = std.mem.replace(mut app.menu_action_state, ui.menu.MenuActionState.new())
+                            ui.menu.menu_action(mut app, mut action_state, tile.tile_x - app.client_state.base_x, tile.tile_y - app.client_state.base_y, ui.menu.MenuOpcode.WalkHere.value(), 0, -1, "Walk here".clone(), "".clone(), left_click_x.to_i32(), left_click_y.to_i32())
+                            let action_fresh = std.mem.replace(mut app.menu_action_state, action_state)
+                            let _ = move action_fresh
+                            // No client prediction on click - wait for server.
+                            r.spawn_click_cross(mut app, .Some(menu_tile_of(tile)), render.render.terrain.ClickXY { sx: left_click_x.to_i32(), sy: left_click_y.to_i32() }, ui.ClickCrossColour.Yellow)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        app.menu_open = false
+        app.menu_pinned_entries = .None
+        app.menu_entries = []
+        return
+    }
+    if picked {
+        // Only open the world menu for picks over the world. Picks over UI
+        // belong to the widget layer.
+        let pick_over_ui: bool = mouse_in_ui_region || mouse_over_widget
+        if !pick_over_ui {
+            app.menu_open = true
+            app.menu_opened_frame = frame_count
+            // Over a click-through chatbox, the chat line's own options join this menu.
+            app.menu_chat_line_entries = if app.is_chatbox_click_through() {
+                .Some(game.MenuChatLineEntries {
+                    frame: frame_count,
+                    entries: game.widgets.interaction.chat_line_menu_entries_at(mut app, pick_x, pick_y, app.debug_id),
+                })
+            } else {
+                .None
+            }
+        }
+    }
+    // If a pick happened, anchor the menu to the true click position and
+    // compute the exact tile there.
+    if picked {
+        let (anchor_mx, anchor_my): (f64, f64) = app.input_manager.get_context_menu_anchor(pick_x, pick_y)
+        app.menu_x = anchor_mx.to_i32()
+        app.menu_y = anchor_my.to_i32()
+        match r.compute_tile_at(mut app, pick_x, pick_y) {
+            .Some(clicked) => {
+                app.menu_tile = .Some(menu_tile_of(clicked))
+                // Immediately reflect in hover devoverlay for this frame.
+                r.hover_tile_x = clicked.tile_x
+                r.hover_tile_y = clicked.tile_y
+                let cx: f64 = clicked.tile_x.to_f64() + 0.5
+                let cy: f64 = clicked.tile_y.to_f64() + 0.5
+                // Use the clicked plane directly and sample at exact height without promotion.
+                let h: f64 = r.sample_height_at_exact_plane(mut app, cx, cy, clicked.plane)
+                match r.world_to_screen(mut app, cx, h - 0.1, cy) {
+                    .Some(scr) => {
+                        app.hovered_tile = .Some(menu_tile_of(clicked))
+                        app.hovered_tile_screen = .Some(game.ScreenPoint { x: scr.v[0].to_f64(), y: scr.v[1].to_f64() })
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        // Pin the current entries so moving targets don't change the list while the menu is open.
+        app.menu_pinned_entries = .Some(menu_entries.clone())
+        app.menu_pinned_entries_version += 1
+        app.menu_frozen_simple_entries = .None
+        app.menu_frozen_simple_entries_version = 0
+        app.input_manager.pick_x = -1.0
+        app.input_manager.pick_y = -1.0
+    } else if !app.menu_open {
+        // No pick this frame and menu not open: update hover anchor to follow mouse.
+        app.menu_x = mouse_x.to_i32()
+        app.menu_y = mouse_y.to_i32()
+        app.menu_tile = .None
+    }
+    let pinned_active: bool = app.menu_open && match app.menu_pinned_entries.clone() {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    if pinned_active && !should_freeze {
+        match app.menu_pinned_entries.clone() {
+            .Some(pinned) => {
+                simple_entries = r.build_simple_menu_entries(mut app, pinned, true)
+                should_freeze = true
+            }
+            .None => {}
+        }
+    }
+    let _ = should_freeze
+    // Handle UI hotkeys in the world interaction pass (ESC selection/menu cancel parity).
+    if app.input_manager.is_key_down_event("Escape") {
+        let escape_consumed: bool = false
+        if app.client_state.is_item_selected == 1 {
+            app.inventory.set_selected_slot(.None)
+            app.client_state.clear_item_selection()
+            escape_consumed = true
+        }
+        if app.client_state.is_spell_selected {
+            app.clear_selected_spell()
+            escape_consumed = true
+        }
+        if app.menu_open {
+            app.close_menu()
+            escape_consumed = true
+        }
+        if !escape_consumed {
+            match app.widget_session_manager.close_top_modal(widgets.WidgetCloseReason.User) {
+                .Some(entry) => {
+                    app.execute_widget_session_close(entry, widgets.WidgetCloseReason.User)
+                    escape_consumed = true
+                },
+                .None => {},
+            }
+        }
+        let _ = escape_consumed
+    }
+    // Bridge menu entries to the GL UI overlay (Choose Option) so it shows
+    // the actual list of options at the cursor/pinned position.
+    if !app.menu_open {
+        // If not in menuOpen state and a map-driven menu is visible, hide it.
+        match app.choose_option_state.menu.clone() {
+            .Some(existing) => {
+                if existing.source == "map" {
+                    let hidden: widgets.gl.ChooseOptionMenu = existing.clone()
+                    hidden.open = false
+                    app.choose_option_state.menu = .Some(hidden)
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+    // If a pinned widget-driven menu is open, do not override it with map entries.
+    let widget_menu_pinned_open: bool = match app.choose_option_state.menu.clone() {
+        .Some(existing) => existing.open && !existing.follow && existing.source == "widgets",
+        .None => false,
+    }
+    if widget_menu_pinned_open {
+        return
+    }
+    let world_list: Vec<ui.menu.SimpleMenuEntry> = if !app.menu_active_simple_entries.is_empty() {
+        app.menu_active_simple_entries.clone()
+    } else {
+        simple_entries.clone()
+    }
+    let simple_list: Vec<ui.menu.SimpleMenuEntry> = []
+    match app.menu_chat_line_entries.clone() {
+        .Some(chat_line) => {
+            if chat_line.frame == app.menu_opened_frame && !chat_line.entries.is_empty() {
+                for entry in chat_line.entries.view_of() {
+                    simple_list.push(entry.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    for entry in world_list.view_of() {
+        simple_list.push(entry.clone())
+    }
+    // menuX/menuY are already in canvas coordinates from InputManager.
+    let overlay_entries: Vec<widgets.gl.MenuEntry> = []
+    for entry in simple_list.view_of() {
+        overlay_entries.push(overlay_entry_of(entry.clone()))
+    }
+    app.choose_option_state.menu = .Some(widgets.gl.ChooseOptionMenu {
+        open: !overlay_entries.is_empty(),
+        follow: false,
+        x: app.menu_x,
+        y: app.menu_y,
+        source: "map".clone(),
+        entries: overlay_entries,
+    })
+}

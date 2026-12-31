@@ -1,0 +1,369 @@
+namespace game
+
+// Drain of every page-reported completion queued on `game.App`
+// (`tsps_http_done`, `tsps_image_done`, `tsps_job_done`, `tsps_cache_ready`,
+// `tsps_audio_ended` and the net events): the page only queues them in the
+// App entry points, and until this drain runs nobody consumes them. Called
+// each tick from `App.tick` and from the client tick loop's poll section.
+// Each queue is snapshotted and cleared first, so work enqueued by a
+// completion handler waits for the next drain. HTTP and image entries are
+// offered to their owners in turn (request-id claim checks); an entry no
+// owner claims stays queued.
+
+/// Drain all queued host completions and run the tick-polled timers
+/// (worker palette settle, server-probe timeout, forum avatar polls).
+pub fn App.drain_host_completions(mut app: game.App, now_ms: f64) needs { host.Log, host.Clock, host.Net, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Images, host.Canvas2d, host.Timer, gl.Gl } {
+    network.server_connection.connection.tick_server_conn(mut app, now_ms)
+    // Loaded-var secondaries for setters outside the immediate batch/VM
+    // drains, the no-subscriber event queues (item: unbounded growth),
+    // and the NPC instance flush the map-added callback schedules.
+    app.drain_loaded_var_changes()
+    app.drain_event_queues()
+    app.drive_npc_instance_flush()
+    // Map-manager queues the frame render would drain (loads queued by
+    // the NPC flush, squares removed by clearMaps): post/delete them on
+    // this tick even when no frame renders in between.
+    match move app.renderer {
+        .Some(r) => {
+            let r = r
+            app.renderer = .None
+            r.drain_map_manager_events(mut app)
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move r)
+                },
+                .None => .Some(move r),
+            }
+        },
+        .None => { app.renderer = .None },
+    }
+    drain_http(mut app)
+    drain_images(mut app)
+    drain_jobs(mut app)
+    drain_cache_ready(mut app)
+    drain_audio_ended(mut app)
+    poll_worker_palette(mut app, now_ms)
+    game.login.renderer.poll_server_probe(mut app.login_renderer, now_ms)
+    let forum = std.mem.replace(mut app.forum_avatar, game.ForumAvatarUpload.new())
+    forum.tick(mut app)
+    let forum_fresh = std.mem.replace(mut app.forum_avatar, forum)
+    game.ForumAvatarUpload.release(move forum_fresh)
+    resolve_pending_interface_opens(mut app)
+}
+
+fn drain_http(mut app: game.App) needs { host.Log, host.Clock, host.Net, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Images, host.Canvas2d, host.Timer, gl.Gl } {
+    let done: Vec<(i32, i32, Vec<u8>)> = app.http.done.clone()
+    app.http.done = []
+    let remaining: Vec<(i32, i32, Vec<u8>)> = []
+    for (req, status, body) in done.view_of() {
+        if route_http(mut app, req, status, body.view_of()) {
+        } else {
+            remaining.push((req, status, body.clone()))
+        }
+    }
+    app.http.done = remaining
+}
+
+/// Offer one HTTP completion to its owner. Returns true when claimed.
+fn route_http(mut app: game.App, req: i32, status: i32, body: [u8]) -> bool needs { host.Log, host.Clock, host.Net, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Images, host.Canvas2d, host.Timer, gl.Gl } {
+    // Forum avatar upload state machine.
+    let forum = std.mem.replace(mut app.forum_avatar, game.ForumAvatarUpload.new())
+    let forum_claimed: bool = forum.on_http_done(mut app, req, status, body)
+    let forum_fresh = std.mem.replace(mut app.forum_avatar, forum)
+    game.ForumAvatarUpload.release(move forum_fresh)
+    if forum_claimed {
+        return true
+    }
+    // Custom-interface HTTP content fetch.
+    let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+    let rt_claimed: bool = rt.runtime_http_done(mut app, req, status, body)
+    app.custom_interfaces = move rt
+    if rt_claimed {
+        return true
+    }
+    // Server sprite fetches.
+    if custom.sprites.ServerSprites.has_pending(app.server_sprites, req) {
+        let sprites = move app.server_sprites
+        sprites.sprite_fetched(mut app.sprite_overrides, req, status, body)
+        app.server_sprites = move sprites
+        return true
+    }
+    // Plugin asset pack downloads.
+    if custom.PluginAssets.has_pending_pack(app.plugin_assets, req) {
+        custom.asset_pack_fetched(mut app.plugin_assets, req, status, body)
+        return true
+    }
+    // Renderer-owned loads (water textures, widget URL textures).
+    if route_http_to_renderer(mut app, req, status, body) {
+        return true
+    }
+    // Login screen fetches (each handler also self-guards on its request id).
+    if req == app.login_renderer.appearance_request {
+        app.on_login_background_ready(req, status, body)
+        return true
+    }
+    if req == app.login_renderer.logo_image_request {
+        app.login_renderer.complete_logo_image(req, status, body)
+        return true
+    }
+    if req == app.login_renderer.title_image_request {
+        app.login_renderer.complete_title_image(req, status, body)
+        return true
+    }
+    if req == app.login_renderer.server_list_request {
+        game.login.renderer.complete_fetch_server_list(mut app.login_renderer, req, status, body)
+        return true
+    }
+    if req == app.login_renderer.relay_request {
+        game.login.renderer.complete_discover_relay_worlds(mut app.login_renderer, req, status, body)
+        return true
+    }
+    if req == app.login_state.server_name_request {
+        app.login_state.complete_refresh_server_name(req, status, body)
+        return true
+    }
+    if game.login.renderer.complete_server_probe_http(mut app.login_renderer, req, status, body) {
+        return true
+    }
+    false
+}
+
+fn route_http_to_renderer(mut app: game.App, req: i32, status: i32, body: [u8]) -> bool needs { host.Log, host.Images, gl.Gl } {
+    match move app.renderer {
+        .Some(r) => {
+            let r = r
+            let claimed: bool = false
+            if r.water_texture_pending.get_cloned(req).is_some() {
+                r.water_http_done(req, status, body)
+                claimed = true
+            } else {
+                match move r.overlay_manager {
+                    .Some(manager) => { let manager = manager
+                        claimed = manager.widgets_url_http_done(req, status, body)
+                        r.overlay_manager = .Some(manager)
+                    }
+                    .None => { r.overlay_manager = .None }
+                }
+            }
+            app.renderer = .Some(move r)
+            claimed
+        }
+        .None => {
+            app.renderer = .None
+            false
+        }
+    }
+}
+
+fn drain_images(mut app: game.App) needs { host.Log, host.Clock, host.Cache, host.Canvas2d, host.Images, gl.Gl } {
+    let done: Vec<(i32, i32, i32, Vec<u8>)> = app.images.done.clone()
+    app.images.done = []
+    let remaining: Vec<(i32, i32, i32, Vec<u8>)> = []
+    for (req, width, height, rgba) in done.view_of() {
+        if route_image(mut app, req, width, height, rgba.view_of()) {
+        } else {
+            remaining.push((req, width, height, rgba.clone()))
+        }
+    }
+    app.images.done = remaining
+}
+
+/// Offer one decoded-image completion to its owner. Returns true when claimed.
+/// (The world-map composite decode is claimed earlier, in `App.image_done`.)
+fn route_image(mut app: game.App, req: i32, width: i32, height: i32, rgba: [u8]) -> bool needs { host.Log, host.Cache, host.Canvas2d, gl.Gl } {
+    if app.sprite_overrides.complete_image(req, width, height, rgba) {
+        return true
+    }
+    if route_image_to_renderer(mut app, req, width, height, rgba) {
+        return true
+    }
+    if req == app.login_renderer.logo_image_request {
+        app.login_renderer.complete_logo_image_decoded(req, width, height, rgba)
+        return true
+    }
+    if req == app.login_renderer.title_image_request {
+        app.login_renderer.complete_title_image_decoded(req, width, height, rgba)
+        return true
+    }
+    if req == app.login_renderer.appearance_image_request {
+        app.login_renderer.complete_appearance_image(req, width, height, rgba)
+        return true
+    }
+    false
+}
+
+fn route_image_to_renderer(mut app: game.App, req: i32, width: i32, height: i32, rgba: [u8]) -> bool needs { host.Log, gl.Gl, host.Canvas2d } {
+    match move app.renderer {
+        .Some(r) => {
+            let r = r
+            let claimed: bool = false
+            if r.water_texture_pending.get_cloned(req).is_some() {
+                r.water_image_done(req, width, height, rgba)
+                claimed = true
+            } else {
+                match move r.overlay_manager {
+                    .Some(manager) => { let manager = manager
+                        claimed = manager.widgets_url_image_done(req, width, height, rgba)
+                        r.overlay_manager = .Some(manager)
+                    }
+                    .None => { r.overlay_manager = .None }
+                }
+            }
+            app.renderer = .Some(move r)
+            claimed
+        }
+        .None => {
+            app.renderer = .None
+            false
+        }
+    }
+}
+
+fn drain_jobs(mut app: game.App) needs { host.Log, host.Clock, host.Jobs, host.Dom, gl.Gl } {
+    let done: Vec<(i32, bool, i32, Vec<u8>)> = app.jobs.done.clone()
+    app.jobs.done = []
+    for (job, ok, blob_id, header) in done.view_of() {
+        // The startup checksum job was consumed in `App.job_done` itself.
+        if job == game.CHECKSUM_JOB_ID {
+            continue
+        }
+        // The pool stores the result first; the renderer then finishes the
+        // jobs it owns (minimap floors read the stored result back).
+        match move app.worker_pool {
+            .Some(pool) => {
+                let pool = pool
+                pool.job_done(job, ok, blob_id, header.view_of())
+                app.worker_pool = .Some(move pool)
+            }
+            .None => {
+                app.worker_pool = .None
+            }
+        }
+        match move app.renderer {
+            .Some(r) => {
+                let r = r
+                app.renderer = .None
+                let _ = r.on_job_done(mut app, job, ok, blob_id, header.view_of())
+                app.renderer = match move app.renderer {
+                    .Some(existing) => {
+                        render.WebGLOsrsRenderer.release(move existing)
+                        .Some(move r)
+                    },
+                    .None => .Some(move r),
+                }
+            }
+            .None => {
+                app.renderer = .None
+            }
+        }
+    }
+}
+
+fn drain_cache_ready(mut app: game.App) needs { host.Log, host.Clock, host.Cache, host.Audio, host.Net, host.Storage, host.Http, host.Jobs, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let ready: Vec<(i32, i32)> = app.cache.ready.clone()
+    app.cache.ready = []
+    for (index, archive) in ready.view_of() {
+        if app.music_system.take() is .Some(music) {
+            music.on_cache_ready(index, archive)
+            app.music_system = .Some(move music)
+        }
+        if app.sound_effect_system.take() is .Some(sound) {
+            sound.on_cache_ready(index, archive)
+            app.sound_effect_system = .Some(move sound)
+        }
+        app.retry_client_script_group(index, archive)
+        // The heading-indicator defaults retry on every streamed-in group
+        // until the graphics-defaults group arrives (retryOnMissingGroup).
+        if app.phased_loading.heading_defaults_pending {
+            app.retry_heading_indicator()
+        }
+    }
+    if ready.len() > 0 {
+        let groups: Vec<i32> = app.widget_manager.take_pending_group_retries()
+        for group_id in groups.view_of() {
+            let _ = app.widget_manager.load_group(group_id)
+        }
+    }
+}
+
+fn drain_audio_ended(mut app: game.App) needs { host.Clock } {
+    let ended: Vec<i32> = app.audio.ended.clone()
+    app.audio.ended = []
+    if ended.is_empty() {
+        return
+    }
+    if app.sound_effect_system.take() is .Some(sound) {
+        let sound = sound
+        for voice in ended.view_of() {
+            sound.on_audio_ended(voice)
+        }
+        app.sound_effect_system = .Some(move sound)
+    }
+}
+
+/// The settled screen brightness goes to the map workers; once sent, the
+/// minimap and world-map pictures drawn from the old palette are dropped
+/// (the original's redraw callback).
+fn poll_worker_palette(mut app: game.App, now_ms: f64) needs { host.Jobs } {
+    match app.worker_palette.poll(now_ms) {
+        .Some(gamma) => {
+            match move app.worker_pool {
+                .Some(pool) => {
+                    let pool = pool
+                    let _ = pool.set_palette_brightness(gamma)
+                    app.worker_pool = .Some(move pool)
+                }
+                .None => {
+                    app.worker_pool = .None
+                }
+            }
+            if app.worker_palette.sent_done(gamma) {
+                app.clear_minimap_image_urls()
+                app.clear_world_map_images()
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Server-defined interfaces whose definition arrived (or finally failed):
+/// install the definition, mount the queued open, and replay the widget
+/// updates held for it in arrival order (`OsrsClient.ts` open_sub fetch).
+pub fn App.resolve_pending_interface_opens(mut app: game.App) needs { host.Log, host.Clock, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let pending: Vec<game.PendingInterfaceOpen> = []
+    for entry in app.pending_interface_opens.values().view_of() {
+        pending.push(entry.clone())
+    }
+    for entry in pending.view_of() {
+        let still_pending: bool = match app.pending_interface_opens.get_cloned(entry.target_uid) {
+            .Some(current) => current.group_id == entry.group_id,
+            .None => false,
+        }
+        if !still_pending {
+            continue
+        }
+        match app.server_conn.fetched_interface_definitions.get_cloned(entry.group_id) {
+            .Some(doc) => {
+                app.pending_interface_opens.remove(entry.target_uid)
+                if common.gamemode.GamemodeContentStore.set_custom_interface(mut app.gamemode_content_store, doc) {
+                    app.mount_sub_interface(entry.group_id, entry.target_uid, false, false)
+                    let held: Vec<game.WidgetPayload> = app.pending_interface_updates.flush(entry.group_id)
+                    for payload in held.view_of() {
+                        app.handle_widget_payload(payload.clone())
+                    }
+                } else {
+                    host.Log.line("[OsrsClient] cannot open group ${entry.group_id}: it is not in the cache and has no server definition")
+                    app.pending_interface_updates.cancel(entry.group_id)
+                }
+            }
+            .None => {
+                if app.server_conn.failed_interface_definitions.contains(entry.group_id) {
+                    app.pending_interface_opens.remove(entry.target_uid)
+                    host.Log.line("[OsrsClient] cannot open group ${entry.group_id}: it is not in the cache and has no server definition")
+                    app.pending_interface_updates.cancel(entry.group_id)
+                }
+            }
+        }
+    }
+}

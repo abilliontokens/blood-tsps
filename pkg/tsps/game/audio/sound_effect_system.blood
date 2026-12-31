@@ -1,0 +1,996 @@
+namespace game.audio
+
+/// Game cycle = 20ms (client runs at ~50fps); sound delays are in cycles.
+pub const CYCLE_LENGTH_SECONDS: f64 = 0.02
+
+/// How late a sound may still start when it was not loaded in time (10 cycles).
+pub const MAX_LATE_MS: f64 = 200.0
+
+/// An 8-bit sample's level at full volume: OSRS plays volume 127 as a 24-bit
+/// mix written as 16 bits, so full scale reaches 127/256.
+pub const SAMPLE_SCALE: f64 = 127.0 / 32768.0
+
+/// Sentinel for the TS `Infinity` times (next overlay change, load pending).
+pub const NEVER_TIME: f64 = 1.0e308
+
+/// A sound's position in scene fine coordinates (128 per tile).
+pub struct SoundPosition {
+    pub x: f64
+    pub y: f64
+    pub z: f64 = 0.0
+}
+
+/// Options for one played sound (`PlaySoundOptions`).
+pub struct PlaySoundOptions {
+    pub loops: Option<i32> = .None
+    pub delay_ms: Option<f64> = .None
+    pub position: Option<SoundPosition> = .None
+    pub radius: Option<f64> = .None
+    pub distance_fade_curve: Option<i32> = .None
+    pub is_local_player: bool = false
+    pub attenuation: Option<i32> = .None
+}
+
+/// Where a sequence frame sound is heard (`SequenceSoundContext`).
+pub struct SequenceSoundContext {
+    pub position: Option<SoundPosition> = .None
+    pub is_local_player: bool = false
+    pub distance_fade_curve: Option<i32> = .None
+    pub debug_seq_id: Option<i32> = .None
+    pub debug_frame: Option<i32> = .None
+}
+
+/// The emitter key last built for an instance and the fields it came from
+/// (`AmbientSoundInstance.keyCache` in the original).
+pub struct AmbientKeyCache {
+    pub loc_id: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub key: str
+}
+
+/// One looping scenery sound the collector hands over each frame
+/// (`AmbientSoundInstance`). The collector reuses its instances each frame,
+/// mutating the fields; `SoundEffectSystem` snapshots what it needs.
+pub struct AmbientSoundInstance {
+    pub loc_id: i32 = 0
+    pub sound_id: i32 = -1
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub max_distance: f64 = 0.0
+    pub min_distance: f64 = 0.0
+    pub size_x: i32 = 1
+    pub size_y: i32 = 1
+    pub orientation: i32 = 0
+    pub change_ticks_min: i32 = 0
+    pub change_ticks_max: i32 = 0
+    pub sound_ids: Option<Vec<i32>> = .None
+    pub fade_in_duration_ms: Option<f64> = .None
+    pub fade_out_duration_ms: Option<f64> = .None
+    pub fade_in_curve: Option<i32> = .None
+    pub fade_out_curve: Option<i32> = .None
+    pub distance_fade_curve: Option<i32> = .None
+    pub distance_override: Option<f64> = .None
+    pub loop_sequentially: bool = false
+    pub defer_swap: bool = false
+    pub exact_position: bool = false
+    pub reset_on_loop: bool = false
+    pub key_cache: Option<AmbientKeyCache> = .None
+}
+
+/// A sound offered to `beforePlay` listeners in the original; the listener
+/// sets themselves do not port (no client code subscribes: they were plugin
+/// surface, and plugins are dropped).
+pub struct PendingSoundEffect {
+    pub sound_id: i32
+    pub options: PlaySoundOptions
+    pub consumed: bool
+}
+
+/// A decoded sound at its own sample rate and OSRS level (`DecodedSound`).
+/// `buffer_id` is the page buffer the samples were uploaded to at decode
+/// time (-1 until then); loop points stay in seconds, as in the original.
+pub struct DecodedSound {
+    pub sample_rate: i32
+    pub channel_data: Vec<f32>
+    pub duration: f64
+    pub loop_start_sec: f64
+    pub loop_end_sec: f64
+    pub onset_sec: f64
+    pub buffer_id: i32 = -1
+}
+
+/// An ambient emitter's position, rounded for its key (NaN counts as 0).
+pub fn quant_ambient(value: f64) -> f64 {
+    if value != value {
+        0.0
+    } else {
+        value.round()
+    }
+}
+
+/// Whether any alternate (overlay) sound id is set.
+pub fn has_alternate_ambient_sound(sound_ids: Option<[i32]>) -> bool {
+    match sound_ids {
+        .Some(ids) => {
+            let i: u64 = 0
+            while i < ids.len() {
+                if ids[i] >= 0 {
+                    return true
+                }
+                i += 1
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+struct PendingRetry {
+    options: PlaySoundOptions
+    queued_at_ms: f64
+    next_attempt_ms: f64
+}
+
+struct DelayedSound {
+    cache_key: str
+    options: PlaySoundOptions
+    due_ms: f64
+    positional: bool
+    tiny: bool
+}
+
+struct VoiceRec {
+    id: i32
+    base_gain: f64
+    bus: i32
+    pan: f64
+    rate: f64
+    loop_on: i32
+}
+
+/// Plays decoded effects and looping area sounds through the page's audio
+/// voices (`game/audio/SoundEffectSystem.ts`). Delays and gain ramps are
+/// scheduled here against `host.Clock` and applied with `host.Audio.set`;
+/// `update_ambient_sounds` (or any new play) polls what is due.
+pub struct SoundEffectSystem {
+    priv loader: rs.audio.SoundEffectLoader
+    priv decoded_cache: std.OrderedMap<str, DecodedSound> = std.OrderedMap.new()
+    priv expanded_buffers: std.OrderedMap<str, i32> = std.OrderedMap.new()
+    priv master_volume: f64 = 1.0
+    priv ambient_volume: f64 = 1.0
+    priv voices: Vec<VoiceRec> = []
+    priv ambient_sounds: Vec<ActiveAmbientSound> = []
+    priv active_keys: std.Set<str> = std.Set.new()
+    priv listener_x: f64 = 0.0
+    priv listener_y: f64 = 0.0
+    priv listener_z: f64 = 0.0
+    priv last_ambient_update_ms: f64 = -1.0
+    priv warned_sounds: std.Set<i32> = std.Set.new()
+    priv pending_retries: std.OrderedMap<i32, Vec<PendingRetry>> = std.OrderedMap.new()
+    priv ambient_loads: std.OrderedMap<i32, f64> = std.OrderedMap.new()
+    priv delayed: Vec<DelayedSound> = []
+    priv disposed: bool = false
+    priv has_context: bool = false
+    priv retry_due: bool = false
+    priv next_voice_id: i32 = 1
+    priv next_buffer_id: i32 = 1
+    priv tiny_buffer_id: i32 = -1
+}
+
+pub fn SoundEffectSystem.new(move loader: rs.audio.SoundEffectLoader) -> SoundEffectSystem {
+    SoundEffectSystem { loader: move loader }
+}
+
+// The TS `beforePlayListeners`/`volumeChangedListeners` sets were plugin
+// surface with no subscribers in the client; dropped with the plugins.
+
+pub fn SoundEffectSystem.update_listener_position(mut s: SoundEffectSystem, x: f64, y: f64, z: f64) {
+    s.listener_x = x
+    s.listener_y = y
+    s.listener_z = z
+}
+
+/// SOUND_AREA admission is an inclusive tile box; playback later applies its
+/// distance fade.
+pub fn SoundEffectSystem.is_area_sound_in_range(s: SoundEffectSystem, x: i32, y: i32, radius: f64) -> bool {
+    let ltx = (s.listener_x / 128.0).floor().to_i32()
+    let lty = (s.listener_y / 128.0).floor().to_i32()
+    s.is_area_sound_in_range_tiles(x, y, radius, ltx, lty)
+}
+
+pub fn SoundEffectSystem.is_area_sound_in_range_tiles(s: SoundEffectSystem, x: i32, y: i32, radius: f64, listener_tile_x: i32, listener_tile_y: i32) -> bool {
+    let range = radius + 1.0
+    let dx = (listener_tile_x - x).abs().to_f64()
+    let dy = (listener_tile_y - y).abs().to_f64()
+    dx <= range && dy <= range
+}
+
+fn clamp_volume(v: f64) -> f64 {
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+fn opt_or_i32(o: Option<i32>, fallback: i32) -> i32 {
+    match o {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+fn opt_or_f64(o: Option<f64>, fallback: f64) -> f64 {
+    match o {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+fn voice_effective_gain(s: SoundEffectSystem, rec: VoiceRec) -> f64 {
+    if rec.bus == 1 {
+        rec.base_gain * s.ambient_volume
+    } else {
+        rec.base_gain * s.master_volume
+    }
+}
+
+fn push_all_voice_gains(mut s: SoundEffectSystem) needs { host.Audio } {
+    let i: u64 = 0
+    while i < s.voices.len() {
+        let rec = s.voices[i]
+        let gain = voice_effective_gain(s, rec)
+        host.Audio.set(rec.id, gain, rec.pan, rec.rate, rec.loop_on)
+        i += 1
+    }
+}
+
+pub fn SoundEffectSystem.set_volume(mut s: SoundEffectSystem, volume: f64) needs { host.Audio } {
+    let v = clamp_volume(volume)
+    if s.master_volume != v {
+        s.master_volume = v
+        push_all_voice_gains(mut s)
+    }
+}
+
+/// The volume multiplier for ambient/area sounds, separate from effects.
+pub fn SoundEffectSystem.set_ambient_volume(mut s: SoundEffectSystem, volume: f64) needs { host.Audio } {
+    let v = clamp_volume(volume)
+    if s.ambient_volume != v {
+        s.ambient_volume = v
+        push_all_voice_gains(mut s)
+    }
+}
+
+/// Whether the shared audio output exists for procedural area ambience
+/// (the TS returned its ambient bus gain node; the page owns the real one).
+pub fn SoundEffectSystem.ambient_output(mut s: SoundEffectSystem) -> bool needs { host.Audio } {
+    if s.disposed {
+        return false
+    }
+    s.ensure_context()
+}
+
+pub fn SoundEffectSystem.ensure_context(mut s: SoundEffectSystem) -> bool needs { host.Audio } {
+    if s.disposed {
+        return false
+    }
+    if !s.has_context {
+        host.Audio.unlock()
+        s.has_context = true
+    }
+    true
+}
+
+pub fn SoundEffectSystem.alloc_voice_id(mut s: SoundEffectSystem) -> i32 {
+    let id = s.next_voice_id
+    s.next_voice_id = s.next_voice_id.wrapping_add(1)
+    if s.next_voice_id == -1 {
+        s.next_voice_id = 1
+    }
+    id
+}
+
+pub fn SoundEffectSystem.alloc_buffer_id(mut s: SoundEffectSystem) -> i32 {
+    let id = s.next_buffer_id
+    s.next_buffer_id = s.next_buffer_id.wrapping_add(1)
+    id
+}
+
+/// Registers a started voice; past 32 simultaneous, the oldest is stopped.
+pub fn SoundEffectSystem.register_voice(mut s: SoundEffectSystem, move rec: VoiceRec) needs { host.Audio } {
+    s.voices.push(move rec)
+    if s.voices.len() > 32u64 {
+        match try s.voices.remove(0u64) {
+            .Ok(oldest) => host.Audio.stop(oldest.id),
+            .Err(_) => {},
+        }
+    }
+}
+
+pub fn SoundEffectSystem.unregister_voice(mut s: SoundEffectSystem, voice: i32) {
+    let i: u64 = 0
+    while i < s.voices.len() {
+        if s.voices[i].id == voice {
+            match try s.voices.remove(i) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            return
+        }
+        i += 1
+    }
+}
+
+pub fn SoundEffectSystem.stop_voice(mut s: SoundEffectSystem, voice: i32) needs { host.Audio } {
+    if voice < 0 {
+        return
+    }
+    host.Audio.stop(voice)
+    s.unregister_voice(voice)
+}
+
+pub fn SoundEffectSystem.set_voice_gain(mut s: SoundEffectSystem, voice: i32, base_gain: f64) needs { host.Audio } {
+    let i: u64 = 0
+    while i < s.voices.len() {
+        if s.voices[i].id == voice {
+            s.voices[i].base_gain = base_gain
+            let rec = s.voices[i]
+            let gain = voice_effective_gain(s, rec)
+            host.Audio.set(voice, gain, rec.pan, rec.rate, rec.loop_on)
+            return
+        }
+        i += 1
+    }
+}
+
+fn cache_key(sound_id: i32, trim_onset: bool) -> str {
+    if trim_onset {
+        "$sound_id@trimmed"
+    } else {
+        "$sound_id@full"
+    }
+}
+
+fn floats_to_le_bytes(samples: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < samples.len() {
+        let bits = samples[i].to_bits()
+        out.push((bits & 255u32).to_u8())
+        out.push(((bits >> 8u32) & 255u32).to_u8())
+        out.push(((bits >> 16u32) & 255u32).to_u8())
+        out.push(((bits >> 24u32) & 255u32).to_u8())
+        i += 1
+    }
+    out
+}
+
+/// The sound as OSRS mixes it: its 8-bit samples at their own rate, at
+/// OSRS's level (`toFloatData`).
+pub fn SoundEffectSystem.to_float_data(raw: rs.audio.legacy.RawSoundData) -> DecodedSound {
+    let total = raw.samples.len().to_i32()
+    let onset_sec = opt_or_f64(raw.delay_cycles, 0.0) * CYCLE_LENGTH_SECONDS
+    if total <= 0 {
+        let rate = if raw.sample_rate > 0 { raw.sample_rate } else { 22050 }
+        return DecodedSound { sample_rate: rate, channel_data: [], duration: 0.0, loop_start_sec: 0.0, loop_end_sec: 0.0, onset_sec }
+    }
+    let channel: Vec<f32> = []
+    let i: u64 = 0
+    while i < raw.samples.len() {
+        channel.push(raw.samples[i].to_f32() * SAMPLE_SCALE.to_f32())
+        i += 1
+    }
+    let rate = raw.sample_rate
+    let src_loop_start = raw.start
+    if src_loop_start < 0.0 {
+        src_loop_start = 0.0
+    }
+    if src_loop_start > total.to_f64() {
+        src_loop_start = total.to_f64()
+    }
+    let src_loop_end: f64 = 0.0
+    if raw.end > 0.0 {
+        src_loop_end = raw.end
+        if src_loop_end > total.to_f64() {
+            src_loop_end = total.to_f64()
+        }
+        if src_loop_end < 0.0 {
+            src_loop_end = 0.0
+        }
+    }
+    let loop_start_sec = if src_loop_start > 0.0 && rate > 0 { src_loop_start / rate.to_f64() } else { 0.0 }
+    let loop_end_sec = if src_loop_end > src_loop_start && rate > 0 { src_loop_end / rate.to_f64() } else { 0.0 }
+    DecodedSound {
+        sample_rate: rate,
+        channel_data: channel,
+        duration: total.to_f64() / rate.to_f64(),
+        loop_start_sec,
+        loop_end_sec,
+        onset_sec,
+    }
+}
+
+pub fn SoundEffectSystem.decode(mut s: SoundEffectSystem, sound_id: i32, loaded_raw: Option<rs.audio.legacy.RawSoundData>, trim_onset: bool) -> bool needs { host.Audio, host.Cache, host.Log } {
+    let key = cache_key(sound_id, trim_onset)
+    if s.decoded_cache.contains(key.clone()) {
+        return true
+    }
+    let raw: Option<rs.audio.legacy.RawSoundData> = match loaded_raw {
+        .Some(r) => .Some(r.clone()),
+        .None => {
+            if s.loader.decodes_off_thread() {
+                return false
+            }
+            match try s.loader.load(sound_id, trim_onset) {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            }
+        }
+    }
+    let raw = match raw {
+        .Some(r) => r,
+        .None => return false,
+    }
+    let decoded = SoundEffectSystem.to_float_data(raw)
+    if decoded.channel_data.is_empty() && !s.warned_sounds.contains(sound_id) {
+        s.warned_sounds.insert(sound_id)
+        host.Log.line("[SoundEffectSystem] Sound $sound_id produced empty output")
+    }
+    let buffer_id = s.alloc_buffer_id()
+    let frames = floats_to_le_bytes(decoded.channel_data.view_of())
+    host.Audio.upload_buffer(buffer_id, 1, decoded.sample_rate, frames.view_of())
+    decoded.buffer_id = buffer_id
+    s.decoded_cache.insert(move key, move decoded)
+    while s.decoded_cache.len() > 100u64 {
+        let keys = s.decoded_cache.keys()
+        if keys.is_empty() {
+            break
+        }
+        s.decoded_cache.remove(keys[0].clone())
+    }
+    true
+}
+
+struct DecodedMeta {
+    buffer_id: i32
+    sample_rate: i32
+    loop_start_sec: f64
+    loop_end_sec: f64
+    onset_sec: f64
+    empty: bool
+}
+
+pub fn SoundEffectSystem.decoded_meta(s: SoundEffectSystem, key: str) -> Option<DecodedMeta> {
+    match s.decoded_cache.get_view(key) {
+        .Some(d) => .Some(DecodedMeta { buffer_id: d.buffer_id, sample_rate: d.sample_rate, loop_start_sec: d.loop_start_sec, loop_end_sec: d.loop_end_sec, onset_sec: d.onset_sec, empty: d.channel_data.is_empty() }),
+        .None => .None,
+    }
+}
+
+/// An ambient sound's whole recording, once decoded; returns its cache key.
+/// One that is not ready yet is only started here.
+pub fn SoundEffectSystem.ambient_sound_key(mut s: SoundEffectSystem, sound_id: i32) -> Option<str> needs { host.Audio, host.Cache, host.Clock, host.Log } {
+    let key = cache_key(sound_id, false)
+    if s.decode(sound_id, .None, false) {
+        return .Some(key)
+    }
+    if !s.loader.decodes_off_thread() {
+        return .None
+    }
+    let now_ms = host.Clock.now_ms()
+    let next_allowed = match s.ambient_loads.get_cloned(sound_id) {
+        .Some(t) => t,
+        .None => 0.0,
+    }
+    if next_allowed > now_ms {
+        return .None
+    }
+    s.ambient_loads.insert(sound_id, NEVER_TIME)
+    let loaded: Option<rs.audio.legacy.RawSoundData> = match try s.loader.load(sound_id, false) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    match loaded {
+        .Some(raw) => {
+            s.ambient_loads.remove(sound_id)
+            if s.decode(sound_id, .Some(raw), false) {
+                .Some(cache_key(sound_id, false))
+            } else {
+                .None
+            }
+        }
+        .None => {
+            // One that cannot be read now is not worth asking for again every frame.
+            s.ambient_loads.insert(sound_id, host.Clock.now_ms() + 10000.0)
+            .None
+        }
+    }
+}
+
+/// Plays a sound effect, applying its delay and distance at play time.
+pub fn SoundEffectSystem.play_sound_effect(mut s: SoundEffectSystem, sound_id: i32, options: PlaySoundOptions) needs { host.Audio, host.Cache, host.Clock, host.Log, host.Random } {
+    if s.disposed {
+        return
+    }
+    s.poll()
+    s.play_sound_effect_internal(sound_id, options, 0.0, .None)
+}
+
+pub fn SoundEffectSystem.play_sound_effect_internal(mut s: SoundEffectSystem, sound_id: i32, options: PlaySoundOptions, elapsed_ms: f64, loaded_raw: Option<rs.audio.legacy.RawSoundData>) needs { host.Audio, host.Cache, host.Clock, host.Log, host.Random } {
+    if s.disposed {
+        return
+    }
+    if !s.ensure_context() {
+        return
+    }
+    if !s.loader.available() {
+        return
+    }
+    if !s.decode(sound_id, loaded_raw, true) {
+        // Decoding on its thread, or the cache group is still streaming in:
+        // play it once it lands, unless it is too late by then (MAX_LATE_MS).
+        s.queue_retry(sound_id, options)
+        return
+    }
+    let key = cache_key(sound_id, true)
+    let meta = match s.decoded_meta(key.clone()) {
+        .Some(d) => d,
+        .None => return,
+    }
+    let delay_ms = SoundEffectSystem.remaining_delay_ms(options, meta.onset_sec, elapsed_ms)
+    if meta.empty || meta.sample_rate <= 0 {
+        s.start_tiny_blip(delay_ms)
+        return
+    }
+    match options.radius {
+        .Some(radius) => {
+            if radius > 0.0 {
+                let position = match options.position {
+                    .Some(p) => p,
+                    .None => return,
+                }
+                if delay_ms > 0.0 {
+                    s.delayed.push(DelayedSound { cache_key: key, options: options.clone(), due_ms: host.Clock.now_ms() + delay_ms, positional: true, tiny: false })
+                    return
+                }
+                let gain = match s.compute_positional_gain(position, radius, options.attenuation, options.distance_fade_curve) {
+                    .Some(g) => g,
+                    .None => return,
+                }
+                s.start_one_shot(key, gain, options.loops, true)
+                return
+            }
+            if radius <= 0.0 && !options.is_local_player {
+                return
+            }
+        }
+        .None => {},
+    }
+    if delay_ms > 0.0 {
+        s.delayed.push(DelayedSound { cache_key: key, options: options.clone(), due_ms: host.Clock.now_ms() + delay_ms, positional: false, tiny: false })
+        return
+    }
+    s.start_one_shot(key, 1.0, options.loops, false)
+}
+
+/// How much of a sound's delay remains after its trimmed onset and any time
+/// already spent waiting for it to decode.
+pub fn SoundEffectSystem.remaining_delay_ms(options: PlaySoundOptions, onset_sec: f64, elapsed_ms: f64) -> f64 {
+    let raw = opt_or_f64(options.delay_ms, 0.0) + onset_sec * 1000.0 - elapsed_ms
+    if raw > 0.0 { raw } else { 0.0 }
+}
+
+/// Repeats the loop segment `repeats` times, then the tail (`expandFiniteLoop`).
+pub fn SoundEffectSystem.expand_finite_loop(samples: [f32], loop_start: i32, loop_end: i32, repeats: i32) -> Vec<f32> {
+    let len = samples.len().to_i32()
+    if loop_start < 0 || loop_end <= loop_start || loop_end > len {
+        return samples.to_vec()
+    }
+    let loop_length = loop_end - loop_start
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < loop_end.to_u64() {
+        out.push(samples[i])
+        i += 1
+    }
+    let offset = loop_end
+    let r: i32 = 0
+    while r < repeats {
+        let j = loop_start
+        while j < loop_end {
+            out.push(samples[j.to_u64()])
+            j += 1
+        }
+        offset += loop_length
+        r += 1
+    }
+    let k: u64 = loop_end.to_u64()
+    while k < samples.len() {
+        out.push(samples[k])
+        k += 1
+    }
+    out
+}
+
+/// Distance falloff for a positional one-shot, or none when out of range.
+pub fn SoundEffectSystem.compute_positional_gain(s: SoundEffectSystem, position: SoundPosition, radius: f64, attenuation: Option<i32>, distance_fade_curve: Option<i32>) -> Option<f64> {
+    let dx = (position.x - s.listener_x).abs()
+    let dy = (position.y - s.listener_y).abs()
+    let dist = if dx + dy - 128.0 > 0.0 { dx + dy - 128.0 } else { 0.0 }
+    if dist >= radius {
+        return .None
+    }
+    let atten_raw = opt_or_i32(attenuation, 0)
+    let atten_fine = (((atten_raw & 31) - 1) * 128)
+    if atten_fine < 0 {
+        atten_fine = 0
+    }
+    if atten_fine.to_f64() >= radius {
+        return .Some(1.0)
+    }
+    let progress = clamp01((radius - dist) / (radius - atten_fine.to_f64()))
+    .Some(SoundEffectSystem.ease(progress, opt_or_i32(distance_fade_curve, 0)))
+}
+
+pub fn SoundEffectSystem.start_tiny_blip(mut s: SoundEffectSystem, delay_ms: f64) needs { host.Audio, host.Clock } {
+    if delay_ms > 0.0 {
+        s.delayed.push(DelayedSound { cache_key: "", options: PlaySoundOptions {}, due_ms: host.Clock.now_ms() + delay_ms, positional: false, tiny: true })
+        return
+    }
+    s.play_tiny_blip_now()
+}
+
+pub fn SoundEffectSystem.play_tiny_blip_now(mut s: SoundEffectSystem) needs { host.Audio } {
+    if s.tiny_buffer_id < 0 {
+        let sr: i32 = 22050
+        let n = (sr.to_f64() * 0.02).floor().to_i32()
+        if n < 64 {
+            n = 64
+        }
+        let samples: Vec<f32> = []
+        let i: u64 = 0
+        while i < n.to_u64() {
+            let v = ((i.to_f64() / n.to_f64()) * 3.141592653589793).sin() * 0.001
+            samples.push(v.to_f32())
+            i += 1
+        }
+        let buffer_id = s.alloc_buffer_id()
+        let frames = floats_to_le_bytes(samples.view_of())
+        host.Audio.upload_buffer(buffer_id, 1, sr, frames.view_of())
+        s.tiny_buffer_id = buffer_id
+    }
+    let voice = s.alloc_voice_id()
+    host.Audio.play(voice, s.tiny_buffer_id, 1.0, 0.0, 1.0, 0, 0.0, 0.0)
+    s.register_voice(VoiceRec { id: voice, base_gain: 1.0, bus: 0, pan: 0.0, rate: 1.0, loop_on: 0 })
+}
+
+pub fn SoundEffectSystem.expanded_buffer(mut s: SoundEffectSystem, cache_key: str, repeats: i32) -> i32 needs { host.Audio } {
+    let map_key = "$cache_key|$repeats"
+    match s.expanded_buffers.get_cloned(map_key.clone()) {
+        .Some(id) => id,
+        .None => {
+            let entry = match s.decoded_cache.get_cloned(cache_key) {
+                .Some(d) => d,
+                .None => return -1,
+            }
+            let ls = (entry.loop_start_sec * entry.sample_rate.to_f64()).round().to_i32()
+            let le = (entry.loop_end_sec * entry.sample_rate.to_f64()).round().to_i32()
+            let expanded = SoundEffectSystem.expand_finite_loop(entry.channel_data.view_of(), ls, le, repeats)
+            if expanded.len() == entry.channel_data.len() {
+                return entry.buffer_id
+            }
+            let buffer_id = s.alloc_buffer_id()
+            let frames = floats_to_le_bytes(expanded.view_of())
+            host.Audio.upload_buffer(buffer_id, 1, entry.sample_rate, frames.view_of())
+            s.expanded_buffers.insert(move map_key, buffer_id)
+            buffer_id
+        }
+    }
+}
+
+pub fn SoundEffectSystem.start_one_shot(mut s: SoundEffectSystem, cache_key: str, gain_value: f64, loops: Option<i32>, use_ambient_bus: bool) needs { host.Audio } {
+    let meta = match s.decoded_meta(cache_key.clone()) {
+        .Some(d) => d,
+        .None => return,
+    }
+    let requested_loops = match loops {
+        .Some(n) => n,
+        .None => 0,
+    }
+    let voice = s.alloc_voice_id()
+    let bus: i32 = if use_ambient_bus { 1 } else { 0 }
+    let gain = if use_ambient_bus { gain_value * s.ambient_volume } else { gain_value * s.master_volume }
+    if requested_loops < 0 && meta.loop_end_sec > meta.loop_start_sec {
+        // Infinite loop over the whole uploaded buffer: the page has no
+        // loop-point op yet, so loop_start/loop_end cannot be honoured here.
+        host.Audio.play(voice, meta.buffer_id, gain, 0.0, 1.0, 1, 0.0, 0.0)
+        s.register_voice(VoiceRec { id: voice, base_gain: gain_value, bus, pan: 0.0, rate: 1.0, loop_on: 1 })
+    } else if requested_loops <= 0 {
+        host.Audio.play(voice, meta.buffer_id, gain, 0.0, 1.0, 0, 0.0, 0.0)
+        s.register_voice(VoiceRec { id: voice, base_gain: gain_value, bus, pan: 0.0, rate: 1.0, loop_on: 0 })
+    } else {
+        let buffer_id = s.expanded_buffer(cache_key, requested_loops)
+        if buffer_id < 0 {
+            return
+        }
+        host.Audio.play(voice, buffer_id, gain, 0.0, 1.0, 0, 0.0, 0.0)
+        s.register_voice(VoiceRec { id: voice, base_gain: gain_value, bus, pan: 0.0, rate: 1.0, loop_on: 0 })
+    }
+}
+
+/// Plays one weighted sound from a sequence frame.
+pub fn SoundEffectSystem.handle_seq_frame_sounds(mut s: SoundEffectSystem, effects: [rs.config.seqtype.SeqSoundEffect], context: SequenceSoundContext) needs { host.Audio, host.Cache, host.Clock, host.Log, host.Random } {
+    if effects.is_empty() {
+        return
+    }
+    let chosen: Option<rs.config.seqtype.SeqSoundEffect> = .None
+    if effects.len() == 1u64 {
+        chosen = .Some(effects[0].clone())
+    } else {
+        let roll = 1 + (host.Random.next_f64() * 100.0).floor().to_i32()
+        let weight_cursor: i32 = 0
+        let i: u64 = 0
+        while i < effects.len() {
+            let candidate = effects[i].clone()
+            let range_start = weight_cursor
+            weight_cursor += opt_or_i32(candidate.weight, 1)
+            if range_start <= roll && roll < weight_cursor {
+                chosen = .Some(candidate)
+                break
+            }
+            i += 1
+        }
+    }
+    let effect = match chosen {
+        .Some(e) => e,
+        .None => return,
+    }
+    let radius_tiles = effect.location
+    if radius_tiles == 0 && !context.is_local_player {
+        return
+    }
+    let loops = effect.loops - 1
+    let radius: Option<f64> = if radius_tiles > 0 { .Some(radius_tiles.to_f64() * 128.0) } else { .None }
+    s.play_sound_effect(effect.id, PlaySoundOptions {
+        loops: .Some(loops),
+        position: context.position.clone(),
+        radius,
+        distance_fade_curve: context.distance_fade_curve,
+        is_local_player: context.is_local_player,
+        attenuation: .Some(effect.attenuation),
+    })
+}
+
+pub fn SoundEffectSystem.queue_retry(mut s: SoundEffectSystem, sound_id: i32, options: PlaySoundOptions) needs { host.Clock } {
+    let total: u64 = 0
+    for e in s.pending_retries.entries() {
+        total += e.1.len()
+    }
+    if total >= 50u64 {
+        return
+    }
+    let now_ms = host.Clock.now_ms()
+    let pending: Vec<PendingRetry> = match s.pending_retries.get_cloned(sound_id) {
+        .Some(v) => v,
+        .None => [],
+    }
+    pending.push(PendingRetry { options: options.clone(), queued_at_ms: now_ms, next_attempt_ms: now_ms })
+    s.pending_retries.insert(sound_id, move pending)
+}
+
+/// Starts delayed sounds whose time has come and retries sounds that were
+/// still decoding or streaming in.
+pub fn SoundEffectSystem.poll(mut s: SoundEffectSystem) needs { host.Audio, host.Cache, host.Clock, host.Log, host.Random } {
+    if s.disposed {
+        return
+    }
+    let now_ms = host.Clock.now_ms()
+    let i: u64 = 0
+    while i < s.delayed.len() {
+        if s.delayed[i].due_ms <= now_ms {
+            let item = match try s.delayed.remove(i) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    i += 1
+                    DelayedSound { cache_key: "", options: PlaySoundOptions {}, due_ms: 0.0, positional: false, tiny: false }
+                }
+            }
+            if item.tiny {
+                s.play_tiny_blip_now()
+            } else if item.positional {
+                match item.options.position {
+                    .Some(position) => {
+                        let radius = opt_or_f64(item.options.radius, 0.0)
+                        match s.compute_positional_gain(position, radius, item.options.attenuation, item.options.distance_fade_curve) {
+                            .Some(gain) => s.start_one_shot(item.cache_key.clone(), gain, item.options.loops, true),
+                            .None => {},
+                        }
+                    }
+                    .None => {},
+                }
+            } else {
+                s.start_one_shot(item.cache_key.clone(), 1.0, item.options.loops, false)
+            }
+        } else {
+            i += 1
+        }
+    }
+    s.poll_retries(now_ms)
+}
+
+pub fn SoundEffectSystem.poll_retries(mut s: SoundEffectSystem, now_ms: f64) needs { host.Audio, host.Cache, host.Clock, host.Log, host.Random } {
+    if !s.retry_due && s.pending_retries.is_empty() {
+        return
+    }
+    s.retry_due = false
+    let sound_ids = s.pending_retries.keys()
+    let idx: u64 = 0
+    while idx < sound_ids.len() {
+        let sound_id = sound_ids[idx]
+        let pending = match s.pending_retries.get_cloned(sound_id) {
+            .Some(v) => v,
+            .None => {
+                idx += 1
+                continue
+            }
+        }
+        let requests: Vec<PendingRetry> = []
+        let j: u64 = 0
+        while j < pending.len() {
+            let req = pending[j].clone()
+            let too_late = now_ms - req.queued_at_ms > opt_or_f64(req.options.delay_ms, 0.0) + MAX_LATE_MS
+            if req.next_attempt_ms <= now_ms || too_late {
+                requests.push(move req)
+            }
+            j += 1
+        }
+        if requests.is_empty() {
+            idx += 1
+            continue
+        }
+        let loaded: Option<rs.audio.legacy.RawSoundData> = match try s.loader.load(sound_id, true) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        match loaded {
+            .Some(raw) => {
+                s.pending_retries.remove(sound_id)
+                s.decode(sound_id, .Some(raw.clone()), true)
+                let k: u64 = 0
+                while k < requests.len() {
+                    let req = requests[k].clone()
+                    let elapsed_ms = if now_ms - req.queued_at_ms > 0.0 { now_ms - req.queued_at_ms } else { 0.0 }
+                    if elapsed_ms <= opt_or_f64(req.options.delay_ms, 0.0) + MAX_LATE_MS {
+                        s.play_sound_effect_internal(sound_id, req.options.clone(), elapsed_ms, .Some(raw.clone()))
+                    }
+                    k += 1
+                }
+            }
+            .None => {
+                // Drop the group once every queued play is too late.
+                let alive: Vec<PendingRetry> = []
+                let j2: u64 = 0
+                while j2 < pending.len() {
+                    let req = pending[j2].clone()
+                    let too_late = now_ms - req.queued_at_ms > opt_or_f64(req.options.delay_ms, 0.0) + MAX_LATE_MS
+                    if !too_late {
+                        let next_req = req.clone()
+                        next_req.next_attempt_ms = now_ms + 100.0
+                        alive.push(move next_req)
+                    }
+                    j2 += 1
+                }
+                if alive.is_empty() {
+                    s.pending_retries.remove(sound_id)
+                } else {
+                    s.pending_retries.insert(sound_id, move alive)
+                }
+            }
+        }
+        idx += 1
+    }
+}
+
+/// The page reports a cache group arrived: queued sounds may decode now.
+pub fn SoundEffectSystem.on_cache_ready(mut s: SoundEffectSystem, index: i32, archive: i32) {
+    let _ = index
+    let _ = archive
+    s.retry_due = true
+}
+
+/// A voice finished on the page. Overlay ends schedule the next change;
+/// one-shot endings only leave the registry.
+pub fn SoundEffectSystem.on_audio_ended(mut s: SoundEffectSystem, voice: i32) needs { host.Clock } {
+    s.unregister_voice(voice)
+    let i: u64 = 0
+    while i < s.ambient_sounds.len() {
+        if s.ambient_sounds[i].overlay_voice == voice {
+            s.ambient_sounds[i].overlay_voice = -1
+            match s.ambient_sounds[i].pending_overlay_delay_sec {
+                .Some(pending) => {
+                    if pending != NEVER_TIME {
+                        s.ambient_sounds[i].next_change_time = host.Clock.now_ms() / 1000.0 + pending
+                    }
+                    s.ambient_sounds[i].pending_overlay_delay_sec = .None
+                }
+                .None => {},
+            }
+            return
+        }
+        i += 1
+    }
+}
+
+/// Stops every voice and ambient emitter and drops the decode cache.
+pub fn SoundEffectSystem.dispose(mut s: SoundEffectSystem) needs { host.Audio } {
+    s.disposed = true
+    s.pending_retries.clear()
+    s.delayed = []
+    let i: u64 = 0
+    while i < s.voices.len() {
+        host.Audio.stop(s.voices[i].id)
+        i += 1
+    }
+    s.voices = []
+    s.stop_all_ambient_sounds()
+    s.decoded_cache.clear()
+    s.warned_sounds.clear()
+}
+
+/// Test/debug surface: the cache key a decoded sound lives under.
+pub fn SoundEffectSystem.debug_cache_key(sound_id: i32, trim_onset: bool) -> str {
+    cache_key(sound_id, trim_onset)
+}
+
+/// Test/debug surface: keys of the ambient emitters currently tracked.
+pub fn SoundEffectSystem.active_ambient_keys(s: SoundEffectSystem) -> Vec<str> {
+    let keys: Vec<str> = []
+    let i: u64 = 0
+    while i < s.ambient_sounds.len() {
+        keys.push(s.ambient_sounds[i].key.clone())
+        i += 1
+    }
+    keys
+}
+
+/// Test/debug surface: an emitter's current ambient gain, if tracked.
+pub fn SoundEffectSystem.ambient_gain_current(s: SoundEffectSystem, key: str) -> Option<f64> {
+    let idx = s.find_ambient_index(key)
+    match idx {
+        .Some(i) => .Some(s.ambient_sounds[i].gain_current),
+        .None => .None,
+    }
+}
+
+/// Test/debug surface: an emitter's resolved sound-set key, if tracked.
+pub fn SoundEffectSystem.ambient_sound_key_for(s: SoundEffectSystem, key: str) -> Option<str> {
+    let idx = s.find_ambient_index(key)
+    match idx {
+        .Some(i) => .Some(s.ambient_sounds[i].sound_key.clone()),
+        .None => .None,
+    }
+}
+
+/// Test/debug surface: whether an emitter is fading to swap sound sets.
+pub fn SoundEffectSystem.ambient_swap_pending(s: SoundEffectSystem, key: str) -> Option<bool> {
+    let idx = s.find_ambient_index(key)
+    match idx {
+        .Some(i) => .Some(s.ambient_sounds[i].swap_pending),
+        .None => .None,
+    }
+}
+
+/// Test/debug surface: how many plays are queued waiting for their sound.
+pub fn SoundEffectSystem.pending_retry_count(s: SoundEffectSystem) -> u64 {
+    let total: u64 = 0
+    for e in s.pending_retries.entries() {
+        total += e.1.len()
+    }
+    total
+}

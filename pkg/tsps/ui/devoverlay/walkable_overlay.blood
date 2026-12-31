@@ -1,0 +1,314 @@
+namespace ui.devoverlay
+
+// CollisionFlag values the walkable grid reads (game/collision/CollisionFlags, from
+// common/CollisionFlag): FLOOR | FLOOR_DECORATION, OBJECT, and the cardinal BLOCK_* masks
+// (opposite wall | OBJECT | OBJECT_ROUTE_BLOCKER | FLOOR_BLOCKED).
+priv const CF_FLOOR_MASK: i32 = 0x200000 | 0x40000
+priv const CF_TILE_BLOCK_MASK: i32 = 0x200000 | 0x40000 | 0x100
+priv const CF_BLOCK_NORTH: i32 = 0x20 | 0x100 | 0x40000000 | 0x240000
+priv const CF_BLOCK_SOUTH: i32 = 0x2 | 0x100 | 0x40000000 | 0x240000
+priv const CF_BLOCK_EAST: i32 = 0x80 | 0x100 | 0x40000000 | 0x240000
+priv const CF_BLOCK_WEST: i32 = 0x8 | 0x100 | 0x40000000 | 0x240000
+
+priv fn adjust_for_bridge(flag: i32, mask: i32, bridge_surface: bool) -> i32 {
+    if flag == 0 || !bridge_surface {
+        return flag
+    }
+    flag & ~mask
+}
+
+/// Debug grid: tiles around the player tinted by walkability, blocked edges stroked red.
+pub struct WalkableOverlay {
+    priv program: picogl.Program
+    priv positions: Option<picogl.VertexBuffer> = .None
+    priv array: Option<picogl.VertexArray> = .None
+    priv draw_call: Option<picogl.DrawCall> = .None
+    priv cached_verts: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    priv color: Vec<f32> = [1.0, 0.0, 0.0, 0.35]
+    pub radius: i32 = 12
+    pub enabled: bool = true
+    pub color_edge_blocked: Vec<f32> = [1.0, 0.0, 0.0, 0.85]
+    pub color_center_blocked: Vec<f32> = [1.0, 0.0, 0.0, 0.28]
+    pub color_center_walkable: Vec<f32> = [0.15, 0.9, 0.15, 0.2]
+    pub edge_thickness: f64 = 0.05
+    // The last update's player fields, kept for draw (the original keeps the
+    // whole args object; only these are read).
+    priv last_player_world_x: Option<f64> = .None
+    priv last_player_world_z: Option<f64> = .None
+    priv last_player_level: i32 = 0
+    priv last_player_raw_level: Option<i32> = .None
+}
+
+pub fn WalkableOverlay.new(program: picogl.Program) -> WalkableOverlay {
+    WalkableOverlay { program: program.clone() }
+}
+
+priv fn walkable_init(mut o: WalkableOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    // Thick line as strip (4 vertices).
+    let initial: Vec<f32> = []
+    while initial.len() < 12 { initial.push(0.0) }
+    let positions = app.create_vertex_buffer(gl.FLOAT, 3, .F32(move initial), gl.DYNAMIC_DRAW)
+    let array = app.create_vertex_array()
+    array.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+    let dc = app.create_draw_call(o.program, array, true)
+    dc.uniform_block(o.program, "SceneUniforms", scene_uniforms)
+    dc.uniform_f32s("u_color", o.color.clone())
+    dc.set_primitive(gl.TRIANGLE_STRIP)
+    o.positions = .Some(positions)
+    o.array = .Some(array)
+    o.draw_call = .Some(dc)
+}
+
+pub fn WalkableOverlay.init(mut o: WalkableOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    walkable_init(mut o, mut app, scene_uniforms)
+}
+
+priv fn walkable_update(mut o: WalkableOverlay, args: OverlayUpdateArgs) {
+    o.last_player_world_x = args.state.player_world_x
+    o.last_player_world_z = args.state.player_world_z
+    o.last_player_level = args.state.player_level
+    o.last_player_raw_level = args.state.player_raw_level
+}
+
+pub fn WalkableOverlay.update(mut o: WalkableOverlay, args: OverlayUpdateArgs) {
+    walkable_update(mut o, args)
+}
+
+priv fn walkable_upload_quad(mut o: WalkableOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let verts = o.cached_verts.clone()
+    match o.positions {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.data(mut app.state, 0, .F32(move verts))
+        }
+        .None => {},
+    }
+}
+
+priv fn walkable_update_edge_strip(mut o: WalkableOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, get_h: fn(mut game.App, mut render.WebGLOsrsRenderer, f64, f64, i32) -> f64, plane: i32, x0: f64, y0: f64, x1: f64, y1: f64, thickness: f64) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let dx = x1 - x0
+    let dz = y1 - y0
+    let len0 = (dx * dx + dz * dz).sqrt()
+    let len = if len0 == 0.0 { 1.0 } else { len0 }
+    let nx = (-dz / len) * (thickness * 0.5)
+    let nz = (dx / len) * (thickness * 0.5)
+
+    let ax0 = x0 - nx
+    let az0 = y0 - nz
+    let ax1 = x0 + nx
+    let az1 = y0 + nz
+    let bx0 = x1 - nx
+    let bz0 = y1 - nz
+    let bx1 = x1 + nx
+    let bz1 = y1 + nz
+
+    // Strip order: a0, a1, b0, b1.
+    let gh = get_h
+    o.cached_verts[0] = ax0.to_f32()
+    o.cached_verts[1] = (gh(mut game_app, mut renderer, ax0, az0, plane) - 0.02).to_f32()
+    o.cached_verts[2] = az0.to_f32()
+    o.cached_verts[3] = ax1.to_f32()
+    o.cached_verts[4] = (gh(mut game_app, mut renderer, ax1, az1, plane) - 0.02).to_f32()
+    o.cached_verts[5] = az1.to_f32()
+    o.cached_verts[6] = bx0.to_f32()
+    o.cached_verts[7] = (gh(mut game_app, mut renderer, bx0, bz0, plane) - 0.02).to_f32()
+    o.cached_verts[8] = bz0.to_f32()
+    o.cached_verts[9] = bx1.to_f32()
+    o.cached_verts[10] = (gh(mut game_app, mut renderer, bx1, bz1, plane) - 0.02).to_f32()
+    o.cached_verts[11] = bz1.to_f32()
+    walkable_upload_quad(mut o, mut app)
+}
+
+priv fn walkable_update_tile_inset_quad(mut o: WalkableOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, get_h: fn(mut game.App, mut render.WebGLOsrsRenderer, f64, f64, i32) -> f64, plane: i32, tile_x: i32, tile_y: i32, inset: f64) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let i = if inset < 0.02 { 0.02 } else if inset > 0.49 { 0.49 } else { inset }
+    let x0 = tile_x.to_f64() + i
+    let y0 = tile_y.to_f64() + i
+    let x1 = tile_x.to_f64() + 1.0 - i
+    let y1 = tile_y.to_f64() + 1.0 - i
+    let gh = get_h
+    o.cached_verts[0] = x0.to_f32()
+    o.cached_verts[1] = (gh(mut game_app, mut renderer, x0, y0, plane) - 0.015).to_f32()
+    o.cached_verts[2] = y0.to_f32()
+    o.cached_verts[3] = x1.to_f32()
+    o.cached_verts[4] = (gh(mut game_app, mut renderer, x1, y0, plane) - 0.015).to_f32()
+    o.cached_verts[5] = y0.to_f32()
+    o.cached_verts[6] = x1.to_f32()
+    o.cached_verts[7] = (gh(mut game_app, mut renderer, x1, y1, plane) - 0.015).to_f32()
+    o.cached_verts[8] = y1.to_f32()
+    o.cached_verts[9] = x0.to_f32()
+    o.cached_verts[10] = (gh(mut game_app, mut renderer, x0, y1, plane) - 0.015).to_f32()
+    o.cached_verts[11] = y1.to_f32()
+    walkable_upload_quad(mut o, mut app)
+}
+
+pub fn WalkableOverlay.draw(mut o: WalkableOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let helpers = renderer.get_overlay_helpers(mut game_app)
+    walkable_draw_with_helpers(mut o, mut app, mut game_app, mut renderer, phase, clip, helpers)
+}
+
+/// The draw with explicit helpers (the renderer-bound ones in production;
+/// tests substitute fakes, as the original's stored closures allowed).
+pub fn WalkableOverlay.draw_with_helpers(mut o: WalkableOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, clip: Option<ClipRect>, helpers: OverlayHelpers) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    walkable_draw_with_helpers(mut o, mut app, mut game_app, mut renderer, phase, clip, helpers)
+}
+
+priv fn walkable_draw_with_helpers(mut o: WalkableOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, clip: Option<ClipRect>, helpers: OverlayHelpers) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    if phase != .PostPresent { return }
+    if !o.enabled || o.positions.is_none() || o.array.is_none() || o.draw_call.is_none() { return }
+    let .Some(px) = o.last_player_world_x else { return }
+    let .Some(pz) = o.last_player_world_z else { return }
+    let .Some(get_collision) = helpers.get_collision_flag_at else { return }
+    let get_height = helpers.get_tile_height_at_plane
+    let get_effective = helpers.get_effective_plane_for_tile
+
+    let base_plane = match o.last_player_raw_level {
+        .Some(level) => level,
+        .None => o.last_player_level,
+    }
+    let cx = (px + 0.5).floor().to_i32()
+    let cy = (pz + 0.5).floor().to_i32()
+    let r = if o.radius < 1 { 1 } else { o.radius }
+    let r2 = r * r
+
+    app.default_draw_framebuffer()
+    app.enable(gl.BLEND)
+    app.disable(gl.DEPTH_TEST)
+    app.disable(gl.CULL_FACE)
+
+    let dy: i32 = -r
+    while dy <= r {
+        let dx: i32 = -r
+        while dx <= r {
+            if dx * dx + dy * dy <= r2 {
+                let tx = cx + dx
+                let ty = cy + dy
+                // Resolve effective plane using bridge rules for both height and collision sampling.
+                let occ_plane = match helpers.get_occupancy_plane_for_tile {
+                    .Some(f) => { let g = f; g(mut game_app, mut renderer, tx, ty, base_plane) }
+                    .None => get_effective(mut game_app, mut renderer, tx, ty, base_plane),
+                }
+                let eff_plane = get_effective(mut game_app, mut renderer, tx, ty, base_plane)
+
+                let f_here_raw = get_collision(mut game_app, mut renderer, occ_plane, tx, ty)
+                let here_bridge = match helpers.is_bridge_surface_tile {
+                    .Some(f) => { let g = f; g(mut game_app, mut renderer, tx, ty, occ_plane) }
+                    .None => false,
+                }
+                let occ_plane_north = match helpers.get_occupancy_plane_for_tile {
+                    .Some(f) => { let g = f; g(mut game_app, mut renderer, tx, ty + 1, base_plane) }
+                    .None => get_effective(mut game_app, mut renderer, tx, ty + 1, base_plane),
+                }
+                let occ_plane_east = match helpers.get_occupancy_plane_for_tile {
+                    .Some(f) => { let g = f; g(mut game_app, mut renderer, tx + 1, ty, base_plane) }
+                    .None => get_effective(mut game_app, mut renderer, tx + 1, ty, base_plane),
+                }
+
+                let f_here_edges = adjust_for_bridge(f_here_raw, CF_FLOOR_MASK, here_bridge)
+                let f_here_tile = adjust_for_bridge(f_here_raw, CF_TILE_BLOCK_MASK, here_bridge)
+                let f_north_raw = get_collision(mut game_app, mut renderer, occ_plane_north, tx, ty + 1)
+                let north_bridge = match helpers.is_bridge_surface_tile {
+                    .Some(f) => { let g = f; g(mut game_app, mut renderer, tx, ty + 1, occ_plane_north) }
+                    .None => false,
+                }
+                let f_north_edges = adjust_for_bridge(f_north_raw, CF_FLOOR_MASK, north_bridge)
+                let f_east_raw = get_collision(mut game_app, mut renderer, occ_plane_east, tx + 1, ty)
+                let east_bridge = match helpers.is_bridge_surface_tile {
+                    .Some(f) => { let g = f; g(mut game_app, mut renderer, tx + 1, ty, occ_plane_east) }
+                    .None => false,
+                }
+                let f_east_edges = adjust_for_bridge(f_east_raw, CF_FLOOR_MASK, east_bridge)
+
+                // Union-per-edge: draw each edge once (north/east only), red if either side blocks.
+                let blocked_north = (f_north_edges & CF_BLOCK_NORTH) != 0 || (f_here_edges & CF_BLOCK_SOUTH) != 0
+                let blocked_east = (f_east_edges & CF_BLOCK_EAST) != 0 || (f_here_edges & CF_BLOCK_WEST) != 0
+
+                // Tile-level blocked state (full-tile object, floor decoration, or FLOOR).
+                let tile_blocked = (f_here_tile & CF_TILE_BLOCK_MASK) != 0
+
+                // If neither edge is red, skip this tile entirely; south/west edges come from neighbors.
+                if blocked_north || blocked_east || tile_blocked {
+                    // Center fill: red if tile-level blocked, else green; draw inset quad.
+                    walkable_update_tile_inset_quad(mut o, mut app, mut game_app, mut renderer, get_height, eff_plane, tx, ty, 0.28)
+                    match o.draw_call.take() {
+                        .Some(dc) => {
+                            let dc = dc
+                            dc.set_primitive(gl.TRIANGLE_FAN)
+                            dc.uniform_f32s("u_color", if tile_blocked { o.color_center_blocked.clone() } else { o.color_center_walkable.clone() })
+                            match o.array {
+                                .Some(va) => dc.draw(mut app.state, mut o.program, va, true),
+                                .None => {},
+                            }
+                            o.draw_call = .Some(dc)
+                        }
+                        .None => {},
+                    }
+
+                    // North edge (between (tx,ty+1) and (tx+1,ty+1)) — only when blocked.
+                    if blocked_north {
+                        walkable_update_edge_strip(mut o, mut app, mut game_app, mut renderer, get_height, eff_plane, tx.to_f64(), (ty + 1).to_f64(), (tx + 1).to_f64(), (ty + 1).to_f64(), o.edge_thickness)
+                        match o.draw_call.take() {
+                            .Some(dc) => {
+                                let dc = dc
+                                dc.set_primitive(gl.TRIANGLE_STRIP)
+                                dc.uniform_f32s("u_color", o.color_edge_blocked.clone())
+                                match o.array {
+                                    .Some(va) => dc.draw(mut app.state, mut o.program, va, true),
+                                    .None => {},
+                                }
+                                o.draw_call = .Some(dc)
+                            }
+                            .None => {},
+                        }
+                    }
+
+                    // East edge (between (tx+1,ty) and (tx+1,ty+1)) — only when blocked.
+                    if blocked_east {
+                        walkable_update_edge_strip(mut o, mut app, mut game_app, mut renderer, get_height, eff_plane, (tx + 1).to_f64(), ty.to_f64(), (tx + 1).to_f64(), (ty + 1).to_f64(), o.edge_thickness)
+                        match o.draw_call.take() {
+                            .Some(dc) => {
+                                let dc = dc
+                                dc.set_primitive(gl.TRIANGLE_STRIP)
+                                dc.uniform_f32s("u_color", o.color_edge_blocked.clone())
+                                match o.array {
+                                    .Some(va) => dc.draw(mut app.state, mut o.program, va, true),
+                                    .None => {},
+                                }
+                                o.draw_call = .Some(dc)
+                            }
+                            .None => {},
+                        }
+                    }
+                }
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
+priv fn walkable_dispose(mut o: WalkableOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    match o.positions {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.delete()
+        }
+        .None => {},
+    }
+    match o.array {
+        .Some(va) => { let arr = va.clone(); arr.delete(mut app.state) }
+        .None => {},
+    }
+    o.positions = .None
+    o.array = .None
+    o.draw_call = .None
+}
+
+pub fn WalkableOverlay.dispose(mut o: WalkableOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    walkable_dispose(mut o, mut app)
+}
+
+impl Overlay for WalkableOverlay {
+    fn update(mut o: WalkableOverlay, args: OverlayUpdateArgs) {
+        walkable_update(mut o, args)
+    }
+}

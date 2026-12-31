@@ -1,0 +1,178 @@
+// Port of render/render/draw3.ts: ground-item stack grouping, hashing
+// and per-square geometry rebuilds.
+
+namespace render
+
+/// TS updateGroundItemMeshes.
+pub fn WebGLOsrsRenderer.update_ground_item_meshes(mut r: render.WebGLOsrsRenderer, mut app: game.App, stacks: Vec<game.data.ground.ClientGroundItemStack>) -> bool needs { gl.Gl, host.Log, host.Cache, host.Clock, host.Timer, host.Jobs } fails { rs.cache.CacheError, rs.io.DataError } {
+    let models_pending: bool = false
+    let grouped: std.Map<i32, Vec<game.data.ground.ClientGroundItemStack>> = std.Map.new()
+    for stack in stacks.view_of() {
+        let tile_x = stack.tile.x
+        let tile_y = stack.tile.y
+
+        // Check if this ground item falls within a WorldView overlay
+        let map_id: i32 = match app.world_view_manager.find_world_view_at(tile_x, tile_y) {
+            .Some(view) => {
+                if !view.is_top_level() {
+                    view.overlay_map_id
+                } else {
+                    let map_x = js.sar(tile_x, 6)
+                    let map_y = js.sar(tile_y, 6)
+                    if map_x < 0 || map_y < 0 {
+                        continue
+                    }
+                    rs.map.get_map_square_id(map_x, map_y)
+                }
+            },
+            .None => {
+                let map_x = js.sar(tile_x, 6)
+                let map_y = js.sar(tile_y, 6)
+                if map_x < 0 || map_y < 0 {
+                    continue
+                }
+                rs.map.get_map_square_id(map_x, map_y)
+            },
+        }
+
+        let clone = stack.clone()
+        clone.item_id = stack.item_id
+        clone.quantity = if stack.quantity > 1 { stack.quantity } else { 1 }
+        match grouped.get_cloned(map_id) {
+            .Some(list) => {
+                list.push(clone)
+                grouped.insert(map_id, list)
+            },
+            .None => grouped.insert(map_id, [clone]),
+        }
+    }
+
+    let all_keys: std.Set<i32> = std.Set.new()
+    for key in r.ground_item_stacks.keys() {
+        all_keys.insert(key)
+    }
+    for key in grouped.keys() {
+        all_keys.insert(key)
+    }
+    for key in all_keys.items() {
+        let next: Vec<game.data.ground.ClientGroundItemStack> = grouped.get_cloned(key) ?? []
+        let hash_next: str = if next.is_empty() { "" } else { r.hash_ground_stacks(next.clone()) }
+        let prev_hash: str = r.ground_item_stack_hashes.get_cloned(key) ?? ""
+        if hash_next != prev_hash {
+            if !next.is_empty() {
+                r.ground_item_stacks.insert(key, next.clone())
+                r.ground_item_stack_hashes.insert(key, hash_next)
+            } else {
+                r.ground_item_stacks.remove(key)
+                r.ground_item_stack_hashes.remove(key)
+            }
+
+            let map_x = js.sar(key, 8)
+            let map_y = key & 255
+            match r.map_manager.get_map(map_x, map_y) {
+                .Some(map) => {
+                    let owned_map = map.to_owned()
+                    let pending: bool = r.rebuild_ground_items_for_map(mut app, mut owned_map, .Some(next)) catch {
+                        rs.cache.CacheError.GroupMissing { .. } => true,
+                        _ => ?,
+                    }
+                    if pending {
+                        // Sparse JS5 models arrive later; leave this map dirty so the next server tick retries it.
+                        r.ground_item_stack_hashes.remove(key)
+                        models_pending = true
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    models_pending
+}
+
+fn stack_sort_less(a: game.data.ground.ClientGroundItemStack, b: game.data.ground.ClientGroundItemStack) -> bool {
+    let (ax, ay, al) = (a.tile.x, a.tile.y, a.tile.level)
+    let (bx, by, bl) = (b.tile.x, b.tile.y, b.tile.level)
+    if ax != bx { return ax < bx }
+    if ay != by { return ay < by }
+    if al != bl { return al < bl }
+    if a.item_id != b.item_id { return a.item_id < b.item_id }
+    if a.quantity != b.quantity { return a.quantity < b.quantity }
+    a.id < b.id
+}
+
+/// TS hashGroundStacks.
+pub fn WebGLOsrsRenderer.hash_ground_stacks(r: render.WebGLOsrsRenderer, stacks: Vec<game.data.ground.ClientGroundItemStack>) -> str {
+    let sorted = stacks.clone()
+    // Insertion sort by the TS comparator (stacks per square are small).
+    let i: u64 = 1
+    while i < sorted.len() {
+        let j: u64 = i
+        while j > 0 && stack_sort_less(sorted[j].clone(), sorted[j - 1].clone()) {
+            let tmp = sorted[j - 1].clone()
+            sorted[j - 1] = sorted[j].clone()
+            sorted[j] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    let out: str = ""
+    let first: bool = true
+    for stack in sorted.view_of() {
+        let (x, y, level) = (stack.tile.x, stack.tile.y, stack.tile.level)
+        let pile_layer: i32 = stack.pile_layer ?? 0
+        if !first {
+            out = "${out}|"
+        }
+        first = false
+        out = "${out}${x},${y},${level},${stack.item_id},${stack.quantity},${stack.id},${pile_layer}"
+    }
+    out
+}
+
+/// TS rebuildGroundItemsForMap.
+pub fn WebGLOsrsRenderer.rebuild_ground_items_for_map(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut map: render.WebGLMapSquare, stacks: Option<Vec<game.data.ground.ClientGroundItemStack>>) -> bool needs { gl.Gl, host.Log, host.Cache, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let has_stacks: bool = match stacks.clone() {
+        .Some(list) => !list.is_empty(),
+        .None => false,
+    }
+    let .Some(main_program) = r.main_program.clone() else { return has_stacks }
+    let .Some(main_alpha_program) = r.main_alpha_program.clone() else { return has_stacks }
+    let .Some(texture_array) = r.texture_array.clone() else { return has_stacks }
+    let .Some(texture_materials) = r.texture_materials.clone() else { return has_stacks }
+    let .Some(water_textures) = r.water_textures.clone() else { return has_stacks }
+    let .Some(scene_uniform_buffer) = r.scene_uniform_buffer.clone() else { return has_stacks }
+
+    let misses_before: i32 = app.obj_model_loader.model_loader.miss_count
+    let data = render.ground.build_ground_item_geometry(map.clone(), stacks, mut app.obj_model_loader, app.texture_loader, r.texture_id_index_map.clone())?
+    match data {
+        .None => {
+            map.clear_ground_item_geometry(mut r.app)
+            r.map_manager.add_map(map.map_x, map.map_y, map.clone())
+            return app.obj_model_loader.model_loader.miss_count > misses_before
+        },
+        .Some(built) => {
+            let texture_updates: Vec<(i32, Vec<i32>)> = []
+            for tex_id in built.used_texture_ids.view_of() {
+                if custom.items.is_gear_texture_id(tex_id) || r.loaded_texture_ids.contains(tex_id) {
+                    continue
+                }
+                match try app.texture_loader.get_pixels_argb(tex_id, render.TEXTURE_SIZE, true, 1.0, 0) {
+                    .Ok(pixels) => {
+                        texture_updates.push((tex_id, pixels))
+                        r.loaded_texture_ids.insert(tex_id)
+                    },
+                    .Err(_) => {
+                        host.Log.line("[ground] failed to load texture ${tex_id}")
+                    },
+                }
+            }
+            if !texture_updates.is_empty() {
+                r.update_texture_array(texture_updates)
+            }
+
+            map.update_ground_item_geometry(mut r.app, main_program, main_alpha_program, texture_array, texture_materials, water_textures, scene_uniform_buffer, .Some(built))
+            r.map_manager.add_map(map.map_x, map.map_y, map.clone())
+            false
+        },
+    }
+}

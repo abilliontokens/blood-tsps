@@ -1,0 +1,444 @@
+// Port of ui/devoverlay/LoadingMessageOverlay.ts. Renders the
+// "Loading - please wait." text box in the top-left corner, over a black
+// screen except while the game itself is loading or a scene load is showing
+// the box over the last frame.
+//
+// The original renders its box onto a DOM canvas and uploads that canvas as a
+// texture; the port draws the same box on a host Canvas2d canvas and uploads
+// its pixels. The state-machine subscription becomes `linked`: once
+// `attach_state_machine` has run, `set_game_state` is a no-op and the machine
+// pushes states through `set_game_state_from_machine`. The scene-loading
+// source closure becomes a non-capturing fn pointer. Texture upload happens
+// in `draw` (where the GL app is in hand); the original's draw-time upload
+// already guarantees the same frame's freshness.
+namespace ui.devoverlay
+
+const LOADING_VERT_SRC: str = """
+    #version 300 es
+    uniform vec4 uRect;
+    uniform vec2 uScreen;
+    in vec2 aPosition;
+    in vec2 aUV;
+    out vec2 vUV;
+    void main() {
+        vec2 pos = aPosition * uRect.zw + uRect.xy;
+        vec2 ndc = (pos / uScreen) * 2.0 - 1.0;
+        ndc.y = -ndc.y;
+        gl_Position = vec4(ndc, 0.0, 1.0);
+        vUV = aUV;
+    }
+"""
+
+const LOADING_FRAG_SRC: str = """
+    #version 300 es
+    precision highp float;
+    in vec2 vUV;
+    out vec4 fragColor;
+    uniform sampler2D uTexture;
+    void main() {
+        fragColor = texture(uTexture, vUV);
+    }
+"""
+
+const LOADING_BLACK_VERT_SRC: str = """
+    #version 300 es
+    in vec2 aPosition;
+    void main() {
+        gl_Position = vec4(aPosition, 0.0, 1.0);
+    }
+"""
+
+const LOADING_BLACK_FRAG_SRC: str = """
+    #version 300 es
+    precision highp float;
+    out vec4 fragColor;
+    void main() {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    }
+"""
+
+const LOADING_SCENE_DELAY: f64 = 150.0
+
+/// The loading-message overlay: two fullscreen/textured-quad programs, the
+/// text canvas, and the message state.
+pub struct LoadingMessageOverlay {
+    pub program: Option<picogl.Program> = .None,
+    pub draw_call: Option<picogl.DrawCall> = .None,
+    pub vertex_array: Option<picogl.VertexArray> = .None,
+    pub positions: Option<picogl.VertexBuffer> = .None,
+    pub uvs: Option<picogl.VertexBuffer> = .None,
+    pub texture: Option<picogl.Texture> = .None,
+    pub black_program: Option<picogl.Program> = .None,
+    pub black_draw_call: Option<picogl.DrawCall> = .None,
+    pub black_vertex_array: Option<picogl.VertexArray> = .None,
+    pub black_positions: Option<picogl.VertexBuffer> = .None,
+    /// The host canvas the message box is drawn on.
+    pub canvas: u32 = 0,
+    pub game_state: game.login.GameState = .Loading,
+    /// True once a state machine owns `game_state` (see the file header).
+    pub linked: bool = false,
+    /// Loading progress (0-100).
+    pub loading_percent: f64 = 0.0,
+    /// In game, whether the scene around the player is still being built
+    /// (supplied by the renderer each frame; see `set_scene_loading`).
+    pub scene_loading_now: bool = false,
+    pub scene_loading_since: f64 = -1.0,
+    pub scene_loading: bool = false,
+    pub screen_width: i32 = 765,
+    pub screen_height: i32 = 503,
+    /// Cached message for change detection ("" when nothing shows).
+    pub last_message: str = "",
+    pub texture_needs_update: bool = false,
+    /// Box dimensions (updated when the message changes).
+    pub box_width: i32 = 0,
+    pub box_height: i32 = 0
+}
+
+pub fn LoadingMessageOverlay.new() -> LoadingMessageOverlay needs { host.Canvas2d } {
+    let canvas = host.Canvas2d.create(300, 80)
+    LoadingMessageOverlay { canvas }
+}
+
+/// Links the overlay to the game state machine: records its current state,
+/// and from now on `set_game_state` no longer overrides it (the machine
+/// pushes through `set_game_state_from_machine`).
+pub fn LoadingMessageOverlay.attach_state_machine(mut o: LoadingMessageOverlay, initial: game.login.GameState) {
+    o.linked = true
+    o.game_state = initial
+}
+
+/// A state-machine transition, delivered by the subscription wiring.
+pub fn LoadingMessageOverlay.set_game_state_from_machine(mut o: LoadingMessageOverlay, state: game.login.GameState) {
+    o.game_state = state
+}
+
+/// Sets the current game state when no state machine is linked.
+pub fn LoadingMessageOverlay.set_game_state(mut o: LoadingMessageOverlay, state: game.login.GameState) {
+    if o.linked {
+        return
+    }
+    o.game_state = state
+}
+
+/// Sets loading progress (0-100).
+pub fn LoadingMessageOverlay.set_loading_percent(mut o: LoadingMessageOverlay, percent: f64) {
+    let clamped = percent
+    if clamped < 0.0 { o.loading_percent = 0.0 } else if clamped > 100.0 { o.loading_percent = 100.0 } else { o.loading_percent = clamped }
+}
+
+/// In game, whether the scene around the player is still being built (after a
+/// teleport or any map rebuild). The box shows the message alone over the
+/// last frame, once a load has lasted LOADING_SCENE_DELAY without flicker.
+pub fn LoadingMessageOverlay.set_scene_loading(mut o: LoadingMessageOverlay, loading: bool) {
+    o.scene_loading_now = loading
+}
+
+priv fn loading_delete_texture(field: Option<picogl.Texture>, mut state: picogl.State) needs { gl.Gl } {
+    match field {
+        .Some(t) => {
+            let tex = t.clone()
+            tex.delete(mut state)
+        }
+        .None => {}
+    }
+}
+
+priv fn loading_delete_vertex_array(field: Option<picogl.VertexArray>, mut state: picogl.State) needs { gl.Gl } {
+    match field {
+        .Some(va) => {
+            let arr = va.clone()
+            arr.delete(mut state)
+        }
+        .None => {}
+    }
+}
+
+priv fn loading_delete_vertex_buffer(field: Option<picogl.VertexBuffer>) needs { gl.Gl } {
+    match field {
+        .Some(vb) => {
+            let buf = vb.clone()
+            buf.delete()
+        }
+        .None => {}
+    }
+}
+
+priv fn loading_delete_program(field: Option<picogl.Program>, mut state: picogl.State) needs { gl.Gl } {
+    match field {
+        .Some(p) => {
+            let prog = p.clone()
+            prog.delete(mut state)
+        }
+        .None => {}
+    }
+}
+
+/// Creates the textured-quad and black-quad programs and buffers.
+pub fn LoadingMessageOverlay.init(mut o: LoadingMessageOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    let program = app.create_program(LOADING_VERT_SRC, LOADING_FRAG_SRC, [
+        picogl.AttribLocation { name: "aPosition", index: 0 },
+        picogl.AttribLocation { name: "aUV", index: 1 }
+    ])
+    let quad: Vec<f32> = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0]
+    let positions = app.create_vertex_buffer(gl.FLOAT, 2, .F32(quad.clone()), gl.STATIC_DRAW)
+    let uvs = app.create_vertex_buffer(gl.FLOAT, 2, .F32(quad), gl.STATIC_DRAW)
+    let vertex_array = app.create_vertex_array()
+    vertex_array.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+    vertex_array.vertex_attribute_buffer(mut app.state, 1, uvs, picogl.AttribOptions {})
+    o.positions = .Some(positions)
+    o.uvs = .Some(uvs)
+    o.vertex_array = .Some(vertex_array)
+    o.program = .Some(program)
+
+    let black_program = app.create_program(LOADING_BLACK_VERT_SRC, LOADING_BLACK_FRAG_SRC, [
+        picogl.AttribLocation { name: "aPosition", index: 0 }
+    ])
+    let black_quad: Vec<f32> = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+    let black_positions = app.create_vertex_buffer(gl.FLOAT, 2, .F32(black_quad), gl.STATIC_DRAW)
+    let black_vertex_array = app.create_vertex_array()
+    black_vertex_array.vertex_attribute_buffer(mut app.state, 0, black_positions, picogl.AttribOptions {})
+    o.black_positions = .Some(black_positions)
+    o.black_vertex_array = .Some(black_vertex_array.clone())
+    o.black_draw_call = .Some(app.create_draw_call(black_program.clone(), black_vertex_array, true))
+    o.black_program = .Some(black_program)
+}
+
+priv fn loading_should_show_message(state: game.login.GameState) -> bool {
+    state == .LoadingGame || state == .Reconnecting || state == .ConnectionLost || state == .PleaseWait
+}
+
+priv fn loading_message(o: view LoadingMessageOverlay) -> str {
+    if o.scene_loading {
+        return "Loading - please wait."
+    }
+    match o.game_state {
+        .LoadingGame => "Loading - please wait.\n(${js.number_to_string(o.loading_percent)}%)",
+        .Reconnecting => "Connection lost\nPlease wait - attempting to reestablish",
+        .ConnectionLost => "Connection lost\nPlease wait - attempting to reestablish",
+        .PleaseWait => "Please wait...",
+        _ => ""
+    }
+}
+
+/// Tracks the screen size and scene-loading delay, and marks the box for
+/// re-render when the message changes (the render itself happens in `draw`,
+/// which holds the canvas service; `update` declares no services).
+pub fn LoadingMessageOverlay.update(mut o: LoadingMessageOverlay, args: OverlayUpdateArgs) {
+    o.screen_width = args.resolution.width
+    o.screen_height = args.resolution.height
+
+    let loading_scene = o.game_state == .LoggedIn && o.scene_loading_now
+    if !loading_scene {
+        o.scene_loading_since = -1.0
+    } else if o.scene_loading_since < 0.0 {
+        o.scene_loading_since = args.time
+    }
+    o.scene_loading = loading_scene && args.time - o.scene_loading_since >= LOADING_SCENE_DELAY
+
+    let message = loading_message(o)
+    if message != o.last_message {
+        o.last_message = message.clone()
+        o.texture_needs_update = message != ""
+    }
+}
+
+/// Draws the box onto the host canvas: black fill, white border, white text.
+pub fn LoadingMessageOverlay.render_message_to_canvas(mut o: LoadingMessageOverlay, message: str) needs { host.Canvas2d } {
+    let padding: i32 = 4
+    let line_height: i32 = 13
+    let max_width: f64 = 250.0
+    let canvas = o.canvas
+
+    host.Canvas2d.set_font(canvas, "12px Arial, sans-serif")
+    let lines = message.split("\n")
+    let text_w: f64 = 0.0
+    let li: u64 = 0
+    while li < lines.len() {
+        let w = host.Canvas2d.measure_text(canvas, lines[li])
+        if w > text_w { text_w = w }
+        li += 1
+    }
+    let text_w = if text_w > max_width { max_width } else { text_w }
+    let text_height = (lines.len().to_i32() * line_height).to_f64()
+
+    o.box_width = js.to_int32((text_w + (padding * 2 + 4).to_f64()).ceil())
+    o.box_height = js.to_int32((text_height + (padding * 2 + 2).to_f64()).ceil())
+
+    host.Canvas2d.resize(canvas, o.box_width, o.box_height)
+    let bw = o.box_width.to_f64()
+    let bh = o.box_height.to_f64()
+    host.Canvas2d.set_fill_style(canvas, "#000000")
+    host.Canvas2d.fill_rect(canvas, 0.0, 0.0, bw, bh)
+    host.Canvas2d.set_stroke_style(canvas, "#ffffff")
+    host.Canvas2d.set_line_width(canvas, 1.0)
+    host.Canvas2d.stroke_rect(canvas, 0.5, 0.5, bw - 1.0, bh - 1.0)
+    host.Canvas2d.set_fill_style(canvas, "#ffffff")
+    host.Canvas2d.set_font(canvas, "12px Arial, sans-serif")
+    host.Canvas2d.set_text_baseline(canvas, host.TEXT_BASELINE_TOP)
+
+    let text_y: i32 = padding + 1
+    let li: u64 = 0
+    while li < lines.len() {
+        host.Canvas2d.fill_text(canvas, lines[li], (padding + 2).to_f64(), text_y.to_f64())
+        text_y += line_height
+        li += 1
+    }
+}
+
+/// Re-uploads the canvas as the text texture (called at draw time).
+pub fn LoadingMessageOverlay.update_texture(mut o: LoadingMessageOverlay, mut app: picogl.App) needs { host.Canvas2d, gl.Gl } {
+    if !o.texture_needs_update {
+        return
+    }
+    o.texture_needs_update = false
+    loading_delete_texture(o.texture, mut app.state)
+    o.texture = .None
+
+    let rgba: Vec<u8> = Vec.filled((o.box_width * o.box_height * 4).to_u64(), 0u8)
+    host.Canvas2d.get_image_data(o.canvas, 0, 0, o.box_width, o.box_height, mut rgba)
+    let texture = app.create_texture_2d(.U8(rgba), o.box_width, o.box_height, picogl.TextureOptions {
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST)
+    })
+    match o.program {
+        .Some(p) => {
+            match o.vertex_array {
+                .Some(va) => {
+                    let prog = p.clone()
+                    let dc = app.create_draw_call(prog, va, true)
+                    dc.texture(prog, "uTexture", texture)
+                    o.draw_call = .Some(dc)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    o.texture = .Some(texture)
+}
+
+priv fn loading_needs_black_background(o: view LoadingMessageOverlay) -> bool {
+    o.game_state != .LoadingGame && !o.scene_loading
+}
+
+/// Draws the black cover (except while loading the game or scene-loading) and
+/// the message box at (10, 10).
+pub fn LoadingMessageOverlay.draw(mut o: LoadingMessageOverlay, mut app: picogl.App, mut _game_app: game.App, mut _renderer: render.WebGLOsrsRenderer, phase: RenderPhase, clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    if phase != .PostPresent {
+        return
+    }
+    if !o.is_visible() {
+        return
+    }
+    app.default_draw_framebuffer()
+    app.viewport(0, 0, o.screen_width, o.screen_height)
+
+    match o.black_program {
+        .Some(bp) => {
+            if o.black_draw_call is .Some(_) && loading_needs_black_background(o) {
+                app.disable(gl.BLEND)
+                app.disable(gl.DEPTH_TEST)
+                app.disable(gl.CULL_FACE)
+                match o.black_draw_call {
+                    .Some(bdc) => {
+                        match o.black_vertex_array {
+                            .Some(bva) => {
+                                let dc = bdc.clone()
+                                let prog = bp.clone()
+                                dc.draw(mut app.state, mut prog, bva, true)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+
+    if o.last_message != "" {
+        if o.texture_needs_update {
+            let message = o.last_message.clone()
+            o.render_message_to_canvas(message)
+        }
+        o.update_texture(mut app)
+        match o.program {
+            .Some(p) => {
+                match o.draw_call {
+                    .Some(dc0) => {
+                        match o.texture {
+                            .Some(tex) => {
+                                match o.vertex_array {
+                                    .Some(va) => {
+                                        let dc = dc0.clone()
+                                        let prog = p.clone()
+                                        dc.uniform_f32s("uRect", [10.0, 10.0, o.box_width.to_f32(), o.box_height.to_f32()])
+                                        dc.uniform_f32s("uScreen", [o.screen_width.to_f32(), o.screen_height.to_f32()])
+                                        app.disable(gl.DEPTH_TEST)
+                                        app.disable(gl.CULL_FACE)
+                                        app.disable(gl.BLEND)
+                                        dc.draw(mut app.state, mut prog, va, true)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    app.enable(gl.DEPTH_TEST)
+    app.disable(gl.BLEND)
+}
+
+/// The 2D-canvas path (login screen compositing): black cover when needed,
+/// then the box at (10, 10).
+pub fn LoadingMessageOverlay.draw_to_2d(mut o: LoadingMessageOverlay, canvas: u32) needs { host.Canvas2d } {
+    if !o.is_visible() {
+        return
+    }
+    if loading_needs_black_background(o) {
+        host.Canvas2d.save(canvas)
+        host.Canvas2d.set_fill_style(canvas, "#000000")
+        host.Canvas2d.fill_rect(canvas, 0.0, 0.0, host.Canvas2d.width(canvas).to_f64(), host.Canvas2d.height(canvas).to_f64())
+        host.Canvas2d.restore(canvas)
+    }
+    if o.last_message != "" {
+        if o.texture_needs_update {
+            let message = o.last_message.clone()
+            o.render_message_to_canvas(message)
+        }
+        host.Canvas2d.draw_image(canvas, o.canvas, 0.0, 0.0, o.box_width.to_f64(), o.box_height.to_f64(), 10.0, 10.0, o.box_width.to_f64(), o.box_height.to_f64())
+    }
+}
+
+pub fn LoadingMessageOverlay.is_visible(o: view LoadingMessageOverlay) -> bool {
+    loading_should_show_message(o.game_state) || o.scene_loading
+}
+
+pub fn LoadingMessageOverlay.dispose(mut o: LoadingMessageOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    loading_delete_texture(o.texture, mut app.state)
+    loading_delete_vertex_array(o.vertex_array, mut app.state)
+    loading_delete_vertex_buffer(o.positions)
+    loading_delete_vertex_buffer(o.uvs)
+    loading_delete_program(o.program, mut app.state)
+    loading_delete_vertex_array(o.black_vertex_array, mut app.state)
+    loading_delete_vertex_buffer(o.black_positions)
+    loading_delete_program(o.black_program, mut app.state)
+    o.texture = .None
+    o.vertex_array = .None
+    o.positions = .None
+    o.uvs = .None
+    o.program = .None
+    o.black_vertex_array = .None
+    o.black_positions = .None
+    o.black_program = .None
+    o.draw_call = .None
+    o.black_draw_call = .None
+}

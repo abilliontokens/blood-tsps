@@ -1,14 +1,27 @@
 namespace worker_wasm
 
-/// The page functions behind the worker's services, plus the job reply. Names
-/// are the import names in `host/worker.ts`.
+/// The page functions behind the worker's services, plus the job reply
+/// and the square-cache store. Names are the import names in
+/// `host/worker.ts`. `sq_*` is the `map-square-cache` IndexedDB behind
+/// `host.Squares`; `canvas2d_available` reports whether the worker has a
+/// 2d raster surface (the world-map tile job's support probe).
 pub extern service WorkerSys {
     fn cache_size(index: i32, archive: i32) -> i32 = "cache_size"
     fn cache_read(index: i32, archive: i32, mut out: [u8]) -> () = "cache_read"
     fn cache_request(index: i32, archive: i32) -> () = "cache_request"
+    fn cache_start_sparse_prefetch() -> () = "cache_start_sparse_prefetch"
     fn clock_now() -> f64 = "clock_now"
+    fn clock_epoch() -> f64 = "clock_epoch"
     fn log_line(text: [u8]) -> () = "log_line"
     fn worker_reply(job: i32, ok: i32, header: [u8], sections: [u8]) -> () = "worker_reply"
+    fn sq_size(key: [u8]) -> i32 = "sq_size"
+    fn sq_read(key: [u8], mut out: [u8]) -> () = "sq_read"
+    fn sq_write(key: [u8], bytes: [u8], last_used_ms: i64) -> () = "sq_write"
+    fn sq_remove(key: [u8]) -> () = "sq_remove"
+    fn sq_touch(key: [u8], last_used_ms: i64) -> () = "sq_touch"
+    fn sq_keys_size() -> i32 = "sq_keys_size"
+    fn sq_keys_read(mut out: [u8]) -> () = "sq_keys_read"
+    fn canvas2d_available() -> i32 = "canvas2d_available"
 }
 
 /// `host.Cache` on the worker's cache store.
@@ -16,6 +29,7 @@ pub layer host.Cache.Worker(): host.Cache needs { WorkerSys } {
     fn size(index: i32, archive: i32) -> i32 { WorkerSys.cache_size(index, archive) }
     fn read(index: i32, archive: i32, mut out: [u8]) { WorkerSys.cache_read(index, archive, mut out) }
     fn request(index: i32, archive: i32) { WorkerSys.cache_request(index, archive) }
+    fn start_sparse_prefetch() { WorkerSys.cache_start_sparse_prefetch() }
 }
 
 /// `host.Log` on the worker console.
@@ -26,10 +40,69 @@ pub layer host.Log.Worker(): host.Log needs { WorkerSys } {
 /// `host.Clock` on `performance.now`.
 pub layer host.Clock.Worker(): host.Clock needs { WorkerSys } {
     fn now_ms() -> f64 { WorkerSys.clock_now() }
+    fn epoch_ms() -> f64 { WorkerSys.clock_epoch() }
+}
+
+/// `host.Squares` on the page's IndexedDB square store.
+pub layer host.Squares.Worker(): host.Squares needs { WorkerSys } {
+    fn size(key: [u8]) -> i32 { WorkerSys.sq_size(key) }
+    fn read(key: [u8], mut out: [u8]) { WorkerSys.sq_read(key, mut out) }
+    fn write(key: [u8], bytes: [u8], last_used_ms: i64) { WorkerSys.sq_write(key, bytes, last_used_ms) }
+    fn remove(key: [u8]) { WorkerSys.sq_remove(key) }
+    fn touch(key: [u8], last_used_ms: i64) { WorkerSys.sq_touch(key, last_used_ms) }
+    fn keys() -> Vec<u8> {
+        let size: i32 = WorkerSys.sq_keys_size()
+        if size <= 0 { return [] }
+        let out: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+        WorkerSys.sq_keys_read(mut out)
+        out
+    }
 }
 
 /// The worker's page layers.
-pub layer WorkerLayers = { WorkerSys, host.Cache.Worker, host.Log.Worker, host.Clock.Worker }
+pub layer WorkerLayers = { WorkerSys, host.Cache.Worker, host.Log.Worker, host.Clock.Worker, host.Squares.Worker }
+
+/// A job stashed by sparse retry until its group lands.
+pub struct StashedJob {
+    pub job_id: i32,
+    pub kind: i32,
+    pub payload: Vec<u8>,
+    pub wait_any: bool,
+}
+
+/// Everything between jobs, held in `std.hot` under the handle
+/// `tsps_worker_init` returns.
+pub struct WorkerRuntime {
+    pub state: Option<game.worker.WorkerState> = .None,
+    pub sparse: game.worker.SparseRetry,
+    pub stash: Option<StashedJob> = .None,
+}
+
+pub fn WorkerRuntime.new() -> WorkerRuntime {
+    WorkerRuntime {
+        state: .None,
+        sparse: game.worker.SparseRetry.new(),
+        stash: .None,
+    }
+}
+
+/// Creates the runtime. Returns the handle the job exports take.
+@export("tsps_worker_init")
+pub fn worker_init() -> u64 {
+    // The runtime holds linear/closure-typed loaders, so the hot box
+    // stores a `Box` around a `Shared` handle to it (the Box is storable
+    // regardless of the pointee); each export claims the box for the
+    // job's duration and locks the mutex behind it.
+    box_runtime(Box.new(Shared.new_mutex(WorkerRuntime.new())))
+}
+
+fn box_runtime(move boxed: Box<Shared<Mutex<WorkerRuntime>>>) -> u64 {
+    match std.hot.try_box_new<Box<Shared<Mutex<WorkerRuntime>>>>(move boxed) {
+        .Ok(handle) => handle,
+        .Err(lost) => box_runtime(move lost),
+    }
+}
+
 
 fn le_header(sum: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.filled(8, 0)
@@ -41,26 +114,225 @@ fn le_header(sum: u64) -> Vec<u8> {
     out
 }
 
-/// Runs one job. Reply: `worker_reply(job, ok, header, sections)`; the page
-/// keeps `sections` as the job's blob and hands `header` to `tsps_job_done`.
-/// Kind 1 (`game.JOB_CHECKSUM`) sums the payload bytes (wrapping u64) into an
-/// 8-byte little-endian header with empty sections.
-@export("tsps_worker_job")
-pub fn worker_job(job: i32, kind: i32, payload: [u8]) {
-    provide { WorkerLayers } {
-        host.Log.line("[tsps] worker job $job kind $kind len=${payload.len()}")
-        if kind == game.JOB_CHECKSUM {
-            let sum: u64 = 0
-            for b in payload {
-                sum = sum.wrapping_add(b.to_u64())
+fn reply_checksum(job: i32, payload: [u8]) needs { WorkerSys } {
+    let sum: u64 = 0
+    for b in payload {
+        sum = sum.wrapping_add(b.to_u64())
+    }
+    let header = le_header(sum)
+    let sections: Vec<u8> = []
+    WorkerSys.worker_reply(job, 1, header.clone(), sections)
+}
+
+fn reply_result(job: i32, ok: bool, result: game.worker.WorkerResult) needs { WorkerSys } {
+    WorkerSys.worker_reply(job, if ok { 1 } else { 0 }, result.header.clone(), result.sections.clone())
+}
+
+fn reply_failure(job: i32, message: str) needs { WorkerSys } {
+    let result: game.worker.WorkerResult = game.worker.failure_result(message)
+    WorkerSys.worker_reply(job, 0, result.header.clone(), result.sections.clone())
+}
+
+priv fn unpack_init_payload(bytes: [u8]) -> Option<game.worker.InitCachePayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try game.worker.InitCachePayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
             }
-            let header = le_header(sum)
-            let sections: Vec<u8> = []
-            WorkerSys.worker_reply(job, 1, header.clone(), sections)
-        } else {
-            let header: Vec<u8> = []
-            let sections: Vec<u8> = []
-            WorkerSys.worker_reply(job, 0, header, sections)
         }
+        .Err(_) => .None,
+    }
+}
+
+priv fn dispose_state(mut runtime: WorkerRuntime) {
+    match move runtime.state {
+        .Some(old) => {
+            let old = old
+            match move old.world_map_tiles {
+                .Some(job) => {
+                    let job = job
+                    job.dispose()
+                    old.world_map_tiles = .Some(job)
+                }
+                .None => {
+                    old.world_map_tiles = .None
+                }
+            }
+            match move old.npc_poses {
+                .Some(job) => {
+                    let job = job
+                    job.dispose()
+                    old.npc_poses = .Some(job)
+                }
+                .None => {
+                    old.npc_poses = .None
+                }
+            }
+            runtime.state = .None
+            game.worker.WorkerState.release(move old)
+        }
+        .None => {
+            runtime.state = .None
+        }
+    }
+}
+
+priv fn run_init_job(mut runtime: WorkerRuntime, job: i32, payload: [u8]) needs { WorkerSys, host.Cache, host.Log, host.Clock } {
+    let init_payload: game.worker.InitCachePayload = match unpack_init_payload(payload) {
+        .Some(p) => p,
+        .None => {
+            reply_failure(job, "bad init cache payload")
+            return
+        }
+    }
+    dispose_state(mut runtime)
+    match try game.worker.init_worker(init_payload) {
+        .Ok(state) => {
+            let old_state = move runtime.state
+            runtime.state = .Some(state)
+            match move old_state {
+                .Some(stale) => game.worker.WorkerState.release(move stale),
+                .None => {}
+            }
+            runtime.sparse.reset()
+            runtime.stash = .None
+            reply_result(job, true, game.worker.empty_result())
+        }
+        .Err(.GroupMissing { index, archive }) => {
+            stash_or_fail(mut runtime, job, game.worker.JOB_INIT_CACHE, payload.to_vec(), .Missing(index, archive))
+        }
+        .Err(e) => {
+            reply_failure(job, "worker init failed: ${e}")
+        }
+    }
+}
+
+priv fn stash_or_fail(mut runtime: WorkerRuntime, job: i32, kind: i32, payload: Vec<u8>, outcome: game.worker.JobOutcome) needs { WorkerSys, host.Cache, host.Log, host.Clock } {
+    match outcome {
+        .Missing(index, archive) => {
+            match runtime.sparse.on_attempt(host.Clock.now_ms(), .Some((index, archive))) {
+                .WaitForGroup(wait_index, wait_archive) => {
+                    runtime.stash = .Some(StashedJob {
+                        job_id: job,
+                        kind,
+                        payload: payload.clone(),
+                        wait_any: wait_index < 0,
+                    })
+                    if wait_index >= 0 {
+                        host.Cache.request(wait_index, wait_archive)
+                    }
+                }
+                .Failed(message) => reply_failure(job, message),
+                .Complete => reply_failure(job, "sparse retry completed without a result"),
+            }
+        }
+        .Incomplete => {
+            match runtime.sparse.on_incomplete(host.Clock.now_ms()) {
+                .WaitForGroup(_, _) => {
+                    runtime.stash = .Some(StashedJob {
+                        job_id: job,
+                        kind,
+                        payload: payload.clone(),
+                        wait_any: true,
+                    })
+                }
+                .Failed(message) => reply_failure(job, message),
+                .Complete => reply_failure(job, "sparse retry completed without a result"),
+            }
+        }
+        .Done(result) => reply_result(job, true, result),
+        .Failed(message) => reply_failure(job, message),
+    }
+}
+
+priv fn run_job(mut runtime: WorkerRuntime, job: i32, kind: i32, payload: [u8]) needs { WorkerSys, host.Cache, host.Log, host.Clock, host.Squares } {
+    host.Log.line("[tsps] worker job $job kind $kind len=${payload.len()}")
+    if kind == game.JOB_CHECKSUM {
+        reply_checksum(job, payload)
+        return
+    }
+    if kind == game.worker.JOB_INIT_CACHE {
+        run_init_job(mut runtime, job, payload)
+        return
+    }
+    let state: game.worker.WorkerState = match move runtime.state {
+        .Some(s) => s,
+        .None => {
+            runtime.state = .None
+            reply_failure(job, "worker not initialized")
+            return
+        }
+    }
+    let outcome: game.worker.JobOutcome = match try game.worker.handle_job(mut state, kind, payload) {
+        .Ok(o) => o,
+        .Err(.GroupMissing { index, archive }) => .Missing(index, archive),
+        .Err(e) => .Failed("worker job failed: ${e}"),
+    }
+    match outcome.clone() {
+        .Done(result) => {
+            runtime.sparse.reset()
+            state.pump_square_saves()
+            runtime.state = .Some(state)
+            reply_result(job, true, result)
+        }
+        .Failed(message) => {
+            runtime.sparse.reset()
+            runtime.state = .Some(state)
+            reply_failure(job, message)
+        }
+        .Missing(_, _) => {
+            runtime.state = .Some(state)
+            stash_or_fail(mut runtime, job, kind, payload.to_vec(), outcome)
+        }
+        .Incomplete => {
+            runtime.state = .Some(state)
+            stash_or_fail(mut runtime, job, kind, payload.to_vec(), outcome)
+        }
+    }
+}
+
+priv fn note_cache_ready(mut runtime: WorkerRuntime, index: i32, archive: i32) needs { WorkerSys, host.Cache, host.Log, host.Clock, host.Squares } {
+    runtime.sparse.note_arrived(index, archive)
+    match move runtime.stash {
+        .Some(stashed) => {
+            runtime.stash = .None
+            let now: f64 = host.Clock.now_ms()
+            if stashed.wait_any || runtime.sparse.can_retry(now, index, archive) {
+                run_job(mut runtime, stashed.job_id, stashed.kind, stashed.payload.view_of())
+            } else {
+                runtime.stash = .Some(stashed)
+            }
+        }
+        .None => {
+            runtime.stash = .None
+        }
+    }
+}
+
+/// Runs one job. Reply: `worker_reply(job, ok, header, sections)`; the
+/// page keeps `sections` as the job's blob and hands `header` to
+/// `tsps_job_done`. Kind 1 (`game.JOB_CHECKSUM`) sums the payload bytes
+/// (wrapping u64) into an 8-byte little-endian header with empty
+/// sections. A job that misses a cache group is stashed and rerun by
+/// `tsps_cache_ready` within the sparse-retry budget.
+@export("tsps_worker_job")
+pub fn worker_job(handle: u64, job: i32, kind: i32, payload: [u8]) {
+    let .Some(boxed) = std.hot.try_box_take<Box<Shared<Mutex<WorkerRuntime>>>>(handle) else { return }
+    defer { std.hot.box_put<Box<Shared<Mutex<WorkerRuntime>>>>(handle, move boxed) }
+    provide { WorkerLayers } {
+        boxed.view_of()[0u64].with_mutex() { mut runtime => run_job(mut runtime, job, kind, payload) }
+    }
+}
+
+/// A cache group arrived: reruns the stashed job when its blocking
+/// group is the one that landed (or it waits for any group).
+@export("tsps_cache_ready")
+pub fn cache_ready(handle: u64, index: i32, archive: i32) {
+    let .Some(boxed) = std.hot.try_box_take<Box<Shared<Mutex<WorkerRuntime>>>>(handle) else { return }
+    defer { std.hot.box_put<Box<Shared<Mutex<WorkerRuntime>>>>(handle, move boxed) }
+    provide { WorkerLayers } {
+        boxed.view_of()[0u64].with_mutex() { mut runtime => note_cache_ready(mut runtime, index, archive) }
     }
 }

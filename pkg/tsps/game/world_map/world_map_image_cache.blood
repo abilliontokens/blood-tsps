@@ -1,0 +1,478 @@
+namespace game.world_map
+
+/// Map square bounds (`MapManager.MAX_MAP_X/MAX_MAP_Y`).
+pub const MAX_MAP_X: i32 = 100
+pub const MAX_MAP_Y: i32 = 200
+
+/// Bits of an image key holding its pixels per tile.
+const PIXELS_PER_TILE_SHIFT: i32 = 18
+const PIXELS_PER_TILE_MASK: i32 = 3932160
+const MAX_PIXELS_PER_TILE: i32 = 8
+
+/// Loads in flight (all kinds) under which a prefetch may start.
+const PREFETCH_IN_FLIGHT: u64 = 8
+/// A tile at this zoom not drawn for this long may make room for prefetches.
+const PREFETCH_STALE_MS: f64 = 5000.0
+
+/// An in-flight tile job and the epochs it was posted under.
+@derive(Copy)
+pub struct PendingTileJob {
+    pub map_id: i32
+    pub map_x: i32
+    pub map_y: i32
+    pub level: i32
+    pub cache_epoch: i32
+    pub request_epoch: i32
+}
+
+@overflow(wrap)
+fn wrap_one(v: i32) -> i32 { v + 1 }
+
+fn floor_to_i32(x: f64) -> i32 {
+    let t = x.to_i32()
+    if x < t.to_f64() { t - 1 } else { t }
+}
+
+fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn ceil_pixels_per_tile(zoom: f64) -> i32 {
+    let t = zoom.to_i32()
+    let c = if zoom > t.to_f64() { t + 1 } else { t }
+    std.num.clamp(c, 1, MAX_PIXELS_PER_TILE)
+}
+
+/// Pixels per tile tiles are rendered at: the target zoom, not the zoom
+/// mid-animation, so only the size the map settles on is requested.
+fn get_request_pixels_per_tile(state: rs.map.WorldMapState) -> i32 {
+    ceil_pixels_per_tile(state.get_target_zoom_scale())
+}
+
+fn get_world_map_image_byte_limit(touch: bool) -> i64 {
+    if touch { MAX_WORLDMAP_IMAGE_BYTES_MOBILE } else { MAX_WORLDMAP_IMAGE_BYTES }
+}
+
+fn get_world_map_image_pending_limit(controller: WorldMapController) -> u64 {
+    let base = if controller.is_touch_device { BASE_PENDING_WORLDMAP_TILE_LOADS_MOBILE } else { BASE_PENDING_WORLDMAP_TILE_LOADS }
+    let max_limit = if controller.is_touch_device { MAX_PENDING_WORLDMAP_TILE_LOADS_MOBILE } else { MAX_PENDING_WORLDMAP_TILE_LOADS }
+    std.num.max(base, std.num.min(max_limit, controller.retained_world_map_image_ids.len()))
+}
+
+fn get_failed_world_map_id_limit(touch: bool) -> u64 {
+    if touch { MAX_FAILED_WORLDMAP_IDS_MOBILE } else { MAX_FAILED_WORLDMAP_IDS }
+}
+
+/// The image key of a square at the requested size (base square key, pixels
+/// per tile at bit 18, current area id masked to 9 bits at bit 22).
+@overflow(wrap)
+pub fn get_world_map_image_key(state: rs.map.WorldMapState, map_x: i32, map_y: i32, level: i32) -> i32 {
+    let base_key = rs.map.get_map_plane_id(map_x, map_y, level)
+    let pixels_per_tile = get_request_pixels_per_tile(state)
+    let area_id = std.num.max(0, state.get_current_map_area_id()) & 511
+    base_key | ((pixels_per_tile & 15) << PIXELS_PER_TILE_SHIFT) | (area_id << 22)
+}
+
+fn square_key(map_id: i32) -> i32 {
+    map_id - ((js.ushr(map_id, PIXELS_PER_TILE_SHIFT) & 15) << PIXELS_PER_TILE_SHIFT)
+}
+
+fn pixels_bits(map_id: i32) -> i32 {
+    map_id & PIXELS_PER_TILE_MASK
+}
+
+/// The cached size of a square that draws best at the zoom drawn now: the
+/// smallest size at or above it, failing that the largest smaller one.
+fn find_best_cached_image_id(controller: WorldMapController, state: rs.map.WorldMapState, map_id: i32) -> Option<i32> {
+    let needed = ceil_pixels_per_tile(state.get_zoom_scale())
+    let square = square_key(map_id)
+    let size = needed
+    while size <= MAX_PIXELS_PER_TILE {
+        let id = square | (size << PIXELS_PER_TILE_SHIFT)
+        if controller.world_map_image_tiles.contains(id) { return .Some(id) }
+        size += 1
+    }
+    let size = needed - 1
+    while size >= 1 {
+        let id = square | (size << PIXELS_PER_TILE_SHIFT)
+        if controller.world_map_image_tiles.contains(id) { return .Some(id) }
+        size -= 1
+    }
+    .None
+}
+
+/// Cancels the tile loads in flight. Queued jobs are dropped by the pool;
+/// running ones are answered to nobody, and the epoch bump makes any late
+/// reply stale here too.
+fn cancel_tile_loads(mut controller: WorldMapController, mut pool: Option<game.worker.RenderDataWorkerPool>, clear_cache: bool) needs { host.Jobs } {
+    controller.tile_epoch = wrap_one(controller.tile_epoch)
+    controller.pending_tile_jobs.clear()
+    match move pool {
+        .Some(p) => {
+            let _ = p.cancel_world_map_tiles(controller.tile_epoch, clear_cache)
+            pool = .Some(move p)
+        },
+        .None => { pool = .None },
+    }
+}
+
+/// Only a new area or zoom level makes the loads in flight useless. Panning
+/// doesn't: a square that just left the screen is still worth caching.
+fn update_world_map_image_request_epoch(mut controller: WorldMapController, mut state: rs.map.WorldMapState, mut pool: Option<game.worker.RenderDataWorkerPool>) -> i32 needs { host.Jobs } {
+    let zoom_bucket = std.num.max(1, (state.zoom_percentage.to_f64() / 25.0 + 0.5).to_i32())
+    let viewport_key = "${state.get_current_map_area_id()}:${zoom_bucket}"
+    if viewport_key != controller.world_map_image_request_viewport_key {
+        controller.world_map_image_request_viewport_key = viewport_key
+        controller.world_map_image_request_epoch = wrap_one(controller.world_map_image_request_epoch)
+        controller.failed_world_map_image_ids.clear()
+        cancel_tile_loads(mut controller, mut pool, false)
+        controller.pending_world_map_image_ids.clear()
+    }
+    controller.world_map_image_request_epoch
+}
+
+fn remember_failed_world_map_image(mut controller: WorldMapController, map_id: i32, now_ms: f64) {
+    if controller.failed_world_map_image_ids.contains(map_id) { return }
+    let limit = get_failed_world_map_id_limit(controller.is_touch_device)
+    while controller.failed_world_map_image_ids.len() >= limit {
+        let keys = controller.failed_world_map_image_ids.keys()
+        if keys.is_empty() { break }
+        controller.failed_world_map_image_ids.remove(keys[0])
+    }
+    controller.failed_world_map_image_ids.insert(map_id, now_ms)
+}
+
+fn has_recently_failed_world_map_image(mut controller: WorldMapController, map_id: i32, now_ms: f64) -> bool {
+    match controller.failed_world_map_image_ids.get_cloned(map_id) {
+        .Some(failed_at) => {
+            if now_ms - failed_at < WORLDMAP_TILE_RETRY_MS { return true }
+            controller.failed_world_map_image_ids.remove(map_id)
+            false
+        },
+        .None => false,
+    }
+}
+
+fn release_world_map_image_tile(mut controller: WorldMapController, tile: WorldMapImageTile) {
+    controller.pending_texture_evictions.push(tile.key.clone())
+    controller.world_map_image_bytes = std.num.max(0i64, controller.world_map_image_bytes - tile.bytes.to_i64())
+}
+
+fn clear_world_map_icons_for_image_key(mut controller: WorldMapController, mut state: rs.map.WorldMapState, map_id: i32) {
+    let tile_key = square_key(map_id)
+    for id in controller.world_map_image_tiles.keys() {
+        if id != map_id && square_key(id) == tile_key {
+            controller.world_map_icon_cache.remove(map_id)
+            return
+        }
+    }
+    let level = js.ushr(map_id, 16) & 3
+    let map_square = map_id & 65535
+    let area_id = js.ushr(map_id, 22) & 511
+    state.remove_tile_icons(js.ushr(map_square, 8) & 255, map_square & 255, level, .Some(area_id))
+    let _ = controller.world_map_icon_cache.remove(map_id)
+}
+
+fn evict_world_map_image(mut controller: WorldMapController, mut state: rs.map.WorldMapState, id: i32) {
+    match controller.world_map_image_tiles.get_cloned(id) {
+        .Some(tile) => release_world_map_image_tile(mut controller, tile),
+        .None => {},
+    }
+    controller.world_map_image_tiles.remove(id)
+    controller.world_map_image_access.remove(id)
+    controller.world_map_image_drawn_at.remove(id)
+    clear_world_map_icons_for_image_key(mut controller, mut state, id)
+}
+
+/// Least recently drawn first, until the tiles fit the byte budget. Tiles on
+/// screen (and their stand-ins) are never evicted, even past the budget.
+fn prune_world_map_images(mut controller: WorldMapController, mut state: rs.map.WorldMapState) {
+    let limit = get_world_map_image_byte_limit(controller.is_touch_device)
+    if controller.world_map_image_bytes <= limit { return }
+    let entries: Vec<(f64, i32)> = []
+    for id in controller.world_map_image_tiles.keys() {
+        if controller.retained_world_map_image_ids.contains(id) { continue }
+        let access = controller.world_map_image_access.get_cloned(id) ?? -3600000000.0
+        entries.push((access, id))
+    }
+    entries.sort_by({ a, b => cmp_f64(a.0, b.0) })
+    for entry in entries.view_of() {
+        if controller.world_map_image_bytes <= limit { break }
+        evict_world_map_image(mut controller, mut state, entry.1)
+    }
+}
+
+fn queue_load_world_map_image(mut controller: WorldMapController, mut state: rs.map.WorldMapState, mut pool: Option<game.worker.RenderDataWorkerPool>, map_x: i32, map_y: i32, level: i32, cache_epoch: i32, now_ms: f64) -> bool needs { host.Jobs } {
+    let map_id = get_world_map_image_key(state, map_x, map_y, level)
+    if controller.pending_world_map_image_ids.contains(map_id) { return false }
+    if has_recently_failed_world_map_image(mut controller, map_id, now_ms) { return false }
+    if controller.world_map_image_tiles.contains(map_id) { return false }
+    if controller.pending_world_map_image_ids.len() >= get_world_map_image_pending_limit(controller) { return false }
+    if !controller.renderer_ready {
+        remember_failed_world_map_image(mut controller, map_id, now_ms)
+        return false
+    }
+    let .Some(area) = state.current_area.clone() else {
+        remember_failed_world_map_image(mut controller, map_id, now_ms)
+        return false
+    }
+    let request = WorldMapTileRequest {
+        area_id: area.id,
+        area_internal_name: area.internal_name.clone(),
+        area_background_color: area.background_color,
+        area_region_low_x: area.region_low_x,
+        area_region_high_x: area.region_high_x,
+        area_region_low_y: area.region_low_y,
+        area_region_high_y: area.region_high_y,
+        map_x,
+        map_y,
+        pixels_per_tile: get_request_pixels_per_tile(state),
+        epoch: controller.tile_epoch,
+        cache_epoch,
+    }
+    let job_id = match move pool {
+        .Some(p) => {
+            let id = p.queue_world_map_tile(request)
+            pool = .Some(move p)
+            id
+        },
+        .None => {
+            pool = .None
+            remember_failed_world_map_image(mut controller, map_id, now_ms)
+            return false
+        },
+    }
+    controller.pending_world_map_image_ids.insert(map_id)
+    controller.pending_tile_jobs.insert(job_id, PendingTileJob {
+        map_id,
+        map_x,
+        map_y,
+        level,
+        cache_epoch,
+        request_epoch: controller.world_map_image_request_epoch,
+    })
+    true
+}
+
+fn set_world_map_image_tile(mut controller: WorldMapController, mut state: rs.map.WorldMapState, mut manager: widgets.WidgetManager, map_x: i32, map_y: i32, move pixels: Vec<u8>, width: i32, height: i32, level: i32, icons: Vec<rs.map.TileIconInput>, now_ms: f64) {
+    let map_id = get_world_map_image_key(state, map_x, map_y, level)
+    match controller.world_map_image_tiles.get_cloned(map_id) {
+        .Some(old) => {
+            release_world_map_image_tile(mut controller, old)
+            controller.world_map_image_tiles.remove(map_id)
+            controller.world_map_image_access.remove(map_id)
+        },
+        .None => {},
+    }
+    controller.world_map_image_drawn_at.insert(map_id, now_ms)
+    let bytes = world_map_rgba_len(width, height) ?? 0
+    controller.tile_serial = wrap_one(controller.tile_serial)
+    let key = "worldmap:${map_id}:${controller.world_map_image_cache_epoch}:${controller.tile_serial}"
+    controller.world_map_image_tiles.insert(map_id, WorldMapImageTile {
+        key,
+        pixels: .Some(pixels),
+        width,
+        height,
+        bytes,
+    })
+    controller.world_map_image_bytes += bytes.to_i64()
+    controller.world_map_image_access.insert(map_id, now_ms)
+    state.set_tile_icons(map_x, map_y, level, icons.view_of())
+    controller.world_map_icon_cache.remove(map_id)
+    prune_world_map_images(mut controller, mut state)
+    repaint_world_map_widget(mut controller, mut manager)
+}
+
+fn is_world_map_image_icon(icon: WorldMapTileIconReply) -> bool {
+    if icon.local_x < 0 || icon.local_x >= 64 || icon.local_y < 0 || icon.local_y >= 64 || icon.element_id < 0 { return false }
+    match icon.source_plane { .Some(p) => { if p < 0 || p > 3 { return false } }, .None => {} }
+    match icon.display_plane { .Some(p) => { if p < 0 || p > 3 { return false } }, .None => {} }
+    match icon.source_x { .Some(v) => { if v < 0 || v > 16383 { return false } }, .None => {} }
+    match icon.source_y { .Some(v) => { if v < 0 || v > 16383 { return false } }, .None => {} }
+    match icon.display_x { .Some(v) => { if v < 0 || v > 16383 { return false } }, .None => {} }
+    match icon.display_y { .Some(v) => { if v < 0 || v > 16383 { return false } }, .None => {} }
+    true
+}
+
+fn tile_icon_input(icon: WorldMapTileIconReply) -> rs.map.TileIconInput {
+    rs.map.TileIconInput {
+        local_x: icon.local_x,
+        local_y: icon.local_y,
+        element_id: icon.element_id,
+        category: icon.category,
+        sprite_id: icon.sprite_id,
+        source_plane: icon.source_plane,
+        source_x: icon.source_x,
+        source_y: icon.source_y,
+        display_plane: icon.display_plane,
+        display_x: icon.display_x,
+        display_y: icon.display_y,
+    }
+}
+
+fn get_world_map_image_source_internal(mut controller: WorldMapController, mut state: rs.map.WorldMapState, mut pool: Option<game.worker.RenderDataWorkerPool>, map_x: i32, map_y: i32, level: i32, access_priority: f64, allow_stand_in: bool, now_ms: f64) -> Option<WorldMapImageTile> needs { host.Jobs } {
+    update_world_map_image_request_epoch(mut controller, mut state, mut pool)
+    let map_id = get_world_map_image_key(state, map_x, map_y, level)
+    let access_time = now_ms + std.num.max(0.0, access_priority)
+    let tile = controller.world_map_image_tiles.get_cloned(map_id)
+    match tile {
+        .Some(_) => {
+            controller.world_map_image_access.insert(map_id, access_time)
+            controller.world_map_image_drawn_at.insert(map_id, now_ms)
+        },
+        .None => {
+            if !allow_stand_in || controller.retained_world_map_image_ids.len() == 0u64 || controller.retained_world_map_image_ids.contains(map_id) {
+                queue_load_world_map_image(mut controller, mut state, mut pool, map_x, map_y, level, controller.world_map_image_cache_epoch, now_ms)
+            }
+        },
+    }
+    if !allow_stand_in { return tile }
+    let draw_id = match find_best_cached_image_id(controller, state, map_id) {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    controller.world_map_image_access.insert(draw_id, access_time)
+    controller.world_map_image_drawn_at.insert(draw_id, now_ms)
+    controller.world_map_image_tiles.get_cloned(draw_id)
+}
+
+/// The map squares to keep and render: those on screen once the zoom settles
+/// on its target, with no margin, nearest the centre first.
+pub fn get_world_map_retained_squares(bounds: rs.map.WorldMapBounds, display_x: i32, display_y: i32, width: i32, height: i32, pixels_per_tile: f64, level: i32) -> Vec<WorldMapRetainTile> {
+    let span_x = width.to_f64() / (2.0 * pixels_per_tile)
+    let span_y = height.to_f64() / (2.0 * pixels_per_tile)
+    let min_map_x = std.num.max(js.sar(bounds.min_x, 6), floor_to_i32((display_x.to_f64() - span_x) / 64.0))
+    let max_map_x = std.num.min(js.sar(bounds.max_x, 6), floor_to_i32((display_x.to_f64() + span_x) / 64.0))
+    let min_map_y = std.num.max(js.sar(bounds.min_y, 6), floor_to_i32((display_y.to_f64() - span_y) / 64.0))
+    let max_map_y = std.num.min(js.sar(bounds.max_y, 6), floor_to_i32((display_y.to_f64() + span_y) / 64.0))
+    let squares: Vec<WorldMapRetainTile> = []
+    let map_y = min_map_y
+    while map_y <= max_map_y {
+        let map_x = min_map_x
+        while map_x <= max_map_x {
+            let dx = (map_x * 64 + 32 - display_x).to_f64()
+            let dy = (map_y * 64 + 32 - display_y).to_f64()
+            squares.push(WorldMapRetainTile { map_x, map_y, level, source_tile: .None, distance: dx * dx + dy * dy })
+            map_x += 1
+        }
+        map_y += 1
+    }
+    squares.sort_by({ a, b => cmp_f64(a.distance, b.distance) })
+    squares
+}
+
+fn retain_world_map_image_tiles(mut controller: WorldMapController, mut state: rs.map.WorldMapState, tiles: [WorldMapRetainTile]) {
+    let retained: std.Set<i32> = std.Set.new()
+    for tile in tiles {
+        let pos = retained_tile_position(tile)
+        if pos.map_x < 0 || pos.map_y < 0 || pos.map_x >= MAX_MAP_X || pos.map_y >= MAX_MAP_Y { continue }
+        let map_id = get_world_map_image_key(state, pos.map_x, pos.map_y, pos.level)
+        retained.insert(map_id)
+        match find_best_cached_image_id(controller, state, map_id) {
+            .Some(draw_id) => {
+                retained.insert(draw_id)
+            },
+            .None => {},
+        }
+    }
+    controller.retained_world_map_image_ids = retained
+    prune_world_map_images(mut controller, mut state)
+}
+
+/// Requests the squares just off screen so a drag shows them rendered. Fills
+/// free budget, then replaces this zoom's tiles of places left behind; never
+/// evicts another zoom level itself.
+fn prefetch_world_map_image_tiles(mut controller: WorldMapController, mut state: rs.map.WorldMapState, mut pool: Option<game.worker.RenderDataWorkerPool>, tiles: [WorldMapRetainTile], now_ms: f64) needs { host.Jobs } {
+    let pending_limit = std.num.min(PREFETCH_IN_FLIGHT, get_world_map_image_pending_limit(controller) / 2)
+    if controller.pending_world_map_image_ids.len() >= pending_limit { return }
+    let ppt = get_request_pixels_per_tile(state).to_i64()
+    let tile_bytes: i64 = 64 * ppt * 64 * ppt * 4
+    let limit = get_world_map_image_byte_limit(controller.is_touch_device)
+    let room: i64 = limit - controller.world_map_image_bytes - controller.pending_world_map_image_ids.len().to_i64() * tile_bytes
+    let stale: Option<Vec<i32>> = .None
+    let stale_bytes: i64 = 0
+    for tile in tiles {
+        if controller.pending_world_map_image_ids.len() >= pending_limit { return }
+        let pos = retained_tile_position(tile)
+        if pos.map_x < 0 || pos.map_y < 0 || pos.map_x >= MAX_MAP_X || pos.map_y >= MAX_MAP_Y { continue }
+        let map_id = get_world_map_image_key(state, pos.map_x, pos.map_y, pos.level)
+        if controller.world_map_image_tiles.contains(map_id) || controller.pending_world_map_image_ids.contains(map_id) { continue }
+        if has_recently_failed_world_map_image(mut controller, map_id, now_ms) { continue }
+        if room < tile_bytes {
+            match stale {
+                .Some(_) => {},
+                .None => {
+                    let size_bits = pixels_bits(map_id)
+                    let before = now_ms - PREFETCH_STALE_MS
+                    let entries: Vec<(f64, i32)> = []
+                    for id in controller.world_map_image_tiles.keys() {
+                        if pixels_bits(id) != size_bits { continue }
+                        if controller.retained_world_map_image_ids.contains(id) { continue }
+                        let drawn = controller.world_map_image_drawn_at.get_cloned(id) ?? -3600000000.0
+                        if drawn < before { entries.push((drawn, id)) }
+                    }
+                    entries.sort_by({ a, b => cmp_f64(b.0, a.0) })
+                    let ids: Vec<i32> = []
+                    for entry in entries.view_of() {
+                        match controller.world_map_image_tiles.get_cloned(entry.1) {
+                            .Some(t) => stale_bytes += t.bytes.to_i64(),
+                            .None => {},
+                        }
+                        ids.push(entry.1)
+                    }
+                    stale = .Some(ids)
+                },
+            }
+            if room + stale_bytes < tile_bytes { return }
+            let stale_ids = match stale.clone() {
+                .Some(ids) => ids,
+                .None => return,
+            }
+            let idx = stale_ids.len()
+            while room < tile_bytes {
+                if idx == 0 { return }
+                idx -= 1
+                let id = stale_ids[idx]
+                let bytes: i64 = match controller.world_map_image_tiles.get_cloned(id) {
+                    .Some(t) => t.bytes.to_i64(),
+                    .None => 0,
+                }
+                room += bytes
+                stale_bytes -= bytes
+                evict_world_map_image(mut controller, mut state, id)
+            }
+        }
+        if queue_load_world_map_image(mut controller, mut state, mut pool, pos.map_x, pos.map_y, pos.level, controller.world_map_image_cache_epoch, now_ms) {
+            room -= tile_bytes
+        }
+    }
+}
+
+fn clear_world_map_images(mut controller: WorldMapController, mut state: rs.map.WorldMapState, mut pool: Option<game.worker.RenderDataWorkerPool>, mut manager: widgets.WidgetManager) needs { host.Jobs } {
+    controller.world_map_image_cache_epoch = wrap_one(controller.world_map_image_cache_epoch)
+    cancel_tile_loads(mut controller, mut pool, true)
+    for id in controller.world_map_image_tiles.keys() {
+        match controller.world_map_image_tiles.get_cloned(id) {
+            .Some(tile) => release_world_map_image_tile(mut controller, tile),
+            .None => {},
+        }
+    }
+    controller.world_map_image_tiles.clear()
+    controller.world_map_image_bytes = 0
+    controller.world_map_image_access.clear()
+    controller.world_map_image_drawn_at.clear()
+    state.clear_tile_icons()
+    controller.world_map_icon_cache.clear()
+    controller.render_cache_generation = wrap_one(controller.render_cache_generation)
+    controller.pending_world_map_image_ids.clear()
+    controller.failed_world_map_image_ids.clear()
+    controller.retained_world_map_image_ids.clear()
+    controller.world_map_image_request_viewport_key = "".clone()
+    controller.world_map_image_request_epoch = 0
+    repaint_world_map_widget(mut controller, mut manager)
+}
+
+fn clear_world_map_icon_cache(mut controller: WorldMapController, state: rs.map.WorldMapState) {
+    controller.world_map_icon_cache.clear()
+    controller.world_map_icon_cache_area_id = state.get_current_map_area_id()
+}

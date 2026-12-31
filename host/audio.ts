@@ -1,7 +1,7 @@
 // `audio_*` imports: an AudioContext graph (buffers, voices with gain/pan/
 // rate/loop) plus the music synth node in an AudioWorklet. The context and
 // worklet are created lazily on first use; `unlock` resumes after a gesture.
-import { copyBytes, type HostBridge, type WasmEnv } from "./bridge";
+import { copyBytes, versionedUrl, type HostBridge, type WasmEnv } from "./bridge";
 
 interface Voice {
     source: AudioBufferSourceNode;
@@ -18,6 +18,13 @@ export class AudioHost {
     private synthQueue: ArrayBuffer[] = [];
     private readonly buffers = new Map<number, AudioBuffer>();
     private readonly voices = new Map<number, Voice>();
+    // Page-lifecycle bookkeeping, mirroring game.audio.ManagedAudioContexts:
+    // managed contexts auto-suspend while the page is hidden/closed/frozen
+    // and resume when it returns or on a user gesture.
+    private lifecycleInstalled = false;
+    private suspendedFlag = false;
+    private readonly autoSuspended = new Set<AudioContext>();
+    private readonly pendingResumes = new Set<AudioContext>();
 
     constructor(private readonly bridge: HostBridge) {}
 
@@ -31,8 +38,70 @@ export class AudioHost {
         this.ctx = ctx;
         ctx.addEventListener("statechange", () => this.reportState());
         this.reportState();
+        this.installLifecycle();
+        if (this.suspendedFlag) {
+            this.autoSuspended.add(ctx);
+            void ctx.suspend().catch(() => {});
+        }
         void this.loadSynth(ctx);
         return ctx;
+    }
+
+    private stateCode(ctx: AudioContext): number {
+        return ctx.state === "running" ? 1 : ctx.state === "interrupted" ? 2 : 0;
+    }
+
+    private installLifecycle(): void {
+        if (this.lifecycleInstalled || typeof document === "undefined") return;
+        this.lifecycleInstalled = true;
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "hidden") this.suspendManaged();
+            else if (document.visibilityState === "visible") this.resumeManaged();
+        });
+        window.addEventListener("pagehide", () => this.suspendManaged());
+        document.addEventListener("freeze", () => this.suspendManaged());
+        document.addEventListener("resume", () => this.resumeManaged());
+        const gesture = (): void => {
+            const ctx = this.ctx;
+            if (!ctx || this.suspendedFlag) return;
+            const state = this.stateCode(ctx);
+            if (state === 0 || state === 2) this.resumeCtx(ctx);
+        };
+        for (const type of ["click", "keydown", "mousedown", "pointerup", "touchend", "touchstart"]) {
+            document.addEventListener(type, gesture, true);
+        }
+    }
+
+    private suspendManaged(): void {
+        this.suspendedFlag = true;
+        const ctx = this.ctx;
+        if (!ctx) return;
+        const state = this.stateCode(ctx);
+        if (state === 1 || state === 2 || this.pendingResumes.has(ctx)) this.autoSuspended.add(ctx);
+        void ctx.suspend().catch(() => {});
+    }
+
+    private resumeManaged(): void {
+        if (!this.suspendedFlag) return;
+        this.suspendedFlag = false;
+        const resume = Array.from(this.autoSuspended);
+        this.autoSuspended.clear();
+        for (const ctx of resume) {
+            if (ctx === this.ctx) this.resumeCtx(ctx);
+        }
+    }
+
+    private resumeCtx(ctx: AudioContext): void {
+        if (this.pendingResumes.has(ctx)) return;
+        const state = this.stateCode(ctx);
+        if (state !== 0 && state !== 2) return;
+        this.pendingResumes.add(ctx);
+        void ctx
+            .resume()
+            .catch(() => {})
+            .finally(() => {
+                this.pendingResumes.delete(ctx);
+            });
     }
 
     private reportState(): void {
@@ -43,8 +112,11 @@ export class AudioHost {
 
     private async loadSynth(ctx: AudioContext): Promise<void> {
         try {
-            const moduleUrl = new URL("./synth-worklet.js", import.meta.url).href;
-            const wasmUrl = new URL("./synth.wasm", import.meta.url).href;
+            // Versioned URLs: AudioWorklet modules are cached aggressively,
+            // so a stale cached module would otherwise keep running old
+            // code (e.g. the removed TextDecoder call) indefinitely.
+            const moduleUrl = versionedUrl("synth-worklet.js");
+            const wasmUrl = versionedUrl("synth.wasm");
             // The worklet scope has no fetch: pull the bytes here and hand
             // them to the processor in processorOptions.
             const wasmBytes = await (await fetch(wasmUrl)).arrayBuffer();
@@ -68,8 +140,33 @@ export class AudioHost {
         return {
             audio_unlock: () => {
                 const ctx = this.ensureGraph();
-                if (ctx?.state === "suspended") void ctx.resume().catch(() => {});
+                if (ctx && !this.suspendedFlag) this.resumeCtx(ctx);
                 this.reportState();
+            },
+            // Blood-side page-lifecycle decisions (ManagedAudioContexts):
+            // suspend/resume the existing context only, never create one
+            // just to suspend it.
+            audio_suspend: () => {
+                const ctx = this.ctx;
+                if (!ctx) return;
+                this.suspendedFlag = true;
+                this.autoSuspended.add(ctx);
+                void ctx.suspend().catch(() => {});
+                this.reportState();
+            },
+            audio_resume: () => {
+                const ctx = this.ctx;
+                if (!ctx) return;
+                this.suspendedFlag = false;
+                this.autoSuspended.delete(ctx);
+                this.resumeCtx(ctx);
+                this.reportState();
+            },
+            audio_time: () => this.ensureGraph()?.currentTime ?? 0,
+            audio_synth_supported: () => {
+                const ctx = this.ensureGraph();
+                if (!ctx) return 0;
+                return "audioWorklet" in ctx && globalThis.isSecureContext ? 1 : 0;
             },
             audio_upload_buffer: (buffer: number, channels: number, sampleRate: number, ptr: number, len: number) => {
                 const ctx = this.ensureGraph();
@@ -86,7 +183,7 @@ export class AudioHost {
                 }
                 this.buffers.set(buffer, audioBuffer);
             },
-            audio_play: (voice: number, buffer: number, gain: number, pan: number, rate: number, loopOn: number) => {
+            audio_play: (voice: number, buffer: number, gain: number, pan: number, rate: number, loopOn: number, loopStart: number, loopEnd: number) => {
                 const ctx = this.ensureGraph();
                 const audioBuffer = this.buffers.get(buffer);
                 if (!ctx || !audioBuffer) return;
@@ -94,6 +191,11 @@ export class AudioHost {
                 const source = ctx.createBufferSource();
                 source.buffer = audioBuffer;
                 source.loop = loopOn !== 0;
+                if (loopOn !== 0 && loopEnd > loopStart && loopStart >= 0 && loopStart < audioBuffer.duration) {
+                    source.loopStart = loopStart;
+                    source.loopEnd = Math.min(loopEnd, audioBuffer.duration);
+                    if (source.loopEnd <= source.loopStart) source.loopEnd = audioBuffer.duration;
+                }
                 source.playbackRate.value = rate;
                 const gainNode = ctx.createGain();
                 gainNode.gain.value = gain;

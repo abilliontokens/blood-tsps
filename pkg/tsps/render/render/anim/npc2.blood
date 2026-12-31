@@ -1,0 +1,441 @@
+// Port of render/render/anim/npc2.ts: advancing NPC sequence tracks, the
+// dynamic-sequence metadata cache on a map square, uploading one dynamic
+// NPC pose into the shared GPU buffers, and resolving unbatched poses.
+namespace render.render.anim
+
+/// One `stepNpcSequenceTrack` step result.
+pub struct NpcSequenceTrackStep {
+    pub frame_index: i32
+    pub anim_tick: i32
+    pub loop_count: i32
+    pub frame_advanced: bool
+    pub cleared: bool
+}
+
+/// The wrap-around when a track runs past its last frame: step back by
+/// `frame_step`, loop or clear per `looping`/`max_loops`/`clear_on_finish`.
+fn npc_track_wrap(fi: i32, tick: i32, loops: i32, frame_advanced: bool, frame_step: i32, max_loops: i32, looping: bool, clear_on_finish: bool, safe_frame_count: i32) -> NpcSequenceTrackStep {
+    let fi = fi
+    let tick = tick
+    let loops = loops
+    let cleared: bool = false
+    if fi >= safe_frame_count {
+        if frame_step > 0 {
+            fi -= frame_step
+            if clear_on_finish {
+                loops += 1
+                cleared = loops >= max_loops || fi < 0 || fi >= safe_frame_count
+            } else {
+                if looping {
+                    loops += 1
+                }
+                if fi < 0 || fi >= safe_frame_count || (looping && loops >= max_loops) {
+                    fi = 0
+                    tick = 0
+                    loops = 0
+                }
+            }
+        } else if clear_on_finish {
+            cleared = true
+        } else {
+            fi = 0
+            tick = 0
+            loops = 0
+        }
+    }
+    NpcSequenceTrackStep { frame_index: fi, anim_tick: tick, loop_count: loops, frame_advanced, cleared }
+}
+
+fn npc_track_length(lengths: Option<Vec<i32>>, index: i32) -> i32 {
+    match lengths {
+        .Some(values) => {
+            if index >= 0 && index.to_u64() < values.len() {
+                values[index.to_u64()]
+            } else {
+                0
+            }
+        }
+        .None => 0
+    }
+}
+
+/// Advance one NPC sequence track by a client tick (the original's
+/// `stepNpcSequenceTrack`; the renderer receiver is unused by the body).
+@overflow(wrap)
+pub fn render.WebGLOsrsRenderer.step_npc_sequence_track(mut r: render.WebGLOsrsRenderer, frame_index: i32, anim_tick: i32, loop_count: i32, frame_count: i32, lengths: Option<Vec<i32>>, seq_type: Option<rs.config.seqtype.SeqType>, clear_on_finish: bool) -> NpcSequenceTrackStep {
+    let fi: i32 = if frame_index > 0 { frame_index } else { 0 }
+    let tick: i32 = if anim_tick > 0 { anim_tick } else { 0 }
+    let loops: i32 = if loop_count > 0 { loop_count } else { 0 }
+    let safe_frame_count: i32 = if frame_count > 1 { frame_count } else { 1 }
+    let frame_advanced: bool = false
+    let cleared: bool = false
+    let seq = match seq_type {
+        .Some(s) => s,
+        .None => {
+            tick += 1
+            if fi < safe_frame_count {
+                let curr_len = npc_track_length(lengths, fi)
+                if tick > curr_len {
+                    tick = 1
+                    fi += 1
+                    frame_advanced = true
+                }
+            }
+            if fi >= safe_frame_count {
+                if clear_on_finish {
+                    cleared = true
+                } else {
+                    fi = 0
+                    tick = 0
+                    loops = 0
+                }
+            }
+            return NpcSequenceTrackStep { frame_index: fi, anim_tick: tick, loop_count: loops, frame_advanced, cleared }
+        }
+    }
+    if seq.skeletal_id >= 0 {
+        let frame_step = seq.frame_step
+        let max_loops = seq.max_loops
+        fi += 1
+        tick = 0
+        frame_advanced = true
+        return npc_track_wrap(fi, tick, loops, frame_advanced, frame_step, max_loops, seq.looping, clear_on_finish, safe_frame_count)
+    }
+    let frame_step = seq.frame_step
+    let max_loops = seq.max_loops
+    tick += 1
+    if fi < safe_frame_count {
+        let safe_index = match lengths.clone() {
+            .Some(values) => {
+                let last: i32 = if values.is_empty() { 0 } else { (values.len() - 1).to_i32() }
+                let hi: i32 = if last > 0 { last } else { 0 }
+                if fi < hi { fi } else { hi }
+            }
+            .None => fi
+        }
+        let curr_len = npc_track_length(lengths, safe_index)
+        if tick > curr_len {
+            tick = 1
+            fi += 1
+            frame_advanced = true
+        }
+    }
+    npc_track_wrap(fi, tick, loops, frame_advanced, frame_step, max_loops, seq.looping, clear_on_finish, safe_frame_count)
+}
+
+fn npc_extra_anims_has(map: render.WebGLMapSquare, npc_index: i32, seq_id: i32) -> bool {
+    if npc_index < 0 || npc_index.to_u64() >= map.npc_extra_anims.len() {
+        return false
+    }
+    match map.npc_extra_anims[npc_index.to_u64()].clone() {
+        .Some(pairs) => {
+            for pair in pairs.view_of() {
+                if pair.0 == seq_id {
+                    return true
+                }
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+/// The dynamic-sequence metadata for one NPC on one map, recording its
+/// frame lengths on the square (`ensureNpcDynamicSequenceMeta`). Returns
+/// None when the baked frames already cover the sequence or the dynamic
+/// loader is not ready.
+pub fn render.WebGLOsrsRenderer.ensure_npc_dynamic_sequence_meta(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut map: render.WebGLMapSquare, npc_index: i32, npc_type_id: i32, seq_id: i32, force_dynamic: bool) -> Option<render.npc.DynamicNpcSequenceMeta> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    if !force_dynamic && npc_extra_anims_has(map, npc_index, seq_id) {
+        return .None
+    }
+    let loader = match move r.dynamic_npc_anim_loader {
+        .Some(loader) => loader,
+        .None => {
+            r.dynamic_npc_anim_loader = .None
+            return .None
+        },
+    }
+    if !loader.is_ready() {
+        r.dynamic_npc_anim_loader = .Some(loader)
+        return .None
+    }
+    let meta = match try loader.get_sequence_meta(npc_type_id, seq_id) {
+        .Ok(found) => found,
+        .Err(error) => {
+            r.dynamic_npc_anim_loader = .Some(loader)
+            fail error
+        }
+    }
+    r.dynamic_npc_anim_loader = .Some(loader)
+    let meta = match meta {
+        .Some(found) => found,
+        .None => return .None
+    }
+    if npc_index >= 0 {
+        let slot = npc_index.to_u64()
+        while slot >= map.npc_extra_frame_lengths.len() {
+            map.npc_extra_frame_lengths.push(.None)
+        }
+        let extra_lengths = match map.npc_extra_frame_lengths[slot].clone() {
+            .Some(values) => values,
+            .None => []
+        }
+        let lengths: Vec<i32> = meta.frame_lengths.clone()
+        let replaced: bool = false
+        let entry_index: u64 = 0
+        while entry_index < extra_lengths.len() {
+            if extra_lengths[entry_index].0 == seq_id {
+                extra_lengths[entry_index] = (seq_id, .Some(lengths.clone()))
+                replaced = true
+            }
+            entry_index += 1
+        }
+        if !replaced {
+            extra_lengths.push((seq_id, .Some(lengths)))
+        }
+        map.npc_extra_frame_lengths[slot] = .Some(extra_lengths)
+    }
+    .Some(meta)
+}
+
+fn grow_dynamic_npc_buffer_size(current: i32, required: i32, alignment: i32) -> i32 {
+    let capacity: i32 = if required > current {
+        let grown: i32 = (required.to_f64() * 1.5).ceil().to_i32()
+        let doubled: i32 = js.imul(current, 2)
+        let best: i32 = required
+        if doubled > best {
+            best = doubled
+        }
+        if grown > best {
+            best = grown
+        }
+        best
+    } else {
+        current
+    }
+    let remainder: i32 = capacity % alignment
+    if remainder == 0 {
+        capacity
+    } else {
+        capacity + (alignment - remainder)
+    }
+}
+
+fn dynamic_npc_vertex_array(mut app: picogl.App, interleaved: picogl.VertexBuffer, index_buffer: picogl.VertexBuffer) -> picogl.VertexArray needs { gl.Gl } {
+    let va = app.create_vertex_array()
+    let opts0 = picogl.AttribOptions {}
+    opts0.type_ = .Some(gl.UNSIGNED_INT)
+    opts0.size = .Some(4)
+    opts0.stride = render.buffer.ACTOR_VERTEX_STRIDE
+    opts0.integer = .Some(true)
+    va.vertex_attribute_buffer(mut app.state, 0, interleaved.clone(), opts0)
+    let opts3 = picogl.AttribOptions {}
+    opts3.type_ = .Some(gl.UNSIGNED_INT)
+    opts3.size = .Some(1)
+    opts3.stride = render.buffer.ACTOR_VERTEX_STRIDE
+    opts3.offset = 16
+    opts3.integer = .Some(true)
+    va.vertex_attribute_buffer(mut app.state, 3, interleaved.clone(), opts3)
+    let opts4 = picogl.AttribOptions {}
+    opts4.type_ = .Some(gl.UNSIGNED_INT)
+    opts4.size = .Some(1)
+    opts4.stride = render.buffer.ACTOR_VERTEX_STRIDE
+    opts4.offset = render.buffer.ACTOR_AUTHORED_MATERIAL_OFFSET
+    opts4.integer = .Some(true)
+    va.vertex_attribute_buffer(mut app.state, 4, interleaved.clone(), opts4)
+    va.index_buffer(mut app.state, index_buffer)
+    va
+}
+
+fn dynamic_npc_picogl_range(range: render.DrawRange) -> picogl.DrawRange {
+    picogl.DrawRange { offset: range.offset, count: range.elements, instances: range.instances }
+}
+
+/// Upload one dynamic NPC pose into the shared interleaved/index buffers,
+/// growing them (with headroom) when the pose no longer fits, and return
+/// its index count (`uploadDynamicNpcGeometry`).
+pub fn render.WebGLOsrsRenderer.upload_dynamic_npc_geometry(mut r: render.WebGLOsrsRenderer, geometry: render.npc.DynamicNpcFrameGeometry, transparent: bool) -> i32 needs { gl.Gl } {
+    let npc_program = match r.npc_program.clone() {
+        .Some(program) => program,
+        .None => return 0
+    }
+    let vertices: Vec<u8> = if transparent {
+        geometry.alpha_vertices.clone()
+    } else {
+        geometry.opaque_vertices.clone()
+    }
+    let indices: Vec<i32> = if transparent {
+        geometry.alpha_indices.clone()
+    } else {
+        geometry.opaque_indices.clone()
+    }
+    if vertices.is_empty() || indices.is_empty() {
+        return 0
+    }
+    let suffix: str = if transparent { "alpha" } else { "opaque" }
+    let upload_key: str = "${geometry.key}:$suffix"
+    let vertex_bytes: i32 = vertices.len().to_i32()
+    let index_count: i32 = indices.len().to_i32()
+    let needs_recreate: bool = r.dynamic_npc_interleaved_buffer.is_none() || vertex_bytes > r.dynamic_npc_buffer_vertex_size || index_count > r.dynamic_npc_buffer_index_size
+    if needs_recreate {
+        match move r.dynamic_npc_interleaved_buffer.clone() {
+            .Some(old_buffer) => {
+                let old_buffer = old_buffer
+                old_buffer.delete()
+            },
+            .None => {}
+        }
+        match move r.dynamic_npc_index_buffer.clone() {
+            .Some(old_index) => {
+                let old_index = old_index
+                old_index.delete()
+            },
+            .None => {}
+        }
+        match move r.dynamic_npc_vertex_array.clone() {
+            .Some(old_va) => {
+                let old_va = old_va
+                old_va.delete(mut r.app.state)
+            },
+            .None => {}
+        }
+        r.dynamic_npc_draw_call = .None
+        let vertex_capacity = grow_dynamic_npc_buffer_size(r.dynamic_npc_buffer_vertex_size, vertex_bytes, render.buffer.ACTOR_VERTEX_STRIDE)
+        let index_capacity = grow_dynamic_npc_buffer_size(r.dynamic_npc_buffer_index_size, index_count, 3)
+        let interleaved = r.app.create_interleaved_buffer(render.buffer.ACTOR_VERTEX_STRIDE, .Count(vertex_capacity), gl.DYNAMIC_DRAW)
+        let index_buffer = r.app.create_index_buffer(gl.UNSIGNED_INT, .Count(index_capacity), gl.DYNAMIC_DRAW)
+        r.dynamic_npc_buffer_vertex_size = vertex_capacity
+        r.dynamic_npc_buffer_index_size = index_capacity
+        r.dynamic_npc_uploaded_geometry_key = .None
+        let vertex_array = dynamic_npc_vertex_array(mut r.app, interleaved.clone(), index_buffer.clone())
+        r.dynamic_npc_interleaved_buffer = .Some(interleaved)
+        r.dynamic_npc_index_buffer = .Some(index_buffer)
+        r.dynamic_npc_vertex_array = .Some(vertex_array.clone())
+        match r.scene_uniform_buffer.clone() {
+            .Some(scene_uniforms) => {
+                let draw_call = r.app.create_draw_call(npc_program.clone(), vertex_array.clone(), true)
+                draw_call.uniform_block(npc_program.clone(), "SceneUniforms", scene_uniforms)
+                draw_call.draw_ranges([dynamic_npc_picogl_range(r.dynamic_npc_single_draw_range)])
+                r.configure_draw_call(mut draw_call, npc_program.clone())
+                match r.texture_array.clone() {
+                    .Some(texture) => draw_call.texture(npc_program.clone(), "u_textures", texture),
+                    .None => {}
+                }
+                match r.texture_materials.clone() {
+                    .Some(texture) => draw_call.texture(npc_program.clone(), "u_textureMaterials", texture),
+                    .None => {}
+                }
+                match r.water_textures.clone() {
+                    .Some(texture) => draw_call.texture(npc_program.clone(), "u_waterTextures", texture),
+                    .None => {}
+                }
+                r.dynamic_npc_draw_call = .Some(draw_call)
+            }
+            .None => {}
+        }
+    }
+    let already_uploaded: bool = match r.dynamic_npc_uploaded_geometry_key.clone() {
+        .Some(key) => key == upload_key,
+        .None => false
+    }
+    if !already_uploaded {
+        match move r.dynamic_npc_interleaved_buffer.clone() {
+            .Some(buffer) => {
+                let buffer = buffer
+                buffer.data(mut r.app.state, 0, .U8(vertices))
+            },
+            .None => {}
+        }
+        match move r.dynamic_npc_index_buffer.clone() {
+            .Some(buffer) => {
+                let buffer = buffer
+                buffer.data(mut r.app.state, 0, .I32(indices))
+            },
+            .None => {}
+        }
+        r.dynamic_npc_uploaded_geometry_key = .Some(upload_key)
+    }
+    index_count
+}
+
+fn dynamic_geometry_has_graphics(geometry: Option<render.npc.DynamicNpcFrameGeometry>) -> bool {
+    match geometry {
+        .Some(found) => {
+            (!found.opaque_vertices.is_empty() && !found.opaque_indices.is_empty()) || (!found.alpha_vertices.is_empty() && !found.alpha_indices.is_empty())
+        }
+        .None => false
+    }
+}
+
+/// The current pose geometry for an NPC that cannot draw in its map's
+/// baked batch (`resolveUnbatchedNpcGeometry`): the interpolated frame
+/// geometry when it has graphics, else the base geometry.
+pub fn render.WebGLOsrsRenderer.resolve_unbatched_npc_geometry(mut r: render.WebGLOsrsRenderer, mut app: game.App, ecs_id: i32, map: Option<render.WebGLMapSquare>) -> Option<render.npc.DynamicNpcFrameGeometry> needs { host.Cache, host.Log, host.Clock } {
+    let face_profile: Option<i32> = match map.clone() {
+        .Some(found_map) => render.npc.resolve_live_npc_face_profile(r.dynamic_npc_anim_loader, r, found_map, ecs_id),
+        .None => .None
+    }
+    let npc_type_id = app.npc_ecs.get_npc_type_id(ecs_id)
+    let action_seq_id = app.npc_ecs.get_seq_id(ecs_id)
+    let action_active: bool = action_seq_id >= 0 && app.npc_ecs.get_seq_delay(ecs_id) == 0
+    let movement = r.resolve_npc_movement_sequence_ids(mut app, ecs_id)
+    let render_seq_id: i32 = if action_active { action_seq_id } else { movement.movement_seq_id }
+    let overlay_seq_id: i32 = if action_active && r.should_layer_npc_movement_sequence(mut app, action_seq_id, movement.movement_seq_id, movement.idle_seq_id) {
+        movement.movement_seq_id
+    } else {
+        -1
+    }
+    let frame_id: i32 = if action_active {
+        app.npc_ecs.get_frame_index(ecs_id)
+    } else {
+        app.npc_ecs.get_movement_frame_index(ecs_id)
+    }
+    let overlay_frame_id: i32 = if overlay_seq_id >= 0 {
+        app.npc_ecs.get_movement_frame_index(ecs_id)
+    } else {
+        -1
+    }
+    let loader = match move r.dynamic_npc_anim_loader {
+        .Some(loader) => loader,
+        .None => {
+            r.dynamic_npc_anim_loader = .None
+            return .None
+        },
+    }
+    if !loader.is_ready() {
+        r.dynamic_npc_anim_loader = .Some(loader)
+        return .None
+    }
+    let geometry: Option<render.npc.DynamicNpcFrameGeometry> = .None
+    if render_seq_id >= 0 {
+        let request = render.npc.NpcFrameRequest {
+            npc_type_id,
+            seq_id: render_seq_id,
+            frame_id,
+            overlay_seq_id,
+            overlay_frame_id,
+            interpolation: render.npc.npc_interpolation(app, ecs_id, render_seq_id, frame_id, overlay_seq_id, overlay_frame_id),
+            face_profile
+        }
+        geometry = match try loader.get_frame_geometry(request) {
+            .Ok(found) => found,
+            .Err(_) => .None
+        }
+    }
+    if !dynamic_geometry_has_graphics(geometry.clone()) {
+        geometry = match try loader.get_base_geometry(npc_type_id, face_profile.clone()) {
+            .Ok(found) => found,
+            .Err(_) => .None
+        }
+    }
+    r.dynamic_npc_anim_loader = .Some(loader)
+    geometry
+}
+
+/// Whether this NPC needs dynamic interpolated poses instead of its baked
+/// keyframes (`isNpcAnimationSmoothed`). Animation smoothing is a plugin
+/// feature (`clientPlugins.smoothsNpcs()`), dropped with the plugins; with
+/// plugins off the original always answered false here.
+pub fn render.WebGLOsrsRenderer.is_npc_animation_smoothed(mut r: render.WebGLOsrsRenderer, mut app: game.App, ecs_id: i32) -> bool {
+    false
+}

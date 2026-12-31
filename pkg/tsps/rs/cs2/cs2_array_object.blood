@@ -1,0 +1,771 @@
+namespace rs.cs2
+
+/// A CS2 script array's element type: int arrays hold numbers on the int stack's side,
+/// object arrays hold string-stack values (strings, arrays, null).
+@derive(Copy, Eq, Show)
+pub enum Cs2ArrayValueType {
+    Int
+    Object
+}
+
+pub fn Cs2ArrayValueType.value(t: Cs2ArrayValueType) -> i32 {
+    match t {
+        .Int => 0,
+        .Object => 1,
+    }
+}
+
+pub fn Cs2ArrayValueType.from_value(v: i32) -> Option<Cs2ArrayValueType> {
+    match v {
+        0 => .Some(.Int),
+        1 => .Some(.Object),
+        _ => .None,
+    }
+}
+
+/// The most elements a script array may hold.
+pub const MAX_LENGTH: i32 = 5000
+
+/// A CS2 script array (`array_*` opcodes): a typed, length-tracked list of script values.
+/// `values` is the capacity buffer (its length is the capacity), `length` the logical length
+/// scripts see. Out-of-range and type errors fail `Cs2Error.Runtime`, as the original throws
+/// RuntimeException; opcode handlers turn that into a script abort via the VM.
+pub struct Cs2ArrayObject {
+    pub value_type: Cs2ArrayValueType
+    pub mutable: bool
+    pub default_value: Cs2Value
+    pub values: Vec<Cs2Value>
+    pub length: i32
+}
+
+/// Creates an array like the original constructor: the capacity buffer is
+/// min(max(length, capacity), MAX_LENGTH) filled with the default value.
+pub fn Cs2ArrayObject.new(value_type: Cs2ArrayValueType, default_value: Cs2Value, length: i32, capacity: i32, mutable: bool) -> Cs2ArrayObject fails { Cs2Error } {
+    if length < 0 || capacity < 0 || length > MAX_LENGTH { fail .Runtime }
+    let capped = capacity
+    if capped < length { capped = length }
+    if capped > MAX_LENGTH { capped = MAX_LENGTH }
+    let values: Vec<Cs2Value> = []
+    let i: i32 = 0
+    while i < capped {
+        values.push(default_value.clone())
+        i += 1
+    }
+    Cs2ArrayObject { value_type, mutable, default_value: default_value.clone(), values, length }
+}
+
+/// The logical length scripts see.
+pub fn Cs2ArrayObject.len(a: Cs2ArrayObject) -> i32 { a.length }
+
+/// The capacity buffer length.
+pub fn Cs2ArrayObject.capacity(a: Cs2ArrayObject) -> i32 { a.values.len().to_i32() }
+
+fn check_index(a: Cs2ArrayObject, index: i32) -> () fails { Cs2Error } {
+    if index < 0 || index >= a.length { fail .Runtime }
+}
+
+fn ensure_writable(a: Cs2ArrayObject) -> () fails { Cs2Error } {
+    if !a.mutable { fail .Runtime }
+}
+
+fn ensure_type(a: Cs2ArrayObject, value: Cs2Value) -> () fails { Cs2Error } {
+    if a.value_type is .Int {
+        match value {
+            .Int(_) => {},
+            _ => fail .Runtime,
+        }
+    }
+}
+
+fn ensure_capacity(mut a: Cs2ArrayObject, required: i32) -> () fails { Cs2Error } {
+    if required > MAX_LENGTH { fail .Runtime }
+    let have = a.values.len().to_i32()
+    if required <= have { return }
+    let grown = have + max_i32(16, have >> 1)
+    if grown < required { grown = required }
+    if grown > MAX_LENGTH { grown = MAX_LENGTH }
+    let i: i32 = have
+    while i < grown {
+        a.values.push(a.default_value.clone())
+        i += 1
+    }
+}
+
+fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// The int inside a value stored in an int array (0 for anything else, as `(value | 0)`).
+pub fn int_value_of(v: Cs2Value) -> i32 {
+    match v {
+        .Int(x) => x,
+        _ => 0,
+    }
+}
+
+/// The text a value joins/sorts as (the original's `String(value)`; null is already handled
+/// by callers, an array object has no toString).
+pub fn sort_text_of(v: Cs2Value) -> str {
+    match v {
+        .Null => "",
+        .Int(x) => "${x}",
+        .Str(s) => s.clone(),
+        .Array(_) => "[object Object]",
+    }
+}
+
+/// Structural equality of two script values (strings by content; arrays elementwise).
+pub fn same_script_value(a: Cs2Value, b: Cs2Value) -> bool {
+    match a {
+        .Null => match b { .Null => true, _ => false },
+        .Int(x) => match b { .Int(y) => x == y, _ => false },
+        .Str(s) => match b { .Str(t) => s == t, _ => false },
+        .Array(x) => match b {
+            .Array(y) => x == y,
+            _ => false,
+        },
+    }
+}
+
+/// Arrays travel as arena ids (`Cs2Value.Array(id)` into the game.App-owned `cs2_arrays`
+/// arena), so a value pushed by oload and the local it came from alias the same arena
+/// slot, as in the original: the array_* ops pop the id, mutate the slot, and every
+/// alias observes the change. The arena is game.App-owned (not VM-owned) because array
+/// handles escape VM scope: widget-stored handler object_args, queued ScriptEvents
+/// drained on a pooled VM, nested arrays, and obj_args across top-level runs all hold
+/// ids that must stay live for the session. Ids are append-only within a session and
+/// reclaimed only at session reset; nested invocations on the same game.App share the arena.
+pub fn array_value(id: i32) -> Cs2Value { .Array(id) }
+
+/// Stores an owned array in the game.App's arena and returns it as a script value.
+pub fn alloc_array_value(mut app: game.App, move arr: Cs2ArrayObject) -> Cs2Value {
+    app.cs2_arrays.alloc(move arr)
+}
+
+/// The arena id inside a script value, if it is one.
+pub fn array_id_of(value: Cs2Value) -> Option<i32> {
+    match value {
+        .Array(id) => .Some(id),
+        _ => .None,
+    }
+}
+
+/// The arena id inside a script value, failing `RuntimeException` when it is not one.
+pub fn require_array_id(value: Cs2Value) -> i32 fails { Cs2Error } {
+    match value {
+        .Array(id) => id,
+        _ => fail .Runtime,
+    }
+}
+
+/// Whether a script value is an array.
+pub fn is_cs2_array_object(v: Cs2Value) -> bool {
+    match v {
+        .Array(_) => true,
+        _ => false,
+    }
+}
+
+/// `createTypedArrayFromCode`: type codes 115 ('s') make object arrays with a "" default,
+/// 105 ('i') and 49 ('1') int arrays defaulting to 0, everything else int arrays defaulting
+/// to -1. A length or capacity past MAX_LENGTH is a script error.
+pub fn create_typed_array_from_code(type_code: i32, length: i32, capacity: i32) -> Cs2ArrayObject fails { Cs2Error } {
+    if length < 0 || length > MAX_LENGTH { fail .Runtime }
+    let cap = capacity
+    if cap < length { cap = length }
+    if cap > MAX_LENGTH { fail .Runtime }
+    if type_code == 115 {
+        return Cs2ArrayObject.new(.Object, .Str(""), length, cap, true)?
+    }
+    if type_code == 105 || type_code == 49 {
+        return Cs2ArrayObject.new(.Int, .Int(0), length, cap, true)?
+    }
+    Cs2ArrayObject.new(.Int, .Int(-1), length, cap, true)?
+}
+
+/// `createTypedArrayFromCode` with the capacity defaulting to the length.
+pub fn create_typed_array(type_code: i32, length: i32) -> Cs2ArrayObject fails { Cs2Error } {
+    create_typed_array_from_code(type_code, length, length)?
+}
+
+/// `popTypedValue` against the VM's stacks: type codes 2 and 115 pop the object stack,
+/// 0, 49 and 105 pop an int, -1 pops nothing (null); anything else is a script error.
+pub fn pop_typed_value_from_vm(mut vm: rs.cs2.Cs2Vm, type_code: i32) -> Cs2Value fails { Cs2Error } {
+    if type_code == 2 || type_code == 115 { return vm.pop_string()? }
+    if type_code == 0 || type_code == 49 || type_code == 105 { return .Int(vm.pop_int()?) }
+    if type_code == -1 { return .Null }
+    fail .Runtime
+}
+
+/// The int at `index` (int arrays only).
+pub fn Cs2ArrayObject.get_int(a: Cs2ArrayObject, index: i32) -> i32 fails { Cs2Error } {
+    if a.value_type is .Object { fail .Runtime }
+    check_index(a, index)?
+    int_value_of(a.values[index.to_u64()].clone())
+}
+
+/// The object value at `index` (object arrays only).
+pub fn Cs2ArrayObject.get_object(a: Cs2ArrayObject, index: i32) -> Cs2Value fails { Cs2Error } {
+    if a.value_type is .Int { fail .Runtime }
+    check_index(a, index)?
+    a.values[index.to_u64()].clone()
+}
+
+/// The value at `index`, whatever the array's type.
+pub fn Cs2ArrayObject.get_raw(a: Cs2ArrayObject, index: i32) -> Cs2Value fails { Cs2Error } {
+    check_index(a, index)?
+    a.values[index.to_u64()].clone()
+}
+
+/// The value at `index`, or the array's default when out of range (-1 / "" by type).
+pub fn Cs2ArrayObject.get_at_or_default(a: Cs2ArrayObject, index: i32) -> Cs2Value {
+    if index < 0 || index >= a.length {
+        if a.value_type is .Int { return .Int(-1) }
+        return .Str("")
+    }
+    let v = a.values[index.to_u64()].clone()
+    if a.value_type is .Int { return .Int(int_value_of(v.clone())) }
+    match v {
+        .Null => .Str(""),
+        other => other,
+    }
+}
+
+/// Stores `value` at `index`, replacing what is there.
+pub fn Cs2ArrayObject.set_at(mut a: Cs2ArrayObject, index: i32, value: Cs2Value) -> () fails { Cs2Error } {
+    ensure_writable(a)?
+    check_index(a, index)?
+    ensure_type(a, value.clone())?
+    a.values[index.to_u64()] = value.clone()
+}
+
+/// Stores an int at `index`.
+pub fn Cs2ArrayObject.set_at_int(mut a: Cs2ArrayObject, index: i32, value: i32) -> () fails { Cs2Error } {
+    a.set_at(index, .Int(value))?
+}
+
+/// Inserts `value` at `index`, shifting the rest up (index may be the length, appending).
+pub fn Cs2ArrayObject.insert_at(mut a: Cs2ArrayObject, index: i32, value: Cs2Value) -> () fails { Cs2Error } {
+    ensure_writable(a)?
+    if index < 0 || index > a.length { fail .Runtime }
+    ensure_type(a, value.clone())?
+    ensure_capacity(mut a, a.length + 1)?
+    let i = a.length
+    while i > index {
+        a.values[i.to_u64()] = a.values[(i - 1).to_u64()].clone()
+        i -= 1
+    }
+    a.values[index.to_u64()] = value.clone()
+    a.length += 1
+}
+
+/// Appends `value`.
+pub fn Cs2ArrayObject.push(mut a: Cs2ArrayObject, value: Cs2Value) -> () fails { Cs2Error } {
+    a.insert_at(a.length, value)?
+}
+
+/// Removes and returns the value at `index`, shifting the rest down.
+pub fn Cs2ArrayObject.delete_at(mut a: Cs2ArrayObject, index: i32) -> Cs2Value fails { Cs2Error } {
+    ensure_writable(a)?
+    check_index(a, index)?
+    let removed = a.values[index.to_u64()].clone()
+    let i = index
+    while i < a.length - 1 {
+        a.values[i.to_u64()] = a.values[(i + 1).to_u64()].clone()
+        i += 1
+    }
+    a.length -= 1
+    a.values[a.length.to_u64()] = a.default_value.clone()
+    removed
+}
+
+/// The [start, end) range array_indexof/count_matches scan: a negative start is 0, a
+/// negative or past-the-end bound stops at the array's end.
+fn index_range(a: Cs2ArrayObject, start: i32, end: i32) -> (i32, i32) {
+    let from = if start < 0 { 0 } else { start }
+    let to = if end < 0 || end > a.length { a.length } else { end }
+    (from, to)
+}
+
+/// array_generaterange/array_fill's (start, count) range: a negative start is 0, and a
+/// negative count or one that runs past the end stops at the array's end.
+fn counted_range(a: Cs2ArrayObject, start: i32, count: i32) -> (i32, i32) {
+    let from = if start < 0 { 0 } else { start }
+    let end = wrapping_add(from, count)
+    (from, if count < 0 || end < 0 || end > a.length { a.length } else { end })
+}
+
+@overflow(wrap)
+fn wrapping_add(a: i32, b: i32) -> i32 { a + b }
+
+/// array_indexof: the first index in [start, end) holding `value`, or -1.
+pub fn Cs2ArrayObject.index_of(a: Cs2ArrayObject, value: Cs2Value, start: i32, end: i32) -> i32 {
+    let (from, to) = index_range(a, start, end)
+    let i = from
+    while i < to {
+        if same_script_value(a.values[i.to_u64()].clone(), value.clone()) { return i }
+        i += 1
+    }
+    -1
+}
+
+/// How many slots in [start, end) hold `value`.
+pub fn Cs2ArrayObject.count_matches(a: Cs2ArrayObject, value: Cs2Value, start: i32, end: i32) -> i32 {
+    let (from, to) = index_range(a, start, end)
+    let matches: i32 = 0
+    let i = from
+    while i < to {
+        if same_script_value(a.values[i.to_u64()].clone(), value.clone()) { matches += 1 }
+        i += 1
+    }
+    matches
+}
+
+/// array_fill: `value` into `count` slots from `start`; a start past the end is an error.
+pub fn Cs2ArrayObject.fill(mut a: Cs2ArrayObject, value: Cs2Value, start: i32, count: i32) -> () fails { Cs2Error } {
+    ensure_writable(a)?
+    ensure_type(a, value.clone())?
+    let (from, to) = counted_range(a, start, count)
+    if from > to { fail .Runtime }
+    let i = from
+    while i < to {
+        a.values[i.to_u64()] = value.clone()
+        i += 1
+    }
+}
+
+/// array_generaterange: first, first + 1, ... into `count` slots from `start`.
+pub fn Cs2ArrayObject.fill_sequence(mut a: Cs2ArrayObject, first: i32, start: i32, count: i32) -> () fails { Cs2Error } {
+    ensure_writable(a)?
+    if a.value_type is .Object { fail .Runtime }
+    let (from, to) = counted_range(a, start, count)
+    let i = from
+    while i < to {
+        a.values[i.to_u64()] = .Int(wrapping_add(first, i - from))
+        i += 1
+    }
+}
+
+/// Reverses the array's slots in place.
+pub fn Cs2ArrayObject.reverse(mut a: Cs2ArrayObject) -> () fails { Cs2Error } {
+    ensure_writable(a)?
+    let i: i32 = 0
+    let j = a.length - 1
+    while i < j {
+        let held = a.values[i.to_u64()].clone()
+        a.values[i.to_u64()] = a.values[j.to_u64()].clone()
+        a.values[j.to_u64()] = held
+        i += 1
+        j -= 1
+    }
+}
+
+/// array_resize: a new length; new slots take the default value.
+pub fn Cs2ArrayObject.resize(mut a: Cs2ArrayObject, length: i32) -> () fails { Cs2Error } {
+    ensure_writable(a)?
+    if length < 0 { fail .Runtime }
+    ensure_capacity(mut a, length)?
+    let i = a.length
+    while i < length {
+        a.values[i.to_u64()] = a.default_value.clone()
+        i += 1
+    }
+    a.length = length
+}
+
+/// array_randomise: a swap per slot from the end, `nextInt(bound)` from a java.util.Random.
+pub fn Cs2ArrayObject.shuffle(mut a: Cs2ArrayObject, mut rng: js.JavaRandom) -> () fails { Cs2Error } {
+    if a.length <= 1 { return }
+    ensure_writable(a)?
+    let i = a.length - 1
+    while i > 0 {
+        let j = rng.next_int_bound(i + 1)
+        let held = a.values[i.to_u64()].clone()
+        a.values[i.to_u64()] = a.values[j.to_u64()].clone()
+        a.values[j.to_u64()] = held
+        i -= 1
+    }
+}
+
+/// Joins an object array's values with `separator` (nulls as empty text).
+pub fn Cs2ArrayObject.join(a: Cs2ArrayObject, separator: str) -> str fails { Cs2Error } {
+    if a.value_type is .Int { fail .Runtime }
+    let out: str = ""
+    let i: i32 = 0
+    while i < a.length {
+        if i > 0 { out = "${out}${separator}" }
+        out = "${out}${sort_text_of(a.values[i.to_u64()].clone())}"
+        i += 1
+    }
+    out
+}
+
+/// array_max / array_min: the index of the first largest (smallest) value, -1 when empty.
+/// Strings compare by their text; a null is never picked over the first value, and comparing
+/// against a null first value is an error.
+fn arg_extreme(a: Cs2ArrayObject, sign: i32) -> i32 fails { Cs2Error } {
+    let index: i32 = -1
+    let i: i32 = 0
+    while i < a.length {
+        if index == -1 {
+            index = i
+        } else {
+            let value = a.values[i.to_u64()].clone()
+            let best = a.values[index.to_u64()].clone()
+            if a.value_type is .Int {
+                if sign > 0 {
+                    if int_value_of(value.clone()) > int_value_of(best.clone()) { index = i }
+                } else if int_value_of(value.clone()) < int_value_of(best.clone()) {
+                    index = i
+                }
+            } else {
+                match value {
+                    .Null => {},
+                    _ => {
+                        match best {
+                            .Null => fail .Runtime,
+                            _ => {
+                                let vt = sort_text_of(value.clone())
+                                let bt = sort_text_of(best.clone())
+                                if sign > 0 {
+                                    if vt > bt { index = i }
+                                } else if vt < bt {
+                                    index = i
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        }
+        i += 1
+    }
+    index
+}
+
+/// The index of the first largest value, or -1 when empty.
+pub fn Cs2ArrayObject.arg_max(a: Cs2ArrayObject) -> i32 fails { Cs2Error } { arg_extreme(a, 1)? }
+
+/// The index of the first smallest value, or -1 when empty.
+pub fn Cs2ArrayObject.arg_min(a: Cs2ArrayObject) -> i32 fails { Cs2Error } { arg_extreme(a, -1)? }
+
+fn swap_values(mut xs: Vec<Cs2Value>, i: i32, j: i32) {
+    if i == j { return }
+    let held = xs[i.to_u64()].clone()
+    xs[i.to_u64()] = xs[j.to_u64()].clone()
+    xs[j.to_u64()] = held
+}
+
+@overflow(wrap)
+fn int_goes_low(key: i32, pivot: i32, index: i32) -> bool {
+    let tie: i32 = if pivot == 2147483647 { 0 } else { index & 1 }
+    key < pivot + tie
+}
+
+fn string_goes_low(key: Cs2Value, pivot: Cs2Value, index: i32) -> bool {
+    match pivot {
+        .Null => return true,
+        _ => {},
+    }
+    match key {
+        .Null => return false,
+        _ => {},
+    }
+    let k = sort_text_of(key)
+    let p = sort_text_of(pivot)
+    k < p || ((index & 1) == 1 && k == p)
+}
+
+fn key_goes_low(key: Cs2Value, pivot: Cs2Value, index: i32, int_mode: bool) -> bool {
+    if int_mode { int_goes_low(int_value_of(key), int_value_of(pivot), index) } else { string_goes_low(key, pivot, index) }
+}
+
+/// The OSRS client's own sort procedure, step for step: the middle element is the pivot and
+/// is parked at the end; each element left of it moves to the low side when it goes low
+/// against the pivot; the pivot then lands between the two sides, sorted the same way.
+fn sort_range(mut keys: Vec<Cs2Value>, mut companion: Vec<Cs2Value>, has_companion: bool, low: i32, high: i32, int_mode: bool) {
+    if low >= high { return }
+    let middle = js.sar(low + high, 1)
+    let store = low
+    let pivot = keys[middle.to_u64()].clone()
+    swap_values(mut keys, middle, high)
+    let pivot_companion: Cs2Value = .Null
+    if has_companion {
+        pivot_companion = companion[middle.to_u64()].clone()
+        swap_values(mut companion, middle, high)
+    }
+    let i = low
+    while i < high {
+        if key_goes_low(keys[i.to_u64()].clone(), pivot.clone(), i, int_mode) {
+            let held = keys[i.to_u64()].clone()
+            keys[i.to_u64()] = keys[store.to_u64()].clone()
+            keys[store.to_u64()] = held
+            if has_companion { swap_values(mut companion, i, store) }
+            store += 1
+        }
+        i += 1
+    }
+    keys[high.to_u64()] = keys[store.to_u64()].clone()
+    keys[store.to_u64()] = pivot
+    if has_companion {
+        companion[high.to_u64()] = companion[store.to_u64()].clone()
+        companion[store.to_u64()] = pivot_companion
+    }
+    sort_range(mut keys, mut companion, has_companion, low, store - 1, int_mode)
+    sort_range(mut keys, mut companion, has_companion, store + 1, high, int_mode)
+}
+
+fn compare_sort_values(a: Cs2Value, b: Cs2Value) -> std.Ordering fails { Cs2Error } {
+    let x = sort_text_of(a)
+    let y = sort_text_of(b)
+    if x < y { return .Less }
+    if x > y { return .Greater }
+    .Equal
+}
+
+/// array_sort: sorts this array's first `length` slots ascending, carrying `pair`'s values
+/// along with their keys when a companion array is given. Equal keys end up in the order
+/// the OSRS client's own sort leaves them in. Strings on their own sort ascending (a null
+/// among them is an error); with a companion they use the client's procedure too.
+pub fn Cs2ArrayObject.sort_all_with(mut a: Cs2ArrayObject, mut pair: Option<Cs2ArrayObject>) -> () fails { Cs2Error } {
+    if a.length <= 1 { return }
+    ensure_writable(a)?
+    match pair {
+        .None => {
+            if a.value_type is .Int {
+                let dummy: Vec<Cs2Value> = []
+                sort_range(mut a.values, mut dummy, false, 0, a.length - 1, true)
+                return
+            }
+            let sorted: Vec<Cs2Value> = []
+            let i: i32 = 0
+            while i < a.length {
+                let v = a.values[i.to_u64()].clone()
+                match v {
+                    .Null => fail .Runtime,
+                    _ => sorted.push(move v),
+                }
+                i += 1
+            }
+            sorted.sort_by(compare_sort_values)?
+            let j: i32 = 0
+            while j < a.length {
+                a.values[j.to_u64()] = sorted[j.to_u64()].clone()
+                j += 1
+            }
+        },
+        .Some(p) => {
+            ensure_writable(p)?
+            if p.length < a.length { fail .Runtime }
+            let int_mode = a.value_type is .Int
+            let companion = p.clone()
+            sort_range(mut a.values, mut companion.values, true, 0, a.length - 1, int_mode)
+            pair = .Some(move companion)
+        },
+    }
+}
+
+// === Arena access for the array_* handlers ===
+// Mutation goes clone -> mutate -> store through the arena slot, so every id alias
+// (locals, stack copies, escaped script/event arguments) observes the change while no
+// handler ever holds a borrow into the arena across a stack operation.
+
+fn arena_slot(app: game.App, id: i32) -> u64 fails { Cs2Error } {
+    match app.cs2_arrays.slot_index(id) {
+        .Some(slot) => slot,
+        .None => fail .Runtime,
+    }
+}
+
+/// A deep copy of the arena array `id` (the original's object reference, for read paths
+/// that need the whole array at once, e.g. sorting).
+pub fn arena_array_cloned(app: game.App, id: i32) -> Cs2ArrayObject fails { Cs2Error } {
+    match app.cs2_arrays.get_cloned(id) {
+        .Some(a) => a,
+        .None => fail .Runtime,
+    }
+}
+
+fn arena_array_store(mut app: game.App, id: i32, move arr: Cs2ArrayObject) -> () fails { Cs2Error } {
+    let slot = arena_slot(app, id)?
+    app.cs2_arrays.slots[slot] = .Some(move arr)
+}
+
+/// Whether the arena array `id` is an int array.
+pub fn arena_array_is_int(app: game.App, id: i32) -> bool fails { Cs2Error } {
+    let slot = arena_slot(app, id)?
+    match app.cs2_arrays.slots[slot] {
+        .Some(a) => a.value_type is .Int,
+        .None => fail .Runtime,
+    }
+}
+
+/// The length of the arena array `id`.
+pub fn arena_array_length(app: game.App, id: i32) -> i32 fails { Cs2Error } {
+    let slot = arena_slot(app, id)?
+    match app.cs2_arrays.slots[slot] {
+        .Some(a) => a.length,
+        .None => fail .Runtime,
+    }
+}
+
+/// The int at `index` in the arena array `id`.
+pub fn arena_array_get_int(app: game.App, id: i32, index: i32) -> i32 fails { Cs2Error } {
+    let slot = arena_slot(app, id)?
+    match app.cs2_arrays.slots[slot] {
+        .Some(a) => a.get_int(index)?,
+        .None => fail .Runtime,
+    }
+}
+
+/// The object value at `index` in the arena array `id`.
+pub fn arena_array_get_object(app: game.App, id: i32, index: i32) -> Cs2Value fails { Cs2Error } {
+    let slot = arena_slot(app, id)?
+    match app.cs2_arrays.slots[slot] {
+        .Some(a) => a.get_object(index)?,
+        .None => fail .Runtime,
+    }
+}
+
+/// The raw value at `index` in the arena array `id`.
+pub fn arena_array_get_raw(app: game.App, id: i32, index: i32) -> Cs2Value fails { Cs2Error } {
+    let slot = arena_slot(app, id)?
+    match app.cs2_arrays.slots[slot] {
+        .Some(a) => a.get_raw(index)?,
+        .None => fail .Runtime,
+    }
+}
+
+/// The value at `index` in the arena array `id`, or its default when out of range.
+pub fn arena_array_get_at_or_default(app: game.App, id: i32, index: i32) -> Cs2Value fails { Cs2Error } {
+    let slot = arena_slot(app, id)?
+    match app.cs2_arrays.slots[slot] {
+        .Some(a) => a.get_at_or_default(index),
+        .None => fail .Runtime,
+    }
+}
+
+/// Stores `value` at `index` in the arena array `id`.
+pub fn arena_array_set_at(mut app: game.App, id: i32, index: i32, value: Cs2Value) -> () fails { Cs2Error } {
+    let arr = arena_array_cloned(app, id)?
+    arr.set_at(index, value)?
+    arena_array_store(mut app, id, move arr)?
+}
+
+/// Stores an int at `index` in the arena array `id`.
+pub fn arena_array_set_at_int(mut app: game.App, id: i32, index: i32, value: i32) -> () fails { Cs2Error } {
+    let arr = arena_array_cloned(app, id)?
+    arr.set_at_int(index, value)?
+    arena_array_store(mut app, id, move arr)?
+}
+
+/// Appends `value` to the arena array `id`.
+pub fn arena_array_push(mut app: game.App, id: i32, value: Cs2Value) -> () fails { Cs2Error } {
+    let arr = arena_array_cloned(app, id)?
+    arr.push(value)?
+    arena_array_store(mut app, id, move arr)?
+}
+
+/// Inserts `value` at `index` in the arena array `id`.
+pub fn arena_array_insert_at(mut app: game.App, id: i32, index: i32, value: Cs2Value) -> () fails { Cs2Error } {
+    let arr = arena_array_cloned(app, id)?
+    arr.insert_at(index, value)?
+    arena_array_store(mut app, id, move arr)?
+}
+
+/// Removes and returns the value at `index` in the arena array `id`.
+pub fn arena_array_delete_at(mut app: game.App, id: i32, index: i32) -> Cs2Value fails { Cs2Error } {
+    let arr = arena_array_cloned(app, id)?
+    let removed = arr.delete_at(index)?
+    arena_array_store(mut app, id, move arr)?
+    removed
+}
+
+/// Fills `count` slots from `start` in the arena array `id` with `value`.
+pub fn arena_array_fill(mut app: game.App, id: i32, value: Cs2Value, start: i32, count: i32) -> () fails { Cs2Error } {
+    let arr = arena_array_cloned(app, id)?
+    arr.fill(value, start, count)?
+    arena_array_store(mut app, id, move arr)?
+}
+
+/// Fills a sequence into the arena array `id`.
+pub fn arena_array_fill_sequence(mut app: game.App, id: i32, first: i32, start: i32, count: i32) -> () fails { Cs2Error } {
+    let arr = arena_array_cloned(app, id)?
+    arr.fill_sequence(first, start, count)?
+    arena_array_store(mut app, id, move arr)?
+}
+
+/// Reverses the arena array `id`.
+pub fn arena_array_reverse(mut app: game.App, id: i32) -> () fails { Cs2Error } {
+    let arr = arena_array_cloned(app, id)?
+    arr.reverse()?
+    arena_array_store(mut app, id, move arr)?
+}
+
+/// Resizes the arena array `id`.
+pub fn arena_array_resize(mut app: game.App, id: i32, length: i32) -> () fails { Cs2Error } {
+    let arr = arena_array_cloned(app, id)?
+    arr.resize(length)?
+    arena_array_store(mut app, id, move arr)?
+}
+
+/// Shuffles the arena array `id` with the given generator.
+pub fn arena_array_shuffle(mut app: game.App, id: i32, mut rng: js.JavaRandom) -> () fails { Cs2Error } {
+    let arr = arena_array_cloned(app, id)?
+    arr.shuffle(mut rng)?
+    arena_array_store(mut app, id, move arr)?
+}
+
+/// How many slots in [start, end) of the arena array `id` hold `value`.
+pub fn arena_array_count_matches(app: game.App, id: i32, value: Cs2Value, start: i32, end: i32) -> i32 fails { Cs2Error } {
+    let slot = arena_slot(app, id)?
+    match app.cs2_arrays.slots[slot] {
+        .Some(a) => a.count_matches(value, start, end),
+        .None => fail .Runtime,
+    }
+}
+
+/// The first index in [start, end) of the arena array `id` holding `value`, or -1.
+pub fn arena_array_index_of(app: game.App, id: i32, value: Cs2Value, start: i32, end: i32) -> i32 fails { Cs2Error } {
+    let slot = arena_slot(app, id)?
+    match app.cs2_arrays.slots[slot] {
+        .Some(a) => a.index_of(value, start, end),
+        .None => fail .Runtime,
+    }
+}
+
+/// The index of the first largest value in the arena array `id`, or -1 when empty.
+pub fn arena_array_arg_max(app: game.App, id: i32) -> i32 fails { Cs2Error } {
+    let slot = arena_slot(app, id)?
+    match app.cs2_arrays.slots[slot] {
+        .Some(a) => a.arg_max()?,
+        .None => fail .Runtime,
+    }
+}
+
+/// Joins the object arena array `id` with `separator`.
+pub fn arena_array_join(app: game.App, id: i32, separator: str) -> str fails { Cs2Error } {
+    let slot = arena_slot(app, id)?
+    match app.cs2_arrays.slots[slot] {
+        .Some(a) => a.join(separator)?,
+        .None => fail .Runtime,
+    }
+}
+
+/// array_sort through the arena: primary and companion are cloned, sorted with the
+/// client's procedure, and stored back (a failure leaves both slots untouched).
+pub fn arena_array_sort(mut app: game.App, pid: i32, sid: Option<i32>) -> () fails { Cs2Error } {
+    let primary = arena_array_cloned(app, pid)?
+    let no_pair: Option<Cs2ArrayObject> = .None
+    match sid {
+        .None => primary.sort_all_with(mut no_pair)?,
+        .Some(comp_id) => {
+            let pair: Option<Cs2ArrayObject> = .Some(arena_array_cloned(app, comp_id)?)
+            primary.sort_all_with(mut pair)?
+            match pair {
+                .Some(p) => arena_array_store(mut app, comp_id, move p)?,
+                .None => {},
+            }
+        },
+    }
+    arena_array_store(mut app, pid, move primary)?
+}
+

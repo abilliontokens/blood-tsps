@@ -1,0 +1,885 @@
+// Widget registration, dynamic children, group loading/indexing, flag overrides,
+// timer/shortcut tracking and model animation ticks. Port of the middle of
+// widgets/widgets.WidgetManager.ts (see widget_manager.blood for the core).
+namespace widgets
+
+/// The widget with a uid, ready to mutate: an owned handle. Mutate it, then call
+/// `replace_widget` to put it back in place (std.OrderedMap has no mut-view accessor).
+pub fn WidgetManager.widget_mut(m: widgets.WidgetManager, uid: i32) -> Option<widgets.WidgetNode> {
+    m.widgets.get_cloned(uid)
+}
+
+pub fn WidgetManager.component_index_key(m: widgets.WidgetManager, w: widgets.WidgetNode) -> i32 {
+    match w.id {
+        .Some(id) => id,
+        .None => -1,
+    }
+}
+
+pub fn WidgetManager.index_component_child(mut m: widgets.WidgetManager, w: widgets.WidgetNode) {
+    let child_index: i32 = w.child_index
+    let component: i32 = m.component_index_key(w)
+    if child_index < 0 || component == -1 {
+        return
+    }
+    let by_index: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+    if m.cc_by_component.get_view(component) is .Some(existing) {
+        by_index = existing.to_owned()
+    }
+    by_index.insert(child_index, w.uid)
+    m.cc_by_component.insert(component, move by_index)
+}
+
+pub fn WidgetManager.unindex_component_child(mut m: widgets.WidgetManager, uid: i32) {
+    let .Some(widget) = m.widgets.get_cloned(uid) else {
+        return
+    }
+    let component: i32 = m.component_index_key(widget)
+    if component == -1 {
+        return
+    }
+    let by_index: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+    if m.cc_by_component.get_view(component) is .Some(existing) {
+        by_index = existing.to_owned()
+        if by_index.get_cloned(widget.child_index) != .Some(uid) {
+            return
+        }
+        by_index.remove(widget.child_index)
+        if by_index.len() == 0 {
+            let _ = m.cc_by_component.remove(component)
+        } else {
+            let _ = m.cc_by_component.insert(component, move by_index)
+        }
+    }
+}
+
+/// The CC with `childIndex` among a static component's script-created children, at any
+/// depth of its layers, as a uid. Only a CC still registered under the same component
+/// (same object chain) is returned.
+pub fn WidgetManager.find_component_child(m: widgets.WidgetManager, component_uid: i32, child_index: i32) -> Option<i32> {
+    let .Some(component) = m.widgets.get_cloned(component_uid) else {
+        return .None
+    }
+    if component.child_index != -1 {
+        return .None
+    }
+    let found_uid: i32 = -1
+    if m.cc_by_component.get_view(component_uid) is .Some(by_index) {
+        if by_index.get_cloned(child_index) is .Some(u) {
+            found_uid = u
+        }
+    }
+    if found_uid == -1 || !m.widgets.contains(found_uid) {
+        return .None
+    }
+    // Each layer up to the component must still hold the one below at its child index.
+    let child_uid: i32 = found_uid
+    let depth: i32 = 0
+    while depth < 64 {
+        let .Some(child) = m.widgets.get_cloned(child_uid) else {
+            return .None
+        }
+        let .Some(parent) = m.widgets.get_cloned(child.parent_uid) else {
+            return .None
+        }
+        let slot: i32 = child.child_index
+        if slot < 0 || slot.to_u64() >= parent.children.len() {
+            return .None
+        }
+        if parent.children[slot.to_u64()] != child_uid {
+            return .None
+        }
+        if parent.uid == component_uid {
+            return .Some(found_uid)
+        }
+        child_uid = parent.uid
+        depth += 1
+    }
+    .None
+}
+
+/// Whether a node is a runtime (script-created) child of the given parent.
+pub fn WidgetManager.is_runtime_child(m: widgets.WidgetManager, parent_uid: i32, child_uid: i32) -> bool {
+    let .Some(child) = m.widgets.get_cloned(child_uid) else {
+        return false
+    }
+    if child.parent_uid != parent_uid {
+        return false
+    }
+    child.child_index >= 0 || child.file_id == -1
+}
+
+/// A widget's runtime children uids (null gaps stripped, cache-linked IF1 children
+/// excluded), in slot order.
+pub fn WidgetManager.get_dynamic_children_by_parent(m: widgets.WidgetManager, parent_uid: i32) -> Vec<i32> {
+    if parent_uid < 0 {
+        return []
+    }
+    let .Some(node) = m.widgets.get_cloned(parent_uid) else {
+        return []
+    }
+    let out: Vec<i32> = []
+    let i: u64 = 0
+    while i < node.children.len() {
+        let child_uid: i32 = node.children[i]
+        if child_uid != -1 && m.is_runtime_child(parent_uid, child_uid) {
+            out.push(child_uid)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Static (cache) children of a widget, by uid, in file order.
+pub fn WidgetManager.get_static_children_by_parent_uid(m: widgets.WidgetManager, parent_uid: i32) -> Vec<i32> {
+    match m.static_children_by_parent.get_view(parent_uid) {
+        .Some(children) => children.to_owned(),
+        .None => [],
+    }
+}
+
+/// Registers a dynamically created widget (via CC_CREATE) so it can be found by uid.
+pub fn WidgetManager.register_widget(mut m: widgets.WidgetManager, w: widgets.WidgetNode) {
+    let uid: i32 = w.uid
+    m.widgets.insert(uid, w.clone())
+    m.index_component_child(w.clone())
+    m.structure_version += 1
+    m.model_widget_uids = .None
+    m.update_timer_widget(uid)
+    m.update_shortcut_widget(uid)
+    m.maybe_invalidate_dynamic_children_cache(uid)
+}
+
+/// Unregisters a widget (via CC_DELETE) so it is no longer found by uid.
+pub fn WidgetManager.unregister_widget(mut m: widgets.WidgetManager, uid: i32) {
+    m.maybe_invalidate_dynamic_children_cache(uid)
+    m.unindex_component_child(uid)
+    m.widgets.remove(uid)
+    m.structure_version += 1
+    m.model_widget_uids = .None
+    if m.timer_widgets.remove(uid) {
+        m.timer_widget_paths = .None
+    }
+    if m.shortcut_widgets.remove(uid) || m.interface_parents.contains(uid) {
+        m.shortcut_widget_paths = .None
+    }
+    m.unregistered_events.push(uid)
+}
+
+/// Unregisters all descendant widgets recursively (for CC_DELETEALL), by root uid.
+pub fn WidgetManager.unregister_widget_tree(mut m: widgets.WidgetManager, root_uid: i32) {
+    if root_uid == -1 {
+        return
+    }
+    let .Some(root) = m.widgets.get_cloned(root_uid) else {
+        return
+    }
+    m.maybe_invalidate_dynamic_children_cache(root_uid)
+    m.unindex_component_child(root_uid)
+    m.widgets.remove(root_uid)
+    m.structure_version += 1
+    m.model_widget_uids = .None
+    if m.timer_widgets.remove(root_uid) {
+        m.timer_widget_paths = .None
+    }
+    if m.shortcut_widgets.remove(root_uid) || m.interface_parents.contains(root_uid) {
+        m.shortcut_widget_paths = .None
+    }
+    m.unregistered_events.push(root_uid)
+    let children: Vec<i32> = root.children.clone()
+    let i: u64 = 0
+    while i < children.len() {
+        let child_uid: i32 = children[i]
+        if child_uid != -1 {
+            m.unregister_widget_tree(child_uid)
+        }
+        i += 1
+    }
+}
+
+pub fn WidgetManager.maybe_invalidate_dynamic_children_cache(mut m: widgets.WidgetManager, uid: i32) {
+    // The port recomputes dynamic children from the children vec; nothing is cached.
+    let _uid: i32 = uid
+    let _m: widgets.WidgetManager = m
+}
+
+/// Allocate a unique runtime uid for a dynamically created widget, in the per-group
+/// dynamic range 0x8000..0xffff.
+pub fn WidgetManager.allocate_dynamic_uid(mut m: widgets.WidgetManager, group_id: i32) -> i32 {
+    let g: i32 = group_id & 0xffff
+    let next: i32 = match m.dynamic_uid_next_by_group.get_cloned(g) {
+        .Some(v) => v,
+        .None => 0x8000,
+    }
+    let attempt: i32 = 0
+    while attempt < 0x8000 {
+        let child_id: i32 = next & 0xffff
+        let uid: i32 = (g << 16) | child_id
+        next = (child_id + 1) & 0xffff
+        if next < 0x8000 {
+            next = 0x8000
+        }
+        if !m.widgets.contains(uid) {
+            m.dynamic_uid_next_by_group.insert(g, next)
+            return uid
+        }
+        attempt += 1
+    }
+    let child_id: i32 = 0x8000
+    while child_id <= 0xffff {
+        let uid: i32 = (g << 16) | child_id
+        if !m.widgets.contains(uid) {
+            return uid
+        }
+        child_id += 1
+    }
+    (g << 16) | 0xffff
+}
+
+pub fn WidgetManager.set_server_owned_widget(mut m: widgets.WidgetManager, widget_uid: i32, owned: bool) {
+    if owned {
+        let _ = m.server_owned_widgets.insert(widget_uid)
+    } else {
+        let _ = m.server_owned_widgets.remove(widget_uid)
+    }
+}
+
+pub fn WidgetManager.is_server_owned_widget(m: widgets.WidgetManager, widget_uid: i32) -> bool {
+    m.server_owned_widgets.contains(widget_uid)
+}
+
+// === Timer / shortcut widgets ===
+
+fn has_timer_handler(w: widgets.WidgetNode) -> bool {
+    let cached: bool = match w.on_timer {
+        .Some(args) => args.len() > 0,
+        .None => false,
+    }
+    if cached {
+        return true
+    }
+    match widgets.WidgetNode.get_event_handler(w, widgets.WidgetEventType.OnTimer) {
+        .Some(handler) => handler.script_id > 0,
+        .None => false,
+    }
+}
+
+/// Called after registering a widget or replacing its timer listener.
+pub fn WidgetManager.update_timer_widget(mut m: widgets.WidgetManager, uid: i32) {
+    let .Some(w) = m.widgets.get_cloned(uid) else {
+        return
+    }
+    let has_timer: bool = has_timer_handler(w)
+    let was_present: bool = m.timer_widgets.contains(uid)
+    if has_timer {
+        if was_present {
+            return
+        }
+        m.timer_widgets.insert(uid)
+    } else if !m.timer_widgets.remove(uid) {
+        return
+    }
+    m.timer_widget_paths = .None
+}
+
+/// Called after registering a widget or changing its key bindings.
+pub fn WidgetManager.update_shortcut_widget(mut m: widgets.WidgetManager, uid: i32) {
+    let .Some(w) = m.widgets.get_cloned(uid) else {
+        return
+    }
+    if w.has_key_bindings {
+        if m.shortcut_widgets.contains(uid) {
+            return
+        }
+        m.shortcut_widgets.insert(uid)
+    } else if !m.shortcut_widgets.remove(uid) {
+        return
+    }
+    m.shortcut_widget_paths = .None
+}
+
+pub fn WidgetManager.timer_paths(mut m: widgets.WidgetManager) -> Vec<TimerWidgetPath> {
+    if m.timer_widget_paths is .Some(cached) {
+        if m.timer_root_interface == m.root_interface {
+            return cached.clone()
+        }
+    }
+    let paths: Vec<TimerWidgetPath> = []
+    // Stack entries are (uid, parent path index, container uid); index -1 = tree root.
+    let stack: Vec<TimerWidgetPath> = []
+    if m.root_interface != -1 {
+        let roots: Vec<i32> = m.get_all_group_roots(m.root_interface)
+        let i: u64 = 0
+        while i < roots.len() {
+            stack.push(TimerWidgetPath { uid: roots[i], parent_index: -2, container_uid: -1 })
+            i += 1
+        }
+        let parents: Vec<(i32, InterfaceParent)> = m.interface_parents.entries()
+        let p: u64 = 0
+        while p < parents.len() {
+            let container_uid: i32 = parents[p].0
+            let parent: InterfaceParent = parents[p].1.clone()
+            if parent.group != m.root_interface {
+                let sub_roots: Vec<i32> = m.get_all_group_roots(parent.group)
+                let j: u64 = 0
+                while j < sub_roots.len() {
+                    stack.push(TimerWidgetPath { uid: sub_roots[j], parent_index: -2, container_uid: container_uid })
+                    j += 1
+                }
+            }
+            p += 1
+        }
+    }
+    // Overlay roots supplied by the client (entity overlays) are timer candidates too.
+    let o: u64 = 0
+    while o < m.overlay_widget_uids.len() {
+        stack.push(TimerWidgetPath { uid: m.overlay_widget_uids[o], parent_index: -2, container_uid: -1 })
+        o += 1
+    }
+
+    // Walk DFS; path indexes refer to positions in `paths` once a node is recorded.
+    // Non-timer ancestors still need path records for the visibility chain, so every
+    // visited node gets a path record; only timer widgets are reported by callers via
+    // timer_widgets membership (see get_active_timer_widgets).
+    let visited: std.OrderedMap<i64, std.Set<i32>> = std.OrderedMap.new()
+    while stack.len() > 0 {
+        let path: TimerWidgetPath = match try stack.pop() {
+            .Ok(value) => value,
+            .Err(_) => break,
+        }
+        let uid: i32 = path.uid
+        if uid == -1 {
+            continue
+        }
+        let mount_key: i64 = path.container_uid.to_i64()
+        let seen: std.Set<i32> = std.Set.new()
+        if visited.get_view(mount_key) is .Some(existing) {
+            seen = existing.to_owned()
+        }
+        // visited is keyed by container uid + a -1 sentinel for unmounted; use i64 keys.
+        if seen.contains(uid) {
+            continue
+        }
+        seen.insert(uid)
+        visited.insert(mount_key, seen)
+        let my_index: i32 = paths.len().to_i32()
+        paths.push(path.clone())
+        // Children: static then dynamic, pushed reversed (static first when popped? the
+        // original pops LIFO with children pushed in reverse so order is preserved).
+        let dyn_children: Vec<i32> = m.get_dynamic_children_by_parent(uid)
+        let d: i64 = dyn_children.len().to_i64() - 1
+        while d >= 0 {
+            stack.push(TimerWidgetPath { uid: dyn_children[d.to_u64()], parent_index: my_index, container_uid: path.container_uid })
+            d -= 1
+        }
+        let static_children: Vec<i32> = m.get_static_children_by_parent_uid(uid)
+        let s_count: i64 = static_children.len().to_i64()
+        let s: i64 = s_count - 1
+        while s >= 0 {
+            stack.push(TimerWidgetPath { uid: static_children[s.to_u64()], parent_index: my_index, container_uid: path.container_uid })
+            s -= 1
+        }
+    }
+    m.timer_root_interface = m.root_interface
+    m.timer_widget_paths = .Some(paths.clone())
+    paths
+}
+
+pub fn WidgetManager.is_timer_path_visible(m: widgets.WidgetManager, paths: Vec<TimerWidgetPath>, path_index: i32) -> bool {
+    let index: i32 = path_index
+    while index >= 0 {
+        let path: TimerWidgetPath = paths[index.to_u64()].clone()
+        if path.parent_index == -2 {
+            // Tree root: check its mount container once.
+            if path.container_uid != -1 && m.is_effectively_hidden(path.container_uid) {
+                return false
+            }
+        }
+        if m.widgets.get_cloned(path.uid) is .Some(w) {
+            if w.hidden {
+                return false
+            }
+        }
+        index = path.parent_index
+    }
+    true
+}
+
+/// Visible widgets with onTimer handlers, in tree order.
+pub fn WidgetManager.get_active_timer_widgets(mut m: widgets.WidgetManager) -> Vec<i32> {
+    let paths: Vec<TimerWidgetPath> = m.timer_paths()
+    m.active_timer_widget_uids.clear()
+    let out: Vec<i32> = []
+    let i: u64 = 0
+    while i < paths.len() {
+        let path: TimerWidgetPath = paths[i].clone()
+        if m.timer_widgets.contains(path.uid) && !m.active_timer_widget_uids.contains(path.uid) {
+            if m.is_timer_path_visible(paths.clone(), i.to_i32()) {
+                m.active_timer_widget_uids.insert(path.uid)
+                out.push(path.uid)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn WidgetManager.is_timer_widget_active(mut m: widgets.WidgetManager, uid: i32) -> bool {
+    let paths: Vec<TimerWidgetPath> = m.timer_paths()
+    let i: u64 = 0
+    while i < paths.len() {
+        if paths[i].uid == uid && m.is_timer_path_visible(paths.clone(), i.to_i32()) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn WidgetManager.shortcut_paths(mut m: widgets.WidgetManager) -> Vec<ShortcutWidgetPath> {
+    if m.shortcut_widget_paths is .Some(cached) {
+        if m.shortcut_root_interface == m.root_interface {
+            return cached.clone()
+        }
+    }
+    let paths: Vec<ShortcutWidgetPath> = []
+    if m.shortcut_widgets.len() > 0 {
+        let roots: Vec<i32> = m.get_all_group_roots(m.root_interface)
+        let visited: std.Set<i32> = std.Set.new()
+        let i: u64 = 0
+        while i < roots.len() {
+            m.visit_shortcut(mut paths, roots[i], -1, mut visited, [])
+            i += 1
+        }
+    }
+    m.shortcut_root_interface = m.root_interface
+    m.shortcut_widget_paths = .Some(paths.clone())
+    paths
+}
+
+pub fn WidgetManager.visit_shortcut(
+    mut m: widgets.WidgetManager,
+    mut paths: Vec<ShortcutWidgetPath>,
+    uid: i32,
+    parent_index: i32,
+    mut visited: std.Set<i32>,
+    mounts: Vec<i32>,
+) {
+    if uid == -1 || visited.contains(uid) {
+        return
+    }
+    visited.insert(uid)
+    let my_index: i32 = paths.len().to_i32()
+    paths.push(ShortcutWidgetPath { uid: uid, parent_index: parent_index })
+    let static_children: Vec<i32> = m.get_static_children_by_parent_uid(uid)
+    let i: u64 = 0
+    while i < static_children.len() {
+        m.visit_shortcut(mut paths, static_children[i], my_index, mut visited, mounts.clone())
+        i += 1
+    }
+    let dyn_children: Vec<i32> = m.get_dynamic_children_by_parent(uid)
+    let j: u64 = 0
+    while j < dyn_children.len() {
+        m.visit_shortcut(mut paths, dyn_children[j], my_index, mut visited, mounts.clone())
+        j += 1
+    }
+    if m.interface_parents.get_view(uid) is .Some(mounted) {
+        let group: i32 = mounted.group
+        let already: bool = mounts.contains(uid)
+        if !already {
+            let inner_mounts: Vec<i32> = mounts.clone()
+            inner_mounts.push(uid)
+            let in_mount: std.Set<i32> = std.Set.new()
+            let roots: Vec<i32> = m.get_all_group_roots(group)
+            let k: u64 = 0
+            while k < roots.len() {
+                m.visit_shortcut_for_mount(mut paths, roots[k], my_index, mut in_mount, inner_mounts.clone())
+                k += 1
+            }
+        }
+    }
+}
+
+pub fn WidgetManager.visit_shortcut_for_mount(
+    mut m: widgets.WidgetManager,
+    mut paths: Vec<ShortcutWidgetPath>,
+    uid: i32,
+    parent_index: i32,
+    mut visited: std.Set<i32>,
+    mounts: Vec<i32>,
+) {
+    // Same walk as visit_shortcut with a fresh visited set per mount (a group in a
+    // hidden mount and a visible one both count).
+    if uid == -1 || visited.contains(uid) {
+        return
+    }
+    visited.insert(uid)
+    let my_index: i32 = paths.len().to_i32()
+    paths.push(ShortcutWidgetPath { uid: uid, parent_index: parent_index })
+    let static_children: Vec<i32> = m.get_static_children_by_parent_uid(uid)
+    let i: u64 = 0
+    while i < static_children.len() {
+        m.visit_shortcut_for_mount(mut paths, static_children[i], my_index, mut visited, mounts.clone())
+        i += 1
+    }
+    let dyn_children: Vec<i32> = m.get_dynamic_children_by_parent(uid)
+    let j: u64 = 0
+    while j < dyn_children.len() {
+        m.visit_shortcut_for_mount(mut paths, dyn_children[j], my_index, mut visited, mounts.clone())
+        j += 1
+    }
+    if m.interface_parents.get_view(uid) is .Some(mounted) {
+        if !mounts.contains(uid) {
+            let inner_mounts: Vec<i32> = mounts.clone()
+            inner_mounts.push(uid)
+            let in_mount: std.Set<i32> = std.Set.new()
+            let roots: Vec<i32> = m.get_all_group_roots(mounted.group)
+            let k: u64 = 0
+            while k < roots.len() {
+                m.visit_shortcut_for_mount(mut paths, roots[k], my_index, mut in_mount, inner_mounts.clone())
+                k += 1
+            }
+        }
+    }
+}
+
+/// Visible widgets with key bindings, in the order shortcuts are handled.
+pub fn WidgetManager.get_active_shortcut_widgets(mut m: widgets.WidgetManager) -> Vec<i32> {
+    let paths: Vec<ShortcutWidgetPath> = m.shortcut_paths()
+    let active: std.Set<i32> = std.Set.new()
+    let out: Vec<i32> = []
+    let i: u64 = 0
+    while i < paths.len() {
+        let path: ShortcutWidgetPath = paths[i].clone()
+        if m.shortcut_widgets.contains(path.uid) && !active.contains(path.uid) {
+            let shown: bool = true
+            let index: i32 = i.to_i32()
+            while shown && index >= 0 {
+                let current: ShortcutWidgetPath = paths[index.to_u64()].clone()
+                if m.widgets.get_cloned(current.uid) is .Some(w) {
+                    if w.hidden {
+                        shown = false
+                    }
+                }
+                index = current.parent_index
+            }
+            if shown && !m.is_effectively_hidden(path.uid) {
+                active.insert(path.uid)
+                out.push(path.uid)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Whether a RESUME_PAUSEBUTTON click should be sent now. `widget_uid` -1 means the
+/// original's omitted argument.
+pub fn WidgetManager.can_send_resume_pause_button(mut m: widgets.WidgetManager, widget_uid: i32) -> bool needs { host.Clock } {
+    let pending_uid: i32 = m.meslayer_continue_widget_uid
+    if pending_uid == -1 {
+        return true
+    }
+    if widget_uid != -1 && pending_uid != widget_uid {
+        m.clear_meslayer_continue(pending_uid)
+        return true
+    }
+    // Stale when unregistered or hidden.
+    let stale: bool = match m.widgets.get_cloned(pending_uid) {
+        .Some(w) => w.uid != pending_uid || m.is_effectively_hidden(pending_uid),
+        .None => true,
+    }
+    if stale {
+        m.clear_meslayer_continue(pending_uid)
+        return true
+    }
+    let group_id: i32 = group_of_uid(pending_uid)
+    let mounted: bool = group_id == m.root_interface || m.group_to_container_uid.contains(group_id)
+    if !mounted {
+        m.clear_meslayer_continue(pending_uid)
+        return true
+    }
+    false
+}
+
+pub fn WidgetManager.clear_meslayer_continue(mut m: widgets.WidgetManager, uid: i32) needs { host.Clock } {
+    m.invalidate_widget_render(uid, "meslayer-stale-clear")
+    m.meslayer_continue_widget_uid = -1
+}
+
+// === Widget flags overrides ===
+
+fn make_widget_flags_key(id: i32, child_index: i32) -> i64 {
+    // Coerce to unsigned 32-bit segments to match Java long packing semantics.
+    ((id.to_u32().to_i64()) << 32) | (child_index.to_u32().to_i64())
+}
+
+fn flags_key_for(w: widgets.WidgetNode) -> i64 {
+    let id: i32 = match w.id {
+        .Some(v) => v,
+        .None => w.uid,
+    }
+    make_widget_flags_key(id, w.child_index)
+}
+
+/// Widget flags with runtime overrides applied.
+pub fn WidgetManager.get_widget_flags(m: widgets.WidgetManager, w: widgets.WidgetNode) -> i32 {
+    let key: i64 = flags_key_for(w)
+    match m.widget_flags_overrides.get_cloned(key) {
+        .Some(flags) => flags,
+        .None => w.flags,
+    }
+}
+
+/// Widget flags by uid (convenience over `get_widget_flags`).
+pub fn WidgetManager.get_widget_flags_by_uid(m: widgets.WidgetManager, uid: i32) -> i32 {
+    match m.widgets.get_cloned(uid) {
+        .Some(w) => m.get_widget_flags(w),
+        .None => 0,
+    }
+}
+
+pub fn WidgetManager.get_widget_op_mask(m: widgets.WidgetManager, w: widgets.WidgetNode) -> i32 {
+    let key: i64 = flags_key_for(w)
+    match m.widget_op_mask_overrides.get_cloned(key) {
+        .Some(mask) => mask,
+        .None => 0,
+    }
+}
+
+pub fn WidgetManager.get_widget_op_mask_by_uid(m: widgets.WidgetManager, uid: i32) -> i32 {
+    match m.widgets.get_cloned(uid) {
+        .Some(w) => m.get_widget_op_mask(w),
+        .None => 0,
+    }
+}
+
+/// Server-set transmit flags only (from IF_SETEVENTS), or None.
+pub fn WidgetManager.get_server_set_flags(m: widgets.WidgetManager, w: widgets.WidgetNode) -> Option<i32> {
+    let key: i64 = flags_key_for(w)
+    m.widget_flags_overrides.get_cloned(key)
+}
+
+pub fn WidgetManager.get_widget_flags_version(m: widgets.WidgetManager) -> i32 {
+    m.widget_flags_version
+}
+
+/// Set a widget flags override (does not mutate the widget's base flags).
+pub fn WidgetManager.set_widget_flags_override(mut m: widgets.WidgetManager, w: widgets.WidgetNode, flags: i32) {
+    let key: i64 = flags_key_for(w)
+    m.widget_flags_overrides.insert(key, flags)
+    m.widget_op_mask_overrides.remove(key)
+    m.widget_flags_version += 1
+}
+
+/// Set widget flags directly by (id, child_index) key, as IF_SETEVENTS does.
+pub fn WidgetManager.set_widget_flags_by_key(mut m: widgets.WidgetManager, id: i32, child_index: i32, flags: i32, op_mask: Option<i32>) {
+    let key: i64 = make_widget_flags_key(id, child_index)
+    match op_mask {
+        .Some(mask) => {
+            // IF_SETEVENTS_V2: ops 1-10 also land in flag bits 1-10.
+            let merged: i32 = (flags & ~0x7fe) | ((mask & 0x3ff) << 1)
+            m.widget_flags_overrides.insert(key, merged)
+            m.widget_op_mask_overrides.insert(key, mask)
+        }
+        .None => {
+            m.widget_flags_overrides.insert(key, flags)
+            m.widget_op_mask_overrides.remove(key)
+        },
+    }
+    m.widget_flags_version += 1
+}
+
+/// Remove all widget flag overrides for a given interface group.
+pub fn WidgetManager.clear_widget_flags_overrides_for_group(mut m: widgets.WidgetManager, group_id: i32) {
+    let g: i64 = (group_id & 0xffff).to_i64()
+    let to_delete: Vec<i64> = {
+        let out: Vec<i64> = []
+        let keys: Vec<i64> = m.widget_flags_overrides.keys()
+        let i: u64 = 0
+        while i < keys.len() {
+            let key_group: i64 = (keys[i] >> 48) & 0xffff
+            if key_group == g {
+                out.push(keys[i])
+            }
+            i += 1
+        }
+        out
+    }
+    let i: u64 = 0
+    while i < to_delete.len() {
+        m.widget_flags_overrides.remove(to_delete[i])
+        m.widget_op_mask_overrides.remove(to_delete[i])
+        i += 1
+    }
+    if to_delete.len() > 0 {
+        m.widget_flags_version += 1
+    }
+}
+
+// === Model animation tick ===
+
+/// Advance type-6 widget model animations. Runs on the 20ms client tick.
+pub fn WidgetManager.tick_model_animations(
+    mut m: widgets.WidgetManager,
+    graphics_cycle: i32,
+    mut seq_loader: rs.config.seqtype.SeqTypeLoader,
+    ctx: widgets.cs1.Cs1Context,
+    var_manager: Option<view rs.config.vartype.VarManager>,
+) needs { host.Cache, host.Log, host.Clock } {
+    let delta: i32 = if graphics_cycle > 0 { graphics_cycle } else { 0 }
+    if delta == 0 {
+        return
+    }
+    // Only widgets in open interfaces animate.
+    m.open_model_groups.clear()
+    m.open_model_groups.insert(m.root_interface)
+    let parents: Vec<InterfaceParent> = m.interface_parents.values()
+    let p: u64 = 0
+    while p < parents.len() {
+        m.open_model_groups.insert(parents[p].group)
+        p += 1
+    }
+    if m.model_widget_uids.is_none() {
+        let uids: Vec<i32> = {
+            let out: Vec<i32> = []
+            let keys: Vec<i32> = m.widgets.keys()
+            let i: u64 = 0
+            while i < keys.len() {
+                if m.widgets.get_cloned(keys[i]) is .Some(w) {
+                    if widget_type_of(w) == 6 {
+                        out.push(keys[i])
+                    }
+                }
+                i += 1
+            }
+            out
+        }
+        m.model_widget_uids = .Some(uids)
+    }
+    let .Some(model_uids) = m.model_widget_uids.clone() else {
+        return
+    }
+    let i: u64 = 0
+    while i < model_uids.len() {
+        let uid: i32 = model_uids[i]
+        let .Some(w) = m.widgets.get_cloned(uid) else {
+            i += 1
+            continue
+        }
+        if widget_type_of(w) != 6 {
+            i += 1
+            continue
+        }
+        let group_id: i32 = w.group_id
+        if !m.open_model_groups.contains(group_id) {
+            i += 1
+            continue
+        }
+        // IF_SETROTATESPEED rotates the model whether or not it has a sequence.
+        let rotation_speed: i32 = w.model_rotation_speed ?? 0
+        if rotation_speed != 0 {
+            let speed_y: i32 = js.sar(rotation_speed, 16)
+            let speed_x: i32 = js.sar(js.shl(rotation_speed, 16), 16)
+            if m.widgets.get_cloned(uid) is .Some(current) {
+                let updated: widgets.WidgetNode = current
+                updated.rotation_y = .Some(((updated.rotation_y ?? 0) + speed_y * delta) & 2047)
+                updated.rotation_x = .Some(((updated.rotation_x ?? 0) + speed_x * delta) & 2047)
+                m.widgets.replace(uid, move updated)
+            }
+            m.invalidate_widget_render(uid, "widget-model-rotation")
+        }
+        // A player preview turns and breathes as it is drawn.
+        let seq_id0: i32 = w.sequence_id ?? -1
+        let live_player: bool = widgets.gl.widgets_gl.is_live_player_model(w.clone())
+        if live_player && m.invalidate_live_model(uid) {
+            let pose_seq: Option<i32> = if seq_id0 >= 0 { .Some(seq_id0) } else { .None }
+            if widgets.gl.widgets_gl.uses_local_player_pose(w.clone(), pose_seq) {
+                i += 1
+                continue
+            }
+        }
+        let seq_id2: i32 = w.sequence_id2 ?? -1
+        if seq_id0 == -1 && seq_id2 == -1 {
+            i += 1
+            continue
+        }
+        // CS1 may swap the sequence (hover state).
+        let cs1_active: bool = widgets.cs1.run_cs1(mut m, uid, ctx.clone(), var_manager)
+        let seq_id: i32 = if cs1_active { seq_id2 } else { seq_id0 }
+        if seq_id == -1 {
+            i += 1
+            continue
+        }
+        let seq_opt: Option<rs.config.seqtype.SeqType> = match try seq_loader.load_cloned(seq_id) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+        let .Some(seq) = seq_opt else {
+            i += 1
+            continue
+        }
+        if seq.is_skeletal_seq() {
+            let duration: i32 = seq.get_skeletal_duration()
+            if duration <= 0 {
+                i += 1
+                continue
+            }
+            let frame_step: i32 = seq.frame_step
+            if m.widgets.get_cloned(uid) is .Some(current) {
+                let updated: widgets.WidgetNode = current
+                let frame: i32 = updated.model_frame + delta
+                updated.model_frame = frame
+                if frame >= duration {
+                    let rewound: i32 = frame - frame_step
+                    updated.model_frame = if rewound < 0 || rewound >= duration { 0 } else { rewound }
+                }
+                m.widgets.replace(uid, move updated)
+            }
+            m.invalidate_widget_render(uid, "widget-model-cached")
+            i += 1
+            continue
+        }
+        let frame_lengths: Vec<i32> = seq.frame_lengths.clone()
+        let frame_ids: Vec<i32> = seq.frame_ids.clone()
+        if frame_ids.len() == 0 {
+            i += 1
+            continue
+        }
+        let frame_step: i32 = seq.frame_step
+        let frame: i32 = w.model_frame
+        let cycle: i32 = w.model_frame_cycle + delta
+        while cycle > frame_length_at(frame_lengths, frame) {
+            cycle -= frame_length_at(frame_lengths, frame)
+            frame += 1
+            if frame >= frame_ids.len().to_i32() {
+                frame -= frame_step
+                if frame < 0 || frame >= frame_ids.len().to_i32() {
+                    frame = 0
+                }
+            }
+            m.invalidate_widget_render(uid, "widget-model-frame")
+        }
+        if m.widgets.get_cloned(uid) is .Some(current) {
+            let updated: widgets.WidgetNode = current
+            updated.model_frame = frame
+            updated.model_frame_cycle = cycle
+            m.widgets.replace(uid, move updated)
+        }
+        i += 1
+    }
+}
+
+fn frame_length_at(frame_lengths: Vec<i32>, frame: i32) -> i32 {
+    if frame < 0 || frame.to_u64() >= frame_lengths.len() {
+        return 0
+    }
+    frame_lengths[frame.to_u64()]
+}
+
+fn widget_type_of(w: widgets.WidgetNode) -> i32 {
+    match w.widget_type {
+        .Some(t) => t,
+        .None => 0,
+    }
+}

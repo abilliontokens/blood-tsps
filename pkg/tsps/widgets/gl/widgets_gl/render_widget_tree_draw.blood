@@ -1,0 +1,487 @@
+// draw_node core: content-type prep, visibility, layout, geometry, culling,
+// click registration, hover, and children dispatch glue. Per-type drawing is in
+// render_widget_tree_types.blood, map content types in render_widget_tree_maps.blood,
+// container children in render_widget_tree_containers.blood.
+namespace widgets.gl.widgets_gl
+
+/// The first menu entry that left-clicks: not Cancel, not Examine (TS primary find).
+pub fn find_primary_entry(entries: Vec<widgets.menu.SimpleMenuEntry>) -> Option<widgets.menu.SimpleMenuEntry> {
+    for e in entries.view_of() {
+        let key = option_key(e.option)
+        if !key.is_empty() && key != "cancel" && key != "examine" { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Inventory fallback primary: the first named action that is not Drop/Examine/
+/// Cancel, skipping Use when a non-Use action exists (TS clickInventoryPrimary).
+pub fn primary_inventory_option(actions: Vec<Option<str>>) -> Option<str> {
+    let has_non_use = false
+    for a in actions.view_of() {
+        match a {
+            .Some(text) => {
+                let lower = option_key(text)
+                if !lower.is_empty() && lower != "use" && lower != "drop" && lower != "examine" && lower != "cancel" { has_non_use = true }
+            }
+            .None => {}
+        }
+    }
+    for a in actions.view_of() {
+        match a {
+            .Some(text) => {
+                let trimmed = text.trim()
+                if trimmed.is_empty() { continue }
+                let lower = ascii_lower(trimmed)
+                if lower == "drop" || lower == "examine" || lower == "cancel" { continue }
+                if has_non_use && lower == "use" { continue }
+                return .Some(trimmed.clone())
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Whether a custom-gameframe hide rule matches this widget (all set fields must match).
+pub fn widget_rule_hides(opts: GLRenderOpts, w: widgets.WidgetNode, content_type: i32) -> bool {
+    for rule in opts.widget_rules.view_of() {
+        if !rule.hide { continue }
+        if rule.uid.is_some() && rule.uid != .Some(w.uid) { continue }
+        if rule.group.is_some() && rule.group != .Some(js.ushr(w.uid, 16)) { continue }
+        let wtype: i32 = w.widget_type ?? 0
+        if rule.type_.is_some() && rule.type_ != .Some(wtype) { continue }
+        if rule.content_type.is_some() && rule.content_type != .Some(content_type) { continue }
+        let item_id: i32 = w.item_id
+        if rule.item.is_some() && rule.item != .Some(item_id >= 0) { continue }
+        let colour: i32 = w.color ?? 0
+        if rule.colour.is_some() && rule.colour != .Some(colour) { continue }
+        return true
+    }
+    false
+}
+
+/// Click-target registration for one widget (the TS clickRegistration block):
+/// probe the interaction snapshot, derive entries, and register/update the
+/// cached target; register a cancel-selection target under an active spell/item
+/// selection; otherwise drop any stale target.
+pub fn register_clicks(mut pass: RenderWidgetTreePass, mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, opts: GLRenderOpts, mut w: widgets.WidgetNode, x: i32, y: i32, width: i32, height: i32, widget_clip: widgets.gl.ClipRect, skip_own_visuals: bool) needs { gl.Gl, host.Clock } {
+    let shallow_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    let should_probe = should_probe_widget_interaction_shallow(app.client_state, w.clone())
+    if pass.profile { pass.click_shallow_ms += host.Clock.now_ms() - shallow_start }
+    if !should_probe {
+        drop_stale_click_target(mut ui.click_target_cache, mut ui.bridge.clicks, w.uid)
+        return
+    }
+    let probe_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    let flags = get_cached_widget_flags(mut pass, mut app, mut ui, mut w)
+    let snapshot = get_widget_interaction_snapshot(mut w, flags, pass.widget_flags_version)
+    if pass.profile { pass.click_probe_ms += host.Clock.now_ms() - probe_start }
+    if snapshot.should_derive_entries { pass.menu_derive_widgets += 1 }
+    let derive_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    let entries: Vec<widgets.menu.SimpleMenuEntry> = if snapshot.should_derive_entries {
+        derive_menu_entries_for_widget_cached(mut app.widget_menu_derive_cache, mut app.widget_manager, w.clone(), game.widgets.input.build_menu_selection_state(app), mut app.text_templates, app.widget_manager.get_widget_flags(w.clone()), app.widget_manager.get_widget_op_mask(w.clone()))
+    } else { [] }
+    if pass.profile { pass.click_derive_ms += host.Clock.now_ms() - derive_start }
+    pass.menu_entries_total += entries.len().to_i64()
+    let find_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    let primary = find_primary_entry(entries.clone())
+    if pass.profile { pass.click_primary_find_ms += host.Clock.now_ms() - find_start }
+    let wants_target = primary.is_some() || snapshot.has_cs2_click || snapshot.has_actions || snapshot.has_original_handlers || snapshot.is_inventory_item || snapshot.is_pause_button_widget || snapshot.has_button_type_interaction
+    if wants_target {
+        pass.click_candidate_widgets += 1
+        pass.interactive_widgets += 1
+        let resolve_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+        let primary_text: str = ""
+        let primary_target: Option<str> = .None
+        let primary_option_text: Option<str> = .None
+        match primary {
+            .Some(p) => {
+                primary_text = p.option.clone()
+                primary_target = p.target.clone()
+                primary_option_text = p.option_text.clone()
+            }
+            .None => {}
+        }
+        if snapshot.is_inventory_item && primary.is_none() {
+            match primary_inventory_option(w.actions.clone()) {
+                .Some(text) => { primary_text = text }
+                .None => {}
+            }
+        }
+        if snapshot.is_pause_button_widget && primary.is_none() {
+            primary_text = "Continue".clone()
+            primary_target = .None
+        }
+        if pass.profile { pass.click_primary_resolve_ms += host.Clock.now_ms() - resolve_start }
+        let meta_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+        let slot: Option<i32> = if w.child_index >= 0 { std.Option.Some(w.child_index) } else { std.Option.None }
+        let item_id: Option<i32> = if w.item_id >= 0 { std.Option.Some(w.item_id) } else { std.Option.None }
+        // TS updates the cached meta object in place; do the same (take out,
+        // mutate, put back) instead of allocating a fresh entry per frame.
+        let meta = match move ui.click_meta.remove(w.uid) {
+            .Some(existing) => {
+                existing.option = primary_text.clone()
+                existing.target = primary_target.clone()
+                existing.item_id = item_id
+                existing.slot = slot
+                existing
+            }
+            .None => WidgetClickMeta { widget_uid: w.uid, option: primary_text.clone(), target: primary_target.clone(), item_id, slot },
+        }
+        ui.click_meta.insert(w.uid, move meta)
+        if pass.profile { pass.click_meta_ms += host.Clock.now_ms() - meta_start }
+        let target_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+        let target = match ui.click_target_cache.get_view(w.uid) {
+            .Some(existing) => existing.to_owned(),
+            .None => CachedClickTarget {
+                id: "widget:${w.uid}".clone(),
+                rect: Rect { x, y, w: width, h: height },
+                priority: 100,
+                hover_text: .Some(primary_text.clone()),
+                primary_option: .None,
+                menu_options_count: entries.len().to_i32(),
+                widget_uid: .Some(w.uid),
+                on_down: widgets.gl.click_registry.ClickAction.None,
+                on_click: widgets.gl.click_registry.ClickAction.None,
+                requires_press: false,
+                persist: true,
+            },
+        }
+        target.rect = Rect { x, y, w: width, h: height }
+        target.hover_text = .Some(primary_text.clone())
+        target.on_down = widgets.gl.click_registry.ClickAction.None
+        target.on_click = widgets.gl.click_registry.ClickAction.None
+        target.requires_press = false
+        target.menu_options_count = entries.len().to_i32()
+        if primary_text.is_empty() && primary_target.is_none() {
+            target.primary_option = .None
+        } else {
+            target.primary_option = .Some(PrimaryOption { option: primary_text.clone(), option_text: primary_option_text.clone(), target: primary_target.clone() })
+        }
+        let reg_target = target.clone()
+        w.click_target_id = .Some(reg_target.id.clone())
+        ui.click_target_cache.insert(w.uid, move target)
+        if pass.profile { pass.click_target_ms += host.Clock.now_ms() - target_start }
+        let register_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+        if !skip_own_visuals {
+            ui.bridge.clicks.register_cached(reg_target)
+            ui.bridge.clicks.set_clip_rect(w.uid, Rect { x: widget_clip.x0, y: widget_clip.y0, w: widget_clip.x1 - widget_clip.x0, h: widget_clip.y1 - widget_clip.y0 })
+            pass.click_registered_widgets += 1
+        }
+        if DEBUG_CLICK_AREAS {
+            let purple: [f64; 4] = [0.8, 0.2, 0.8, 1.0]
+            glr.draw_rect(x.to_f64(), y.to_f64(), width.to_f64(), 1.0, purple)
+            glr.draw_rect(x.to_f64(), (y + height - 1).to_f64(), width.to_f64(), 1.0, purple)
+            glr.draw_rect(x.to_f64(), y.to_f64(), 1.0, height.to_f64(), purple)
+            glr.draw_rect((x + width - 1).to_f64(), y.to_f64(), 1.0, height.to_f64(), purple)
+        }
+        if pass.profile { pass.click_register_ms += host.Clock.now_ms() - register_start }
+    } else if app.client_state.is_spell_selected || app.client_state.is_item_selected == 1 {
+        pass.click_candidate_widgets += 1
+        let target_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+        let target = match ui.click_target_cache.get_view(w.uid) {
+            .Some(existing) => existing.to_owned(),
+            .None => CachedClickTarget {
+                id: "widget:${w.uid}".clone(),
+                rect: Rect { x, y, w: width, h: height },
+                priority: 50,
+                hover_text: .None,
+                primary_option: .None,
+                menu_options_count: 0,
+                widget_uid: .Some(w.uid),
+                on_down: widgets.gl.click_registry.ClickAction.None,
+                on_click: widgets.gl.click_registry.ClickAction.CancelSelection,
+                requires_press: true,
+                persist: true,
+            },
+        }
+        target.rect = Rect { x, y, w: width, h: height }
+        target.priority = 50
+        target.hover_text = .None
+        target.primary_option = .None
+        target.on_click = widgets.gl.click_registry.ClickAction.CancelSelection
+        target.requires_press = true
+        let reg_target = target.clone()
+        w.click_target_id = .Some(reg_target.id.clone())
+        ui.click_target_cache.insert(w.uid, move target)
+        if pass.profile {
+            pass.click_cancel_setup_ms += host.Clock.now_ms() - target_start
+            pass.click_target_ms += host.Clock.now_ms() - target_start
+        }
+        let register_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+        if !skip_own_visuals {
+            ui.bridge.clicks.register_cached(reg_target)
+            ui.bridge.clicks.set_clip_rect(w.uid, Rect { x: widget_clip.x0, y: widget_clip.y0, w: widget_clip.x1 - widget_clip.x0, h: widget_clip.y1 - widget_clip.y0 })
+            pass.click_registered_widgets += 1
+        }
+        pass.cancel_selection_widgets += 1
+        if pass.profile { pass.click_register_ms += host.Clock.now_ms() - register_start }
+    } else {
+        let _ = drop_stale_click_target(mut ui.click_target_cache, mut ui.bridge.clicks, w.uid)
+    }
+}
+
+/// The selected-item test (TS selection block): exact uid, then parent+slot for
+/// CC_CREATE children, then group+slot.
+pub fn is_selected_widget(app: game.App, w: widgets.WidgetNode) -> bool {
+    if app.client_state.is_item_selected != 1 { return false }
+    if w.uid == app.client_state.selected_item_widget { return true }
+    if w.parent_uid == app.client_state.selected_item_widget && w.child_index == app.client_state.selected_item_slot { return true }
+    let widget_group = js.ushr(w.uid, 16) & 65535
+    let selected_group = js.ushr(app.client_state.selected_item_widget, 16) & 65535
+    let widget_child = if w.child_index >= 0 { w.child_index } else { w.uid & 65535 }
+    widget_group == selected_group && widget_child == app.client_state.selected_item_slot
+}
+
+/// Content-type prep (TS prepContentType block): player-design gender sprites
+/// (324/325) and the clock-turned player preview angles (327/328).
+pub fn prep_content_type(mut app: game.App, mut ui: widgets.gl.ui_input.UiState, mut w: widgets.WidgetNode, content_type: i32) {
+    if content_type == 324 || content_type == 325 {
+        let gender: i32 = app.var_manager.get_varbit(14021) & 1
+        if ui.player_design_sprite_a.is_none() || ui.player_design_sprite_b.is_none() {
+            ui.player_design_sprite_a = std.Option.Some(w.sprite_id)
+            ui.player_design_sprite_b = std.Option.Some(w.sprite_id2)
+        }
+        let sprite_a: i32 = ui.player_design_sprite_a ?? -1
+        let sprite_b: i32 = ui.player_design_sprite_b ?? -1
+        if sprite_a >= 0 && sprite_b >= 0 {
+            if content_type == 324 {
+                w.sprite_id = if gender == 1 { sprite_a } else { sprite_b }
+            } else {
+                w.sprite_id = if gender == 1 { sprite_b } else { sprite_a }
+            }
+        }
+    }
+    if content_type == 327 || content_type == 328 {
+        let cycle = app.cycle_cntr()
+        let angle_x: i32 = 150
+        let angle_y: i32 = js.to_int32((cycle.to_f64() / 40.0).sin() * 256.0) & 2047
+        let angle_z: i32 = 0
+        w.model_angle_x = .Some(angle_x)
+        w.model_angle_y = .Some(angle_y)
+        w.model_angle_z = .Some(angle_z)
+        w.rotation_x = .Some(angle_x)
+        w.rotation_y = .Some(angle_y)
+        w.rotation_z = .Some(angle_z)
+        w.model_type = .Some(5)
+        w.model_id = .Some(if content_type == 327 { 0 } else { 1 })
+    }
+}
+
+/// One widget node of the tree (TS drawNode): prep, bounds/clip/cull, deferral,
+/// selection, click registration, scroll clamp/scrollbar, hover, map content,
+/// own-type drawing, then children (containers delegate) and hooks.
+pub fn draw_node(mut pass: RenderWidgetTreePass, mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ui: widgets.gl.ui_input.UiState, opts: GLRenderOpts, mut w: widgets.WidgetNode, ox: i32, oy: i32, parent_visible: bool, in_selected: bool, clip: widgets.gl.ClipRect, defer_dragged: bool) needs { gl.Gl, host.Clock, host.Log, host.Canvas2d, host.Cache, host.Http, host.Net, host.Jobs, host.Images } {
+    let prep_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    let prep_ct_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    let content_type: i32 = w.content_type
+    prep_content_type(mut app, mut ui, mut w, content_type)
+    if pass.profile { pass.prep_content_type_ms += host.Clock.now_ms() - prep_ct_start }
+    let is_if3: bool = w.is_if3 != .Some(false)
+    if widgets.If1MouseOver.is_source(w.clone()) { app.widget_manager.if1_mouse_over_add(w.clone()) }
+    let prep_vis_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    if is_if3 && is_component_hidden(opts, w.clone()) {
+        if pass.profile { pass.prep_visibility_ms += host.Clock.now_ms() - prep_vis_start }
+        return
+    }
+    let visible_ok = match opts.visible.get_view(w.uid) {
+        .Some(v) => {
+            let b: bool = v
+            b && !w.hidden
+        }
+        .None => !w.hidden,
+    }
+    let moused_here = pass.moused_over_if1_uid == .Some(w.uid)
+    let self_visible = visible_ok || !hidden_widget_skipped(is_if3, w.widget_type ?? 0, moused_here)
+    let eff = parent_visible && self_visible
+    if !eff {
+        if pass.profile { pass.prep_visibility_ms += host.Clock.now_ms() - prep_vis_start }
+        return
+    }
+    if pass.profile {
+        pass.prep_visibility_ms += host.Clock.now_ms() - prep_vis_start
+        pass.prep_ms += host.Clock.now_ms() - prep_start
+    }
+    app.widget_profile.widget_render_count += 1
+    let layout_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    if !w.is_layout_valid { widgets.WidgetManager.ensure_layout_app(mut app, w.uid) }
+    if pass.profile { pass.layout_ms += host.Clock.now_ms() - layout_start }
+    let clip_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    let is_drag_active: bool = w.is_drag_active
+    let is_clicked_widget: bool = pass.clicked_widget_uid == .Some(w.uid)
+    let raw_visual_x: i32 = if is_drag_active { w.drag_visual_x ?? w.x } else { w.x }
+    let raw_visual_y: i32 = if is_drag_active { w.drag_visual_y ?? w.y } else { w.y }
+    let logical_x: i32 = ox + raw_visual_x
+    let logical_y: i32 = oy + raw_visual_y
+    let logical_width: i32 = if w.width < 1 { 1 } else { w.width }
+    let logical_height: i32 = if w.height < 1 { 1 } else { w.height }
+    let x: i32 = iround(logical_x.to_f64() * pass.root_scale_x + pass.root_offset_x)
+    let y: i32 = iround(logical_y.to_f64() * pass.root_scale_y + pass.root_offset_y)
+    let x1: i32 = iround((logical_x + logical_width).to_f64() * pass.root_scale_x + pass.root_offset_x)
+    let y1: i32 = iround((logical_y + logical_height).to_f64() * pass.root_scale_y + pass.root_offset_y)
+    let width: i32 = if x1 - x < 1 { 1 } else { x1 - x }
+    let height: i32 = if y1 - y < 1 { 1 } else { y1 - y }
+    let wtype: i32 = w.widget_type ?? 0
+    let is_root_group_widget: bool = match opts.root_group_id {
+        .Some(g) => js.ushr(w.uid, 16) == g,
+        .None => false,
+    }
+    let skip_own_visuals: bool = opts.hide_stock_chrome && (wtype == 3 || wtype == 5) && is_root_group_widget && !opts.keep_chrome_uids.contains(w.uid)
+    let is_container: bool = wtype == 0 || wtype == 11
+    let static_children: Vec<widgets.WidgetNode> = if is_container {
+        let nodes: Vec<widgets.WidgetNode> = []
+        for child_uid in app.widget_manager.get_static_children_by_parent_uid(w.uid).view_of() {
+            match app.widget_manager.widget_by_uid(child_uid) {
+                .Some(child) => { nodes.push(child.to_owned()) },
+                .None => {}
+            }
+        }
+        nodes
+    } else { [] }
+    let has_static_children: bool = !static_children.is_empty()
+    let has_children: bool = !w.children.is_empty()
+    let line_end_x: i32 = x1
+    let line_end_y: i32 = y1
+    let widget_clip: widgets.gl.ClipRect = if wtype == 9 {
+        line_end_x = iround((logical_x + w.width).to_f64() * pass.root_scale_x + pass.root_offset_x)
+        line_end_y = iround((logical_y + w.height).to_f64() * pass.root_scale_y + pass.root_offset_y)
+        widgets.gl.calculate_type9_clip(clip.clone(), x, y, line_end_x - x, line_end_y - y)
+    } else {
+        widgets.gl.calculate_standard_clip(clip.clone(), x, y, width, height)
+    }
+    let bounds_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    w.abs_x = .Some(x)
+    w.abs_y = .Some(y)
+    w.abs_logical_x = .Some(logical_x)
+    w.abs_logical_y = .Some(logical_y)
+    w.abs_width = .Some(width)
+    w.abs_height = .Some(height)
+    w.abs_scale_x = .Some(pass.root_scale_x)
+    w.abs_scale_y = .Some(pass.root_scale_y)
+    // TS writes these on the stored widget object; write them back so the
+    // manager copy (menus, dirty rects) sees this frame's position.
+    app.widget_manager.stamp_drawn_position(w.uid, x, y, logical_x, logical_y, width, height, pass.root_scale_x, pass.root_scale_y)
+    if pass.profile { pass.bounds_ms += host.Clock.now_ms() - bounds_start }
+    let has_renderable_children: bool = has_children || (is_container && has_static_children)
+    let live_model_in_clip: bool = match w.live_model_bounds {
+        .Some(lb) => {
+            let c = widgets.gl.calculate_standard_clip(clip.clone(), lb.x, lb.y, lb.width, lb.height)
+            widgets.gl.is_clip_valid(c)
+        }
+        .None => false,
+    }
+    let clip_valid: bool = widgets.gl.is_clip_valid(widget_clip.clone())
+    if is_if3 && !clip_valid && !has_renderable_children && !is_drag_active && !live_model_in_clip { return }
+    if opts.root_clip.is_some() && is_if3 && is_container && !is_drag_active && !clip_valid {
+        let revision_ok = match w.click_pass_revision {
+            .Some(r) => r == w.interaction_revision,
+            .None => false,
+        }
+        if revision_ok && w.click_pass_state == .Some(pass.click_pass_state) && w.click_pass_x == .Some(x) && w.click_pass_y == .Some(y) && w.click_pass_w == .Some(width) && w.click_pass_h == .Some(height) && !opts.widget_overlay_anchors.contains(w.uid) {
+            return
+        }
+    }
+    if pass.profile { pass.clip_ms += host.Clock.now_ms() - clip_start }
+    let defer_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    let drag_behaviour: i32 = w.drag_render_behaviour ?? 2
+    if defer_dragged && is_drag_active && drag_behaviour != 1 {
+        if pass.profile { pass.defer_ms += host.Clock.now_ms() - defer_start }
+        ui.deferred_dragged.push(widgets.gl.ui_input.DeferredDraggedEntry { uid: w.uid, ox, oy, parent_visible, in_selected, clip: clip.clone() })
+        return
+    }
+    if pass.profile { pass.defer_ms += host.Clock.now_ms() - defer_start }
+    let selection_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    let is_selected_here: bool = in_selected || is_selected_widget(app, w.clone())
+    if pass.profile { pass.selection_ms += host.Clock.now_ms() - selection_start }
+    let click_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    register_clicks(mut pass, mut app, mut glr, mut ui, opts, mut w, x, y, width, height, widget_clip.clone(), skip_own_visuals)
+    if pass.profile { pass.click_registration_ms += host.Clock.now_ms() - click_start }
+    if is_container {
+        w.click_pass_revision = .Some(w.interaction_revision)
+        w.click_pass_state = .Some(pass.click_pass_state)
+        w.click_pass_x = .Some(x)
+        w.click_pass_y = .Some(y)
+        w.click_pass_w = .Some(width)
+        w.click_pass_h = .Some(height)
+    }
+    if wtype == 0 && !is_if3 {
+        let clamp_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+        if w.scroll_y > w.scroll_height - w.height { w.scroll_y = w.scroll_height - w.height }
+        if w.scroll_y < 0 { w.scroll_y = 0 }
+        if pass.profile { pass.scroll_clamp_ms += host.Clock.now_ms() - clamp_start }
+    }
+    if wtype == 0 && !is_if3 && w.scroll_height > logical_height {
+        let sb_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+        match move ui.texture_cache {
+            .Some(tc) => {
+                let tc = tc
+                draw_scroll_bar(mut glr, x + width, y, iround(w.scroll_y.to_f64() * pass.root_scale_y), height, if iround(w.scroll_height.to_f64() * pass.root_scale_y) < 1 { 1 } else { iround(w.scroll_height.to_f64() * pass.root_scale_y) }, mut tc, app.widget_manager.scrollbar_sprite_archive_id, pass.root_scale_x, pass.root_scale_y)
+                ui.texture_cache = .Some(tc)
+            },
+            .None => {
+                ui.texture_cache = .None
+            }
+        }
+        if pass.profile { pass.scrollbar_ms += host.Clock.now_ms() - sb_start }
+    }
+    let hover_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+    let hover_visual = should_check_widget_hover_visual(w.clone(), is_if3)
+    let widget_target_id: str = match w.click_target_id.clone() {
+        .Some(id) => id,
+        .None => "widget:${w.uid}".clone(),
+    }
+    let is_hovered: bool = hover_visual && (if is_if3 {
+        ui.bridge.clicks.is_hover(widget_target_id) || pass.hovered_owner_uid == .Some(w.uid)
+    } else {
+        pass.moused_over_if1_uid == .Some(w.uid)
+    })
+    if pass.profile { pass.hover_ms += host.Clock.now_ms() - hover_start }
+    if widget_rule_hides(opts, w.clone(), content_type) { return }
+    draw_compass(mut pass, mut app, mut glr, mut ui, opts, w.clone(), x, y, width, height, logical_width, logical_height)
+    draw_world_map(mut pass, mut app, mut glr, mut ui, opts, w.clone(), x, y, width, height, logical_width, logical_height)
+    draw_world_map_overview(mut pass, mut app, mut glr, mut ui, opts, w.clone(), x, y, width, height, logical_width, logical_height)
+    draw_minimap(mut pass, mut app, mut glr, mut ui, opts, mut w, x, y, width, height, logical_width, logical_height)
+    let draw_ctx = TypeDrawCtx {
+        x, y, width, height, logical_x, logical_y, logical_width, logical_height, line_end_x, line_end_y,
+        widget_clip: widget_clip.clone(), clip: clip.clone(), is_if3, is_hovered, is_selected_here, is_drag_active, is_clicked_widget, skip_own_visuals, content_type,
+    }
+    draw_type_content(mut pass, mut app, mut glr, mut ui, opts, mut w, draw_ctx)
+    app.widget_manager.patch_drawn_bounds(w.uid, w.text_bounds.clone(), w.live_model_bounds.clone(), w.click_target_id.clone())
+    if w.keyboard_outline {
+        pass.keyboard_outlines.push(KeyboardOutline { x, y, width, height, clip: widget_clip.clone() })
+    }
+    if opts.debug {
+        let dbg_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+        ui.debug_rects.push(Rect { x, y, w: width, h: height })
+        if pass.profile { pass.debug_rect_ms += host.Clock.now_ms() - dbg_start }
+    }
+    if w.uid != 0 && opts.widget_overlay_anchors.contains(w.uid) {
+        match ui.widget_overlay_anchor_drawn {
+            widgets.gl.ui_input.UiHook.AppDefault => {
+                sc_push_rect(mut ui, mut glr, ui.full_clip.x0, ui.full_clip.y0, ui.full_clip.x1 - ui.full_clip.x0, ui.full_clip.y1 - ui.full_clip.y0)
+                app.widget_overlay_anchor_drawn(w.uid)
+                sc_pop(mut ui, mut glr)
+            }
+            widgets.gl.ui_input.UiHook.None => {}
+        }
+    }
+    if !is_container {
+        if has_children {
+            for child_uid in w.children.view_of() {
+                match app.widget_manager.widget_by_uid(child_uid) {
+                    .Some(child) => {
+                        let c = child.to_owned()
+                        let dyn_start: f64 = if pass.profile { host.Clock.now_ms() } else { 0.0 }
+                        pass.dynamic_children_visited += 1
+                        draw_node(mut pass, mut app, mut glr, mut ui, opts, mut c, logical_x, logical_y, eff, is_selected_here, widget_clip.clone(), true)
+                        if pass.profile { pass.dynamic_dispatch_ms += host.Clock.now_ms() - dyn_start }
+                    },
+                    .None => {}
+                }
+            }
+        }
+        pass.leaf_widgets += 1
+        return
+    }
+    draw_container_children(mut pass, mut app, mut glr, mut ui, opts, mut w, mut static_children, has_static_children, has_children, logical_x, logical_y, eff, is_selected_here, widget_clip, is_if3)
+}

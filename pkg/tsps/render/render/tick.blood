@@ -1,0 +1,339 @@
+// Port of render/render/tick.ts: the per-frame tick pass over visible
+// map squares and the stacked-actor tile winner selection. Methods on
+// render.WebGLOsrsRenderer (TS `host.`); `host.osrsClient.*` becomes
+// `app.*`. Plugin hideActor checks are dropped with the plugins. Map
+// squares are cloned out of the map manager, updated, and written back
+// (Blood values have no shared identity, unlike the TS references).
+namespace render
+
+/// TS tickPass: advances animated locs, NPC client state and player
+/// occupancy for every visible square, packs render data, then moves
+/// world entities and sounds. Core client-cycle ticking stays in
+/// OsrsClient's tick loop; this pass is render-focused only.
+pub fn WebGLOsrsRenderer.tick_pass(mut r: render.WebGLOsrsRenderer, mut app: game.App, time: f64, ticks_elapsed: i32, client_ticks_elapsed: i32, client_cycle: i32) needs { host.Cache, host.Log, host.Clock, host.Timer, host.Audio, host.Random, host.Jobs, host.Storage, host.Dom, gl.Gl } fails { rs.cache.CacheError } {
+    r.sync_loc_animation_smoothing(mut app)
+
+    r.actor_render_count = 0
+    r.visible_maps_buffer.clear()
+
+    match move r.gfx_manager {
+        .Some(gfx) => {
+            gfx.reset_world_bindings()
+            r.gfx_manager = .Some(move gfx)
+        }
+        .None => {
+            r.gfx_manager = .None
+        }
+    }
+
+    let visible_ids: Vec<i32> = r.map_manager.visible_map_ids.clone()
+    let i: u64 = 0
+    while i < visible_ids.len() {
+        let map_id: i32 = visible_ids[i]
+        let map: render.WebGLMapSquare = match r.map_manager.map_squares.get_cloned(map_id) {
+            .Some(found) => found,
+            .None => {
+                i += 1
+                continue
+            }
+        }
+        match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
+            .Some(loader) => {
+                map.update_animated_locs(loader, client_cycle)
+                rs.model.seq.SeqFrameLoader.release(move loader)
+            },
+            .None => {}
+        }
+        r._ecs_update_npc_client(mut app, map, client_ticks_elapsed)
+        r._ecs_update_player_occupancy(mut app, mut map)
+
+        let ring: u64 = 0
+        while ring < map.player_data_texture_offsets.len() {
+            map.player_data_texture_offsets[ring] = -1
+            ring += 1
+        }
+        ring = 0
+        while ring < map.npc_data_texture_offsets.len() {
+            map.npc_data_texture_offsets[ring] = -1
+            ring += 1
+        }
+        ring = 0
+        while ring < map.world_gfx_data_texture_offsets.len() {
+            map.world_gfx_data_texture_offsets[ring] = -1
+            ring += 1
+        }
+
+        r.add_npc_render_data(mut app, mut map)?
+        r.add_player_render_data(mut app, mut map)
+        r.add_projectile_render_data(mut app, mut map)
+        r.add_world_gfx_render_data(mut app, mut map)
+
+        r.visible_maps_buffer.push(map.clone())
+        r.map_manager.map_squares.insert(map_id, move map)
+        i += 1
+    }
+
+    // A server spawn reaches ECS before its asynchronous map batch
+    // rebuild; give those NPCs actor-data slots immediately so the
+    // dynamic fallback pass can draw them during that gap.
+    r.add_unbatched_npc_render_data(mut app)?
+
+    match move r.world_entity_animator {
+        .Some(animator) => {
+            animator.tick(client_cycle)
+            r.world_entity_animator = .Some(move animator)
+        }
+        .None => {
+            r.world_entity_animator = .None
+        }
+    }
+    let frame_cycle: f64 = app.get_frame_cycle()
+    app.world_view_manager.interpolate_entities(frame_cycle)
+    match move app.world_entity_type_loader {
+        .Some(loader) => {
+            game.worldview.update_world_entity_overlap(mut app.world_view_manager, app.active_world_entity_ids.view_of(), mut app.player_ecs, mut app.npc_ecs, app.controlled_player_server_id, mut loader, true, mut app.npc_type_loader, true)
+            app.world_entity_type_loader = .Some(move loader)
+        }
+        .None => {
+            app.world_entity_type_loader = .None
+        }
+    }
+    r.update_world_entity_motion(mut app)
+
+    app.update_sound_listener()
+    r.frame_ambient_sounds(mut app)
+}
+
+/// The ambient-sound step of tickPass: hands the visible squares (as
+/// AmbientSoundMap projections) to the collector.
+pub fn WebGLOsrsRenderer.frame_ambient_sounds(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Audio, host.Random } {
+    let ambient_maps: Vec<game.audio.AmbientSoundMap> = []
+    for map0 in r.visible_maps_buffer.view_of() {
+        let map: render.WebGLMapSquare = map0.clone()
+        let offsets: Vec<Vec<i32>> = []
+        for level_offsets in map.tile_loc_offsets_by_level.view_of() {
+            let converted: Vec<i32> = []
+            for value in level_offsets.view_of() {
+                converted.push(value.to_i32())
+            }
+            offsets.push(move converted)
+        }
+        let rots: Vec<Vec<i32>> = []
+        for level_rots in map.tile_loc_type_rot_by_level.view_of() {
+            let converted: Vec<i32> = []
+            for value in level_rots.view_of() {
+                converted.push(value.to_i32())
+            }
+            rots.push(move converted)
+        }
+        let animated: Vec<game.audio.AmbientAnimatedLoc> = []
+        for loc in map.locs_animated.view_of() {
+            animated.push(game.audio.AmbientAnimatedLoc { id: loc.id, x: loc.x, y: loc.y, level: loc.level, rotation: loc.rotation })
+        }
+        ambient_maps.push(game.audio.AmbientSoundMap {
+            map_x: map.map_x,
+            map_y: map.map_y,
+            tile_loc_offsets_by_level: move offsets,
+            tile_loc_ids_by_level: map.tile_loc_ids_by_level.clone(),
+            tile_loc_type_rot_by_level: .Some(move rots),
+            locs_animated: move animated
+        })
+    }
+    match move app.sound_effect_system {
+        .Some(sound) => {
+            app.ambient_sounds.frame(mut sound, mut app.loc_type_loader, app.var_manager, ambient_maps.view_of())
+            app.sound_effect_system = .Some(move sound)
+        }
+        .None => {
+            app.sound_effect_system = .None
+        }
+    }
+}
+
+/// TS _ecsUpdatePlayerOccupancy: keeps each map's player occupancy counts
+/// in step with the player ECS as players move between squares.
+pub fn WebGLOsrsRenderer._ecs_update_player_occupancy(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut map: render.WebGLMapSquare) {
+    let n: i32 = app.player_ecs.size()
+    if n <= 0 {
+        return
+    }
+    let i: i32 = 0
+    while i < n {
+        let px: i32 = app.player_ecs.get_x(i)
+        let py: i32 = app.player_ecs.get_y(i)
+        let tile_x: i32 = js.to_int32(px.to_f64() / 128.0)
+        let tile_y: i32 = js.to_int32(py.to_f64() / 128.0)
+        let world_view_id: i32 = app.player_ecs.get_world_view_id(i)
+        let occ_map_x: i32 = map.map_x
+        let occ_map_y: i32 = map.map_y
+        let skip: bool = false
+        if world_view_id >= 0 {
+            match app.world_view_manager.get_world_view(world_view_id) {
+                .Some(view) => {
+                    if view.overlay_map_id != map.id {
+                        skip = true
+                    }
+                }
+                .None => {
+                    skip = true
+                }
+            }
+        } else {
+            let tile_map_x: i32 = rs.map.get_map_index_from_tile(tile_x)
+            let tile_map_y: i32 = rs.map.get_map_index_from_tile(tile_y)
+            if tile_map_x != map.map_x || tile_map_y != map.map_y {
+                skip = true
+            } else {
+                occ_map_x = tile_map_x
+                occ_map_y = tile_map_y
+            }
+        }
+        if skip {
+            i += 1
+            continue
+        }
+
+        let local: (i32, i32) = match render.WebGLOsrsRenderer.get_map_local_tile(r, map.clone(), tile_x, tile_y) {
+            .Some(found) => found,
+            .None => {
+                i += 1
+                continue
+            }
+        }
+        let local_tile_x: i32 = local.0
+        let local_tile_y: i32 = local.1
+        let level: i32 = app.player_ecs.get_level(i)
+        let plane: i32 = game.scene.resolve_collision_sample_plane_for_local(map, level, local_tile_x, local_tile_y)
+
+        let old_plane: i32 = app.player_ecs.get_occ_plane(i)
+        let old_map_x: i32 = app.player_ecs.get_occ_map_x(i)
+        let old_map_y: i32 = app.player_ecs.get_occ_map_y(i)
+        let old_tile_x: i32 = app.player_ecs.get_occ_tile_x(i)
+        let old_tile_y: i32 = app.player_ecs.get_occ_tile_y(i)
+
+        // First-time init: set occ to current and inc.
+        if old_plane == 255 {
+            map.inc_player_occ(plane, local_tile_x, local_tile_y)
+            app.player_ecs.set_occ_tile_with_map(i, occ_map_x, occ_map_y, local_tile_x, local_tile_y, plane)
+            i += 1
+            continue
+        }
+
+        // If the map changed, dec on the old map (if loaded), inc here.
+        if old_map_x != occ_map_x || old_map_y != occ_map_y {
+            let old_key: i32 = rs.map.get_map_square_id(old_map_x, old_map_y)
+            match r.map_manager.map_squares.remove(old_key) {
+                .Some(old_map) => {
+                    old_map.dec_player_occ(old_plane, old_tile_x, old_tile_y)
+                    r.map_manager.map_squares.insert(old_key, move old_map)
+                }
+                .None => {}
+            }
+            map.inc_player_occ(plane, local_tile_x, local_tile_y)
+            app.player_ecs.set_occ_tile_with_map(i, occ_map_x, occ_map_y, local_tile_x, local_tile_y, plane)
+            i += 1
+            continue
+        }
+
+        // Same map and tile: nothing to do.
+        if old_plane == plane && old_tile_x == local_tile_x && old_tile_y == local_tile_y {
+            i += 1
+            continue
+        }
+
+        // Same map: delta row/column if a single-tile step on the same
+        // plane, else the full dec/inc.
+        let dx: i32 = local_tile_x - old_tile_x
+        let dy: i32 = local_tile_y - old_tile_y
+        let adx: i32 = if dx < 0 { -dx } else { dx }
+        let ady: i32 = if dy < 0 { -dy } else { dy }
+        if old_plane == plane && adx <= 1 && ady <= 1 && (dx != 0 || dy != 0) {
+            if dx != 0 {
+                map.dec_player_occ(old_plane, old_tile_x, old_tile_y)
+                map.inc_player_occ(plane, local_tile_x, local_tile_y)
+            }
+            if dy != 0 {
+                map.dec_player_occ(old_plane, old_tile_x, old_tile_y)
+                map.inc_player_occ(plane, local_tile_x, local_tile_y)
+            }
+        } else {
+            map.dec_player_occ(old_plane, old_tile_x, old_tile_y)
+            map.inc_player_occ(plane, local_tile_x, local_tile_y)
+        }
+        app.player_ecs.set_occ_tile_with_map(i, occ_map_x, occ_map_y, local_tile_x, local_tile_y, plane)
+        i += 1
+    }
+}
+
+/// TS resetActorTileSelectionFrameIfNeeded.
+pub fn WebGLOsrsRenderer.reset_actor_tile_selection_frame_if_needed(mut r: render.WebGLOsrsRenderer) {
+    let frame_id: i32 = r.stats.frame_count
+    if frame_id == r.frame_actor_tile_selection_id {
+        return
+    }
+    r.frame_actor_tile_selection_id = frame_id
+    r.frame_actor_tile_selection_built = false
+    r.frame_winning_actor_by_tile.clear()
+}
+
+/// TS getActorTileSelectionKey>>> 0 in the original; the i32 wrap is the
+/// same key bits.
+pub fn WebGLOsrsRenderer.get_actor_tile_selection_key(r: render.WebGLOsrsRenderer, tile_x: i32, tile_y: i32, plane: i32) -> i32 {
+    let plane_part: f64 = (plane & 3).to_f64() * 1073741824.0
+    let tile_part: f64 = ((tile_x & 32767).to_f64() * 32768.0) + (tile_y & 32767).to_f64()
+    js.to_int32(plane_part + tile_part)
+}
+
+/// TS shouldReplaceTileWinner: a strictly higher priority replaces.
+pub fn WebGLOsrsRenderer.should_replace_tile_winner(r: render.WebGLOsrsRenderer, current: render.FrameWinningActor, kind: render.FrameActorKind, id: i32, priority: i32) -> bool {
+    priority > current.priority
+}
+
+/// TS registerActorTileCandidate.
+pub fn WebGLOsrsRenderer.register_actor_tile_candidate(mut r: render.WebGLOsrsRenderer, kind: render.FrameActorKind, id: i32, tile_x: i32, tile_y: i32, plane: i32, priority: i32) {
+    let key: i32 = r.get_actor_tile_selection_key(tile_x, tile_y, plane)
+    match r.frame_winning_actor_by_tile.get_cloned(key) {
+        .Some(current) => {
+            if !r.should_replace_tile_winner(current, kind, id, priority) {
+                return
+            }
+        }
+        .None => {}
+    }
+    r.frame_winning_actor_by_tile.insert(key, render.FrameWinningActor { kind, id, priority })
+}
+
+/// TS registerPlayerSceneTileCandidate.
+pub fn WebGLOsrsRenderer.register_player_scene_tile_candidate(mut r: render.WebGLOsrsRenderer, mut app: game.App, pid: i32, priority: i32) {
+    if app.player_ecs.get_is_hidden(pid) {
+        return
+    }
+    let tile_x: i32 = js.sar(app.player_ecs.get_x(pid), 7)
+    let tile_y: i32 = js.sar(app.player_ecs.get_y(pid), 7)
+    let plane: i32 = app.player_ecs.get_level(pid)
+    r.register_actor_tile_candidate(.Player, pid, tile_x, tile_y, plane, priority)
+}
+
+/// TS collectRenderableNpcIds.
+pub fn WebGLOsrsRenderer.collect_renderable_npc_ids(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> std.Set<i32> {
+    let renderable: std.Set<i32> = std.Set.new()
+    let visible_ids: Vec<i32> = r.map_manager.visible_map_ids.clone()
+    let i: u64 = 0
+    while i < visible_ids.len() {
+        let map: render.WebGLMapSquare = match r.map_manager.map_squares.get_cloned(visible_ids[i]) {
+            .Some(found) => found,
+            .None => {
+                i += 1
+                continue
+            }
+        }
+        let ids: Vec<i32> = map.npc_entity_ids.clone()
+        for ecs_id in ids.view_of() {
+            if r.should_render_npc_ownership_from_map(mut app, map, ecs_id) {
+                renderable.insert(ecs_id)
+            }
+        }
+        i += 1
+    }
+    renderable
+}

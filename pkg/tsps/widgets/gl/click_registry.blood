@@ -1,0 +1,548 @@
+namespace widgets.gl.click_registry
+
+/// What a click target does when the registry's pointer methods name it. The
+/// original stores handler closures on the target; Blood stores this enum
+/// instead and the game.App-side dispatcher (`game.App.dispatch_click_action`) runs it.
+@derive(Eq)
+pub enum ClickAction {
+    None,
+    /// A widget's own click path, by widget uid.
+    Widget { uid: i32 },
+    /// The cancel-selection handler (spell + item selection cleared).
+    CancelSelection,
+    /// Close the open right-click menu.
+    CloseMenu,
+    /// A unit-specific action: `kind` selects the handler, `a`/`b` carry its i32
+    /// payload (ids, coordinates) and `text` its string payload (option/target text).
+    Custom { kind: i32, a: i32, b: i32, text: str },
+}
+
+/// How a target's point test goes beyond its rectangle.
+@derive(Eq)
+pub enum ContainsKind {
+    RectOnly,
+    /// Point test against a sprite mask's per-row spans. The sprite's own
+    /// size scales the rect's device pixels to mask pixels, as the TS
+    /// containsMinimapPoint does.
+    SpriteMaskRows { starts: Vec<i32>, widths: Vec<i32>, sprite_w: i32, sprite_h: i32 },
+}
+
+/// What the registry hands back for a pointer gesture: the winning target's action for
+/// that gesture, ready for the game.App-side dispatcher to run.
+pub struct PointerEvent {
+    pub action: ClickAction,
+    pub target_id: str,
+    pub x: i32,
+    pub y: i32,
+    /// From a middle click (the TS onMiddleClick path, whose handler's
+    /// answer never opens the menu).
+    pub middle_click: bool = false,
+}
+
+/// One hit-testable target. The original's handler closures are `ClickAction`s.
+pub struct ClickTarget {
+    pub id: str,
+    pub rect: widgets.gl.widgets_gl.Rect,
+    /// Higher wins on overlap; default 0; tie -> later registered wins.
+    pub priority: i32,
+    /// Survives beginFrame() clearing until explicitly unregistered.
+    pub persist: bool,
+    /// OSRS-style visibility filtering: set, the target is skipped while its widget
+    /// is hidden in the visible map given to `set_visible_map`.
+    pub widget_uid: Option<i32>,
+    pub hover_text: Option<str>,
+    pub primary_option: Option<widgets.gl.widgets_gl.PrimaryOption>,
+    /// Full minimenu size for this hover target, including "Cancel" when applicable.
+    pub menu_options_count: i32,
+    pub on_down: ClickAction,
+    pub on_up: ClickAction,
+    pub on_click: ClickAction,
+    pub on_middle_click: ClickAction,
+    /// Takes a right click before the menu opens; None leaves it to the menu.
+    pub on_right_click: ClickAction,
+    /// onClick fires only for a release whose press this target received.
+    pub requires_press: bool,
+    /// Runs on release when the press landed on this target but never reached the
+    /// registry (the widget click path consumed it). Receives the press position.
+    pub on_release_without_press: ClickAction,
+    pub contains: ContainsKind,
+    pub on_hover_change: ClickAction,
+}
+
+pub fn ClickTarget.new(id: str, rect: widgets.gl.widgets_gl.Rect) -> ClickTarget {
+    ClickTarget {
+        id: id.clone(),
+        rect: widgets.gl.widgets_gl.Rect { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
+        priority: 0,
+        persist: false,
+        widget_uid: .None,
+        hover_text: .None,
+        primary_option: .None,
+        menu_options_count: 0,
+        on_down: .None,
+        on_up: .None,
+        on_click: .None,
+        on_middle_click: .None,
+        on_right_click: .None,
+        requires_press: false,
+        on_release_without_press: .None,
+        contains: .RectOnly,
+        on_hover_change: .None,
+    }
+}
+
+fn in_rect(px: i32, py: i32, r: widgets.gl.widgets_gl.Rect) -> bool {
+    px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+fn action_none(a: ClickAction) -> bool {
+    a == ClickAction.None
+}
+
+/// The hit-test registry (`ClickRegistry` in the original). Widget visibility and
+/// container clipping are data, not checker closures: the driver sets the visible
+/// map once per pass (`set_visible_map`) and each widget's clip rect when it
+/// registers its target (`set_clip_rect`, kept across frames like the original's
+/// persisted targets).
+pub struct ClickRegistry {
+    targets: Vec<ClickTarget>,
+    target_index_by_id: std.Map<str, u64>,
+    registration_order_by_id: std.Map<str, i64>,
+    next_registration_order: i64,
+    hover_id: Option<str>,
+    active_id: Option<str>,
+    active_target: Option<ClickTarget>,
+    visible: std.Map<i32, bool>,
+    clip_rects: std.Map<i32, widgets.gl.widgets_gl.Rect>,
+}
+
+pub fn ClickRegistry.new() -> ClickRegistry {
+    ClickRegistry {
+        targets: [],
+        target_index_by_id: std.Map.new(),
+        registration_order_by_id: std.Map.new(),
+        next_registration_order: 1,
+        hover_id: .None,
+        active_id: .None,
+        active_target: .None,
+        visible: std.Map.new(),
+        clip_rects: std.Map.new(),
+    }
+}
+
+/// The visible map for this pass: a widget is hidden iff its uid maps to false.
+pub fn ClickRegistry.set_visible_map(mut r: ClickRegistry, visible: std.Map<i32, bool>) {
+    r.visible = visible.clone()
+}
+
+/// The clip rectangle a widget's targets are clipped to at hit-test time.
+pub fn ClickRegistry.set_clip_rect(mut r: ClickRegistry, uid: i32, rect: widgets.gl.widgets_gl.Rect) {
+    r.clip_rects.insert(uid, widgets.gl.widgets_gl.Rect { x: rect.x, y: rect.y, w: rect.w, h: rect.h })
+}
+
+pub fn ClickRegistry.clear_clip_rect(mut r: ClickRegistry, uid: i32) {
+    let _ = r.clip_rects.remove(uid)
+}
+
+pub fn ClickRegistry.clear_clip_rects(mut r: ClickRegistry) {
+    r.clip_rects.clear()
+}
+
+fn rebuild_indexes(mut r: ClickRegistry) {
+    r.target_index_by_id.clear()
+    let i: u64 = 0
+    while i < r.targets.len() {
+        let id = r.targets[i].id.clone()
+        r.target_index_by_id.insert(id, i)
+        i += 1
+    }
+}
+
+fn get_target_by_id(r: ClickRegistry, id: str) -> Option<ClickTarget> {
+    match r.target_index_by_id.get_cloned(id) {
+        .Some(idx) => r.targets.get_cloned(idx),
+        .None => .None,
+    }
+}
+
+/// Preserve persistent targets (e.g. dialog click-to-continue) while clearing
+/// transient ones that get re-registered each frame.
+pub fn ClickRegistry.begin_frame(mut r: ClickRegistry) {
+    let previous_length = r.targets.len()
+    let kept: Vec<ClickTarget> = []
+    for t in r.targets.view_of() {
+        if t.persist { kept.push(t.clone()) }
+    }
+    r.targets = move kept
+    rebuild_indexes(mut r)
+    if r.targets.len() != previous_length {
+        let stale: Vec<str> = []
+        for id in r.registration_order_by_id.keys_view() {
+            if !r.target_index_by_id.contains_str(id) { stale.push(id.clone()) }
+        }
+        for id in stale.view_of() {
+            r.registration_order_by_id.remove(id.clone())
+        }
+    }
+}
+
+/// Replace-by-id to avoid unbounded growth when callers re-register targets every
+/// frame. "Latest registered" is a monotonic order counter.
+pub fn ClickRegistry.register(mut r: ClickRegistry, target: ClickTarget) {
+    let id = target.id.clone()
+    match r.target_index_by_id.get_cloned(id.clone()) {
+        .Some(idx) => { r.targets[idx] = target.clone() },
+        .None => {
+            r.target_index_by_id.insert(id.clone(), r.targets.len())
+            r.targets.push(target.clone())
+        },
+    }
+    let order = r.next_registration_order
+    r.next_registration_order += 1
+    r.registration_order_by_id.insert(id, order)
+}
+
+pub fn ClickRegistry.unregister(mut r: ClickRegistry, id: str) {
+    match r.target_index_by_id.get_cloned(id.clone()) {
+        .Some(idx) => {
+            let last_idx = r.targets.len() - 1
+            if idx != last_idx {
+                let last = r.targets.get_cloned(last_idx)
+                match last {
+                    .Some(t) => {
+                        r.targets[idx] = t.clone()
+                        r.target_index_by_id.insert(t.id.clone(), idx)
+                    },
+                    .None => {},
+                }
+            }
+            match try r.targets.pop() {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            r.target_index_by_id.remove(id.clone())
+        },
+        .None => {},
+    }
+    r.registration_order_by_id.remove(id.clone())
+    match r.hover_id {
+        .Some(h) => { if h == id { r.hover_id = .None } },
+        .None => {},
+    }
+    match r.active_id {
+        .Some(a) => { if a == id { r.active_id = .None } },
+        .None => {},
+    }
+}
+
+/// JS `parseInt(s, 10)`: leading integer, or none when there are no digits.
+fn parse_leading_i64(s: str) -> Option<i64> {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1 }
+    let negative = i < s.len() && s.byte(i) == 45u8
+    if negative { i += 1 }
+    let start = i
+    let value: i64 = 0
+    while i < s.len() && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        value = value * 10 + (s.byte(i) - 48u8).to_i64()
+        i += 1
+    }
+    if i == start { return .None }
+    if negative { .Some(-value) } else { .Some(value) }
+}
+
+/// Unregister all widget click targets belonging to an interface group. Widget
+/// target ids follow the format "widget:{uid}".
+pub fn ClickRegistry.unregister_widget_group(mut r: ClickRegistry, group_id: i32) -> i32 {
+    let to_remove: Vec<str> = []
+    for t in r.targets.view_of() {
+        if !std.text.starts_with(t.id, "widget:") { continue }
+        match parse_leading_i64(t.id[7u64..].clone()) {
+            .Some(uid64) => {
+                let uid = uid64.to_i32()
+                if js.sar(uid, 16) & 0xffff == group_id { to_remove.push(t.id.clone()) }
+            },
+            .None => {},
+        }
+    }
+    let count = to_remove.len().to_i32()
+    for id in to_remove.view_of() {
+        ClickRegistry.unregister(mut r, id.clone())
+    }
+    count
+}
+
+fn is_target_hidden(r: ClickRegistry, target: ClickTarget) -> bool {
+    match target.widget_uid {
+        .Some(uid) => {
+            match r.visible.get_cloned(uid) {
+                .Some(v) => !v,
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+fn target_contains(r: ClickRegistry, target: ClickTarget, x: i32, y: i32) -> bool {
+    if !in_rect(x, y, target.rect) { return false }
+    match target.widget_uid {
+        .Some(uid) => {
+            match r.clip_rects.get_cloned(uid) {
+                .Some(clip) => { if !in_rect(x, y, clip) { return false } },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match target.contains {
+        .RectOnly => true,
+        .SpriteMaskRows { starts, widths, sprite_w, sprite_h } => {
+            if target.rect.w == 0 || target.rect.h == 0 || sprite_w == 0 || sprite_h == 0 {
+                false
+            } else {
+                let local_x = js.to_int32((((x - target.rect.x).to_f64() * sprite_w.to_f64()) / target.rect.w.to_f64()).floor())
+                let row = js.to_int32((((y - target.rect.y).to_f64() * sprite_h.to_f64()) / target.rect.h.to_f64()).floor())
+                if row < 0 || row.to_u64() >= starts.len() || row.to_u64() >= widths.len() {
+                    false
+                } else {
+                    let sx = starts[row.to_u64()]
+                    let sw = widths[row.to_u64()]
+                    local_x >= sx && local_x <= sx + sw
+                }
+            }
+        },
+    }
+}
+
+fn pick_index(r: ClickRegistry, x: i32, y: i32, middle_only: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_p: i64 = -9223372036854775807
+    let i: u64 = 0
+    while i < r.targets.len() {
+        let t = r.targets[i].clone()
+        if target_contains(r, t, x, y) && !is_target_hidden(r, t) {
+            let accept = if middle_only { !action_none(t.on_middle_click) } else { true }
+            if accept {
+                let order = match r.registration_order_by_id.get_cloned(t.id.clone()) {
+                    .Some(o) => o,
+                    .None => 0,
+                }
+                let p = t.priority.to_i64() * 1000000 + order
+                if p > best_p {
+                    best_p = p
+                    best = .Some(i)
+                }
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+/// Hit-test the current targets at a point (topmost wins).
+pub fn ClickRegistry.pick(r: ClickRegistry, x: i32, y: i32) -> Option<ClickTarget> {
+    match pick_index(r, x, y, false) {
+        .Some(idx) => r.targets.get_cloned(idx),
+        .None => .None,
+    }
+}
+
+/// Topmost target carrying a middle-click action.
+pub fn ClickRegistry.pick_middle(r: ClickRegistry, x: i32, y: i32) -> Option<ClickTarget> {
+    match pick_index(r, x, y, true) {
+        .Some(idx) => r.targets.get_cloned(idx),
+        .None => .None,
+    }
+}
+
+/// Every visible target under the point, in registration order.
+pub fn ClickRegistry.targets_at(r: ClickRegistry, x: i32, y: i32) -> Vec<ClickTarget> {
+    let out: Vec<ClickTarget> = []
+    for t in r.targets.view_of() {
+        if target_contains(r, t.clone(), x, y) && !is_target_hidden(r, t.clone()) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+fn pointer_event(target: ClickTarget, action: ClickAction, x: i32, y: i32) -> PointerEvent {
+    PointerEvent { action: action.clone(), target_id: target.id.clone(), x, y, middle_click: false }
+}
+
+/// Returns true when the hovered target changed; the caller compares
+/// `hover_id` before and after to dispatch hover-change actions.
+pub fn ClickRegistry.on_pointer_move(mut r: ClickRegistry, x: i32, y: i32) -> bool {
+    let hit = ClickRegistry.pick(r, x, y)
+    let id: Option<str> = match hit {
+        .Some(t) => std.Option.Some(t.id.clone()),
+        .None => std.Option.None,
+    }
+    let changed = id != r.hover_id
+    if changed { r.hover_id = id }
+    changed
+}
+
+pub fn ClickRegistry.on_pointer_down(mut r: ClickRegistry, x: i32, y: i32) -> Option<PointerEvent> {
+    match ClickRegistry.pick(r, x, y) {
+        .Some(hit) => {
+            r.active_id = .Some(hit.id.clone())
+            r.active_target = .Some(hit.clone())
+            .Some(pointer_event(hit.clone(), hit.on_down.clone(), x, y))
+        },
+        .None => .None,
+    }
+}
+
+/// (up event, click event). The stored active target survives begin_frame clearing.
+pub fn ClickRegistry.on_pointer_up(mut r: ClickRegistry, x: i32, y: i32, press_x: i32, press_y: i32) -> (Option<PointerEvent>, Option<PointerEvent>) {
+    let target: Option<ClickTarget> = r.active_target.clone()
+    if target.is_none() {
+        match r.active_id.clone() {
+            .Some(id) => { target = get_target_by_id(r, id) },
+            .None => {},
+        }
+    }
+    r.active_id = .None
+    r.active_target = .None
+    match target {
+        .Some(t) => {
+            if !t.requires_press && is_target_hidden(r, t.clone()) { return (.None, .None) }
+        },
+        .None => {},
+    }
+    if target.is_none() {
+        match ClickRegistry.pick(r, x, y) {
+            .Some(t) => {
+                if t.requires_press { return (.None, .None) }
+                if !action_none(t.on_release_without_press.clone()) {
+                    match ClickRegistry.pick(r, press_x, press_y) {
+                        .Some(at_press) => {
+                            if at_press.id != t.id { return (.None, .None) }
+                        },
+                        .None => return (.None, .None),
+                    }
+                    return (.None, .Some(pointer_event(t.clone(), t.on_release_without_press.clone(), press_x, press_y)))
+                }
+                target = .Some(t)
+            },
+            .None => {},
+        }
+    }
+    match target {
+        .Some(t) => {
+            let up = pointer_event(t.clone(), t.on_up.clone(), x, y)
+            if target_contains(r, t.clone(), x, y) {
+                (.Some(up), .Some(pointer_event(t.clone(), t.on_click.clone(), x, y)))
+            } else {
+                (.Some(up), .None)
+            }
+        },
+        .None => (.None, .None),
+    }
+}
+
+pub fn ClickRegistry.on_middle_click(r: ClickRegistry, x: i32, y: i32) -> Option<PointerEvent> {
+    match ClickRegistry.pick_middle(r, x, y) {
+        .Some(t) => {
+            let ev = pointer_event(t.clone(), t.on_middle_click.clone(), x, y)
+            let ev = ev
+            ev.middle_click = true
+            .Some(ev)
+        },
+        .None => .None,
+    }
+}
+
+/// Only the topmost target may take it, so one drawn over it keeps its menu.
+pub fn ClickRegistry.on_right_click(r: ClickRegistry, x: i32, y: i32) -> bool {
+    match ClickRegistry.pick(r, x, y) {
+        .Some(t) => !action_none(t.on_right_click.clone()),
+        .None => false,
+    }
+}
+
+pub fn ClickRegistry.is_pressed(r: ClickRegistry, id: str) -> bool {
+    match r.active_id {
+        .Some(a) => a == id,
+        .None => false,
+    }
+}
+
+/// Cancel any active click interaction (prevents onClick from firing on release).
+pub fn ClickRegistry.cancel_active_click(mut r: ClickRegistry) {
+    r.active_id = .None
+    r.active_target = .None
+}
+
+pub fn ClickRegistry.is_hover(r: ClickRegistry, id: str) -> bool {
+    match r.hover_id {
+        .Some(h) => h == id,
+        .None => false,
+    }
+}
+
+pub fn ClickRegistry.hover_id(r: ClickRegistry) -> Option<str> {
+    match r.hover_id {
+        .Some(h) => .Some(h.clone()),
+        .None => .None,
+    }
+}
+
+/// The currently hovered target, if still visible.
+pub fn ClickRegistry.get_hover_target(r: ClickRegistry) -> Option<ClickTarget> {
+    match r.hover_id.clone() {
+        .Some(id) => {
+            match get_target_by_id(r, id) {
+                .Some(t) => {
+                    if is_target_hidden(r, t.clone()) { .None } else { .Some(t) }
+                },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// The currently active (clicked) target.
+pub fn ClickRegistry.get_active_target(r: ClickRegistry) -> Option<ClickTarget> {
+    r.active_target.clone()
+}
+
+pub fn ClickRegistry.get_debug_rects(r: ClickRegistry) -> Vec<widgets.gl.widgets_gl.Rect> {
+    let out: Vec<widgets.gl.widgets_gl.Rect> = []
+    for t in r.targets.view_of() {
+        out.push(t.rect.clone())
+    }
+    out
+}
+
+pub fn ClickRegistry.get_target_count(r: ClickRegistry) -> i32 {
+    r.targets.len().to_i32()
+}
+
+/// Registers a cached widget click target (the per-widget cache entry the
+/// widget pass re-registers each frame), converting it to a registry target.
+pub fn ClickRegistry.register_cached(mut r: ClickRegistry, cached: widgets.gl.widgets_gl.CachedClickTarget) {
+    let target = ClickTarget {
+        id: cached.id.clone(),
+        rect: cached.rect.clone(),
+        priority: cached.priority,
+        persist: cached.persist,
+        widget_uid: cached.widget_uid,
+        hover_text: cached.hover_text.clone(),
+        primary_option: cached.primary_option.clone(),
+        menu_options_count: cached.menu_options_count,
+        on_down: cached.on_down.clone(),
+        on_up: .None,
+        on_click: cached.on_click.clone(),
+        on_middle_click: .None,
+        on_right_click: .None,
+        requires_press: cached.requires_press,
+        on_release_without_press: .None,
+        contains: .RectOnly,
+        on_hover_change: .None,
+    }
+    ClickRegistry.register(mut r, target)
+}

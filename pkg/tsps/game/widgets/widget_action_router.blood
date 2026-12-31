@@ -1,0 +1,360 @@
+namespace game.widgets
+
+/// Routes widget menu/click actions through CS2 handlers and server
+/// packets. Stateless: all state lives in `game.App`.
+pub struct WidgetActionRouter {}
+
+fn widget_group_id(app: game.App, uid: i32) -> i32 {
+    match app.widget_manager.get_widget_by_uid(uid) {
+        .Some(w) => w.group_id,
+        .None => if uid >= 0 { js.ushr(uid, 16) } else { 0 },
+    }
+}
+
+fn widget_child_id(app: game.App, uid: i32) -> i32 {
+    let .Some(w) = app.widget_manager.get_widget_by_uid(uid) else {
+        return if uid >= 0 { uid & 65535 } else { 0 }
+    }
+    if w.file_id >= 0 {
+        w.file_id
+    } else {
+        w.child_index
+    }
+}
+
+fn resolve_dynamic_child_for_action(app: game.App, uid: i32, slot: Option<i32>) -> i32 {
+    let .Some(idx) = slot else { return uid }
+    if idx < 0 { return uid }
+    let .Some(host) = app.widget_manager.get_widget_by_uid(uid) else { return uid }
+    let children: Vec<i32> = host.children.clone()
+    if idx.to_u64() >= children.len() { return uid }
+    let child_uid: i32 = children[idx.to_u64()]
+    if child_uid == -1 { return uid }
+    let .Some(child) = app.widget_manager.get_widget_by_uid(child_uid) else { return uid }
+    if child.file_id != -1 { return uid }
+    if child.child_index != idx { return uid }
+    let child_parent: i32 = child.parent_uid
+    if child_parent != -1 && child_parent != uid {
+        match host.id {
+            .Some(host_id) => if child_parent != host_id { return uid },
+            .None => return uid,
+        }
+    }
+    child_uid
+}
+
+/// Route one widget action: custom/server-declared rows, spawn-search
+/// rows, player design, the combat-skills tab and trade are answered
+/// locally or sent specially; everything else runs its CS2 handlers
+/// and then the transmit-flagged op.
+pub fn WidgetActionRouter.handle_widget_action(mut app: game.App, event: WidgetActionEvent) needs { host.Cache, host.Clock, host.Log, host.Net, host.Http, host.Storage, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    if event.source == .Shortcut {
+        match event.op_index {
+            .Some(0) => handle_widget_shortcut_target(mut app, event.widget_uid),
+            _ => dispatch_widget_operation(mut app, event, false),
+        }
+        return
+    }
+    let current: WidgetActionEvent = event
+    let child_uid: i32 = resolve_dynamic_child_for_action(app, current.widget_uid, current.slot)
+    if child_uid != current.widget_uid {
+        current.widget_uid = child_uid
+        match app.widget_manager.get_widget_by_uid(child_uid) {
+            .Some(w) => current.slot = .Some(w.child_index),
+            .None => {}
+        }
+    }
+    let action_uid: i32 = resolve_action_widget(mut app, current.widget_uid)
+    if action_uid != current.widget_uid {
+        current.widget_uid = action_uid
+    }
+    let group_id: i32 = widget_group_id(app, current.widget_uid)
+    let child_id: i32 = widget_child_id(app, current.widget_uid)
+    let primary_op: i32 = match current.op_index {
+        .Some(op) => op,
+        .None => infer_widget_op_id(mut app, current.widget_uid, current.option.clone()) ?? 1,
+    }
+    let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+    let handled: bool = rt.handle_widget_click(mut app, group_id, child_id, primary_op)
+    app.custom_interfaces = move rt
+    if handled {
+        return
+    }
+    // A row of a server-declared list: the slot component is reused
+    // while scrolling and filtering, so the row's own id goes back as
+    // the slot. row_id_at is three-valued in TS: undefined (not a
+    // custom row), null (swallow), or the row id.
+    match app.custom_interfaces.row_id_at(group_id, child_id) {
+        .Some(.None) => return,
+        .Some(.Some(row_id)) => {
+            let .Some(payload) = build_widget_action_payload(mut app, current.clone()) else {
+                return
+            }
+            let op_id: i32 = payload.op_id ?? 0
+            let flags: i32 = transmit_flags_of(app, current.widget_uid)
+            let op_mask: i32 = transmit_op_mask_of(app, current.widget_uid)
+            if op_id > 0 && !widgets.should_transmit_action(flags, op_id - 1, op_mask) {
+                return
+            }
+            payload.slot = .Some(row_id)
+            network.server_connection.outgoing.widgets.send_widget_action(mut app, payload)
+            let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+            rt.handle_row_op(mut app, row_id, op_id)
+            app.custom_interfaces = move rt
+            return
+        }
+        .None => {}
+    }
+    match build_widget_action_payload(mut app, current.clone()) {
+        .Some(payload) => if is_combat_skill_widget_action(payload.clone()) {
+            network.server_connection.outgoing.widgets.send_widget_action_message(mut app, payload)
+            return
+        },
+        .None => {}
+    }
+    // A spawn search row: the picked amount goes back with the id the
+    // row carries, instead of the cache script's plain "Select".
+    let pick: Option<str> = match app.widget_manager.get_widget_by_uid(current.widget_uid) {
+        .Some(w) => app.spawn_search.spawn_search_pick(w, primary_op),
+        .None => .None,
+    }
+    match pick {
+        .Some(pick) => {
+            network.server_connection.outgoing.bank.send_resume_name_dialog(mut app, pick)
+            return
+        }
+        .None => {}
+    }
+    if group_id == 679 {
+        if game.widgets.PlayerDesignController.handle_widget_action(mut app, child_id) {
+            return
+        }
+    }
+    if group_id == 219 {
+        match build_widget_action_payload(mut app, current.clone()) {
+            .Some(payload) => match payload.slot {
+                .Some(slot) => {
+                    payload.slot = .Some(slot + 1)
+                    network.server_connection.outgoing.widgets.send_widget_action_message(
+                        mut app,
+                        payload,
+                    )
+                    return
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    if handle_trade_widget_action(
+        mut app,
+        current.widget_uid,
+        current.option.clone(),
+        current.slot,
+        current.item_id,
+        group_id,
+        child_id,
+    ) {
+        return
+    }
+    let draggable: bool = game.widgets.WidgetInteractionController.is_widget_draggable(
+        app,
+        current.widget_uid,
+    )
+    if current.source == .Primary && !current.press_ended && draggable {
+        if app.input_manager.is_dragging() {
+            app.widget_interaction.deferred_widget_action = .Some(DeferredWidgetAction {
+                widget_uid: current.widget_uid,
+                action: game.widgets.input.PrimaryWidgetAction {
+                    option: current.option.clone() ?? "",
+                    target: current.target.clone() ?? "",
+                    slot: current.slot,
+                    item_id: current.item_id,
+                    op_index: current.op_index,
+                    op_sub_index: current.op_sub_index,
+                    opens_menu: false,
+                },
+            })
+            return
+        }
+    }
+    if app.widget_manager.get_widget_by_uid(current.widget_uid).is_some() {
+        if handle_widget_action_targeting(mut app, current.clone(), group_id, child_id) {
+            return
+        }
+    }
+    if handle_widget_action_close_button(mut app, current.clone()) {
+        return
+    }
+    if handle_widget_action_pause_button(mut app, current.clone()) {
+        return
+    }
+    let clicked: Option<i32> = app.widget_interaction.clicked_widget
+    let skip_cs2_handlers: bool = current.source == .Primary
+        && app.widget_interaction.clicked_widget_handled
+        && match clicked {
+            .Some(clicked_uid) => clicked_uid == current.widget_uid,
+            .None => false,
+        }
+    dispatch_widget_operation(mut app, current, skip_cs2_handlers)
+}
+
+/// Shared onOp/listener and runtime transmit-flag path, without mouse
+/// targeting/drag rules.
+fn dispatch_widget_operation(mut app: game.App, event: WidgetActionEvent, skip_cs2_handlers: bool) needs { host.Cache, host.Clock, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let uid: i32 = event.widget_uid
+    let group_id: i32 = widget_group_id(app, uid)
+    let child_id: i32 = widget_child_id(app, uid)
+    let meslayer_before: i32 = app.widget_manager.meslayer_continue_widget_uid
+    let .Some(w) = app.widget_manager.get_widget_by_uid(uid) else {
+        send_dispatch_payload(mut app, event, group_id, child_id)
+        return
+    }
+    // Snapshot everything the handler calls below need: the view
+    // borrows the store the calls mutate.
+    let w_w: i32 = w.width
+    let w_h: i32 = w.height
+    let w_abs_x: Option<i32> = w.abs_x
+    let w_abs_y: Option<i32> = w.abs_y
+    let handler_count: u64 = w.event_handlers.len()
+    let has_on_op: bool = w.has_event_handler(widgets.WidgetEventType.OnOp)
+    let on_op_listener: Option<Vec<widgets.ScriptArg>> = w.on_op.clone()
+    let on_click_listener: Option<Vec<widgets.ScriptArg>> = w.on_click.clone()
+    if !skip_cs2_handlers {
+        let op_index: i32 = match event.op_index {
+            .Some(op) => op,
+            .None => infer_widget_op_id(mut app, uid, event.option.clone()) ?? 1,
+        }
+        let rel_x: i32 = js.to_int32(event.cursor_x ?? 0.0)
+        let rel_y: i32 = js.to_int32(event.cursor_y ?? 0.0)
+        let looks_relative: bool = rel_x >= 0 && rel_y >= 0 && rel_x <= w_w && rel_y <= w_h
+        if !looks_relative && w_abs_x.is_some() && w_abs_y.is_some() {
+            rel_x -= w_abs_x ?? 0
+            rel_y -= w_abs_y ?? 0
+        }
+        let ctx: rs.cs2.ScriptEvent = rs.cs2.ScriptEvent {
+            mouse_x: rel_x,
+            mouse_y: rel_y,
+            op_index,
+            op_sub_index: event.op_sub_index ?? 0,
+            target_name: event.target.clone() ?? "",
+        }
+        let handled: bool = false
+        if handler_count > 0 {
+            let event_type: widgets.WidgetEventType = match event.source {
+                .Menu => widgets.WidgetEventType.OnOp,
+                .Shortcut => widgets.WidgetEventType.OnOp,
+                .Primary => widgets.WidgetEventType.OnClick,
+            }
+            handled = invoke_widget_handler(mut app, uid, event_type, ctx.clone())
+            if !handled && event.source == .Primary && has_on_op {
+                handled = invoke_widget_handler(
+                    mut app,
+                    uid,
+                    widgets.WidgetEventType.OnOp,
+                    ctx.clone(),
+                )
+            }
+        }
+        if !handled {
+            let handler: Option<Vec<widgets.ScriptArg>> = match event.source {
+                .Menu => on_op_listener.clone(),
+                .Shortcut => on_op_listener.clone(),
+                .Primary => match on_click_listener.clone() {
+                    .Some(on_click) => .Some(on_click),
+                    .None => on_op_listener.clone(),
+                },
+            }
+            match handler {
+                .Some(listener) => if listener.len() > 0 {
+                    app.execute_script_listener(
+                        uid,
+                        script_listener_values(listener).view_of(),
+                        ctx.clone(),
+                    )
+                },
+                .None => {}
+            }
+        }
+        if op_index == 2 {
+            let on_op_ints: Vec<i32> = []
+            match on_op_listener.clone() {
+                .Some(l) => {
+                    for a in l.view_of() {
+                        on_op_ints.push(match a.clone() {
+                            .Int(v) => v,
+                            _ => 0,
+                        })
+                    }
+                }
+                .None => {}
+            }
+            if game.menu.client_owned_ops.is_npc_tag_hotkey_widget(on_op_ints.view_of()) {
+                game.menu.client_owned_ops.toggle_npc_highlights(mut app)
+            }
+        }
+    }
+    let meslayer_now: i32 = app.widget_manager.meslayer_continue_widget_uid
+    if meslayer_before == -1 && meslayer_now != -1 {
+        return
+    }
+    send_dispatch_payload(mut app, event, group_id, child_id)
+}
+
+fn send_dispatch_payload(
+    mut app: game.App,
+    event: WidgetActionEvent,
+    group_id: i32,
+    child_id: i32,
+) needs { host.Net, host.Clock, host.Log, host.Cache, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let .Some(payload) = build_widget_action_payload(mut app, event.clone()) else { return }
+    // Bank Withdraw-X/Deposit-X go to the server like any op; it opens
+    // the "Enter amount:" prompt.
+    let flag_uid: i32 = resolve_transmit_flag_widget(mut app, event.widget_uid, payload)
+    let flags: i32 = transmit_flags_of(app, flag_uid)
+    let op_mask: i32 = transmit_op_mask_of(app, flag_uid)
+    let op_id: i32 = payload.op_id ?? 0
+    let action_index: i32 = if op_id > 0 { op_id - 1 } else { -1 }
+    if action_index >= 0 && !widgets.should_transmit_action(flags, action_index, op_mask) {
+        return
+    }
+    network.server_connection.outgoing.widgets.send_widget_action(mut app, payload)
+    let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+    rt.handle_widget_op(mut app, group_id, child_id)
+    app.custom_interfaces = move rt
+}
+
+pub fn WidgetActionRouter.build_widget_action_payload(
+    mut app: game.App,
+    event: WidgetActionEvent,
+) -> Option<WidgetActionClientPayload> {
+    build_widget_action_payload(mut app, event)
+}
+
+pub fn WidgetActionRouter.resolve_transmit_flag_widget(
+    mut app: game.App,
+    event_uid: i32,
+    payload: WidgetActionClientPayload,
+) -> i32 {
+    resolve_transmit_flag_widget(mut app, event_uid, payload)
+}
+
+pub fn WidgetActionRouter.infer_widget_op_id(
+    mut app: game.App,
+    uid: i32,
+    option: Option<str>,
+) -> Option<i32> {
+    infer_widget_op_id(mut app, uid, option)
+}
+
+pub fn WidgetActionRouter.handle_trade_widget_action(
+    mut app: game.App,
+    uid: i32,
+    option: Option<str>,
+    slot: Option<i32>,
+    item_id: Option<i32>,
+    group_id: i32,
+    child_id: i32,
+) -> bool needs { host.Net, host.Log, host.Http, host.Cache, host.Clock } {
+    handle_trade_widget_action(mut app, uid, option, slot, item_id, group_id, child_id)
+}

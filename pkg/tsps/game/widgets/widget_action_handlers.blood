@@ -1,0 +1,407 @@
+namespace game.widgets
+
+// Widget action handlers from `game/widgets/widgetActionHandlers.ts`:
+// settings cog, spell/item targeting, inventory ops, pause/continue buttons.
+// Returns true when fully handled.
+
+/// bankside: the inventory panel shown beside the open bank.
+const BANK_SIDE_GROUP: i32 = 15
+const SPELLBOOK_GROUP: i32 = 218
+
+pub struct SelectedSpellRune {
+    pub item_id: i32
+    pub quantity: i32
+    pub name: std.Option<str>
+}
+
+pub struct SelectedSpellInfo {
+    pub spell_id: i32
+    pub spell_name: str
+    pub spell_level: std.Option<i32>
+    pub runes: std.Vec<SelectedSpellRune>
+    pub source_widget_uid: i32
+}
+
+fn strip_tags(text: str) -> str {
+    let bytes: [u8] = text
+    let out: std.Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 60 {
+            let j: u64 = i + 1
+            while j < bytes.len() && bytes[j] != 62 {
+                j += 1
+            }
+            if j < bytes.len() {
+                i = j + 1
+                continue
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn now_ms_i64() -> i64 needs { host.Clock } {
+    host.Clock.now_ms().to_i64()
+}
+
+fn is_inventory_item_action(option_lower: str) -> bool {
+    // The bank's inventory panel (bankside, group 15) has its own ops, handled elsewhere.
+    option_lower == "drop" || option_lower == "eat" || option_lower == "drink" || option_lower == "wear" ||
+        option_lower == "wield" || option_lower == "equip" || option_lower == "bury" || option_lower == "scatter" ||
+        option_lower == "light" || option_lower == "read" || option_lower == "open" || option_lower == "open-all" ||
+        option_lower == "empty" || option_lower == "destroy" || option_lower == "rub" || option_lower == "commune" ||
+        option_lower == "fill" || option_lower == "craft" || option_lower == "check" || option_lower == "boss log" ||
+        option_lower == "coin collection"
+}
+
+/// Settings cog, spell/item targeting, inventory ops. Returns true when fully handled.
+pub fn handle_widget_action_targeting(mut app: game.App, event: game.widgets.WidgetActionEvent, group_id: i32, child_id: i32) -> bool needs { host.Cache, host.Net, host.Clock, host.Log, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let w = match app.widget_manager.get_widget_by_uid(event.widget_uid) {
+        .Some(w) => w.to_owned(),
+        .None => return false,
+    }
+
+    if (event.option.clone() ?? "") == "Settings" &&
+        (group_id == common.ui.INTERFACE_QUEST_LIST_ID ||
+            group_id == common.ui.SIDE_JOURNAL_GROUP_ID ||
+            group_id == common.ui.INTERFACE_ACHIEVEMENT_DIARY_ID) {
+        let root_interface_id = app.widget_manager.root_interface
+        let display_enum_id: i32 = 1130
+        if root_interface_id == 165 {
+            display_enum_id = 1132
+        } else if root_interface_id == 548 {
+            display_enum_id = 1129
+        } else if root_interface_id == 164 {
+            display_enum_id = 1131
+        }
+        app.run_client_script_with_ints(914, [1, display_enum_id, 11])
+        host.Log.line("[OsrsClient] Settings cog clicked - invoked script 914 to switch to Settings tab (enum=$display_enum_id)")
+    }
+
+    if app.client_state.is_spell_selected {
+        let time_since_targeting = now_ms_i64() - app.client_state.spell_target_entered_frame.to_i64()
+        if time_since_targeting < 50 {
+            host.Log.line("[OsrsClient] Ignoring spell-on-item in same click as targeting entry (${time_since_targeting}ms)")
+            return true
+        }
+
+        let target_item_id: i32 = event.item_id ?? w.item_id
+        let target_slot: i32 = event.slot ?? w.child_index
+        let target_widget_uid = event.widget_uid
+        let is_inventory_item = target_item_id >= 0 || group_id == 149
+
+        if app.client_state.is_item_selected == 1 && is_inventory_item {
+            let is_same_item = target_slot == app.client_state.selected_item_slot && target_item_id == app.client_state.selected_item_id
+            if is_same_item {
+                host.Log.line("[OsrsClient] Item clicked on itself - cancelling selection (slot=$target_slot, itemId=$target_item_id)")
+                SpellSelectionController.clear_selected_spell(mut app)
+                app.client_state.clear_item_selection()
+                return true
+            }
+        }
+
+        if !is_inventory_item {
+            let target_flags = app.widget_manager.get_widget_flags_by_uid(w.uid)
+            let target_has_widget_use_target = widgets.is_widget_use_target(target_flags)
+            let spell_can_target_widgets = app.client_state.selected_spell_target_mask & 32 != 0
+
+            if spell_can_target_widgets && !target_has_widget_use_target {
+                host.Log.line("[OsrsClient] Widget targeting rejected: target widget lacks WIDGET_USE_TARGET flag")
+                SpellSelectionController.clear_selected_spell(mut app)
+                return true
+            }
+        }
+
+        if is_inventory_item {
+            if app.client_state.is_item_selected == 1 {
+                host.Log.line("[OsrsClient] Item-on-item: '${app.client_state.selected_spell_name}' (slot=${app.client_state.selected_item_slot}, itemId=${app.client_state.selected_item_id}) -> item=$target_item_id, slot=$target_slot")
+                network.server_connection.outgoing.inventory_chat.send_inventory_use_on(mut app, network.server_connection.outgoing.inventory_chat.InventoryUseOnPayload { slot: app.client_state.selected_item_slot, item_id: app.client_state.selected_item_id, target: .Inv { slot: target_slot, item_id: target_item_id } })
+                SpellSelectionController.clear_selected_spell(mut app)
+                app.client_state.clear_item_selection()
+                return true
+            }
+
+            SpellSelectionController.normalize_selected_spell_state(mut app)
+            let selection = match common.spells.build_selected_spell_payload(
+                app.client_state.selected_spell_widget,
+                .Some(app.client_state.selected_spell_child_index),
+                .Some(app.client_state.selected_spell_item_id),
+            ) {
+                .Some(s) => s,
+                .None => {
+                    SpellSelectionController.clear_selected_spell(mut app)
+                    return true
+                }
+            }
+
+            host.Log.line("[OsrsClient] Spell-on-item: spell='${app.client_state.selected_spell_name}' (group=${js.ushr(selection.selected_spell_widget_id, 16)}, child=${selection.selected_spell_child_index}) -> item=$target_item_id, slot=$target_slot")
+
+            if network.server_connection.outgoing.connection_info.is_server_connected(app) {
+                let pkt = game.create_selected_spell_on_widget_packet(
+                    target_widget_uid,
+                    target_slot,
+                    target_item_id,
+                    selection,
+                )
+                network.packet.queue_packet(mut app, pkt)
+            }
+
+            SpellSelectionController.clear_selected_spell(mut app)
+            return true
+        }
+    }
+
+    let option_lower = std.text.lower(event.option.clone() ?? "")
+    let target_item_id: i32 = event.item_id ?? w.item_id
+    let is_inventory_item = target_item_id >= 0 || group_id == 149
+    let is_equipment_item = (group_id == 387 || group_id == 84) && target_item_id >= 0
+
+    if is_equipment_item && (option_lower == "rub" || option_lower == "features") {
+        let payload = WidgetActionClientPayload {
+            widget_id: ((group_id & 65535) << 16) | (child_id & 65535),
+            group_id: group_id,
+            child_id: child_id,
+            option: event.option.clone(),
+            target: event.target.clone(),
+            op_id: event.op_index,
+            sub_op_id: event.op_sub_index,
+            cursor_x: event.cursor_x,
+            cursor_y: event.cursor_y,
+            is_primary: .None,
+            slot: .Some(event.slot ?? w.child_index),
+            item_id: .Some(target_item_id),
+        }
+        network.server_connection.outgoing.widgets.send_widget_action_message(mut app, payload)
+        return true
+    }
+
+    if is_inventory_item && option_lower == "use" {
+        let target_slot: i32 = event.slot ?? w.child_index
+        let container_uid = w.parent_uid
+
+        app.client_state.is_item_selected = 1
+        app.client_state.selected_item_widget = container_uid
+        app.client_state.selected_item_slot = target_slot
+        app.client_state.selected_item_id = target_item_id
+
+        app.client_state.is_spell_selected = true
+        app.client_state.selected_spell_widget = container_uid
+        app.client_state.selected_spell_child_index = target_slot
+        app.client_state.selected_spell_item_id = target_item_id
+        app.client_state.selected_spell_action_name = "Use"
+        app.client_state.selected_spell_name = event.target.clone() ?? w.name.clone() ?? ""
+        app.client_state.spell_target_entered_frame = now_ms_i64().to_i32()
+        app.client_state.selected_spell_target_mask = 63
+
+        host.Log.line("[OsrsClient] Entered item targeting mode: containerUid=$container_uid, slot=$target_slot, itemId=$target_item_id")
+        return true
+    }
+
+    // The bank's inventory panel (bankside, group 15) has its own ops: its op9 is the item's
+    // bank op ("Empty" on a coal bag or fish barrel), which the server handles as a bank op.
+    // Sent as a plain inventory option it would empty into the inventory, or do nothing for
+    // items with no inventory "Empty".
+    if is_inventory_item && group_id != BANK_SIDE_GROUP && is_inventory_item_action(option_lower.clone()) {
+        let target_slot: i32 = event.slot ?? w.child_index
+        let quantity: i32 = if w.item_quantity > 0 { w.item_quantity } else { 1 }
+        host.Log.line("[OsrsClient] Inventory action: ${event.option.clone() ?? ""} on slot=$target_slot, itemId=$target_item_id")
+        network.server_connection.outgoing.inventory_chat.send_inventory_use(mut app, target_slot, target_item_id, quantity, event.option.clone() ?? "")
+        return true
+    }
+
+    let target_verb: std.Option<str> = match w.target_verb.clone() {
+        .Some(v) => .Some(v),
+        .None => w.spell_action_name.clone(),
+    }
+    let is_spellbook_widget = group_id == SPELLBOOK_GROUP && child_id > 0
+    let target_mask = SpellSelectionController.get_widget_target_mask(app, w.uid)
+    let needs_target = target_mask > 0
+
+    let verb_non_empty = match target_verb.clone() {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    if is_spellbook_widget && !needs_target && verb_non_empty &&
+        (w.name.is_some() || w.op_base.is_some() || w.sprite_id >= 0) {
+        let op_id: i32 = match event.op_index {
+            .Some(v) => {
+                if v != 0 {
+                    v
+                } else {
+                    match game.widgets.infer_widget_op_id(mut app, w.uid, event.option.clone()) {
+                        .Some(inferred) => inferred,
+                        .None => 1,
+                    }
+                }
+            }
+            .None => match game.widgets.infer_widget_op_id(mut app, w.uid, event.option.clone()) {
+                .Some(inferred) => inferred,
+                .None => 1,
+            },
+        }
+        let payload = WidgetActionClientPayload {
+            widget_id: ((group_id & 65535) << 16) | (child_id & 65535),
+            group_id: group_id,
+            child_id: child_id,
+            option: .Some(event.option.clone() ?? "Cast"),
+            target: .Some(event.target.clone() ?? w.name.clone() ?? w.op_base.clone() ?? ""),
+            op_id: .Some(op_id),
+            sub_op_id: event.op_sub_index,
+            cursor_x: event.cursor_x,
+            cursor_y: event.cursor_y,
+            is_primary: .None,
+            slot: event.slot,
+            item_id: event.item_id,
+        }
+        network.server_connection.outgoing.widgets.send_widget_action(mut app, payload)
+        return true
+    }
+
+    if target_verb.is_none() && is_spellbook_widget && needs_target {
+        target_verb = .Some("null")
+    }
+
+    match target_verb.clone() {
+        .Some(verb) => {
+            if !verb.is_empty() && needs_target {
+                let selection = SpellSelectionController.resolve_spell_selection_from_widget(
+                    mut app,
+                    w.uid,
+                    w.uid,
+                    spell_widget_child_slot(app, w.uid),
+                    event.item_id ?? -1,
+                )
+
+                if app.client_state.is_spell_selected && app.client_state.selected_spell_widget == selection.widget_id {
+                    host.Log.line("[OsrsClient] Spell widget re-clicked while active, clearing selection: widget=${selection.widget_id}")
+                    SpellSelectionController.clear_selected_spell(mut app)
+                    return true
+                }
+
+                select_widget_target(mut app, event.clone(), selection, verb, target_mask)
+                return true
+            }
+        }
+        .None => {}
+    }
+
+    false
+}
+
+/// The eleventh key slot selects a target; it never performs a mouse click on that target.
+pub fn handle_widget_shortcut_target(mut app: game.App, widget_uid: i32) needs { host.Clock, host.Log, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let w = match app.widget_manager.get_widget_by_uid(widget_uid) {
+        .Some(w) => w.to_owned(),
+        .None => return,
+    }
+    SpellSelectionController.clear_selected_spell(mut app)
+    let widget_id: i32 = match game.widgets.resolve_widget_identifiers(app, widget_uid) {
+        .Some(ids) => ids.widget_id,
+        .None => widget_uid,
+    }
+    let selection = SpellSelectionController.resolve_spell_selection_from_widget(
+        mut app,
+        widget_uid,
+        widget_id,
+        spell_widget_child_slot(app, widget_uid),
+        w.item_id,
+    )
+    let verb = w.target_verb.clone() ?? w.spell_action_name.clone() ?? "null"
+    let mask = SpellSelectionController.get_widget_target_mask(app, widget_uid)
+    let event = game.widgets.WidgetActionEvent {
+        widget_uid: widget_uid,
+        option: .None,
+        target: .None,
+        source: .Shortcut,
+        cursor_x: .None,
+        cursor_y: .None,
+        slot: .None,
+        item_id: .Some(w.item_id),
+        op_index: .None,
+        op_sub_index: .None,
+        press_ended: false,
+    }
+    select_widget_target(mut app, event, selection, verb, mask)
+}
+
+fn select_widget_target(mut app: game.App, event: game.widgets.WidgetActionEvent, spell_selection: SpellSelectionState, target_verb: str, target_mask: i32) needs { host.Clock, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    app.client_state.clear_item_selection()
+    app.inventory.set_selected_slot(.None)
+    app.client_state.is_spell_selected = true
+    app.client_state.selected_spell_widget = spell_selection.widget_id
+    app.client_state.selected_spell_child_index = spell_selection.child_index
+    app.client_state.selected_spell_item_id = spell_selection.item_id
+    app.client_state.selected_spell_action_name = target_verb.clone()
+    let w = match app.widget_manager.get_widget_by_uid(event.widget_uid) {
+        .Some(w) => w,
+        .None => return,
+    }
+    app.client_state.selected_spell_name = w.op_base.clone() ?? w.data_text.clone() ?? w.name.clone() ?? event.target.clone() ?? ""
+    app.client_state.spell_target_entered_frame = now_ms_i64().to_i32()
+    app.client_state.selected_spell_target_mask = target_mask
+
+    host.Log.line("[OsrsClient] Entered spell targeting mode: widget=${spell_selection.widget_id}, verb='$target_verb', name='${app.client_state.selected_spell_name}', group=${js.ushr(spell_selection.widget_id, 16)}, child=${spell_selection.child_index}")
+
+    let info = SelectedSpellInfo {
+        spell_id: spell_selection.child_index,
+        spell_name: app.client_state.selected_spell_name.clone(),
+        spell_level: .Some(1),
+        runes: [],
+        source_widget_uid: event.widget_uid,
+    }
+    SpellSelectionController.set_selected_spell(mut app, .Some(info), event.widget_uid)
+}
+
+// An IF1 close button (buttonType 3, the X sprite on legacy interfaces) closes the open modal, as
+// Esc does, instead of going to the server as a button click. True when it was one.
+pub fn handle_widget_action_close_button(mut app: game.App, event: game.widgets.WidgetActionEvent) -> bool {
+    let w = match app.widget_manager.get_widget_by_uid(event.widget_uid) {
+        .Some(w) => w,
+        .None => return false,
+    }
+    if w.is_if3 != .Some(false) { return false }
+    if w.button_type != 3 { return false }
+    game.widgets.input.close_open_modal(mut app)
+    true
+}
+
+/// Pause/continue button widgets. Returns true when fully handled.
+pub fn handle_widget_action_pause_button(mut app: game.App, event: game.widgets.WidgetActionEvent) -> bool needs { host.Log, host.Clock } {
+    let w = match app.widget_manager.get_widget_by_uid(event.widget_uid) {
+        .Some(w) => w,
+        .None => return false,
+    }
+    let button_text = std.text.lower(strip_tags(w.button_text.clone() ?? ""))
+    let is_continue_button_text = button_text == "continue"
+    let widget_text = std.text.lower(strip_tags(w.text.clone() ?? ""))
+    let has_click_to_continue = std.text.contains(widget_text.clone(), "click") && std.text.contains(widget_text.clone(), "continue")
+
+    let is_pause_button_widget = is_continue_button_text || has_click_to_continue
+    if !is_pause_button_widget { return false }
+
+    let w_uid: i32 = w.uid
+    let w_id: Option<i32> = w.id
+    let w_child_index: i32 = w.child_index
+    let w_file_id: i32 = w.file_id
+    if app.widget_manager.can_send_resume_pause_button(w_uid) {
+        let widget_uid: i32 = w_id ?? w_uid
+        let child_index: i32 = if w_child_index >= 0 {
+            w_child_index
+        } else if w_file_id >= 0 {
+            w_file_id
+        } else {
+            widget_uid & 65535
+        }
+        let pkt = network.packet.create_packet(common.network.ClientPacketId.RESUME_PAUSEBUTTON)
+        pkt.packet_buffer.write_short_add_le(child_index)
+        pkt.packet_buffer.write_int(widget_uid)
+        network.packet.queue_packet(mut app, pkt)
+        app.widget_manager.meslayer_continue_widget_uid = event.widget_uid
+        app.widget_manager.invalidate_widget_render(event.widget_uid, "")
+        host.Log.line("[OsrsClient] Pause button clicked: widget=$widget_uid, childIndex=$child_index, buttonText=$is_continue_button_text, textMatch=$has_click_to_continue")
+    }
+    true
+}

@@ -1,0 +1,436 @@
+// Port of game/highlights/npcHighlightDraw.ts. The original reaches
+// through the client's npcEcs / npcTypeLoader / varManager /
+// entityOverlayManager with optional chaining; the port splits that into
+// the pure NpcHighlightClient trait surface (implemented for game.App at
+// the bottom of this file) and App free fns for the reads that load NPC
+// types (the loader needs host.Cache/Log/Clock and can fail, which the
+// original swallowed with try/catch). The optional widgets argument of
+// retire_npc_highlight folds into delete_npc_overlay.
+namespace game.highlights
+
+const VARBIT_CUTSCENE: i32 = 542
+const VARBIT_NPC_HIGHLIGHT_ENABLED: i32 = 14168
+const VARBIT_NPC_HIGHLIGHT_NAME: i32 = 14169
+const VARBIT_ALL_NPC_NAMES: i32 = 14178
+const VARP_NPC_HIGHLIGHT_TEXT_COLOUR: i32 = 3541
+const VARP_ALL_NPC_NAME_COLOUR: i32 = 3542
+/// Cache structs 318/320/324 param 1230: default NPC highlight and name colour.
+pub const DEFAULT_NPC_HIGHLIGHT_COLOUR: i32 = 0x05f8f8
+const NPC_TILE_SLOT: i32 = 6
+
+/// The client surface the NPC highlight pass reads/writes.
+pub trait NpcHighlightClient {
+    fn highlight_manager(client: Self) -> Option<ModelHighlightManager>
+    /// Drops the NPC index's individual Tag from the npc store.
+    fn remove_npc_highlight_target(mut client: Self, server_id: i32)
+    fn npc_active_ecs_ids(client: Self) -> Vec<i32>
+    fn npc_server_id(client: Self, ecs_id: i32) -> i32
+    fn npc_type_id(client: Self, ecs_id: i32) -> i32
+    /// -1 when the NPC is in a world view of its own.
+    fn npc_world_view_id(client: Self, ecs_id: i32) -> i32
+    fn npc_size(client: Self, ecs_id: i32) -> i32
+    fn npc_level(client: Self, ecs_id: i32) -> i32
+    fn npc_map_id(client: Self, ecs_id: i32) -> i32
+    fn npc_fine_x(client: Self, ecs_id: i32) -> i32
+    fn npc_fine_y(client: Self, ecs_id: i32) -> i32
+    fn varbit(client: Self, id: i32) -> Option<i32>
+    fn varp(client: Self, id: i32) -> Option<i32>
+    fn npc_overlay_id(client: Self, server_id: i32) -> i32
+    fn delete_npc_overlay(mut client: Self, server_id: i32)
+    fn set_npc_overlay_name(mut client: Self, server_id: i32, name: str)
+    fn npc_name_labels(client: Self) -> Vec<NpcNameLabel>
+}
+
+/// One drawn tagged/all-names NPC label (collect_tagged_npc_highlight_names).
+pub struct TaggedNpcName {
+    pub ecs_id: i32,
+    pub server_id: i32,
+    pub text: str,
+    pub color: i32,
+    pub font_id: i32,
+}
+
+pub fn highlight_draws_outline(style: Option<ModelHighlightStyle>) -> bool {
+    match style {
+        .Some(s) => (s.flags & HIGHLIGHT_FLAG_OUTLINE) != 0,
+        .None => false,
+    }
+}
+
+pub fn highlight_draws_tile(style: Option<ModelHighlightStyle>) -> bool {
+    match style {
+        .Some(s) => (s.flags & HIGHLIGHT_FLAG_TILE) != 0,
+        .None => false,
+    }
+}
+
+/// Per-instance style first, then per-type, then group — the original's
+/// ?? chain over the three stores.
+pub fn npc_highlight_style_for<C: NpcHighlightClient + ?Discard>(
+    client: C,
+    server_id: i32,
+    type_id: i32,
+    group_key: str,
+) -> Option<ModelHighlightStyle> {
+    let highlights: ModelHighlightManager = match client.highlight_manager() {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    match highlights.npc.style_for(HighlightKey.Id(server_id)) {
+        .Some(style) => .Some(style),
+        .None => {
+            match highlights.npc_type.style_for(HighlightKey.Id(type_id)) {
+                .Some(style) => .Some(style),
+                .None => highlights.group.style_for(HighlightKey.Text(group_key.clone())),
+            }
+        }
+    }
+}
+
+fn npc_is_tagged<C: NpcHighlightClient + ?Discard>(client: C, server_id: i32, group_key: str) -> bool {
+    let highlights: ModelHighlightManager = match client.highlight_manager() {
+        .Some(m) => m,
+        .None => return false,
+    }
+    highlights.npc.has(game.menu.client_owned_ops.NPC_HIGHLIGHT_SLOT, HighlightKey.Id(server_id), 0) || highlights.group.has(game.menu.client_owned_ops.NPC_HIGHLIGHT_SLOT, HighlightKey.Text(group_key.clone()), 0)
+}
+
+/// Fine coords sit at the actor centre; the footprint starts on the
+/// southwest tile.
+fn npc_southwest_world_tile<C: NpcHighlightClient + ?Discard>(client: C, ecs_id: i32, size: i32) -> (i32, i32) {
+    let map_id: i32 = client.npc_map_id(ecs_id)
+    let map_x: i32 = (map_id >> 8) & 0xff
+    let map_y: i32 = map_id & 0xff
+    let half: i32 = (if size < 1 { 1 } else { size }) * 64
+    (
+        map_x * 64 + ((client.npc_fine_x(ecs_id) - half) >> 7),
+        map_y * 64 + ((client.npc_fine_y(ecs_id) - half) >> 7),
+    )
+}
+
+/// An individual Tag and its name overlay belong to this NPC index's
+/// current actor.
+pub fn retire_npc_highlight<C: NpcHighlightClient + ?Discard>(mut client: C, server_id: i32) {
+    client.remove_npc_highlight_target(server_id)
+    client.delete_npc_overlay(server_id)
+}
+
+/// The transformed NPC type for highlight reads: the base type with its
+/// transform form applied when it has one (the original's
+/// `type.transform(vars, loader) ?? type`). None when the type cannot
+/// load (the original's try/catch around its loader).
+fn load_highlight_npc_type(
+    mut app: game.App,
+    type_id: i32,
+) -> Option<rs.config.npctype.NpcType> needs { host.Cache, host.Log, host.Clock } {
+    let base: rs.config.npctype.NpcType = match try app.npc_type_loader.load_cloned(type_id) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    if base.transforms.is_none() {
+        return .Some(base)
+    }
+    let form_base: rs.config.npctype.NpcType = base.clone()
+    let transformed: Option<rs.config.npctype.NpcType> = match try app.npc_type_loader.load_transformed(mut form_base, app.var_manager) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    match transformed {
+        .Some(form) => .Some(form),
+        .None => .Some(base),
+    }
+}
+
+fn highlight_type_name(type_opt: Option<rs.config.npctype.NpcType>) -> str {
+    match type_opt {
+        .Some(t) => t.name.clone(),
+        .None => "".clone(),
+    }
+}
+
+fn highlight_type_size(type_opt: Option<rs.config.npctype.NpcType>) -> i32 {
+    match type_opt {
+        .Some(t) => t.size,
+        .None => 0,
+    }
+}
+
+fn highlight_group_key(
+    app: game.App,
+    type_opt: Option<rs.config.npctype.NpcType>,
+) -> str {
+    game.menu.client_owned_ops.npc_highlight_group_key(type_opt, app.var_manager)
+}
+
+/// Keep a continuing Tag, and rewrite its overlay text for the actor's
+/// current name.
+pub fn sync_npc_highlight_name(mut app: game.App, server_id: i32) needs { host.Cache, host.Log, host.Clock } {
+    if app.npc_overlay_id(server_id) < 0 {
+        return
+    }
+    let type_id: i32 = -1
+    for ecs_id in app.npc_active_ecs_ids().view_of() {
+        if app.npc_server_id(ecs_id) == server_id {
+            type_id = app.npc_type_id(ecs_id)
+        }
+    }
+    if type_id < 0 {
+        return
+    }
+    let name: str = highlight_type_name(load_highlight_npc_type(mut app, type_id))
+    if !name.is_empty() {
+        app.set_npc_overlay_name(server_id, name)
+    }
+}
+
+fn npc_footprint<C: NpcHighlightClient + ?Discard>(client: C, ecs_id: i32, type_size: i32) -> i32 {
+    let size: i32 = client.npc_size(ecs_id)
+    if size > 0 {
+        return size
+    }
+    if type_size > 0 { type_size } else { 1 }
+}
+
+/// Tiles under tagged NPCs, from cache script 6687's tile flags.
+pub fn collect_npc_highlight_tile_entries(
+    mut app: game.App,
+) -> Vec<TileHighlightRenderEntry> needs { host.Cache, host.Log, host.Clock } {
+    let out: Vec<TileHighlightRenderEntry> = []
+    let highlights: ModelHighlightManager = match app.highlight_manager() {
+        .Some(m) => m,
+        .None => return out,
+    }
+    // The mode varbit gates the pass only when it has been set at all.
+    match app.varbit(VARBIT_NPC_HIGHLIGHT_ENABLED) {
+        .Some(mode) => {
+            if mode != 1 {
+                return out
+            }
+        }
+        .None => {}
+    }
+    for ecs_id in app.npc_active_ecs_ids().view_of() {
+        if app.npc_world_view_id(ecs_id) >= 0 {
+            continue
+        }
+        let type_id: i32 = app.npc_type_id(ecs_id)
+        let server_id: i32 = app.npc_server_id(ecs_id)
+        let highlight_type: Option<rs.config.npctype.NpcType> = load_highlight_npc_type(mut app, type_id)
+        let group_key: str = highlight_group_key(app, highlight_type.clone())
+        let style: ModelHighlightStyle = match npc_highlight_style_for(app, server_id, type_id, group_key.clone()) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if !highlight_draws_tile(.Some(style.clone())) || !npc_is_tagged(app, server_id, group_key.clone()) {
+            continue
+        }
+        let size: i32 = npc_footprint(app, ecs_id, highlight_type_size(highlight_type))
+        let origin: (i32, i32) = npc_southwest_world_tile(app, ecs_id, size)
+        let plane: i32 = app.npc_level(ecs_id)
+        let dx: i32 = 0
+        while dx < size {
+            let dy: i32 = 0
+            while dy < size {
+                out.push(TileHighlightRenderEntry {
+                    x: origin.0 + dx,
+                    y: origin.1 + dy,
+                    plane,
+                    color_rgb: style.color,
+                    fill_alpha: if (style.flags & HIGHLIGHT_FLAG_TILE_FILL) != 0 { style.alpha } else { 0.0 },
+                    always_on_top: true,
+                    thickness: if style.width < 1 { 1 } else { style.width },
+                    flags: style.flags,
+                    slot: NPC_TILE_SLOT,
+                    group: 0,
+                })
+                dy += 1
+            }
+            dx += 1
+        }
+    }
+    out
+}
+
+/// Cache scripts 4181/5329: colour varps store colour+1, and 0 means the
+/// struct default.
+fn varp_colour<C: NpcHighlightClient + ?Discard>(client: C, varp: i32) -> i32 {
+    let raw: i32 = match client.varp(varp) {
+        .Some(v) => v,
+        .None => return DEFAULT_NPC_HIGHLIGHT_COLOUR,
+    }
+    let colour: i32 = raw - 1
+    if colour < 0 { DEFAULT_NPC_HIGHLIGHT_COLOUR } else { colour & 0xffffff }
+}
+
+pub fn npc_highlight_name_colour<C: NpcHighlightClient + ?Discard>(client: C) -> i32 {
+    varp_colour(client, VARP_NPC_HIGHLIGHT_TEXT_COLOUR)
+}
+
+pub fn all_npc_name_colour<C: NpcHighlightClient + ?Discard>(client: C) -> i32 {
+    varp_colour(client, VARP_ALL_NPC_NAME_COLOUR)
+}
+
+/// Cache script 6698: setting 1 is p12_full (495), otherwise b12_full (496).
+pub fn npc_name_font_id(setting: i32) -> i32 {
+    if setting == 1 { ui.FONT_PLAIN_12 } else { ui.FONT_BOLD_12 }
+}
+
+pub fn npc_highlight_name_font_id<C: NpcHighlightClient + ?Discard>(client: C) -> i32 {
+    npc_name_font_id(client.varbit(VARBIT_NPC_HIGHLIGHT_NAME) ?? 0)
+}
+
+fn varbit_or_zero<C: NpcHighlightClient + ?Discard>(client: C, id: i32) -> i32 {
+    client.varbit(id) ?? 0
+}
+
+/// Names cache script 6698 would draw: tagged NPCs while Display name is
+/// on, or every visible NPC while Display all NPC names is on. Cutscene
+/// varbit 542 hides them.
+pub fn collect_tagged_npc_highlight_names(
+    mut app: game.App,
+) -> Vec<TaggedNpcName> needs { host.Cache, host.Log, host.Clock } {
+    let out: Vec<TaggedNpcName> = []
+    if varbit_or_zero(app, VARBIT_CUTSCENE) == 1 {
+        return out
+    }
+    let overlay_texts: std.Map<i32, NpcNameLabel> = std.Map.new()
+    for label in app.npc_name_labels().view_of() {
+        if !label.text.is_empty() {
+            overlay_texts.insert(label.npc_uid, label.clone())
+        }
+    }
+    let highlight_on: bool = varbit_or_zero(app, VARBIT_NPC_HIGHLIGHT_ENABLED) == 1
+    let tagged_name: i32 = varbit_or_zero(app, VARBIT_NPC_HIGHLIGHT_NAME)
+    let all_names: i32 = varbit_or_zero(app, VARBIT_ALL_NPC_NAMES)
+    let tagged_colour: i32 = npc_highlight_name_colour(app)
+    let all_colour: i32 = all_npc_name_colour(app)
+    for ecs_id in app.npc_active_ecs_ids().view_of() {
+        let server_id: i32 = app.npc_server_id(ecs_id)
+        let type_id: i32 = app.npc_type_id(ecs_id)
+        let highlight_type: Option<rs.config.npctype.NpcType> = load_highlight_npc_type(mut app, type_id)
+        let group_key: str = highlight_group_key(app, highlight_type.clone())
+        let tagged: bool = highlight_on && npc_is_tagged(app, server_id, group_key.clone())
+        let current_name: str = highlight_type_name(highlight_type)
+        match overlay_texts.lookup(server_id) {
+            .Some(overlay) => {
+                if (tagged && tagged_name > 0) || all_names > 0 {
+                    // Overlay text is written at Tag time. A later type
+                    // change keeps the Tag, so the drawn label follows the
+                    // actor's current display name.
+                    let text: str = if !current_name.is_empty() { current_name.clone() } else { overlay.text.clone() }
+                    if !text.is_empty() {
+                        out.push(TaggedNpcName {
+                            ecs_id: ecs_id,
+                            server_id: server_id,
+                            text: text,
+                            color: overlay.color,
+                            font_id: if overlay.font_id > 0 { overlay.font_id } else { ui.FONT_PLAIN_12 },
+                        })
+                        continue
+                    }
+                }
+            }
+            .None => {}
+        }
+        let color_font: (i32, i32) = if tagged && tagged_name > 0 {
+            (tagged_colour, npc_name_font_id(tagged_name))
+        } else if all_names > 0 {
+            (all_colour, npc_name_font_id(all_names))
+        } else {
+            continue
+        }
+        if !current_name.is_empty() {
+            out.push(TaggedNpcName {
+                ecs_id: ecs_id,
+                server_id: server_id,
+                text: current_name,
+                color: color_font.0,
+                font_id: color_font.1,
+            })
+        }
+    }
+    out
+}
+
+/// Native tile entries plus the NPC highlight tiles: the original's
+/// reference-or-concat (an empty side returns the other side untouched).
+pub fn merge_tile_highlight_entries(
+    move native: Vec<TileHighlightRenderEntry>,
+    move extra: Vec<TileHighlightRenderEntry>,
+) -> Vec<TileHighlightRenderEntry> {
+    if extra.is_empty() {
+        return native
+    }
+    if native.is_empty() {
+        return extra
+    }
+    let merged: Vec<TileHighlightRenderEntry> = native
+    for entry in extra.view_of() {
+        merged.push(entry.clone())
+    }
+    merged
+}
+
+// --- game.App implementation of the pure trait surface ---
+//
+// The App fields are the original's client.npcEcs / varManager /
+// entityOverlayManager / modelHighlightManager (app.model_highlight_manager,
+// app.entity_overlay_manager, app.var_manager, app.npc_ecs). Overlay
+// deletes/names also take the widget manager, a disjoint App field. The
+// NPC-type reads stay out of the trait (the loader's needs/fails) — see
+// load_highlight_npc_type above. Note app.npc_ecs is declared
+// game.ecs.NpcGraphicsEcs; the getter names below are NpcEcs's, which the
+// graphics ECS mirrors.
+impl NpcHighlightClient for game.App {
+    fn highlight_manager(client: game.App) -> Option<ModelHighlightManager> {
+        .Some(client.model_highlight_manager.clone())
+    }
+    fn remove_npc_highlight_target(mut client: game.App, server_id: i32) {
+        client.model_highlight_manager.npc.remove_target(HighlightKey.Id(server_id))
+    }
+    fn npc_active_ecs_ids(client: game.App) -> Vec<i32> {
+        client.npc_ecs.get_all_active_ids()
+    }
+    fn npc_server_id(client: game.App, ecs_id: i32) -> i32 {
+        client.npc_ecs.get_server_id(ecs_id)
+    }
+    fn npc_type_id(client: game.App, ecs_id: i32) -> i32 {
+        client.npc_ecs.get_npc_type_id(ecs_id)
+    }
+    fn npc_world_view_id(client: game.App, ecs_id: i32) -> i32 {
+        client.npc_ecs.get_world_view_id(ecs_id)
+    }
+    fn npc_size(client: game.App, ecs_id: i32) -> i32 {
+        client.npc_ecs.get_size(ecs_id)
+    }
+    fn npc_level(client: game.App, ecs_id: i32) -> i32 {
+        client.npc_ecs.get_level(ecs_id)
+    }
+    fn npc_map_id(client: game.App, ecs_id: i32) -> i32 {
+        client.npc_ecs.get_map_id(ecs_id)
+    }
+    fn npc_fine_x(client: game.App, ecs_id: i32) -> i32 {
+        client.npc_ecs.get_x(ecs_id)
+    }
+    fn npc_fine_y(client: game.App, ecs_id: i32) -> i32 {
+        client.npc_ecs.get_y(ecs_id)
+    }
+    fn varbit(client: game.App, id: i32) -> Option<i32> {
+        .Some(client.var_manager.get_varbit(id))
+    }
+    fn varp(client: game.App, id: i32) -> Option<i32> {
+        .Some(client.var_manager.get_varp(id))
+    }
+    fn npc_overlay_id(client: game.App, server_id: i32) -> i32 {
+        client.entity_overlay_manager.get_npc(server_id)
+    }
+    fn delete_npc_overlay(mut client: game.App, server_id: i32) {
+        client.entity_overlay_manager.delete_npc(server_id, mut client.widget_manager)
+    }
+    fn set_npc_overlay_name(mut client: game.App, server_id: i32, name: str) {
+        client.entity_overlay_manager.set_npc_name(server_id, name, mut client.widget_manager)
+    }
+    fn npc_name_labels(client: game.App) -> Vec<NpcNameLabel> {
+        client.entity_overlay_manager.npc_name_labels()
+    }
+}

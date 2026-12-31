@@ -1,0 +1,314 @@
+namespace game.world_map
+
+/// Client-side world map state: the tile image cache, drag/click input,
+/// rendered icons and composite textures. The map's areas and zoom live in
+/// `app.world_map_state` (`rs.map.WorldMapState`, shared with the CS2 VM).
+pub struct WorldMapController {
+    pub input: WorldMapInputState = WorldMapInputState {}
+    pub world_map_image_tiles: std.OrderedMap<i32, WorldMapImageTile> = std.OrderedMap.new()
+    pub world_map_image_bytes: i64 = 0
+    pub world_map_image_access: std.Map<i32, f64> = std.Map.new()
+    pub world_map_image_drawn_at: std.Map<i32, f64> = std.Map.new()
+    pub pending_world_map_image_ids: std.Set<i32> = std.Set.new()
+    pub failed_world_map_image_ids: std.OrderedMap<i32, f64> = std.OrderedMap.new()
+    pub retained_world_map_image_ids: std.Set<i32> = std.Set.new()
+    pub world_map_image_request_viewport_key: str = ""
+    pub world_map_image_request_epoch: i32 = 0
+    pub world_map_image_cache_epoch: i32 = 0
+    pub tile_epoch: i32 = 0
+    pub tile_serial: i32 = 0
+    pub pending_tile_jobs: std.Map<i32, PendingTileJob> = std.Map.new()
+    pub world_map_icon_cache: std.Map<i32, Option<Vec<render.loader.MinimapIcon>>> = std.Map.new()
+    pub world_map_icon_cache_area_id: i32 = -2
+    pub world_map_widget_uid: i32 = -1
+    pub rendered_world_map_icons: Vec<WorldMapRenderedIcon> = []
+    pub hovered_world_map_icons: std.OrderedMap<str, WorldMapRenderedIcon> = std.OrderedMap.new()
+    pub world_map_viewport: Option<WorldMapViewport> = .None
+    pub composite_textures: WorldMapCompositeTextures = WorldMapCompositeTextures.new()
+    pub pending_texture_evictions: Vec<str> = []
+    pub render_cache_generation: i32 = 0
+    pub is_touch_device: bool = false
+    pub renderer_ready: bool = false
+}
+
+pub fn WorldMapController.new() -> WorldMapController {
+    WorldMapController {}
+}
+
+fn clear_composite_textures(mut controller: WorldMapController) {
+    controller.composite_textures.generation = wrap_one(controller.composite_textures.generation)
+    for entry in controller.composite_textures.loaded.entries() {
+        let (_area_id, tex_opt) = entry
+        match tex_opt {
+            .Some(tex) => controller.pending_texture_evictions.push(tex.key.clone()),
+            .None => {},
+        }
+    }
+    controller.composite_textures.loaded.clear()
+    controller.composite_textures.pending.clear()
+    controller.composite_textures.pending_generation.clear()
+    controller.composite_textures.next_attempt.clear()
+    controller.composite_textures.missing_since.clear()
+}
+
+pub fn WorldMapController.set_world_map_state(mut app: game.App, move state: rs.map.WorldMapState) needs { host.Jobs } {
+    clear_world_map_images(mut app.world_map, mut app.world_map_state, mut app.worker_pool, mut app.widget_manager)
+    clear_composite_textures(mut app.world_map)
+    let loader_clone: Option<rs.config.meltype.MapElementTypeLoader> = match app.map_element_type_loader.take() {
+        .Some(loader) => {
+            let cloned = loader.clone()
+            app.map_element_type_loader = .Some(loader)
+            std.Option.Some(cloned)
+        },
+        .None => std.Option.None,
+    }
+    app.world_map_state = state
+    app.world_map_state.set_element_metadata_resolver(loader_clone)
+    clear_world_map_icon_cache(mut app.world_map, app.world_map_state)
+    app.world_map.render_cache_generation = wrap_one(app.world_map.render_cache_generation)
+    reset_world_map_drag(mut app.world_map.input)
+    reset_world_map_click(mut app.world_map.input)
+    app.world_map.input.pending_world_map_drag_display = .None
+}
+
+pub fn WorldMapController.init_archive_renderer(mut app: game.App) needs { host.Jobs, host.Dom } {
+    app.world_map.is_touch_device = host.Dom.max_touch_points() != 0 || host.Dom.has_touch_start()
+    cancel_tile_loads(mut app.world_map, mut app.worker_pool, true)
+    app.world_map.renderer_ready = true
+}
+
+pub fn WorldMapController.set_rendered_world_map_icons(mut controller: WorldMapController, move icons: Vec<WorldMapRenderedIcon>) {
+    controller.rendered_world_map_icons = icons
+}
+
+pub fn WorldMapController.set_world_map_viewport(mut controller: WorldMapController, viewport: Option<WorldMapViewport>) {
+    controller.world_map_viewport = viewport
+}
+
+/// Texture keys whose GPU textures are to be dropped, drained by the
+/// widgets overlay (which owns the renderer) once per frame.
+pub fn WorldMapController.take_pending_texture_evictions(mut controller: WorldMapController) -> Vec<str> {
+    let out = controller.pending_texture_evictions.clone()
+    controller.pending_texture_evictions.clear()
+    out
+}
+
+pub fn game.App.world_map_render_cache_generation(app: game.App) -> i32 {
+    app.world_map.render_cache_generation
+}
+
+pub fn WorldMapController.get_world_map_image_tile(mut app: game.App, map_x: i32, map_y: i32, level: i32, access_priority: f64) -> Option<WorldMapImageTile> needs { host.Jobs, host.Clock } {
+    if map_x < 0 || map_y < 0 || map_x >= MAX_MAP_X || map_y >= MAX_MAP_Y { return .None }
+    get_world_map_image_source_internal(mut app.world_map, mut app.world_map_state, mut app.worker_pool, map_x, map_y, level, access_priority, false, host.Clock.now_ms())
+}
+
+pub fn WorldMapController.get_world_map_image_source(mut app: game.App, map_x: i32, map_y: i32, level: i32, access_priority: f64) -> Option<WorldMapImageTile> needs { host.Jobs, host.Clock } {
+    if map_x < 0 || map_y < 0 || map_x >= MAX_MAP_X || map_y >= MAX_MAP_Y { return .None }
+    get_world_map_image_source_internal(mut app.world_map, mut app.world_map_state, mut app.worker_pool, map_x, map_y, level, access_priority, true, host.Clock.now_ms())
+}
+
+pub fn WorldMapController.mark_world_map_image_texture_uploaded(mut controller: WorldMapController, key: str) {
+    for id in controller.world_map_image_tiles.keys() {
+        match controller.world_map_image_tiles.get_cloned(id) {
+            .Some(tile) => {
+                if tile.key == key {
+                    let cleared = WorldMapImageTile { key: tile.key.clone(), pixels: .None, width: tile.width, height: tile.height, bytes: tile.bytes }
+                    controller.world_map_image_tiles.insert(id, cleared)
+                    return
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+/// Uploads a tile's texture: from its RGBA while held, else the texture
+/// already cached under its key.
+pub fn upload_world_map_image_texture(mut glr: widgets.gl.GlRenderer, tile: WorldMapImageTile) -> Option<widgets.gl.Texture> needs { gl.Gl } {
+    match tile.pixels {
+        .Some(pixels) => .Some(glr.create_texture_from_rgba_pixels(tile.key.clone(), pixels.view_of(), tile.width, tile.height)),
+        .None => widgets.gl.TextureCache.get_texture_by_key(glr, tile.key.clone()),
+    }
+}
+
+pub fn WorldMapController.get_world_map_composite_texture(mut app: game.App) -> Option<view WorldMapCompositeTexture> from { app } needs { host.Cache, host.Images, host.Clock } {
+    let .Some(area) = app.world_map_state.current_area.clone() else { return .None }
+    let area_id = area.id
+    match app.world_map.composite_textures.loaded.get_view(area_id) {
+        .Some(slot) => {
+            match slot {
+                .Some(tex) => return .Some(tex),
+                .None => return .None,
+            }
+        },
+        .None => {},
+    }
+    if app.world_map.composite_textures.pending.contains(area_id) { return .None }
+    let now = host.Clock.now_ms()
+    match app.world_map.composite_textures.next_attempt.get_cloned(area_id) {
+        .Some(at) => {
+            if now < at { return .None }
+        },
+        .None => {},
+    }
+    app.world_map.composite_textures.attempt(app.cache_system, area_id, area.internal_name, now)
+    .None
+}
+
+/// A browser image decode finished: stores the composite when it is one of
+/// ours. Returns whether the completion was ours.
+pub fn WorldMapController.image_done(mut app: game.App, req: i32, width: i32, height: i32, rgba: [u8]) -> bool needs { host.Clock, host.Log } {
+    let generation = match app.world_map.composite_textures.pending_generation.get_cloned(req) {
+        .Some(g) => g,
+        .None => return false,
+    }
+    app.world_map.composite_textures.pending_generation.remove(req)
+    let area_id: i32 = -1
+    for entry in app.world_map.composite_textures.pending.entries() {
+        if entry.1 == req { area_id = entry.0 }
+    }
+    if area_id < 0 { return true }
+    app.world_map.composite_textures.pending.remove(area_id)
+    if generation != app.world_map.composite_textures.generation { return true }
+    let need = world_map_rgba_len(width, height)
+    let valid = need is .Some(n) && rgba.len().to_i64() >= n.to_i64()
+    if valid {
+        let key = "worldmap-composite:${area_id}:${generation}"
+        let texture = WorldMapCompositeTexture { key, pixels: rgba.to_vec(), width, height }
+        app.world_map.composite_textures.loaded.insert(area_id, .Some(texture))
+        repaint_world_map_widget(mut app.world_map, mut app.widget_manager)
+    } else {
+        host.Log.line("[WorldMapController] composite texture decode failed area=${area_id}")
+        let now = host.Clock.now_ms()
+        app.world_map.composite_textures.next_attempt.insert(area_id, now + 2500.0)
+    }
+    true
+}
+
+/// Settles finished tile jobs into the image cache. Returns true when any
+/// job settled (the caller invalidates the widgets then).
+pub fn WorldMapController.process_pending_tile_results(mut app: game.App) -> bool needs { host.Jobs, host.Clock, host.Log } {
+    let now = host.Clock.now_ms()
+    let settled = false
+    for job_id in app.world_map.pending_tile_jobs.keys() {
+        let result: Option<Result<game.world_map.WorldMapDecodedResult, str>> = match move app.worker_pool {
+            .Some(p) => {
+                let r = p.take_world_map_tile(job_id)
+                app.worker_pool = .Some(p)
+                r
+            },
+            .None => {
+                app.worker_pool = .None
+                .None
+            },
+        }
+        match result {
+            .None => {},
+            .Some(outcome) => {
+                let job = match app.world_map.pending_tile_jobs.remove(job_id) {
+                    .Some(j) => j,
+                    .None => continue,
+                }
+                settled = true
+                if job.cache_epoch == app.world_map.world_map_image_cache_epoch && job.request_epoch == app.world_map.world_map_image_request_epoch {
+                    app.world_map.pending_world_map_image_ids.remove(job.map_id)
+                }
+                match outcome {
+                    .Ok(decoded) => {
+                        let need = world_map_rgba_len(decoded.width, decoded.height)
+                        let valid = need is .Some(n) && decoded.pixels.len().to_i64() >= n.to_i64()
+                        if valid {
+                            let WorldMapDecodedResult { pixels, width, height, icons: reply_icons } = decoded
+                            let icons: Vec<rs.map.TileIconInput> = []
+                            for icon in reply_icons {
+                                if is_world_map_image_icon(icon) { icons.push(tile_icon_input(icon)) }
+                            }
+                            set_world_map_image_tile(mut app.world_map, mut app.world_map_state, mut app.widget_manager, job.map_x, job.map_y, move pixels, width, height, job.level, icons, now)
+                        } else {
+                            remember_failed_world_map_image(mut app.world_map, job.map_id, now)
+                        }
+                    },
+                    .Err(err) => {
+                        host.Log.line("[WorldMapController] world map tile job $job_id failed: $err")
+                        remember_failed_world_map_image(mut app.world_map, job.map_id, now)
+                    },
+                }
+            },
+        }
+    }
+    settled
+}
+
+pub fn WorldMapController.get_world_map_icons(mut app: game.App, map_x: i32, map_y: i32, level: i32) -> Option<[render.loader.MinimapIcon]> from { app } needs { host.Cache, host.Log, host.Clock } {
+    get_world_map_icons(mut app, map_x, map_y, level)
+}
+
+pub fn WorldMapController.retain_world_map_image_tiles(mut app: game.App, tiles: [WorldMapRetainTile]) {
+    retain_world_map_image_tiles(mut app.world_map, mut app.world_map_state, tiles)
+}
+
+pub fn WorldMapController.prefetch_world_map_image_tiles(mut app: game.App, tiles: [WorldMapRetainTile]) needs { host.Jobs, host.Clock } {
+    prefetch_world_map_image_tiles(mut app.world_map, mut app.world_map_state, mut app.worker_pool, tiles, host.Clock.now_ms())
+}
+
+pub fn WorldMapController.clear_world_map_images(mut app: game.App) needs { host.Jobs } {
+    clear_world_map_images(mut app.world_map, mut app.world_map_state, mut app.worker_pool, mut app.widget_manager)
+}
+
+pub fn WorldMapController.update_world_map_icon_hover(mut app: game.App, screen_x: f64, screen_y: f64) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    update_world_map_icon_hover(mut app, screen_x, screen_y)
+}
+
+pub fn WorldMapController.get_world_map_menu_entries_at(mut app: game.App, screen_x: f64, screen_y: f64) -> Vec<ui.menu.SimpleMenuEntry> needs { host.Cache, host.Log, host.Clock } {
+    get_world_map_menu_entries_at(mut app, screen_x, screen_y)
+}
+
+/// The world tile drawn at a screen position on the map.
+pub fn WorldMapController.get_world_map_point_at(app: game.App, screen_x: f64, screen_y: f64) -> Option<rs.map.WorldMapCoord> {
+    let view = match app.world_map.world_map_viewport {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !is_in_world_map_viewport(.Some(view), js.to_int32(screen_x), js.to_int32(screen_y)) { return .None }
+    let .Some(area) = app.world_map_state.current_area.clone() else { return .None }
+    if view.pixels_per_tile_x <= 0.0 || view.pixels_per_tile_y <= 0.0 { return .None }
+    let display_x = floor_to_i32(view.display_x.to_f64() + (screen_x - (view.x.to_f64() + view.width.to_f64() / 2.0)) / view.pixels_per_tile_x)
+    let display_y = floor_to_i32(view.display_y.to_f64() - (screen_y - (view.y.to_f64() + view.height.to_f64() / 2.0)) / view.pixels_per_tile_y)
+    area.coord(display_x, display_y)
+}
+
+fn send_world_map_click(mut app: game.App, coord: rs.map.WorldMapCoord) {
+    if !network.server_connection.outgoing.connection_info.is_server_connected(app) { return }
+    let pkt = network.packet.create_packet(common.network.ClientPacketId.WORLD_MAP_CLICK)
+    pkt.packet_buffer.write_int_ime(rs.map.pack_world_map_coord(coord))
+    network.packet.queue_packet(mut app, move pkt)
+}
+
+pub fn WorldMapController.handle_world_map_drag_input(mut app: game.App, hits: [i32], mouse_x: f64, mouse_y: f64, is_new_click: bool, is_holding: bool) -> bool needs { host.Clock } {
+    let now = host.Clock.now_ms()
+    let (panning, coord) = handle_world_map_drag_input(mut app.world_map.input, app.world_map_state, app.widget_manager, mut app.text_templates, hits, mouse_x, mouse_y, is_new_click, is_holding, now)
+    match coord {
+        .Some(c) => send_world_map_click(mut app, c),
+        .None => {},
+    }
+    panning
+}
+
+pub fn WorldMapController.apply_pending_world_map_drag(mut app: game.App) -> bool {
+    let changed = apply_pending_world_map_drag(mut app.world_map.input, mut app.world_map_state)
+    if changed { app.widget_manager.invalidate_all() }
+    changed
+}
+
+pub fn WorldMapController.cycle(mut app: game.App) -> bool {
+    app.world_map_state.cycle()
+}
+
+pub fn WorldMapController.has_pending_images(app: game.App) -> bool {
+    if app.world_map.pending_world_map_image_ids.len() > 0u64 { return true }
+    if app.world_map.pending_tile_jobs.len() > 0u64 { return true }
+    match app.worker_pool {
+        .Some(p) => p.pending_world_map_tiles() > 0,
+        .None => false,
+    }
+}

@@ -1,0 +1,329 @@
+namespace game.movement
+
+/// A server NPC movement update: the shared movement fields plus the NPC's
+/// local scene coordinates (or the map base they derive from).
+pub struct NpcMovementUpdate {
+    pub server_id: i32 = 0
+    pub ecs_index: i32 = 0
+    pub sub_x: Option<i32> = .None
+    pub sub_y: Option<i32> = .None
+    pub x: Option<i32> = .None
+    pub y: Option<i32> = .None
+    pub level: i32 = 0
+    pub running: Option<bool> = .None
+    pub moved: Option<bool> = .None
+    pub snap: Option<bool> = .None
+    pub rotation: Option<i32> = .None
+    pub orientation: Option<i32> = .None
+    pub turned: Option<bool> = .None
+    pub seq: Option<i32> = .None
+    pub directions: Option<Vec<i32>> = .None
+    pub traversals: Option<Vec<i32>> = .None
+    pub local_x: i32 = 0
+    pub local_y: i32 = 0
+    pub map_base_x: i32 = 0
+    pub map_base_y: i32 = 0
+    pub queue_absolute_walk: bool = false
+}
+
+/// Stateless NPC movement applier: all authoritative state lives in NpcEcs.
+pub struct NpcMovementSync {
+}
+
+pub fn NpcMovementSync.new() -> NpcMovementSync {
+    NpcMovementSync {}
+}
+
+/// Apply one server NPC update: resolve the destination tile, build the
+/// path, and enqueue its steps (or teleport). Returns the path and whether
+/// the NPC teleported. `update` is rewritten with the resolved sub-tile
+/// position, as in the original.
+@overflow(wrap)
+pub fn NpcMovementSync.apply_npc_update(
+    mut s: NpcMovementSync,
+    mut npc_ecs: game.ecs.NpcEcs,
+    mut update: NpcMovementUpdate,
+    force_immediate_rotation: bool = false,
+) -> (MovementPath, bool) needs { host.Cache, host.Log, host.Clock } {
+    let ecs_index = update.ecs_index
+    let directions: Vec<i32> = match update.directions {
+        .Some(ds) => {
+            let mapped: Vec<i32> = []
+            for d in ds.view_of() {
+                mapped.push(d & 7)
+            }
+            mapped
+        }
+        .None => [],
+    }
+    let traversals: Vec<i32> = match update.traversals {
+        .Some(ts) => {
+            let mapped: Vec<i32> = []
+            for t in ts.view_of() {
+                mapped.push(t & 3)
+            }
+            mapped
+        }
+        .None => [],
+    }
+    let existing_state = npc_ecs.get_server_state(ecs_index)
+    let from_tile: Option<TileCoord> = match existing_state {
+        .Some(st) => .Some(TileCoord { x: st.tile_x, y: st.tile_y }),
+        .None => .None,
+    }
+    let forced_teleport = match existing_state {
+        .Some(_) => update.snap ?? false,
+        .None => true,
+    }
+    let npc_size = std.num.max(1, npc_ecs.get_size(ecs_index))
+    let center_offset = js.shl(npc_size, 6)
+
+    let resolved_sub_x = match update.sub_x {
+        .Some(v) => v,
+        .None => match existing_state {
+            .Some(st) => st.sub_x,
+            .None => update.local_x + update.map_base_x,
+        },
+    }
+    let resolved_sub_y = match update.sub_y {
+        .Some(v) => v,
+        .None => match existing_state {
+            .Some(st) => st.sub_y,
+            .None => update.local_y + update.map_base_y,
+        },
+    }
+    let resolved_tile_x: Option<i32> = .None
+    let resolved_tile_y: Option<i32> = .None
+
+    // With explicit movement directions, apply them to the prior tile.
+    if !directions.is_empty() && from_tile.is_some() && !forced_teleport {
+        let curr_x = match from_tile {
+            .Some(t) => t.x,
+            .None => 0,
+        }
+        let curr_y = match from_tile {
+            .Some(t) => t.y,
+            .None => 0,
+        }
+        for d in directions.view_of() {
+            let dir = match common.MovementDirection.from_value(d) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let delta = common.direction_to_delta(dir)
+            curr_x += delta.dx
+            curr_y += delta.dy
+        }
+        resolved_tile_x = .Some(curr_x)
+        resolved_tile_y = .Some(curr_y)
+        resolved_sub_x = js.shl(curr_x, 7) + center_offset
+        resolved_sub_y = js.shl(curr_y, 7) + center_offset
+    }
+
+    update.sub_x = .Some(resolved_sub_x)
+    update.sub_y = .Some(resolved_sub_y)
+
+    // pathX/pathY are in tile coords (south-west tile for size>1); subX/subY
+    // include a center offset, so sub >> 7 is not the same tile for size>1.
+    let tile_x = match resolved_tile_x {
+        .Some(v) => v,
+        .None => js.sar(resolved_sub_x - center_offset, 7),
+    }
+    let tile_y = match resolved_tile_y {
+        .Some(v) => v,
+        .None => js.sar(resolved_sub_y - center_offset, 7),
+    }
+    let effective_from_tile = match from_tile {
+        .Some(t) => t,
+        .None => TileCoord { x: tile_x, y: tile_y },
+    }
+
+    let path = MovementPath.new(effective_from_tile, effective_from_tile, [], false)
+    if !directions.is_empty() && !forced_teleport {
+        let steps: Vec<MovementStep> = []
+        let curr_x = effective_from_tile.x
+        let curr_y = effective_from_tile.y
+        let i: u64 = 0
+        while i < directions.len() {
+            let dir_index = i
+            let dir_value = directions[i]
+            i += 1
+            let direction = match common.MovementDirection.from_value(dir_value) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let delta = common.direction_to_delta(direction)
+            curr_x += delta.dx
+            curr_y += delta.dy
+            let traversal = if dir_index < traversals.len() { traversals[dir_index] } else { 1 }
+            steps.push(MovementStep {
+                tile: TileCoord { x: curr_x, y: curr_y },
+                direction,
+                run: traversal == 2,
+                traversal: .Some(traversal),
+                turn: false,
+            })
+        }
+        path = MovementPath.new(effective_from_tile, TileCoord { x: curr_x, y: curr_y }, steps, false)
+    } else {
+        let to_tile = TileCoord { x: tile_x, y: tile_y }
+        let dx = to_tile.x - effective_from_tile.x
+        let dy = to_tile.y - effective_from_tile.y
+        let chebyshev = std.num.max(if dx < 0 { -dx } else { dx }, if dy < 0 { -dy } else { dy })
+        if !forced_teleport && update.queue_absolute_walk && chebyshev > 0 {
+            // Near-range add/update queues one walk target to the destination.
+            let direction = common.delta_to_direction(npc_sign_i32(dx), npc_sign_i32(dy))
+            match direction {
+                .Some(dir) => {
+                    path = MovementPath.new(
+                        effective_from_tile,
+                        to_tile,
+                        [MovementStep {
+                            tile: to_tile,
+                            direction: dir,
+                            run: false,
+                            traversal: .Some(1),
+                            turn: false,
+                        }],
+                        false,
+                    )
+                }
+                .None => {
+                    path = MovementPath.new(effective_from_tile, to_tile, [], true)
+                }
+            }
+        } else {
+            // Direction-less corrections do not synthesize routes: they snap
+            // to the authoritative coordinates (teleport/reset-path).
+            path = MovementPath.new(effective_from_tile, to_tile, [], !forced_teleport && chebyshev > 0)
+        }
+    }
+
+    let fallback_orientation = npc_ecs.get_target_rot(ecs_index)
+    apply_npc_path(mut npc_ecs, ecs_index, path.clone(), update.clone(), forced_teleport, force_immediate_rotation, fallback_orientation)
+    let teleported = forced_teleport || path.is_teleport
+    (path, teleported)
+}
+
+@overflow(wrap)
+fn apply_npc_path(
+    mut npc_ecs: game.ecs.NpcEcs,
+    ecs_index: i32,
+    path: MovementPath,
+    update: NpcMovementUpdate,
+    force_teleport: bool,
+    force_immediate_rotation: bool,
+    fallback_orientation: i32,
+) needs { host.Cache, host.Log, host.Clock } {
+    if !(ecs_index >= 0) {
+        return
+    }
+    let teleported = path.is_teleport || force_teleport
+    if teleported {
+        let npc_size = std.num.max(1, npc_ecs.get_size(ecs_index))
+        let center_offset = js.shl(npc_size, 6)
+        let world_x = js.shl(path.to.x, 7) + center_offset
+        let world_y = js.shl(path.to.y, 7) + center_offset
+        let local_x = world_x - update.map_base_x
+        let local_y = world_y - update.map_base_y
+        npc_ecs.set_xy(ecs_index, local_x, local_y)
+        npc_ecs.set_target_xy(ecs_index, local_x, local_y)
+        npc_ecs.clear_server_path(ecs_index)
+        npc_ecs.clear_step_queue(ecs_index)
+        npc_ecs.set_walking(ecs_index, false)
+    } else if path.step_count() > 0 {
+        // Do not discard in-flight steps; consume the oldest pending first.
+        let npc_size = std.num.max(1, npc_ecs.get_size(ecs_index))
+        let center_offset = js.shl(npc_size, 6)
+        for step in path.steps.view_of() {
+            let world_x = js.shl(step.tile.x, 7) + center_offset
+            let world_y = js.shl(step.tile.y, 7) + center_offset
+            let local_x = world_x - update.map_base_x
+            let local_y = world_y - update.map_base_y
+            let traversal = match step.traversal {
+                .Some(t) => t,
+                .None => {
+                    if step.run { 2 } else { 1 }
+                }
+            }
+            // Walk: 4 sub-tile units/tick, run: 8, crawl: 2.
+            let speed = if traversal == 2 { 8 } else if traversal == 0 { 2 } else { 4 }
+            npc_ecs.enqueue_step(ecs_index, local_x, local_y, speed)
+        }
+    }
+
+    npc_ecs.set_server_state(ecs_index, game.ecs.NpcServerState {
+        sub_x: match update.sub_x {
+            .Some(v) => v,
+            .None => 0,
+        },
+        sub_y: match update.sub_y {
+            .Some(v) => v,
+            .None => 0,
+        },
+        tile_x: path.to.x,
+        tile_y: path.to.y,
+        plane: update.level,
+    })
+
+    let next_step: Option<MovementStep> = if path.steps.is_empty() {
+        .None
+    } else {
+        .Some(path.steps[0].clone())
+    }
+    let path_orientation: Option<i32> = if !teleported && next_step.is_some() {
+        .None
+    } else {
+        match next_step {
+            .Some(step) => .Some(common.direction_to_orientation(step.direction)),
+            .None => .None,
+        }
+    }
+    let orientation = resolve_orientation(update.orientation, update.rotation, path_orientation, update.turned ?? false, fallback_orientation)
+    match orientation {
+        .Some(rot) => {
+            // Do not switch facing to an upcoming segment the moment the
+            // packet arrives; normal walking lets the active segment take
+            // over as movement begins.
+            npc_ecs.set_target_rot(ecs_index, rot)
+            if (force_immediate_rotation || teleported) && npc_ecs.get_rotation_speed(ecs_index) != 0 {
+                npc_ecs.set_rotation(ecs_index, rot)
+            }
+        }
+        .None => {}
+    }
+}
+
+fn resolve_orientation(
+    orientation: Option<i32>,
+    rotation: Option<i32>,
+    path_orientation: Option<i32>,
+    turned: bool,
+    fallback: i32,
+) -> Option<i32> {
+    match orientation {
+        .Some(v) => return .Some(v & 2047),
+        .None => {}
+    }
+    match path_orientation {
+        .Some(v) => return .Some(v & 2047),
+        .None => {}
+    }
+    if turned {
+        match rotation {
+            .Some(v) => return .Some(v & 2047),
+            .None => {}
+        }
+    }
+    .Some(fallback & 2047)
+}
+
+fn npc_sign_i32(x: i32) -> i32 {
+    if x > 0 {
+        1
+    } else if x < 0 {
+        -1
+    } else {
+        0
+    }
+}

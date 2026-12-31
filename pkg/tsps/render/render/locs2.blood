@@ -1,0 +1,446 @@
+// Port of render/render/locs2.ts: server loc deletions and animations, and
+// the delayed loc-reload flush. Methods on render.WebGLOsrsRenderer (TS
+// `host.`); `host.osrsClient.*` becomes `app.*`. The TS setTimeout timers
+// become host.Timer handles: the shell routes TIMER_LOC_ANIM to
+// `loc_anim_timer_fired` and TIMER_LOC_RELOAD_FLUSH to
+// `loc_reload_flush_timer_fired` (the unit report lists the routing).
+// Cache failures propagate as `fails` where the TS swallowed them into its
+// try/catch warn (the A1 locs.blood convention).
+namespace render
+
+/// host.Timer kind for a loc animation's revert timer.
+pub const TIMER_LOC_ANIM: i32 = 3101
+/// host.Timer kind for the loc-reload batch flush debounce.
+pub const TIMER_LOC_RELOAD_FLUSH: i32 = 3102
+
+/// Whether `target` is the loc highlight on this tile/plane.
+priv fn loc_highlight_at(target: render.InteractHighlightTarget, tile_x: i32, tile_y: i32, level: i32) -> bool {
+    match target {
+        .Loc(loc_target) => loc_target.plane == level && loc_target.tile_x == tile_x && loc_target.tile_y == tile_y,
+        _ => false,
+    }
+}
+
+/// The door/loc/full rebuild group for a loc type (TS `isDoorLoc(...) ? "door" : "loc"`).
+priv fn loc_rebuild_group(loc_type: Option<rs.config.loctype.LocType>, mut app: game.App) -> render.LocGeometryGroup needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match loc_type {
+        .Some(lt) => {
+            let dup_opt: Option<rs.config.vartype.VarManager> = .Some(app.var_manager.duplicate())
+            let result = try is_door_loc_for_app(lt, dup_opt, mut app)
+            match move dup_opt {
+                .Some(vm) => rs.config.vartype.VarManager.release(move vm),
+                .None => {}
+            }
+            let door = match result {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            if door {
+                .Door
+            } else {
+                .Loc
+            }
+        }
+        .None => .Full,
+    }
+}
+
+/// TS deckViewAt: the boat (world entity) whose deck scene holds a tile, if any.
+priv fn deck_view_at(mut r: render.WebGLOsrsRenderer, mut app: game.App, tile_x: i32, tile_y: i32) -> Option<i32> {
+    match app.world_view_manager.find_world_view_at(tile_x, tile_y) {
+        .Some(view) => {
+            if r.world_entity_overlays.contains(view.id) {
+                .Some(view.id)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// TS onLocDel.
+pub fn WebGLOsrsRenderer.on_loc_del(mut r: render.WebGLOsrsRenderer, mut app: game.App, tile_x: i32, tile_y: i32, level: i32, shape: i32, rotation: i32) needs { host.Cache, host.Log, host.Clock, host.Timer, host.Jobs, host.Dom, gl.Gl } fails { rs.cache.CacheError } {
+    let key: str = "${tile_x},${tile_y},${level},${shape}"
+    let added = r.added_locs.get_cloned_str(key.clone())
+    let was_added: bool = match added.clone() {
+        .Some(a) => (a.rotation & 3) == (rotation & 3),
+        .None => false,
+    }
+    r.added_locs.remove(key)
+    let deleted_loc: Option<LocIdLevel> = .None
+    if !was_added {
+        for loc in r.get_loc_ids_at_tile_all_levels(mut app, tile_x, tile_y).view_of() {
+            if loc.level != level {
+                continue
+            }
+            match loc.type_rot {
+                .Some(type_rot) => {
+                    if (type_rot & 63) == (shape & 63) && (js.sar(type_rot, 6) & 3) == (rotation & 3) {
+                        deleted_loc = .Some(loc.clone())
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    match added.clone() {
+        .Some(a) => {
+            if was_added {
+                // A replay can arrive before the cache index; its static copy must stay hidden too.
+                r.loc_overrides.insert("${tile_x},${tile_y},${level},${a.loc_id}", render.LocOverride {
+                    new_id: rs.scene.LOC_OVERRIDE_REMOVED,
+                })
+                // Deleting a replay of the cache loc removes that loc; only scenery replaced
+                // by a different added id comes back.
+                match a.replaced_ids.clone() {
+                    .Some(ids) => {
+                        for id in ids.view_of() {
+                            if id != a.loc_id {
+                                r.loc_overrides.remove("${tile_x},${tile_y},${level},${id}")
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    if !was_added {
+        match deleted_loc.clone() {
+            .Some(del) => {
+                if del.id >= 0 {
+                    // Suppress exactly the cache loc that was removed (a chopped tree, a door).
+                    r.loc_overrides.insert("${tile_x},${tile_y},${level},${del.id}", render.LocOverride {
+                        new_id: rs.scene.LOC_OVERRIDE_REMOVED,
+                    })
+                } else {
+                    // No id to key on: fall back to this tile's slot only, never every loc of the shape.
+                    let store = LocOverrideStore { map: r.loc_overrides.clone() }
+                    render.loc.suppress_shape_slot_at(mut store, tile_x, tile_y, level, shape, .Some(rotation))
+                    r.loc_overrides = store.map
+                }
+            }
+            .None => {
+                let store = LocOverrideStore { map: r.loc_overrides.clone() }
+                render.loc.suppress_shape_slot_at(mut store, tile_x, tile_y, level, shape, .Some(rotation))
+                r.loc_overrides = store.map
+            }
+        }
+    }
+    let map_x: i32 = js.sar(tile_x, 6)
+    let map_y: i32 = js.sar(tile_y, 6)
+    let loc_type: Option<rs.config.loctype.LocType> = match added.clone() {
+        .Some(a) => {
+            if was_added {
+                .Some(app.loc_type_loader.load_cloned(a.loc_id)?)
+            } else {
+                match deleted_loc.clone() {
+                    .Some(del) => {
+                        if del.id >= 0 {
+                            .Some(app.loc_type_loader.load_cloned(del.id)?)
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None,
+                }
+            }
+        }
+        .None => {
+            match deleted_loc.clone() {
+                .Some(del) => {
+                    if del.id >= 0 {
+                        .Some(app.loc_type_loader.load_cloned(del.id)?)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+        }
+    }
+    let group: render.LocGeometryGroup = loc_rebuild_group(loc_type, mut app)?
+    if r.instance_active {
+        r.schedule_instance_loc_update(mut app, group)
+    } else {
+        r.schedule_loc_geometry_update(mut app, map_x, map_y, group)
+    }
+}
+
+/// TS onLocAnim.
+pub fn WebGLOsrsRenderer.on_loc_anim(mut r: render.WebGLOsrsRenderer, mut app: game.App, loc_id: i32, tile_x: i32, tile_y: i32, level: i32, shape: i32, rotation: i32, anim_id: i32) needs { host.Cache, host.Log, host.Clock, host.Timer, host.Jobs, host.Dom, gl.Gl } fails { rs.cache.CacheError } {
+    if shape < 0 {
+        return
+    }
+    let shape_type: Option<rs.config.loctype.LocModelType> = rs.config.loctype.LocModelType.from_value(shape)
+    let prepared: Option<i32> = match shape_type {
+        .Some(st) => rs.scene.prepared_loc_sequence(loc_id, st),
+        .None => .None,
+    }
+    if prepared == .Some(anim_id) && !r.instance_active && deck_view_at(mut r, mut app, tile_x, tile_y).is_none() {
+        let map_id: i32 = rs.map.get_map_square_id(js.sar(tile_x, 6), js.sar(tile_y, 6))
+        match move r.map_manager.map_squares.remove(map_id) {
+            .Some(map) => {
+                let map = map
+                let played: bool = render.loc.play_prepared(mut map.locs_animated, tile_x, tile_y, loc_id, level, shape, rotation, anim_id, network.server_connection.timing.get_client_cycle(mut app))
+                let _ = r.map_manager.map_squares.insert(map_id, move map)
+                if played {
+                    return
+                }
+            }
+            .None => {}
+        }
+    }
+    let exact_key: str = "${tile_x},${tile_y},${level},${loc_id}"
+    let match_key: str = "${tile_x},${tile_y},${level},-1"
+    // A loc the server added is found by its own id. The tile-wide key there holds
+    // the removal of the map's loc it replaced, which must survive the animation.
+    let added = r.added_locs.get_cloned_str("${tile_x},${tile_y},${level},${shape}")
+    let on_added_loc: bool = match added.clone() {
+        .Some(a) => a.loc_id == loc_id,
+        .None => false,
+    }
+    let keys: Vec<str> = []
+    let keys = keys
+    keys.push(exact_key.clone())
+    if !on_added_loc {
+        keys.push(match_key.clone())
+    }
+    // A boat deck rebuilds its whole scene for an animation, so the same animation
+    // sent again while it plays (a salvaging hook's idle, every tick) only extends it.
+    let loops: bool = loc_animation_loops(mut app, anim_id)?
+    let exact_override = r.loc_overrides.get_cloned_str(exact_key.clone())
+    let exact_seq: Option<i32> = match exact_override.clone() {
+        .Some(o) => o.seq_id,
+        .None => .None,
+    }
+    let repeating: bool = deck_view_at(mut r, mut app, tile_x, tile_y).is_some()
+        && exact_seq == .Some(anim_id)
+        && (loops || r.loc_anim_timers.get_cloned_str(exact_key.clone()).is_some())
+    for key in keys.view_of() {
+        match r.loc_anim_timers.get_cloned_str(key.clone()) {
+            .Some(handle) => {
+                host.Timer.clear_timeout(handle)
+                r.loc_anim_timers.remove(key.clone())
+            }
+            .None => {}
+        }
+    }
+    match r.interact_highlight_active_target.clone() {
+        .Some(target) => {
+            if loc_highlight_at(target, tile_x, tile_y, level) {
+                r.clear_interact_highlight_active_target()
+            }
+        }
+        .None => {}
+    }
+    match r.interact_highlight_hover_target.clone() {
+        .Some(target) => {
+            if loc_highlight_at(target, tile_x, tile_y, level) {
+                r.clear_interact_highlight_hover_target()
+            }
+        }
+        .None => {}
+    }
+    r.loc_overrides.insert(exact_key.clone(), render.LocOverride {
+        new_id: loc_id,
+        new_rotation: .Some(rotation & 3),
+        seq_id: .Some(anim_id),
+        seq_random_start: .Some(false),
+    })
+    if !on_added_loc {
+        r.loc_overrides.insert(match_key.clone(), render.LocOverride {
+            new_id: rs.scene.LOC_OVERRIDE_KEEP_ID,
+            new_rotation: .Some(rotation & 3),
+            seq_id: .Some(anim_id),
+            seq_random_start: .Some(false),
+            match_type: shape_type,
+            match_rotation: .Some(rotation & 3),
+        })
+    }
+    if !repeating {
+        r.reload_loc_animation_tile(mut app, tile_x, tile_y, loc_id)?
+    }
+    // As in OSRS, a sequence with a frame step loops (or holds its last frames) until
+    // the loc is animated again or changed; only one without plays once and reverts.
+    if loops {
+        return
+    }
+    let duration_ms: i32 = r.get_loc_animation_duration_ms(mut app, anim_id)?
+    let handle: i32 = host.Timer.set_timeout(TIMER_LOC_ANIM, duration_ms)
+    for key in keys.view_of() {
+        r.loc_anim_timers.insert(key.clone(), handle)
+    }
+}
+
+/// The TIMER_LOC_ANIM completion: the TS setTimeout closure of onLocAnim.
+/// Fired keys whose override still carries the animation's seq revert; the
+/// tile reloads with the exact key's loc id when one fired.
+pub fn WebGLOsrsRenderer.loc_anim_timer_fired(mut r: render.WebGLOsrsRenderer, mut app: game.App, handle: i32) needs { host.Cache, host.Log, host.Clock, host.Timer, host.Jobs, host.Dom, gl.Gl } fails { rs.cache.CacheError } {
+    let fired: Vec<str> = []
+    let fired = fired
+    for key in r.loc_anim_timers.keys() {
+        match r.loc_anim_timers.get_cloned_str(key.clone()) {
+            .Some(h) => {
+                if h == handle {
+                    fired.push(key.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    let changed: bool = false
+    let reload_tile_x: i32 = 0
+    let reload_tile_y: i32 = 0
+    let reload_loc_id: i32 = -1
+    for key in fired.view_of() {
+        let parts: Vec<str> = key.split(",")
+        if parts.len() < 4 {
+            continue
+        }
+        let current = r.loc_overrides.get_cloned_str(key.clone())
+        match current.clone() {
+            .Some(o) => {
+                match o.seq_id {
+                    .Some(_) => {
+                        r.loc_overrides.remove(key.clone())
+                        changed = true
+                        let parsed_id: i32 = std.num.parse_i32(parts[3].clone()) catch { _ => -1 }
+                        if parsed_id >= 0 && reload_loc_id < 0 {
+                            reload_loc_id = parsed_id
+                            reload_tile_x = std.num.parse_i32(parts[0].clone()) catch { _ => 0 }
+                            reload_tile_y = std.num.parse_i32(parts[1].clone()) catch { _ => 0 }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        r.loc_anim_timers.remove(key.clone())
+    }
+    if changed && reload_loc_id >= 0 {
+        r.reload_loc_animation_tile(mut app, reload_tile_x, reload_tile_y, reload_loc_id)?
+    }
+}
+
+/// TS locAnimationLoops: whether a loc animation keeps going (its sequence
+/// has a frame step to loop back by).
+priv fn loc_animation_loops(mut app: game.App, seq_id: i32) -> bool needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let seq_type = app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, seq_id)?
+    seq_type.frame_step > 0
+}
+
+/// TS reloadLocAnimationTile.
+pub fn WebGLOsrsRenderer.reload_loc_animation_tile(mut r: render.WebGLOsrsRenderer, mut app: game.App, tile_x: i32, tile_y: i32, loc_id: i32) needs { host.Cache, host.Log, host.Clock, host.Timer, host.Jobs, host.Dom, gl.Gl } fails { rs.cache.CacheError } {
+    // A deck loc belongs to its boat's scene, which is rebuilt as a whole.
+    match deck_view_at(mut r, mut app, tile_x, tile_y) {
+        .Some(deck_view) => {
+            r.schedule_world_entity_loc_rebuild(deck_view)
+            return
+        }
+        .None => {}
+    }
+    let map_x: i32 = js.sar(tile_x, 6)
+    let map_y: i32 = js.sar(tile_y, 6)
+    let loc_type = app.loc_type_loader.load_cloned(loc_id)?
+    let group: render.LocGeometryGroup = loc_rebuild_group(.Some(loc_type), mut app)?
+    // In an instance this rebuilds only the scene's locs, as a loc change does: rebuilding
+    // the whole scene for every animation (Tempoross' cannons fire every 2 ticks) kept
+    // superseding the build in flight, so new fires and the electrified cannon took
+    // half a minute to appear.
+    if r.instance_active {
+        r.schedule_instance_loc_update(mut app, group)
+        return
+    }
+    r.schedule_loc_geometry_update(mut app, map_x, map_y, group)
+}
+
+/// TS getLocAnimationDurationMs.
+pub fn WebGLOsrsRenderer.get_loc_animation_duration_ms(mut r: render.WebGLOsrsRenderer, mut app: game.App, seq_id: i32) -> i32 needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let fallback_ms: i32 = 2400
+    let seq_type = app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, seq_id)?
+    let cycles: i32 = 0
+    if seq_type.is_skeletal_seq() || seq_type.skeletal_id >= 0 {
+        let duration: i32 = seq_type.get_skeletal_duration()
+        cycles = if duration > 1 { duration } else { 1 }
+    } else {
+        for frame_length in seq_type.frame_lengths.view_of() {
+            let one: i32 = if frame_length > 1 { frame_length } else { 1 }
+            cycles += one
+        }
+    }
+    if cycles <= 0 {
+        return fallback_ms
+    }
+    let ms: i32 = cycles * 20 + 120
+    let clamped: i32 = if ms < 600 { 600 } else if ms > 10000 { 10000 } else { ms }
+    clamped
+}
+
+/// TS scheduleLocReload.
+pub fn WebGLOsrsRenderer.schedule_loc_reload(mut r: render.WebGLOsrsRenderer, mut app: game.App, map_x: i32, map_y: i32) needs { host.Log, host.Timer, host.Jobs, host.Dom, gl.Gl, host.Clock } {
+    let id: i32 = rs.map.get_map_square_id(map_x, map_y)
+    let version: i32 = match r.loc_reload_versions.get_cloned(id) {
+        .Some(v) => v + 1,
+        .None => 1,
+    }
+    r.loc_reload_versions.insert(id, version)
+    // Completed builds can still be waiting for upload. Their version check
+    // has already passed, so discard them before they restore stale locs.
+    let discarded: bool = false
+    let generations: Vec<i32> = r.pending_stream_maps_by_generation.keys()
+    for generation in generations.view_of() {
+        let batch = match r.pending_stream_maps_by_generation.get_cloned(generation) {
+            .Some(b) => b,
+            .None => continue,
+        }
+        match batch.get_cloned(id) {
+            .Some(pending) => {
+                render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, pending.blob_id)
+            }
+            .None => {}
+        }
+        if batch.remove(id).is_some() {
+            discarded = true
+        }
+        r.pending_stream_maps_by_generation.insert(generation, move batch)
+    }
+    // In-flight builds check locReloadVersions themselves. Only restart a
+    // completed build here; otherwise the normal load picks up these changes.
+    if r.map_manager.get_map(map_x, map_y).is_none() {
+        if discarded {
+            r.queue_load_map(mut app, map_x, map_y, .None, .None)
+        }
+        return
+    }
+    // A queued in-place streaming refresh was discarded. A loc-only or
+    // door-only replacement may leave the resident square in place.
+    if discarded {
+        r.map_manager.loading_map_ids.remove(id)
+    }
+    r.pending_loc_reload_maps.insert(id, InstanceSceneMap { map_x, map_y })
+    if r.pending_loc_reload_flush_timer != 0 {
+        return
+    }
+    r.pending_loc_reload_flush_timer = host.Timer.set_timeout(TIMER_LOC_RELOAD_FLUSH, render.LOC_RELOAD_FLUSH_DELAY_MS)
+}
+
+/// The TIMER_LOC_RELOAD_FLUSH completion: the TS flush closure of
+/// scheduleLocReload.
+pub fn WebGLOsrsRenderer.loc_reload_flush_timer_fired(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Log, host.Jobs, host.Cache, host.Timer, host.Dom, host.Clock, gl.Gl } {
+    r.pending_loc_reload_flush_timer = 0
+    if r.pending_loc_reload_maps.is_empty() {
+        return
+    }
+    let batch: Vec<InstanceSceneMap> = []
+    let batch = batch
+    for value in r.pending_loc_reload_maps.values() {
+        batch.push(value.clone())
+    }
+    r.pending_loc_reload_maps.clear()
+    r.begin_loc_reload_batch(mut app, batch)
+}

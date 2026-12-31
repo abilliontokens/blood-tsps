@@ -1,0 +1,173 @@
+namespace game.widgets.input
+
+// Touch scroll from `game/widgets/input/widgetTouchScrollInput.ts`: a swipe that
+// starts on a layer wired to a scrollbar_vertical scrolls it through the
+// scrollbar's own scripts, so the thumb follows.
+
+/// scrollbar_vertical's wheel handler (36): (scrollbar, layer, step), set on the layer by 31.
+const SCROLLBAR_WHEEL_SCRIPT: i32 = 36
+
+/// Its scroll-to (37): (scrollbar, layer, scrollY, 1) sets the layer's scroll and moves the thumb.
+const SCROLLBAR_SCROLL_TO_SCRIPT: i32 = 37
+const MAX_PARENT_DEPTH: i32 = 16
+
+/// An in-flight touch swipe, anchored to where it started so nothing accumulates.
+pub struct TouchDrag {
+    pub layer_uid: i32
+    pub start_y: f64
+    pub start_scroll_y: i32
+}
+
+/// Swipe state for the touch-scroll pass, held on `game.App`.
+pub struct WidgetTouchScrollState {
+    pub touch_drag: std.Option<TouchDrag>
+}
+
+pub fn WidgetTouchScrollState.new() -> WidgetTouchScrollState {
+    WidgetTouchScrollState { touch_drag: .None }
+}
+
+/// The scrollbar `scrollbar_vertical` wired to this layer, from the wheel listener it set.
+fn scrollbar_of(layer: widgets.WidgetNode) -> std.Option<i32> {
+    match layer.get_event_handler(widgets.WidgetEventType.OnScroll) {
+        .Some(handler) => {
+            if handler.script_id == SCROLLBAR_WHEEL_SCRIPT && !handler.int_args.is_empty() {
+                return .Some(handler.int_args[0])
+            }
+        }
+        .None => {}
+    }
+    match layer.on_scroll.clone() {
+        .Some(args) => {
+            if args.len() > 1 {
+                match args[0].clone() {
+                    .Int(first) => {
+                        if first == SCROLLBAR_WHEEL_SCRIPT {
+                            match args[1].clone() {
+                                .Int(second) => return .Some(second),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+/// A layer the cache wired to a scrollbar (scrollbar_vertical), with something to scroll. Only
+/// those: a full-screen layer that merely reports a scroll height would take every swipe from
+/// the camera.
+fn is_scrollable(layer: widgets.WidgetNode) -> bool {
+    if layer.hidden || layer.is_hidden { return false }
+    let widget_type: i32 = layer.widget_type ?? 0
+    if widget_type != 0 { return false }
+    layer.scroll_height > layer.height && scrollbar_of(layer).is_some()
+}
+
+/// The widget itself or its nearest ancestor that a swipe scrolls.
+fn scroll_layer_of(app: game.App, start_uid: i32) -> std.Option<i32> {
+    let current_uid = start_uid
+    let depth: i32 = 0
+    while depth < MAX_PARENT_DEPTH {
+        let current = match app.widget_manager.get_widget_by_uid(current_uid) {
+            .Some(w) => w,
+            .None => return .None,
+        }
+        if is_scrollable(current.clone()) { return .Some(current_uid) }
+        let parent_uid = current.parent_uid
+        if parent_uid < 0 { return .None }
+        current_uid = parent_uid
+        depth += 1
+    }
+    .None
+}
+
+/// Whether a swipe that starts on this widget scrolls a layer (bank, lists) instead of dragging.
+pub fn is_in_touch_scroll_layer(app: game.App, widget_uid: i32) -> bool {
+    scroll_layer_of(app, widget_uid).is_some()
+}
+
+/// The scrollable layer under the finger: the topmost hit, or the nearest ancestor of one.
+fn find_scroll_layer(app: game.App, hits: std.Vec<i32>) -> std.Option<i32> {
+    let i: i64 = hits.len().to_i64() - 1
+    while i >= 0 {
+        match scroll_layer_of(app, hits[i.to_u64()]) {
+            .Some(uid) => return .Some(uid),
+            .None => {}
+        }
+        i -= 1
+    }
+    .None
+}
+
+/// A swipe that starts on a scrolling layer holds no button, so it scrolls the layer here, through
+/// its scrollbar's own script so the thumb follows. Returns true while it owns the swipe. (A finger
+/// on the thumb itself holds LEFT and runs the cache's scrollbar drag, see touchDragAt.)
+pub fn process_widget_touch_scroll(mut app: game.App, frame: WidgetInputFrame) -> bool needs { host.Net, host.Storage, host.Log, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    if !app.input_manager.is_touch || !app.input_manager.mouse_wheel_down {
+        app.widget_touch_scroll.touch_drag = .None
+        return false
+    }
+
+    let layer_uid: i32 = match app.widget_touch_scroll.touch_drag.clone() {
+        .Some(drag) => {
+            let layer = match app.widget_manager.get_widget_by_uid(drag.layer_uid) {
+                .Some(w) => w,
+                .None => {
+                    app.widget_touch_scroll.touch_drag = .None
+                    return false
+                }
+            }
+            if !is_scrollable(layer.clone()) {
+                app.widget_touch_scroll.touch_drag = .None
+                return false
+            }
+            drag.layer_uid
+        }
+        .None => {
+            match find_scroll_layer(app, frame.hits.clone()) {
+                .Some(uid) => uid,
+                .None => return false,
+            }
+        }
+    }
+    widgets.WidgetManager.ensure_layout_app(mut app, layer_uid)
+    let layer = match app.widget_manager.get_widget_by_uid(layer_uid) {
+        .Some(w) => w,
+        .None => return false,
+    }
+
+    // The pointer is in canvas pixels, sizes are logical (scaled UI / HiDPI).
+    let height: i32 = if layer.height < 0 { 0 } else { layer.height }
+    let abs_height: i32 = layer.abs_height ?? 0
+    let scale_y: f64 = if abs_height > 0 && height > 0 { abs_height.to_f64() / height.to_f64() } else { 1.0 }
+    let my = frame.my / scale_y
+    if app.widget_touch_scroll.touch_drag.is_none() {
+        app.widget_touch_scroll.touch_drag = .Some(TouchDrag {
+            layer_uid: layer_uid,
+            start_y: my,
+            start_scroll_y: layer.scroll_y,
+        })
+    }
+    let drag = match app.widget_touch_scroll.touch_drag.clone() {
+        .Some(d) => d,
+        .None => return false,
+    }
+    let max_scroll_y: i32 = if layer.scroll_height - height > 0 { layer.scroll_height - height } else { 0 }
+    let wanted = (drag.start_scroll_y.to_f64() - (my - drag.start_y)).round().to_i32()
+    let next: i32 = if wanted < 0 { 0 } else if wanted > max_scroll_y { max_scroll_y } else { wanted }
+    if layer.scroll_y != next {
+        let scrollbar = match scrollbar_of(layer.clone()) {
+            .Some(s) => s,
+            .None => 0,
+        }
+        let listener = int_script_args([SCROLLBAR_SCROLL_TO_SCRIPT, scrollbar, layer_uid, next, 1])
+        app.execute_script_listener(layer_uid, listener.view_of(), rs.cs2.ScriptEvent.new())
+    }
+    app.input_manager.consume_camera_drag()
+    true
+}

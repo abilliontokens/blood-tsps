@@ -1,0 +1,720 @@
+// Port of render/render/interact/highlight.ts: the script-driven loc/NPC
+// outlines (cache script 6687's ModelHighlightManager) drawn as
+// InteractHighlightDrawTargets, and the interact/hover highlight target
+// bookkeeping. The plugin interact-highlight config and plugin outline
+// sources (ClientPluginManager) are dropped with the plugins: with no
+// plugin answering, `interactHighlightConfig()` is undefined, so the
+// active/hover targets never draw and the draw list holds only the
+// script outlines; the hover setter and entry-invoked hook then just
+// clear their targets (highlight4.ts). Cosmetic-NPC targets (plugin
+// ScenePresentation) never resolve.
+namespace render.render.interact
+
+/// One loc outline from the model highlight manager: its tile, shape and
+/// rotation, and its style (colour, width, alpha, flags).
+pub struct LocOutline {
+    pub loc_id: i32
+    pub tile_x: i32
+    pub tile_y: i32
+    pub plane: i32
+    pub shape: i32
+    pub rotation: i32
+    pub color: i32
+    pub width: i32
+    pub alpha: f64
+    pub flags: i32
+}
+
+/// One NPC outline from the model highlight manager.
+pub struct NpcOutline {
+    pub ecs_id: i32
+    pub server_id: i32
+    pub color: i32
+    pub alpha: f64
+    pub width: i32
+}
+
+fn try_load_npc_type(mut app: game.App, id: i32) -> Option<rs.config.npctype.NpcType> needs { host.Cache, host.Log, host.Clock } {
+    .Some(app.npc_type_loader.load_cloned(id) catch { _ => return .None })
+}
+
+fn try_load_loc_type(mut app: game.App, id: i32) -> Option<rs.config.loctype.LocType> needs { host.Cache, host.Log, host.Clock } {
+    .Some(app.loc_type_loader.load_cloned(id) catch { _ => return .None })
+}
+
+fn level_array<T: std.Clone>(levels: Vec<Vec<T>>, plane: i32) -> Option<Vec<T>> {
+    let pu: u64 = plane.to_u64()
+    if pu < levels.len() {
+        .Some(levels[pu].clone())
+    } else {
+        .None
+    }
+}
+
+fn level_array_u32_i32(levels: Vec<Vec<u32>>, plane: i32) -> Option<Vec<i32>> {
+    match level_array(levels, plane) {
+        .Some(row) => {
+            let out: Vec<i32> = []
+            for v in row.view_of() {
+                out.push(v.to_i32())
+            }
+            .Some(out)
+        }
+        .None => .None,
+    }
+}
+
+fn level_array_u8_i32(levels: Vec<Vec<u8>>, plane: i32) -> Option<Vec<i32>> {
+    match level_array(levels, plane) {
+        .Some(row) => {
+            let out: Vec<i32> = []
+            for v in row.view_of() {
+                out.push(v.to_i32())
+            }
+            .Some(out)
+        }
+        .None => .None,
+    }
+}
+
+/// The plain loc type loader inside the app's factory loader.
+fn plain_loc_type_loader(app: game.App) -> rs.config.loctype.LocTypeLoader {
+    match rs.cache.loader.FactoryLocTypeLoader.duplicate(app.loc_type_loader) {
+        .Standard(l) => l,
+        .Custom(c) => .Archived(custom.definitions.CustomLocDefinitionLoader.into_base(move c)),
+    }
+}
+
+/// The plain npc type loader inside the app's custom npc loader.
+fn plain_npc_type_loader(app: game.App) -> rs.config.npctype.NpcTypeLoader {
+    match app.npc_type_loader.base {
+        .Standard(l) => l.clone(),
+        .CustomDefinition(c) => .Archived(c.base.clone()),
+    }
+}
+
+/// The archive seq type loader inside the app's custom seq loader, when
+/// the base sequence loader is the archive one.
+fn archive_seq_type_loader(app: game.App) -> Option<rs.config.seqtype.ArchiveSeqTypeLoader> {
+    match app.seq_type_loader.base.base.clone() {
+        .Archive(a) => .Some(a),
+        _ => .None,
+    }
+}
+
+fn model_loc_outlines(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> Vec<LocOutline> needs { host.Cache, host.Log, host.Clock } {
+    if !app.model_highlight_manager.loc.active() && !app.model_highlight_manager.loc_type.active() {
+        return []
+    }
+    let plane: i32 = r.get_player_base_plane(mut app)
+    let revision: str = "${app.model_highlight_manager.loc.revision}:${app.model_highlight_manager.loc_type.revision}"
+    let out: Vec<LocOutline> = []
+    let count: i32 = r.map_manager.visible_map_count()
+    let mi: i32 = 0
+    while mi < count {
+        let mu: u64 = mi.to_u64()
+        if mu >= r.map_manager.visible_map_ids.len() {
+            break
+        }
+        let map_id: i32 = r.map_manager.visible_map_ids[mu]
+        let map: render.WebGLMapSquare = match r.map_manager.map_squares.get_view(map_id) {
+            .Some(v) => v.to_owned(),
+            .None => {
+                mi += 1
+                continue
+            }
+        }
+        let ids: Vec<i32> = match level_array(map.tile_loc_ids_by_level.clone(), plane) {
+            .Some(v) => v,
+            .None => {
+                mi += 1
+                continue
+            }
+        }
+        let offsets: Vec<i32> = match level_array_u32_i32(map.tile_loc_offsets_by_level.clone(), plane) {
+            .Some(v) => v,
+            .None => {
+                mi += 1
+                continue
+            }
+        }
+        let rotations: Vec<i32> = match level_array_u8_i32(map.tile_loc_type_rot_by_level.clone(), plane) {
+            .Some(v) => v,
+            .None => {
+                mi += 1
+                continue
+            }
+        }
+        if ids.is_empty() {
+            mi += 1
+            continue
+        }
+        let cached: Vec<LocOutline> = match r.loc_outline_cache.get_cloned(map.id) {
+            .Some(pair) => {
+                if pair.0 == revision {
+                    pair.1.clone()
+                } else {
+                    let built: Vec<LocOutline> = build_loc_outlines_for_map(app, map.clone(), plane, ids.clone(), offsets.clone(), rotations.clone())
+                    r.loc_outline_cache.insert(map.id, (revision.clone(), built.clone()))
+                    built
+                }
+            }
+            .None => {
+                let built: Vec<LocOutline> = build_loc_outlines_for_map(app, map.clone(), plane, ids.clone(), offsets.clone(), rotations.clone())
+                r.loc_outline_cache.insert(map.id, (revision.clone(), built.clone()))
+                built
+            }
+        }
+        for outline in cached.view_of() {
+            match r.get_preferred_map_for_world_tile(mut app, outline.tile_x, outline.tile_y) {
+                .Some(preferred) => {
+                    if preferred.id == map.id {
+                        out.push(outline.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+        mi += 1
+    }
+    out
+}
+
+fn build_loc_outlines_for_map(
+    app: game.App,
+    map: render.WebGLMapSquare,
+    plane: i32,
+    ids: Vec<i32>,
+    offsets: Vec<i32>,
+    rotations: Vec<i32>,
+) -> Vec<LocOutline> {
+    let outlines: Vec<LocOutline> = []
+    let base_x: i32 = map.get_render_base_tile_x()
+    let base_y: i32 = map.get_render_base_tile_y()
+    let span: i32 = map.get_local_tile_span()
+    if span <= 0 || offsets.len() < 2 {
+        return outlines
+    }
+    let tile: i32 = 0
+    while tile + 1 < offsets.len().to_i32() {
+        let tu: u64 = tile.to_u64()
+        if offsets[tu] != offsets[tu + 1] {
+            let tile_x: i32 = base_x + tile % span
+            let tile_y: i32 = base_y + tile / span
+            let coord: i32 = rs.map.pack_world_map_coord(rs.map.WorldMapCoord { plane, x: tile_x, y: tile_y })
+            let index: i32 = offsets[tu]
+            let end: i32 = offsets[tu + 1]
+            while index < end {
+                let iu: u64 = index.to_u64()
+                if iu < ids.len() && iu < rotations.len() {
+                    let id: i32 = ids[iu]
+                    let style: Option<game.highlights.ModelHighlightStyle> = match app.model_highlight_manager.loc.style_for(game.highlights.HighlightKey.Text(game.highlights.loc_highlight_key(id, coord))) {
+                        .Some(s) => .Some(s),
+                        .None => app.model_highlight_manager.loc_type.style_for(game.highlights.HighlightKey.Id(id)),
+                    }
+                    match style {
+                        .Some(s) => {
+                            outlines.push(LocOutline {
+                                loc_id: id,
+                                tile_x,
+                                tile_y,
+                                plane,
+                                shape: rotations[iu] & 0x3f,
+                                rotation: rotations[iu] >> 6,
+                                color: s.color,
+                                width: s.width,
+                                alpha: s.alpha,
+                                flags: s.flags,
+                            })
+                        }
+                        .None => {}
+                    }
+                }
+                index += 1
+            }
+        }
+        tile += 1
+    }
+    outlines
+}
+
+fn model_npc_outlines(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> Vec<NpcOutline> needs { host.Cache, host.Log, host.Clock } {
+    if !app.model_highlight_manager.npc_type.active()
+        && !app.model_highlight_manager.npc.active()
+        && !app.model_highlight_manager.group.active() {
+        return []
+    }
+    let plane: i32 = r.get_player_base_plane(mut app)
+    let raw_plane: i32 = r.get_player_raw_plane(mut app)
+    let out: Vec<NpcOutline> = []
+    for ecs_id in app.npc_ecs.get_all_active_ids().view_of() {
+        let level: i32 = app.npc_ecs.get_level(ecs_id)
+        if (level != plane && level != raw_plane) || app.npc_ecs.get_world_view_id(ecs_id) >= 0 {
+            continue
+        }
+        let raw_type_id: i32 = app.npc_ecs.get_npc_type_id(ecs_id)
+        let type_id: i32 = app.npc_type_loader.overrides.base_npc_type_id(raw_type_id)
+        let server_id: i32 = app.npc_ecs.get_server_id(ecs_id)
+        let loaded: Option<rs.config.npctype.NpcType> = try_load_npc_type(mut app, raw_type_id)
+        match loaded.clone() {
+            .Some(t) => {
+                if t.transforms.is_some() {
+                    let transform_src: rs.config.npctype.NpcType = t.clone()
+                    match try app.npc_type_loader.load_transformed(mut transform_src, app.var_manager) {
+                        .Ok(.Some(transformed)) => {
+                            loaded = .Some(transformed)
+                        }
+                        .Ok(.None) => {}
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        let dup_vm: rs.config.vartype.VarManager = app.var_manager.duplicate()
+        let group_key: str = game.menu.client_owned_ops.npc_highlight_group_key(loaded.clone(), dup_vm)
+        rs.config.vartype.VarManager.release(move dup_vm)
+        let style: Option<game.highlights.ModelHighlightStyle> = match app.model_highlight_manager.npc.style_for(game.highlights.HighlightKey.Id(server_id)) {
+            .Some(s) => .Some(s),
+            .None => match app.model_highlight_manager.npc_type.style_for(game.highlights.HighlightKey.Id(type_id)) {
+                .Some(s) => .Some(s),
+                .None => app.model_highlight_manager.group.style_for(game.highlights.HighlightKey.Text(group_key.clone())),
+            },
+        }
+        match style.clone() {
+            .Some(s) => {
+                if game.highlights.highlight_draws_outline(.Some(s.clone())) {
+                    out.push(NpcOutline {
+                        ecs_id,
+                        server_id,
+                        color: s.color,
+                        alpha: s.alpha,
+                        width: s.width,
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+fn points_to_f32(points: Vec<(f64, f64, f64)>) -> Vec<(f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32)> = []
+    for point in points.view_of() {
+        out.push((point.0.to_f32(), point.1.to_f32(), point.2.to_f32()))
+    }
+    out
+}
+
+fn mat4_to_vec(m: js.Mat4) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < 16 {
+        out.push(m.m[i])
+        i += 1
+    }
+    out
+}
+
+/// The outline draw targets for this frame: the script loc/NPC outlines.
+/// Kept in `r.interact_highlight_draw_targets` and returned (a copy); the
+/// plugin interact-highlight targets are dropped with the plugins.
+pub fn render.WebGLOsrsRenderer.get_interact_highlight_draw_targets(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+) -> Vec<ui.devoverlay.InteractHighlightDrawTarget> needs { host.Cache, host.Log, host.Clock } {
+    r.interact_highlight_draw_targets.clear()
+    for outline in model_loc_outlines(mut r, mut app).view_of() {
+        let target: render.LocHighlightTarget = render.LocHighlightTarget {
+            loc_id: outline.loc_id,
+            tile_x: outline.tile_x,
+            tile_y: outline.tile_y,
+            plane: outline.plane,
+            loc_model_type: .Some(outline.shape),
+            loc_rotation: .Some(outline.rotation),
+            overworld_proxy: .None,
+        }
+        match r.build_loc_model_highlight_triangles(mut app, target) {
+            .Some(points) => {
+                if points.len() >= 3 {
+                    r.interact_highlight_draw_targets.push(ui.devoverlay.InteractHighlightDrawTarget {
+                        triangle_points: points_to_f32(points),
+                        color: outline.color,
+                        alpha: .Some(outline.alpha),
+                        world_entity_transform: .None,
+                        outline_radius: .Some(max_f64(0.5, outline.width.to_f64() * 0.95)),
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+    for outline in model_npc_outlines(mut r, mut app).view_of() {
+        let target: render.NpcHighlightTarget = render.NpcHighlightTarget {
+            ecs_id: outline.ecs_id,
+            server_id: outline.server_id,
+            npc_type_id: app.npc_ecs.get_npc_type_id(outline.ecs_id),
+            plane: app.npc_ecs.get_level(outline.ecs_id),
+        }
+        match r.build_npc_model_highlight_triangles(mut app, target) {
+            .Some(points) => {
+                if points.len() >= 3 {
+                    let wv_id: i32 = app.npc_ecs.get_world_view_id(outline.ecs_id)
+                    let move_mat: js.Mat4 = content.npc_move(app, outline.ecs_id)
+                    let transform: Option<Vec<f32>> = if wv_id >= 0 {
+                        .Some(mat4_to_vec(move_mat))
+                    } else {
+                        .None
+                    }
+                    r.interact_highlight_draw_targets.push(ui.devoverlay.InteractHighlightDrawTarget {
+                        triangle_points: points_to_f32(points),
+                        color: outline.color,
+                        alpha: .Some(outline.alpha),
+                        world_entity_transform: transform,
+                        outline_radius: .Some(max_f64(0.5, outline.width.to_f64() * 0.95)),
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+    r.interact_highlight_draw_targets.clone()
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// Keeps the active target in step with the local player's interaction:
+/// a fresh interaction target replaces it, and losing the interaction
+/// clears an interaction-sourced target.
+pub fn render.WebGLOsrsRenderer.sync_interact_highlight_active_target_from_local_interaction(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+) {
+    match r.resolve_interact_highlight_target_from_local_interaction(mut app) {
+        .Some(target) => {
+            if !r.is_same_interact_highlight_target(.Some(target.clone()), r.interact_highlight_active_target.clone()) {
+                r.interact_highlight_active_target = .Some(target)
+            }
+            r.interact_highlight_click_tick = -1
+            r.interact_highlight_active_from_interaction = true
+        }
+        .None => {
+            if r.interact_highlight_active_from_interaction {
+                r.clear_interact_highlight_active_target()
+            }
+        }
+    }
+}
+
+/// The NPC the local player is interacting with, as a highlight target.
+pub fn render.WebGLOsrsRenderer.resolve_interact_highlight_target_from_local_interaction(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+) -> Option<render.InteractHighlightTarget> {
+    let controlled_server_id: i32 = app.controlled_player_server_id
+    if controlled_server_id < 0 {
+        return .None
+    }
+    let controlled_ecs_id: i32 = match app.player_ecs.get_index_for_server_id(controlled_server_id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let interaction_index: i32 = app.player_ecs.get_interaction_index(controlled_ecs_id)
+    if interaction_index < 0 {
+        return .None
+    }
+    let decoded: rs.interaction.InteractionTarget = match rs.interaction.decode_interaction_index(interaction_index) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    if decoded.target_type != rs.interaction.InteractionTargetType.Npc {
+        return .None
+    }
+    match r.resolve_npc_highlight_target_from_server_id(app, decoded.id) {
+        .Some(t) => .Some(render.InteractHighlightTarget.Npc(t)),
+        .None => .None,
+    }
+}
+
+/// Expires the active target when its loc/item vanished, the player
+/// changed planes, or its click tick passed with no destination marker
+/// live. Cosmetic targets are plugin-only and never present.
+pub fn render.WebGLOsrsRenderer.maybe_expire_interact_highlight_target(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+) needs { host.Cache, host.Log, host.Clock } {
+    let active: render.InteractHighlightTarget = match r.interact_highlight_active_target.clone() {
+        .Some(t) => t,
+        .None => return,
+    }
+    match active.clone() {
+        .Loc(loc_target) => {
+            let loc_target: render.LocHighlightTarget = loc_target
+            match r.is_loc_highlight_target_still_present(mut app, mut loc_target) {
+                .Some((model_type, rotation)) => {
+                    loc_target.loc_model_type = .Some(model_type)
+                    loc_target.loc_rotation = .Some(rotation)
+                    r.interact_highlight_active_target = .Some(.Loc(loc_target))
+                }
+                .None => {
+                    r.clear_interact_highlight_active_target()
+                    return
+                }
+            }
+        }
+        .Item(item_target) => {
+            if !r.is_item_highlight_target_still_present(mut app, mut item_target) {
+                r.clear_interact_highlight_active_target()
+                return
+            }
+        }
+        _ => {}
+    }
+    if r.interact_highlight_active_from_interaction {
+        return
+    }
+    let click_tick: i32 = r.interact_highlight_click_tick
+    if click_tick < 0 {
+        return
+    }
+    if !r.has_active_destination_marker(app) && network.server_connection.timing.get_current_tick(app) > click_tick {
+        r.clear_interact_highlight_active_target()
+    }
+}
+
+/// Whether the loc is still at its tile (and on the player's plane),
+/// returning its current model type and rotation when so.
+pub fn render.WebGLOsrsRenderer.is_loc_highlight_target_still_present(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+    mut target: render.LocHighlightTarget,
+) -> Option<(i32, i32)> {
+    if r.get_player_base_plane(mut app) != target.plane {
+        return .None
+    }
+    let type_rot: i32 = match r.resolve_loc_type_rot_at_tile(mut app, target.loc_id, target.tile_x, target.tile_y, target.plane) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    target.loc_model_type = .Some(type_rot & 0x3f)
+    target.loc_rotation = .Some((type_rot >> 6) & 0x3)
+    .Some((type_rot & 0x3f, (type_rot >> 6) & 0x3))
+}
+
+/// Whether a destination marker is live (the expiry grace for a clicked
+/// highlight).
+pub fn render.WebGLOsrsRenderer.has_active_destination_marker(r: render.WebGLOsrsRenderer, app: game.App) -> bool {
+    let _ = r
+    app.client_state.destination_x != 0 || app.client_state.destination_y != 0
+}
+
+/// Whether two highlight targets name the same thing.
+pub fn render.WebGLOsrsRenderer.is_same_interact_highlight_target(
+    r: render.WebGLOsrsRenderer,
+    a: Option<render.InteractHighlightTarget>,
+    b: Option<render.InteractHighlightTarget>,
+) -> bool {
+    let _ = r
+    match (a, b) {
+        (.Some(.Loc(x)), .Some(.Loc(y))) => x.loc_id == y.loc_id && x.tile_x == y.tile_x && x.tile_y == y.tile_y && x.plane == y.plane,
+        (.Some(.Npc(x)), .Some(.Npc(y))) => x.server_id == y.server_id,
+        (.Some(.CosmeticNpc(x)), .Some(.CosmeticNpc(y))) => x.key == y.key && x.plane == y.plane,
+        (.Some(.Item(x)), .Some(.Item(y))) => x.item_id == y.item_id && x.tile_x == y.tile_x && x.tile_y == y.tile_y && x.plane == y.plane,
+        _ => false,
+    }
+}
+
+/// The world triangles of a highlight target, by kind. Cosmetic-NPC
+/// targets are plugin-only and have none.
+pub fn render.WebGLOsrsRenderer.build_highlight_triangle_points(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+    target: render.InteractHighlightTarget,
+) -> Option<Vec<(f64, f64, f64)>> needs { host.Cache, host.Log, host.Clock } {
+    match target.clone() {
+        .Loc(t) => r.build_loc_model_highlight_triangles(mut app, t),
+        .Item(t) => r.build_item_model_highlight_triangles(mut app, t),
+        .Npc(t) => r.build_npc_model_highlight_triangles(mut app, t),
+        .CosmeticNpc(_) => .None,
+    }
+}
+
+/// The loc model loader for interaction outlines, built on first use
+/// from the client's loaders (the interaction loader keeps its own small
+/// cache).
+pub fn render.WebGLOsrsRenderer.get_interact_loc_model_loader(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+) -> Option<rs.config.loctype.LocModelLoader> {
+    match r.interact_loc_model_loader {
+        .Some(l) => return .Some(l.duplicate()),
+        .None => {}
+    }
+    let seq_frame_loader: rs.model.seq.SeqFrameLoader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let seq_archive_loader: rs.config.seqtype.ArchiveSeqTypeLoader = match archive_seq_type_loader(app) {
+        .Some(a) => a,
+        .None => {
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            return .None
+        },
+    }
+    let loader: rs.config.loctype.LocModelLoader = rs.config.loctype.LocModelLoader.new(
+        plain_loc_type_loader(app),
+        app.model_loader,
+        app.texture_loader,
+        seq_archive_loader,
+        seq_frame_loader,
+        app.skeletal_seq_loader,
+        rs.MathTables.new(),
+    )
+    match move r.interact_loc_model_loader {
+        .Some(old) => rs.config.loctype.LocModelLoader.release(move old),
+        .None => {}
+    }
+    r.interact_loc_model_loader = .Some(loader.duplicate())
+    .Some(loader)
+}
+
+/// The NPC model loader for interaction outlines, built on first use
+/// with a bounded cache (interaction and widget previews should not
+/// retain an entire NPC catalogue).
+pub fn render.WebGLOsrsRenderer.get_interact_npc_model_loader(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+) -> Option<rs.config.npctype.NpcModelLoader> {
+    match r.interact_npc_model_loader {
+        .Some(l) => return .Some(l.duplicate()),
+        .None => {}
+    }
+    let seq_frame_loader: rs.model.seq.SeqFrameLoader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let seq_archive_loader: rs.config.seqtype.ArchiveSeqTypeLoader = match archive_seq_type_loader(app) {
+        .Some(a) => a,
+        .None => {
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            return .None
+        },
+    }
+    let loader: rs.config.npctype.NpcModelLoader = rs.config.npctype.NpcModelLoader.new(
+        plain_npc_type_loader(app),
+        app.model_loader,
+        app.texture_loader,
+        seq_archive_loader,
+        seq_frame_loader,
+        app.skeletal_seq_loader,
+        app.var_manager,
+        app.sampled_animations,
+        128,
+    )
+    rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+    match move r.interact_npc_model_loader {
+        .Some(old) => {
+            rs.config.npctype.NpcModelLoader.release(move old)
+            r.interact_npc_model_loader = .Some(loader.duplicate())
+        }
+        .None => {
+            r.interact_npc_model_loader = .Some(loader.duplicate())
+        }
+    }
+    .Some(loader)
+}
+
+/// Whether every face alpha is (near-)opaque-excluded: all faces fully
+/// transparent, so the model is an invisible interaction volume.
+pub fn render.WebGLOsrsRenderer.has_no_visible_faces(r: render.WebGLOsrsRenderer, model: rs.model.Model) -> bool {
+    let _ = r
+    match model.face_alphas.clone() {
+        .Some(alphas) => {
+            let i: u64 = 0
+            while i < alphas.len() {
+                if (alphas[i] & 0xff) < 254 {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+/// The model of another (visible) loc at the target's tile, for outlining
+/// an invisible interaction volume by its visual proxy.
+pub fn render.WebGLOsrsRenderer.find_visual_proxy_model(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+    mut loc_model_loader: rs.config.loctype.LocModelLoader,
+    target: render.LocHighlightTarget,
+    model_type: i32,
+    model_rotation: i32,
+) -> Option<rs.model.Model> needs { host.Cache, host.Log, host.Clock } {
+    let count: i32 = r.map_manager.visible_map_count()
+    let mi: i32 = 0
+    while mi < count {
+        let mu: u64 = mi.to_u64()
+        if mu >= r.map_manager.visible_map_ids.len() {
+            break
+        }
+        let map_id: i32 = r.map_manager.visible_map_ids[mu]
+        let map: render.WebGLMapSquare = match r.map_manager.map_squares.get_view(map_id) {
+            .Some(v) => v.to_owned(),
+            .None => {
+                mi += 1
+                continue
+            }
+        }
+        match r.get_map_local_tile(map.clone(), target.tile_x, target.tile_y) {
+            .Some(local) => {
+                let rs_x: i32 = local.0 * 128 + 64
+                let rs_y: i32 = local.1 * 128 + 64
+                let ai: u64 = 0
+                while ai < map.locs_animated.len() {
+                    let anim: render.loc.LocAnimated = map.locs_animated[ai].clone()
+                    if anim.id != target.loc_id && anim.x == rs_x && anim.y == rs_y {
+                        match try_load_loc_type(mut app, anim.id) {
+                            .Some(proxy_type) => {
+                                let seq_id: i32 = match anim.seq_type.clone() {
+                                    .Some(st) => st.id,
+                                    .None => -1,
+                                }
+                                let proxy: Option<rs.model.Model> = loc_model_loader.get_model_animated(proxy_type.clone(), rs.config.loctype.LocModelType.Normal, anim.rotation, seq_id, anim.frame, 0, false) catch { _ => .None }
+                                match proxy.clone() {
+                                    .Some(_) => {}
+                                    .None => {
+                                        match rs.config.loctype.LocModelType.from_value(model_type) {
+                                            .Some(mt) => {
+                                                proxy = loc_model_loader.get_model_animated(proxy_type, mt, model_rotation, seq_id, anim.frame, 0, false) catch { _ => .None }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                }
+                                match proxy.clone() {
+                                    .Some(p) => {
+                                        if !r.has_no_visible_faces(p) {
+                                            return .Some(p)
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    ai += 1
+                }
+            }
+            .None => {}
+        }
+        mi += 1
+    }
+    .None
+}

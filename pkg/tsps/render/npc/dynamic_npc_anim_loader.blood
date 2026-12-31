@@ -1,0 +1,958 @@
+namespace render.npc
+
+/// Per-sequence metadata for the dynamic path (`DynamicNpcSequenceMeta`).
+pub struct DynamicNpcSequenceMeta {
+    pub key: str,
+    pub npc_type_id: i32,
+    pub seq_id: i32,
+    pub frame_lengths: Vec<i32>,
+    pub frame_count: i32,
+    pub skeletal: bool,
+}
+
+/// One built pose: packed opaque/alpha actor geometry plus its bounds and
+/// optional snow contact. Packed into the NPC-pose worker result header.
+pub struct DynamicNpcFrameGeometry {
+    pub key: str,
+    pub npc_type_id: i32,
+    pub seq_id: i32,
+    pub frame_id: i32,
+    pub overlay_seq_id: Option<i32>,
+    pub overlay_frame_id: Option<i32>,
+    pub opaque_vertices: Vec<u8>,
+    pub opaque_indices: Vec<i32>,
+    pub alpha_vertices: Vec<u8>,
+    pub alpha_indices: Vec<i32>,
+    pub approx_bytes: i32,
+    pub bounds: Option<render.ActorBounds>,
+    pub snow_contact: Option<NpcGroundContact>,
+}
+
+/// `Parameters<getFrameGeometry>`: one pose request. `overlay_seq_id` -1
+/// means no overlay; `face_profile` is the HD scoped profile (HD dropped,
+/// so callers pass `None` and the appearance key uses -1).
+@derive(bind.Pack)
+pub struct NpcFrameRequest {
+    pub npc_type_id: i32,
+    pub seq_id: i32,
+    pub frame_id: i32,
+    pub overlay_seq_id: i32 = -1,
+    pub overlay_frame_id: i32 = -1,
+    pub interpolation: Option<rs.model.seq.ActorInterpolation> = .None,
+    pub face_profile: Option<i32> = .None,
+}
+
+pub fn npc_base_frame_request(npc_type_id: i32, face_profile: Option<i32>) -> NpcFrameRequest {
+    NpcFrameRequest {
+        npc_type_id,
+        seq_id: -1,
+        frame_id: 0,
+        overlay_seq_id: -1,
+        overlay_frame_id: -1,
+        interpolation: .None,
+        face_profile,
+    }
+}
+
+/// The normalized pose identity `get_async_pose_request` resolves a request
+/// to: the worker key, the appearance key, and the normalized request the
+/// worker must reproduce exactly.
+pub struct AsyncPoseRequest {
+    pub key: str,
+    pub appearance: str,
+    pub frame_count: i32,
+    pub request: NpcFrameRequest,
+}
+
+/// Pose sources for the GPU-pose path (`getGpuPoseSource`).
+pub struct GpuPoseSource {
+    pub key: str,
+    pub base_key: str,
+    pub npc_type: rs.config.npctype.NpcType,
+    pub base_model: rs.model.Model,
+    pub interpolation: Option<rs.model.seq.ActorInterpolation>,
+    pub remove_vertex_snapping: bool,
+    pub frame_id: i32,
+    pub overlay_frame_id: i32,
+    pub face_profile: Option<i32>,
+}
+
+priv struct ResolvedFrame {
+    resolved_npc_type: rs.config.npctype.NpcType,
+    normalized_frame: i32,
+    normalized_overlay_frame: i32,
+    interpolation: Option<rs.model.seq.ActorInterpolation>,
+    remove_vertex_snapping: bool,
+    key: str,
+}
+
+/// The authored HD face profile for "npc" (HD dropped: always -1, as the
+/// original returns with no HD overrides loaded) and the HD void profile
+/// (likewise the constant the dropped tables produce). Kept as named
+/// constants so the appearance-key format stays byte-identical.
+pub const HD_AUTHORED_FACE_PROFILE_NONE: i32 = -1
+pub const HD_VOID_NPC_PROFILE: i32 = 0
+
+priv fn opt_ints_json(values: Option<Vec<i32>>) -> str {
+    match values {
+        .Some(xs) => {
+            let body: str = ""
+            let first: bool = true
+            for x in xs.view_of() {
+                if first { first = false } else { body = "${body}," }
+                body = "${body}${x}"
+            }
+            "[${body}]"
+        }
+        .None => "null",
+    }
+}
+
+/// `npcAppearanceKey`: the JSON appearance identity of a type at a face
+/// profile. Interface-identical appearances share poses and GPU keys. The
+/// original memoizes by type identity; Blood rebuilds the (short) string.
+pub fn npc_appearance_key(npc_type: rs.config.npctype.NpcType, face_profile: i32) -> str {
+    let fields: str = "[${opt_ints_json(npc_type.model_ids.clone())},${opt_ints_json(npc_type.recolor_from.clone())},${opt_ints_json(npc_type.recolor_to.clone())},${opt_ints_json(npc_type.retexture_from.clone())},${opt_ints_json(npc_type.retexture_to.clone())},${npc_type.ambient},${npc_type.contrast},${npc_type.width_scale},${npc_type.height_scale},${face_profile},${HD_VOID_NPC_PROFILE}]"
+    fields
+}
+
+/// Cap on dynamic current-frame geometry cache (CPU bytes).
+pub const MAX_GEOMETRY_BYTES: i32 = 16777216
+
+/// Builds, caches and hands out per-frame NPC geometry on one loader set
+/// (`DynamicNpcAnimLoader`). The HD geometry options the original reads
+/// through a callback are plain fields here (`remove_vertex_snapping`,
+/// `preserve_vanilla_normals`), set by the owner when settings change.
+pub struct DynamicNpcAnimLoader {
+    pub revision: i32 = 0,
+    pub collect_snow_contact: bool = false,
+    pub remove_vertex_snapping: bool = false,
+    pub preserve_vanilla_normals: bool = false,
+    priv npc_type_loader: custom.npcs.CustomNpcTypeLoader,
+    priv npc_model_loader: rs.config.npctype.NpcModelLoader,
+    priv texture_loader: rs.texture.TextureLoader,
+    priv seq_type_loader: custom.animations.CustomSeqTypeLoader,
+    priv custom_anims: custom.animations.CustomAnimationRegistry,
+    priv seq_frame_loader: rs.model.seq.SeqFrameLoader,
+    priv skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader>,
+    priv var_manager: rs.config.vartype.VarManager,
+    priv custom_models: custom.items.CustomModelRegistry,
+    priv sampled_animations: custom.animations.SampledAnimationRegistry,
+    priv texture_id_index_map: Option<std.Map<i32, i32>>,
+    priv seq_meta_cache: std.Map<str, DynamicNpcSequenceMeta>,
+    priv geom_cache: std.OrderedMap<str, DynamicNpcFrameGeometry>,
+    priv geom_cache_bytes: i32 = 0,
+    priv geometry_types: std.Map<str, i32>,
+    priv geometry_type_cache: std.Map<i32, i32>,
+    priv next_geometry_type_id: i32 = 0,
+    priv model_appearances: std.Map<i32, str>,
+    priv content_context: Option<str>,
+    priv context_key: Option<str>,
+    priv ctx_textures: i32 = -1,
+    priv ctx_custom_models: i32 = -1,
+    priv ctx_sampled_animations: i32 = -1,
+    priv ctx_models: i32 = -1,
+    priv ctx_remove_vertex_snapping: bool = false,
+    priv ctx_preserve_vanilla_normals: bool = false,
+    priv ctx_collect_snow_contact: bool = false,
+    priv ctx_revision: i32 = -1,
+    priv opaque_scene_buf: Option<render.buffer.SceneBuffer>,
+    priv alpha_scene_buf: Option<render.buffer.SceneBuffer>,
+}
+
+pub fn DynamicNpcAnimLoader.new(move npc_type_loader: custom.npcs.CustomNpcTypeLoader, npc_model_loader: rs.config.npctype.NpcModelLoader, texture_loader: rs.texture.TextureLoader, move seq_type_loader: custom.animations.CustomSeqTypeLoader, seq_frame_loader: rs.model.seq.SeqFrameLoader, skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader>, var_manager: rs.config.vartype.VarManager, custom_models: custom.items.CustomModelRegistry, sampled_animations: custom.animations.SampledAnimationRegistry, move custom_anims: custom.animations.CustomAnimationRegistry) -> DynamicNpcAnimLoader {
+    DynamicNpcAnimLoader {
+        npc_type_loader: npc_type_loader,
+        npc_model_loader: npc_model_loader.duplicate(),
+        texture_loader: custom.items.clone_texture_loader(texture_loader),
+        seq_type_loader: seq_type_loader,
+        custom_anims: custom_anims,
+        seq_frame_loader: rs.model.seq.SeqFrameLoader.duplicate(seq_frame_loader),
+        skeletal_seq_loader: rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(skeletal_seq_loader),
+        var_manager: var_manager.duplicate(),
+        custom_models: custom_models.share(),
+        sampled_animations: sampled_animations.share(),
+        texture_id_index_map: .None,
+        seq_meta_cache: std.Map.new(),
+        geom_cache: std.OrderedMap.new(),
+        geometry_types: std.Map.new(),
+        geometry_type_cache: std.Map.new(),
+        model_appearances: std.Map.new(),
+        content_context: .None,
+        context_key: .None,
+        opaque_scene_buf: .None,
+        alpha_scene_buf: .None,
+    }
+}
+
+pub fn DynamicNpcAnimLoader.set_texture_id_index_map(mut l: DynamicNpcAnimLoader, map: std.Map<i32, i32>) {
+    l.clear()
+    l.texture_id_index_map = .Some(map.clone())
+}
+
+pub fn DynamicNpcAnimLoader.get_texture_id_index_map(l: DynamicNpcAnimLoader) -> Option<std.Map<i32, i32>> {
+    l.texture_id_index_map.clone()
+}
+
+priv fn geometry_options_key(preserve_vanilla_normals: bool, collect_snow_contact: bool) -> str {
+    let normals: str = if preserve_vanilla_normals { ":vanilla-normals" } else { "" }
+    let snow: str = if collect_snow_contact { ":snow-contact" } else { "" }
+    "${normals}${snow}"
+}
+
+/// Read for every actor every frame: the string is rebuilt only when an
+/// input changes.
+pub fn DynamicNpcAnimLoader.get_context_key(mut l: DynamicNpcAnimLoader) -> str {
+    let textures: i32 = match l.texture_id_index_map.clone() {
+        .Some(m) => m.len().to_i32(),
+        .None => 0,
+    }
+    let custom_models: i32 = l.custom_models.revision()
+    let sampled_animations: i32 = l.sampled_animations.revision()
+    let models: i32 = l.npc_model_loader.model_loader.revision
+    if l.context_key.is_some()
+        && l.ctx_textures == textures
+        && l.ctx_custom_models == custom_models
+        && l.ctx_sampled_animations == sampled_animations
+        && l.ctx_models == models
+        && l.ctx_remove_vertex_snapping == l.remove_vertex_snapping
+        && l.ctx_preserve_vanilla_normals == l.preserve_vanilla_normals
+        && l.ctx_collect_snow_contact == l.collect_snow_contact
+        && l.ctx_revision == l.revision {
+        match l.context_key.clone() {
+            .Some(k) => return k,
+            .None => {}
+        }
+    }
+    let content: str = "${textures}:${custom_models}:${sampled_animations}:${models}"
+    match l.content_context.clone() {
+        .Some(prev) => {
+            if prev != content { l.clear() }
+        }
+        .None => {}
+    }
+    l.content_context = .Some(content.clone())
+    l.ctx_textures = textures
+    l.ctx_custom_models = custom_models
+    l.ctx_sampled_animations = sampled_animations
+    l.ctx_models = models
+    l.ctx_revision = l.revision
+    l.ctx_remove_vertex_snapping = l.remove_vertex_snapping
+    l.ctx_preserve_vanilla_normals = l.preserve_vanilla_normals
+    l.ctx_collect_snow_contact = l.collect_snow_contact
+    let precise: str = if l.remove_vertex_snapping { ":precise" } else { "" }
+    let key: str = "${l.revision}:${content}${precise}${geometry_options_key(l.preserve_vanilla_normals, l.collect_snow_contact)}"
+    l.context_key = .Some(key.clone())
+    key
+}
+
+pub fn DynamicNpcAnimLoader.get_cached_geometry(mut l: DynamicNpcAnimLoader, key: str) -> Option<DynamicNpcFrameGeometry> {
+    match l.geom_cache.get_cloned(key.clone()) {
+        .Some(g) => {
+            promote_geometry_entry(mut l, key, g.clone())
+            .Some(g)
+        }
+        .None => .None,
+    }
+}
+
+pub fn DynamicNpcAnimLoader.adopt_geometry(mut l: DynamicNpcAnimLoader, geometry: DynamicNpcFrameGeometry) {
+    match l.geom_cache.get_cloned(geometry.key.clone()) {
+        .Some(old) => { l.geom_cache_bytes -= old.approx_bytes }
+        .None => {}
+    }
+    l.geom_cache.insert(geometry.key.clone(), geometry.clone())
+    l.geom_cache_bytes += geometry.approx_bytes
+    evict_geometry_entries_if_needed(mut l)
+}
+
+/// Transfer ownership out of a worker cache without leaving detached
+/// buffers cached.
+pub fn DynamicNpcAnimLoader.take_geometry(mut l: DynamicNpcAnimLoader, key: str) -> Option<DynamicNpcFrameGeometry> {
+    match l.geom_cache.remove(key.clone()) {
+        .Some(g) => {
+            l.geom_cache_bytes -= g.approx_bytes
+            .Some(g)
+        }
+        .None => .None,
+    }
+}
+
+pub fn DynamicNpcAnimLoader.is_ready(l: DynamicNpcAnimLoader) -> bool {
+    l.texture_id_index_map.is_some()
+}
+
+/// The normalized pose identity for the async worker path, without
+/// building its mesh.
+pub fn DynamicNpcAnimLoader.get_async_pose_request(mut l: DynamicNpcAnimLoader, request: NpcFrameRequest) -> Option<AsyncPoseRequest> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    l.get_context_key()
+    if !l.is_ready() { return .None }
+    let resolved: Option<ResolvedFrame> = resolve_frame_request(mut l, request.clone())?
+    let npc_type: rs.config.npctype.NpcType = match resolved.clone() {
+        .Some(r) => r.resolved_npc_type.clone(),
+        .None => match l.get_resolved_npc_type(request.npc_type_id)? {
+            .Some(t) => t,
+            .None => return .None,
+        },
+    }
+    let sequence: Option<rs.config.seqtype.SeqType> = match resolved.clone() {
+        .Some(_) => .Some(l.seq_type_loader.load_cloned(l.custom_anims, l.sampled_animations, request.seq_id)?),
+        .None => .None,
+    }
+    let normalized: NpcFrameRequest = match resolved.clone() {
+        .Some(r) => NpcFrameRequest {
+            npc_type_id: npc_type.id,
+            seq_id: request.seq_id,
+            frame_id: r.normalized_frame,
+            overlay_seq_id: request.overlay_seq_id,
+            overlay_frame_id: r.normalized_overlay_frame,
+            interpolation: r.interpolation.clone(),
+            face_profile: request.face_profile.clone(),
+        },
+        .None => npc_base_frame_request(npc_type.id, request.face_profile.clone()),
+    }
+    if request.face_profile.is_some() {
+        normalized.face_profile = request.face_profile.clone()
+    }
+    let key: str = match resolved.clone() {
+        .Some(r) => r.key.clone(),
+        .None => "${l.geometry_type_key(npc_type.clone(), request.face_profile.clone())}:base${geometry_options_key(l.preserve_vanilla_normals, l.collect_snow_contact)}",
+    }
+    let frame_count: i32 = match sequence {
+        .Some(s) => l.get_frame_count(s),
+        .None => 0,
+    }
+    .Some(AsyncPoseRequest {
+        key,
+        appearance: npc_appearance_key(npc_type, request.face_profile ?? HD_AUTHORED_FACE_PROFILE_NONE),
+        frame_count,
+        request: normalized,
+    })
+}
+
+pub fn DynamicNpcAnimLoader.get_sequence_meta(mut l: DynamicNpcAnimLoader, npc_type_id: i32, seq_id: i32) -> Option<DynamicNpcSequenceMeta> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    l.get_context_key()
+    if seq_id < 0 || !l.is_ready() { return .None }
+    let npc_type: rs.config.npctype.NpcType = match l.get_resolved_npc_type(npc_type_id)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let key: str = "${npc_type.id}:${seq_id}"
+    match l.seq_meta_cache.get_cloned(key.clone()) {
+        .Some(m) => return .Some(m),
+        .None => {}
+    }
+    let seq_type: rs.config.seqtype.SeqType = l.seq_type_loader.load_cloned(l.custom_anims, l.sampled_animations, seq_id)?
+    let frame_count: i32 = l.get_frame_count(seq_type.clone())
+    if frame_count <= 0 { return .None }
+    // Validate that this NPC model can actually be resolved for the sequence
+    // before the renderer commits to the dynamic path.
+    let validation: Option<rs.model.Model> = l.npc_model_loader.get_model(npc_type.clone(), seq_id, 0, -1, -1, .None, false) catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+        _ => return .None,
+    }
+    match validation {
+        .Some(_) => {}
+        .None => return .None,
+    }
+    let meta = DynamicNpcSequenceMeta {
+        key: key.clone(),
+        npc_type_id: js.to_int32(npc_type.id.to_f64()),
+        seq_id: js.to_int32(seq_id.to_f64()),
+        frame_lengths: get_frame_lengths(l, seq_type.clone(), frame_count),
+        frame_count,
+        skeletal: seq_type.is_skeletal_seq(),
+    }
+    l.seq_meta_cache.insert(key, meta.clone())
+    .Some(meta)
+}
+
+pub fn DynamicNpcAnimLoader.get_frame_geometry(mut l: DynamicNpcAnimLoader, request: NpcFrameRequest) -> Option<DynamicNpcFrameGeometry> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let resolved: ResolvedFrame = match resolve_frame_request(mut l, request.clone())? {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    match l.geom_cache.get_cloned(resolved.key.clone()) {
+        .Some(cached) => {
+            promote_geometry_entry(mut l, resolved.key.clone(), cached.clone())
+            if cached.npc_type_id == resolved.resolved_npc_type.id {
+                return .Some(cached)
+            }
+            let copy: DynamicNpcFrameGeometry = cached
+            copy.npc_type_id = resolved.resolved_npc_type.id
+            return .Some(copy)
+        }
+        .None => {}
+    }
+    if !l.is_sequence_frame_ready(request.seq_id, resolved.normalized_frame)?
+        || (request.overlay_seq_id >= 0 && !l.is_sequence_frame_ready(request.overlay_seq_id, resolved.normalized_overlay_frame)?) {
+        return .None
+    }
+    let model_opt: Option<rs.model.Model> = l.npc_model_loader.get_model(resolved.resolved_npc_type.clone(), request.seq_id, resolved.normalized_frame, request.overlay_seq_id, resolved.normalized_overlay_frame, resolved.interpolation.clone(), resolved.remove_vertex_snapping) catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+        _ => return .None,
+    }
+    let model: rs.model.Model = match model_opt {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    .Some(l.cache_model_geometry(
+        resolved.key.clone(),
+        resolved.resolved_npc_type.id,
+        request.seq_id,
+        resolved.normalized_frame,
+        model,
+        request.face_profile.clone(),
+        if request.overlay_seq_id >= 0 { .Some(request.overlay_seq_id) } else { .None },
+        if request.overlay_seq_id >= 0 { .Some(resolved.normalized_overlay_frame) } else { .None },
+    ))
+}
+
+/// The same normalized pose identity used by the CPU cache, without
+/// building its mesh.
+pub fn DynamicNpcAnimLoader.get_frame_geometry_key(mut l: DynamicNpcAnimLoader, request: NpcFrameRequest) -> Option<str> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match resolve_frame_request(mut l, request)? {
+        .Some(r) => .Some(r.key),
+        .None => .None,
+    }
+}
+
+/// Shared rest model/sequence implementation for label poses; the model
+/// remains immutable. (Owned clone: Blood has no shared loader reference.)
+pub fn DynamicNpcAnimLoader.get_model_loader(mut l: DynamicNpcAnimLoader) -> rs.config.npctype.NpcModelLoader {
+    l.npc_model_loader.duplicate()
+}
+
+pub fn DynamicNpcAnimLoader.peek_base_model(mut l: DynamicNpcAnimLoader, npc_type_id: i32) -> Option<rs.model.Model> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    l.get_context_key()
+    let npc_type: rs.config.npctype.NpcType = match l.get_resolved_npc_type(npc_type_id)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    l.get_geometry_type_id(npc_type.clone())
+    match l.npc_model_loader.cached_model(npc_type.id) {
+        .Some(m) => .Some(m.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn DynamicNpcAnimLoader.get_gpu_pose_source(mut l: DynamicNpcAnimLoader, request: NpcFrameRequest) -> Option<GpuPoseSource> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let resolved: ResolvedFrame = match resolve_frame_request(mut l, request.clone())? {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if !l.is_sequence_frame_ready(request.seq_id, resolved.normalized_frame)?
+        || (request.overlay_seq_id >= 0 && !l.is_sequence_frame_ready(request.overlay_seq_id, resolved.normalized_overlay_frame)?) {
+        return .None
+    }
+    let npc_type: rs.config.npctype.NpcType = resolved.resolved_npc_type.clone()
+    if l.npc_model_loader.cached_model(npc_type.id).is_none() {
+        let built: Option<rs.model.Model> = l.npc_model_loader.get_model(npc_type.clone(), -1, -1, -1, -1, .None, false) catch {
+            rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+            _ => return .None,
+        }
+        match built {
+            .Some(_) => {}
+            .None => return .None,
+        }
+    }
+    let base_model: rs.model.Model = match l.npc_model_loader.cached_model(npc_type.id) {
+        .Some(m) => m.to_owned(),
+        .None => return .None,
+    }
+    .Some(GpuPoseSource {
+        key: "${l.get_context_key()}:${resolved.key}",
+        base_key: "${l.get_context_key()}:${l.geometry_type_key(npc_type.clone(), request.face_profile.clone())}:base",
+        npc_type,
+        base_model,
+        interpolation: resolved.interpolation.clone(),
+        remove_vertex_snapping: resolved.remove_vertex_snapping,
+        frame_id: resolved.normalized_frame,
+        overlay_frame_id: resolved.normalized_overlay_frame,
+        face_profile: request.face_profile.clone(),
+    })
+}
+
+priv fn resolve_frame_request(mut l: DynamicNpcAnimLoader, request: NpcFrameRequest) -> Option<ResolvedFrame> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    l.get_context_key()
+    if !l.is_ready() || request.seq_id < 0 { return .None }
+    let sequence: rs.config.seqtype.SeqType = l.seq_type_loader.load_cloned(l.custom_anims, l.sampled_animations, request.seq_id)?
+    let frame_count: i32 = l.get_frame_count(sequence)
+    if frame_count <= 0 { return .None }
+    let resolved_npc_type: rs.config.npctype.NpcType = match l.get_resolved_npc_type(request.npc_type_id)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let normalized_frame: i32 = std.num.max(request.frame_id, 0) % frame_count
+    let normalized_overlay_frame: i32 = std.num.max(request.overlay_frame_id, 0)
+    let overlay_key: str = if request.overlay_seq_id >= 0 {
+        ":${request.overlay_seq_id}:${normalized_overlay_frame}"
+    } else { "" }
+    let interpolation: Option<rs.model.seq.ActorInterpolation> = request.interpolation.clone()
+    match request.interpolation.clone() {
+        .Some(interp) => {
+            interpolation = .Some(rs.model.seq.ActorInterpolation {
+                base: ready_blend(mut l, request.seq_id, interp.base.clone())?,
+                overlay: ready_blend(mut l, request.overlay_seq_id, interp.overlay.clone())?,
+            })
+        }
+        .None => {}
+    }
+    let remove_vertex_snapping: bool = l.remove_vertex_snapping
+    let precision_key: str = if remove_vertex_snapping { ":precise" } else { "" }
+    let key: str = "${l.geometry_type_key(resolved_npc_type.clone(), request.face_profile.clone())}:${request.seq_id}:${normalized_frame}${rs.model.seq.interpolation_key(interpolation.clone())}${overlay_key}${precision_key}${geometry_options_key(l.preserve_vanilla_normals, l.collect_snow_contact)}"
+    .Some(ResolvedFrame {
+        resolved_npc_type,
+        normalized_frame,
+        normalized_overlay_frame,
+        interpolation,
+        remove_vertex_snapping,
+        key,
+    })
+}
+
+priv fn ready_blend(mut l: DynamicNpcAnimLoader, seq_id: i32, blend: Option<rs.model.seq.FrameInterpolation>) -> Option<rs.model.seq.FrameInterpolation> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match blend {
+        .Some(b) => {
+            match b.next {
+                .Some(next) => {
+                    if !l.is_sequence_frame_ready(seq_id, next)? {
+                        .Some(rs.model.seq.FrameInterpolation { next: .None, alpha: 0.0 })
+                    } else {
+                        .Some(b)
+                    }
+                }
+                .None => .Some(b),
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn DynamicNpcAnimLoader.is_sequence_frame_ready(mut l: DynamicNpcAnimLoader, seq_id: i32, frame_id: i32) -> bool needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let seq_type: rs.config.seqtype.SeqType = l.seq_type_loader.load_cloned(l.custom_anims, l.sampled_animations, js.to_int32(seq_id.to_f64()))?
+    if l.sampled_animations.is_sampled_sequence(seq_type.clone()) { return true }
+    if seq_type.is_skeletal_seq() {
+        return match rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(l.skeletal_seq_loader) {
+            .Some(loader) => {
+                let loader = loader
+                let ready_bool: bool = match try loader.load(seq_type.skeletal_id) {
+                    .Ok(r) => r.is_some(),
+                    .Err(e) => {
+                        rs.model.skeletal.SkeletalSeqLoader.release(move loader)
+                        fail e
+                    }
+                }
+                rs.model.skeletal.SkeletalSeqLoader.release(move loader)
+                ready_bool
+            }
+            .None => false,
+        }
+    }
+    if seq_type.frame_ids.len() == 0 { return false }
+    let at: u64 = (std.num.max(frame_id, 0) % seq_type.frame_ids.len().to_i32()).to_u64()
+    let frame_id_at: i32 = seq_type.frame_ids[at]
+    match l.seq_frame_loader.load(frame_id_at)? {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn DynamicNpcAnimLoader.get_static_snow_contact(mut l: DynamicNpcAnimLoader, mut anim: render.AnimationFrames) -> Option<NpcGroundContact> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    if !l.collect_snow_contact { return .None }
+    let type_id: i32 = match anim.static_npc_type_id {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    // The landed `AnimationFrames` has no snow-contact cache field, so
+    // the contact is measured fresh on each call (snow collection is
+    // dropped; callers are the measurement seams that remain).
+    let npc_type: rs.config.npctype.NpcType = l.npc_type_loader.load_cloned(type_id)?
+    let model_opt: Option<rs.model.Model> = l.npc_model_loader.get_model(npc_type, -1, -1, -1, -1, .None, false) catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+        _ => return .None,
+    }
+    match model_opt {
+        .Some(model) => measure_npc_ground_contact(model, []),
+        .None => .None,
+    }
+}
+
+pub fn DynamicNpcAnimLoader.get_base_geometry(mut l: DynamicNpcAnimLoader, npc_type_id: i32, face_profile: Option<i32>) -> Option<DynamicNpcFrameGeometry> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    l.get_context_key()
+    if !l.is_ready() { return .None }
+    let resolved_npc_type: rs.config.npctype.NpcType = match l.get_resolved_npc_type(npc_type_id)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let key: str = "${l.geometry_type_key(resolved_npc_type.clone(), face_profile.clone())}:base${geometry_options_key(l.preserve_vanilla_normals, l.collect_snow_contact)}"
+    match l.geom_cache.get_cloned(key.clone()) {
+        .Some(cached) => {
+            promote_geometry_entry(mut l, key.clone(), cached.clone())
+            if cached.npc_type_id == resolved_npc_type.id {
+                return .Some(cached)
+            }
+            let copy: DynamicNpcFrameGeometry = cached
+            copy.npc_type_id = resolved_npc_type.id
+            return .Some(copy)
+        }
+        .None => {}
+    }
+    let model_opt: Option<rs.model.Model> = l.npc_model_loader.get_model(resolved_npc_type.clone(), -1, -1, -1, -1, .None, false) catch {
+        rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
+        _ => return .None,
+    }
+    let model: rs.model.Model = match model_opt {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    .Some(l.cache_model_geometry(key, resolved_npc_type.id, -1, 0, model, face_profile, .None, .None))
+}
+
+priv fn DynamicNpcAnimLoader.cache_model_geometry(mut l: DynamicNpcAnimLoader, key: str, npc_type_id: i32, seq_id: i32, frame_id: i32, model: rs.model.Model, face_profile: Option<i32>, overlay_seq_id: Option<i32>, overlay_frame_id: Option<i32>) -> DynamicNpcFrameGeometry {
+    let base_model: rs.model.Model = match l.npc_model_loader.cached_model(npc_type_id) {
+        .Some(m) => m.to_owned(),
+        .None => model.clone(),
+    }
+    let actor_normals: render.buffer.ActorNormalData = render.buffer.build_actor_normal_data(model.clone(), base_model, l.preserve_vanilla_normals)
+    let opaque = l.build_geometry(model.clone(), false, actor_normals.clone(), npc_type_id, face_profile.clone())
+    let alpha = l.build_geometry(model.clone(), true, actor_normals, npc_type_id, face_profile)
+    let entry = DynamicNpcFrameGeometry {
+        key: key.clone(),
+        npc_type_id,
+        seq_id,
+        frame_id,
+        overlay_seq_id,
+        overlay_frame_id,
+        opaque_vertices: opaque.0.clone(),
+        opaque_indices: opaque.1.clone(),
+        alpha_vertices: alpha.0.clone(),
+        alpha_indices: alpha.1.clone(),
+        approx_bytes: (opaque.0.len() + opaque.1.len() * 4u64 + alpha.0.len() + alpha.1.len() * 4u64).to_i32(),
+        bounds: render.packed_actor_bounds(opaque.0.clone(), alpha.0.clone()),
+        snow_contact: if l.collect_snow_contact { measure_npc_ground_contact(model, []) } else { .None },
+    }
+    l.geom_cache.insert(key.clone(), entry.clone())
+    l.geom_cache_bytes += entry.approx_bytes
+    evict_geometry_entries_if_needed(mut l)
+    entry
+}
+
+/// Consumes a texture loader held by a dropped scene buffer: the gear
+/// registry handle is released; the sprite loader's fields all drop.
+priv fn drop_texture_loader(move loader: rs.texture.TextureLoader) {
+    match move loader {
+        .Sprite(_) => {}
+        .Gear(boxed) => {
+            let gear_loader = boxed.into_inner()
+            let gear = gear_loader.gear
+            gear.release()
+            drop_texture_loader(move gear_loader.base)
+        }
+    }
+}
+
+pub fn DynamicNpcAnimLoader.clear(mut l: DynamicNpcAnimLoader) {
+    l.revision += 1
+    l.npc_model_loader.clear_cache()
+    l.model_appearances.clear()
+    l.seq_meta_cache.clear()
+    l.geom_cache.clear()
+    l.geom_cache_bytes = 0
+    l.geometry_types.clear()
+    l.geometry_type_cache.clear()
+    match move l.opaque_scene_buf {
+        .Some(buf) => {
+            let buf = buf
+            drop_texture_loader(move buf.texture_loader)
+            l.opaque_scene_buf = .None
+        }
+        .None => {
+            l.opaque_scene_buf = .None
+        }
+    }
+    match move l.alpha_scene_buf {
+        .Some(buf) => {
+            let buf = buf
+            drop_texture_loader(move buf.texture_loader)
+            l.alpha_scene_buf = .None
+        }
+        .None => {
+            l.alpha_scene_buf = .None
+        }
+    }
+}
+
+pub struct DynamicNpcGeometryStat {
+    pub key: str,
+    pub approx_bytes: i32,
+}
+
+pub struct DynamicNpcLoaderStats {
+    pub sequence_meta_entries: u64,
+    pub geometry_entries: u64,
+    pub geometry_bytes: i32,
+    pub top_entries: Vec<DynamicNpcGeometryStat>,
+}
+
+pub fn DynamicNpcAnimLoader.get_stats(l: DynamicNpcAnimLoader) -> DynamicNpcLoaderStats {
+    let entries: Vec<DynamicNpcFrameGeometry> = l.geom_cache.values()
+    // Insertion-order sort by approx_bytes desc, then key asc (stable small sort).
+    let sorted: Vec<DynamicNpcFrameGeometry> = []
+    for e in entries.view_of() {
+        let at: u64 = sorted.len()
+        let j: u64 = 0
+        while j < sorted.len() {
+            let cur: DynamicNpcFrameGeometry = sorted[j].clone()
+            if e.approx_bytes > cur.approx_bytes || (e.approx_bytes == cur.approx_bytes && e.key < cur.key) {
+                at = j
+                j = sorted.len()
+            } else {
+                j += 1
+            }
+        }
+        sorted.insert(at, e.clone()) catch {
+            std.NotFound { .. } => sorted.push(e.clone()),
+        }
+    }
+    let top: Vec<DynamicNpcGeometryStat> = []
+    let i: u64 = 0
+    while i < sorted.len() && top.len() < 8u64 {
+        top.push(DynamicNpcGeometryStat { key: sorted[i].key.clone(), approx_bytes: sorted[i].approx_bytes })
+        i += 1
+    }
+    DynamicNpcLoaderStats {
+        sequence_meta_entries: l.seq_meta_cache.len(),
+        geometry_entries: l.geom_cache.len(),
+        geometry_bytes: l.geom_cache_bytes,
+        top_entries: top,
+    }
+}
+
+pub fn DynamicNpcAnimLoader.log_stats(l: DynamicNpcAnimLoader, reason: str) needs { host.Log } {
+    let stats: DynamicNpcLoaderStats = l.get_stats()
+    host.Log.line("[DynamicNpcAnimLoader] ${reason}: sequenceMetaEntries=${stats.sequence_meta_entries}, geometryEntries=${stats.geometry_entries}, geometryBytes=${stats.geometry_bytes}")
+    for entry in stats.top_entries.view_of() {
+        host.Log.line("[DynamicNpcAnimLoader] top geometry ${entry.key}: approxBytes=${entry.approx_bytes}")
+    }
+}
+
+/// Identical appearances share poses and GPU keys, while NPC identity
+/// stays per instance.
+pub fn DynamicNpcAnimLoader.get_geometry_type_id(mut l: DynamicNpcAnimLoader, npc_type: rs.config.npctype.NpcType) -> i32 {
+    let key: str = npc_appearance_key(npc_type.clone(), HD_AUTHORED_FACE_PROFILE_NONE)
+    match l.model_appearances.get_cloned(npc_type.id) {
+        .Some(previous) => {
+            if previous != key { l.clear() }
+        }
+        .None => {}
+    }
+    l.model_appearances.insert(npc_type.id, key.clone())
+    match l.geometry_type_cache.get_cloned(npc_type.id) {
+        .Some(id) => return id,
+        .None => {}
+    }
+    let id: i32 = match l.geometry_types.get_cloned(key.clone()) {
+        .Some(existing) => existing,
+        .None => {
+            let fresh: i32 = l.next_geometry_type_id + 1
+            l.next_geometry_type_id = fresh
+            l.geometry_types.insert(key, fresh)
+            fresh
+        }
+    }
+    l.geometry_type_cache.insert(npc_type.id, id)
+    id
+}
+
+priv fn DynamicNpcAnimLoader.geometry_type_key(mut l: DynamicNpcAnimLoader, npc_type: rs.config.npctype.NpcType, face_profile: Option<i32>) -> str {
+    let id: i32 = l.get_geometry_type_id(npc_type.clone())
+    match face_profile {
+        .Some(profile) => {
+            if profile == HD_AUTHORED_FACE_PROFILE_NONE {
+                "${id}"
+            } else {
+                "${id}@${profile}"
+            }
+        }
+        .None => "${id}",
+    }
+}
+
+/// Drops one type's cached base model from the shared model loader (the
+/// worker pose job does this when a type's appearance key changes).
+pub fn DynamicNpcAnimLoader.remove_cached_base_model(mut l: DynamicNpcAnimLoader, npc_type_id: i32) {
+    l.npc_model_loader.remove_cached_model(npc_type_id)
+}
+
+/// Bounds the shared model cache to `max` models, evicting oldest first
+/// (the worker pose job's between-builds trim).
+pub fn DynamicNpcAnimLoader.bound_model_cache(mut l: DynamicNpcAnimLoader, max: i32) {
+    while l.npc_model_loader.cached_model_count() > max {
+        match l.npc_model_loader.evict_oldest_cached_model() {
+            true => {}
+            false => { return }
+        }
+    }
+}
+
+pub fn DynamicNpcAnimLoader.get_resolved_npc_type(mut l: DynamicNpcAnimLoader, npc_type_id: i32) -> Option<rs.config.npctype.NpcType> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let npc_type: rs.config.npctype.NpcType = l.npc_type_loader.load_cloned(npc_type_id)?
+    let remaining: i32 = 32
+    while npc_type.transforms.is_some() && remaining > 0 {
+        let target: rs.config.npctype.NpcType = npc_type.clone()
+        let vm_copy: rs.config.vartype.VarManager = l.var_manager.duplicate()
+        let outcome: Result<Option<rs.config.npctype.NpcType>, rs.cache.CacheError> = match target.transform_id(vm_copy) {
+            .Some(variant_id) => match try l.npc_type_loader.load_cloned(variant_id) {
+                .Ok(t) => .Ok(.Some(t)),
+                .Err(e) => .Err(e),
+            },
+            .None => .Ok(.None),
+        }
+        rs.config.vartype.VarManager.release(move vm_copy)
+        match outcome {
+            .Ok(.Some(t)) => { npc_type = t }
+            .Ok(.None) => return .None,
+            .Err(e) => fail e,
+        }
+        remaining -= 1
+    }
+    if npc_type.transforms.is_some() { .None } else { .Some(npc_type) }
+}
+
+/// Consumes the loader: releases the model loader, texture loader, var
+/// manager and scene buffers (their linear fields); the rest drops.
+pub fn DynamicNpcAnimLoader.release(move l: DynamicNpcAnimLoader) {
+    let DynamicNpcAnimLoader {
+        npc_type_loader, npc_model_loader, texture_loader, seq_type_loader,
+        custom_anims, seq_frame_loader, skeletal_seq_loader, var_manager,
+        custom_models, sampled_animations, opaque_scene_buf, alpha_scene_buf, ..
+    } = move l
+    match move seq_type_loader.base.base {
+        .Archive(_) => {}
+        .Index(_) => {}
+        .Archived(_) => {}
+    }
+    custom.npcs.CustomNpcTypeLoader.release(move npc_type_loader)
+    rs.config.npctype.NpcModelLoader.release(move npc_model_loader)
+    release_texture_loader(move texture_loader)
+    rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+    match move skeletal_seq_loader {
+        .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+        .None => {}
+    }
+    rs.config.vartype.VarManager.release(move var_manager)
+    custom.items.CustomModelRegistry.release(move custom_models)
+    custom.animations.SampledAnimationRegistry.release(move sampled_animations)
+    custom.animations.CustomAnimationRegistry.release(move custom_anims)
+    match move opaque_scene_buf {
+        .Some(sb) => render.buffer.SceneBuffer.release(move sb),
+        .None => {}
+    }
+    match move alpha_scene_buf {
+        .Some(sb) => render.buffer.SceneBuffer.release(move sb),
+        .None => {}
+    }
+}
+
+priv fn release_texture_loader(move t: rs.texture.TextureLoader) {
+    match move t {
+        .Sprite(s) => {}
+        .Gear(g) => {
+            let gt = g.into_inner()
+            custom.items.GearVisualRegistry.release(move gt.gear)
+            release_texture_loader(move gt.base)
+        }
+    }
+}
+
+priv fn DynamicNpcAnimLoader.get_frame_count(l: DynamicNpcAnimLoader, seq_type: rs.config.seqtype.SeqType) -> i32 {
+    if seq_type.is_skeletal_seq() {
+        std.num.max(seq_type.get_skeletal_duration(), 0)
+    } else {
+        std.num.max(seq_type.frame_ids.len().to_i32(), 0)
+    }
+}
+
+priv fn get_frame_lengths(l: DynamicNpcAnimLoader, seq_type: rs.config.seqtype.SeqType, frame_count: i32) -> Vec<i32> {
+    if seq_type.is_skeletal_seq() {
+        return Vec.filled(std.num.max(frame_count, 0).to_u64(), 1)
+    }
+    let lengths: Vec<i32> = Vec.filled(std.num.max(frame_count, 0).to_u64(), 0)
+    let i: i32 = 0
+    while i < frame_count {
+        lengths[i.to_u64()] = seq_type.get_frame_length(i)
+        i += 1
+    }
+    lengths
+}
+
+priv fn DynamicNpcAnimLoader.build_geometry(mut l: DynamicNpcAnimLoader, model: rs.model.Model, transparent: bool, actor_normals: render.buffer.ActorNormalData, npc_type_id: i32, face_profile: Option<i32>) -> (Vec<u8>, Vec<i32>) {
+    let map: std.Map<i32, i32> = match l.texture_id_index_map.clone() {
+        .Some(m) => m,
+        .None => return ([], []),
+    }
+    if transparent {
+        let buf: render.buffer.SceneBuffer = match move l.alpha_scene_buf {
+            .Some(b) => b,
+            .None => {
+                let cap: i32 = std.num.max(model.vertices_count | 0, 16) + 16
+                render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(l.texture_loader), map.clone(), cap, true, false)
+            }
+        }
+        let (geometry, buf2) = fill_geometry_scene_buf(move buf, model.clone(), transparent, actor_normals.clone(), npc_type_id)
+        l.alpha_scene_buf = .Some(move buf2)
+        render.buffer.prepare_triangle_corners(geometry.clone(), render.buffer.ACTOR_VERTEX_STRIDE)
+        (geometry.vertices, geometry.indices)
+    } else {
+        let buf: render.buffer.SceneBuffer = match move l.opaque_scene_buf {
+            .Some(b) => b,
+            .None => {
+                let cap: i32 = std.num.max(model.vertices_count | 0, 16) + 16
+                render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(l.texture_loader), map.clone(), cap, true, false)
+            }
+        }
+        let (geometry, buf2) = fill_geometry_scene_buf(move buf, model.clone(), transparent, actor_normals.clone(), npc_type_id)
+        l.opaque_scene_buf = .Some(move buf2)
+        render.buffer.prepare_triangle_corners(geometry.clone(), render.buffer.ACTOR_VERTEX_STRIDE)
+        (geometry.vertices, geometry.indices)
+    }
+}
+
+priv fn fill_geometry_scene_buf(move scene_buf: render.buffer.SceneBuffer, model: rs.model.Model, transparent: bool, actor_normals: render.buffer.ActorNormalData, npc_type_id: i32) -> (render.buffer.TriangleGeometry, render.buffer.SceneBuffer) {
+    reset_scene_buf(mut scene_buf)
+    scene_buf.add_model_anim_frame(model.clone(), transparent, .Some(actor_normals.clone()), false, npc_type_id, render.buffer.MODEL_KIND_NPC)
+    let geometry = render.buffer.TriangleGeometry {
+        vertices: scene_buf.vertex_buf.byte_array(),
+        indices: scene_buf.indices.to_array(),
+    }
+    (geometry, scene_buf)
+}
+
+priv fn reset_scene_buf(mut scene_buf: render.buffer.SceneBuffer) {
+    scene_buf.vertex_buf.offset = 0
+    scene_buf.vertex_buf.vertex_indices.clear()
+    scene_buf.indices.set_length(0)
+    scene_buf.used_texture_ids.clear()
+}
+
+priv fn promote_geometry_entry(mut l: DynamicNpcAnimLoader, key: str, entry: DynamicNpcFrameGeometry) {
+    let _removed_entry: Option<DynamicNpcFrameGeometry> = l.geom_cache.remove(key.clone())
+    l.geom_cache.insert(key.clone(), entry.clone())
+}
+
+priv fn evict_geometry_entries_if_needed(mut l: DynamicNpcAnimLoader) {
+    while l.geom_cache_bytes > MAX_GEOMETRY_BYTES && l.geom_cache.len() > 1u64 {
+        match try l.geom_cache.key_at(0u64) {
+            .Ok(oldest_key) => {
+                match l.geom_cache.remove(oldest_key) {
+                    .Some(oldest) => {
+                        l.geom_cache_bytes = std.num.max(l.geom_cache_bytes - oldest.approx_bytes, 0)
+                    }
+                    .None => {}
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+}

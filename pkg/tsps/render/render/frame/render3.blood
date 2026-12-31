@@ -1,0 +1,504 @@
+// Port of render/render/frame/render3.ts: the transparent NPC pass —
+// baked alpha faces per map, deck NPCs regrouped by their move, world
+// graphics with no NPCs, then the dynamic-pose NPCs. Shared helpers for
+// the opaque pass (render4) live here too, as in the original the two
+// passes are near-twins.
+namespace render.render.frame
+
+/// One NPC deferred to the dynamic draw: where it stands and its pose.
+pub struct DynamicNpcDrawEntry {
+    pub map: render.WebGLMapSquare
+    pub npc_index: i32
+    pub ecs_id: i32
+    pub npc_type_id: i32
+    pub seq_id: i32
+    pub overlay_seq_id: i32
+    pub overlay_frame_id: i32
+    pub data_offset: i32
+    pub frame_id: i32
+    pub geometry: render.npc.DynamicNpcFrameGeometry
+}
+
+/// An actor-data offset by texture index, -1 when the square has none there.
+pub fn npc_pass_offset_at(offsets: [i32], index: i32) -> i32 {
+    if index >= 0 && index.to_u64() < offsets.len() {
+        offsets[index.to_u64()]
+    } else {
+        -1
+    }
+}
+
+fn npc_pass_ensure_slot(mut dc: picogl.DrawCall, mut ranges: Vec<render.DrawRange>, slot: i32) {
+    if slot < 0 {
+        return
+    }
+    let want: u64 = slot.to_u64() + 1
+    while dc.offsets.len() < want {
+        dc.offsets.push(0)
+    }
+    while dc.num_elements.len() < want {
+        dc.num_elements.push(0)
+    }
+    while dc.num_instances.len() < want {
+        dc.num_instances.push(1)
+    }
+    while ranges.len() < want {
+        ranges.push(move render.NULL_DRAW_RANGE)
+    }
+}
+
+/// Write one NPC's frame into the batched draw call (or clear its slot
+/// with `NULL_DRAW_RANGE`).
+pub fn npc_pass_set_slot(mut dc: picogl.DrawCall, mut ranges: Vec<render.DrawRange>, slot: i32, frame: render.DrawRange) {
+    npc_pass_ensure_slot(mut dc, mut ranges, slot)
+    if slot >= 0 {
+        let index: u64 = slot.to_u64()
+        dc.offsets[index] = frame.offset
+        dc.num_elements[index] = frame.elements
+        ranges[index] = frame.clone()
+    }
+}
+
+/// The draw range for `frame_id` of an animation, clamped into range;
+/// the null range when the animation has no such frames.
+pub fn npc_pass_frame_at(anim: Option<render.AnimationFrames>, frame_id: i32, alpha: bool) -> render.DrawRange {
+    let anim = match anim {
+        .Some(found) => found,
+        .None => return render.NULL_DRAW_RANGE
+    }
+    let frames: Vec<render.DrawRange> = if alpha {
+        match anim.frames_alpha.clone() {
+            .Some(values) => values,
+            .None => return render.NULL_DRAW_RANGE
+        }
+    } else {
+        anim.frames.clone()
+    }
+    if frames.is_empty() {
+        return render.NULL_DRAW_RANGE
+    }
+    let last: i32 = (frames.len() - 1).to_i32()
+    let clamped: i32 = if frame_id < 0 {
+        0
+    } else if frame_id > last {
+        last
+    } else {
+        frame_id
+    }
+    frames[clamped.to_u64()].clone()
+}
+
+pub fn npc_pass_mat4_same(a: js.Mat4, b: js.Mat4) -> bool {
+    let i: u64 = 0
+    while i < 16 {
+        if a.m[i] != b.m[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Group deck NPC rows by the move they are drawn with, in first-seen
+/// order (the original's `byNpcMove`; the row-to-NPC lookup is the ids
+/// array here instead of a closure).
+pub fn npc_pass_group_we_rows(app: game.App, rows: Vec<i32>, ids: Vec<i32>) -> Vec<(js.Mat4, Vec<i32>)> {
+    let groups: Vec<(js.Mat4, Vec<i32>)> = []
+    for row in rows.view_of() {
+        let ecs_id: i32 = if row >= 0 && row.to_u64() < ids.len() {
+            ids[row.to_u64()]
+        } else {
+            -1
+        }
+        let m: js.Mat4 = content.npc_move(app, ecs_id)
+        let placed: bool = false
+        let gi: u64 = 0
+        while gi < groups.len() {
+            if npc_pass_mat4_same(groups[gi].0, m) {
+                groups[gi].1.push(row)
+                placed = true
+                break
+            }
+            gi += 1
+        }
+        if !placed {
+            let members: Vec<i32> = []
+            members.push(row)
+            groups.push((m, move members))
+        }
+    }
+    groups
+}
+
+/// Whether a built pose has any GPU graphics at all.
+pub fn npc_pass_has_graphics(geometry: render.npc.DynamicNpcFrameGeometry) -> bool {
+    (!geometry.opaque_vertices.is_empty() && !geometry.opaque_indices.is_empty()) || (!geometry.alpha_vertices.is_empty() && !geometry.alpha_indices.is_empty())
+}
+
+/// The frame geometry for a dynamic pose (the original's
+/// `loader?.getFrameGeometry(...) ?? (faceProfile ? loader?.getBaseGeometry(...) : undefined)`).
+pub fn npc_pass_dynamic_geometry(mut r: render.WebGLOsrsRenderer, npc_type_id: i32, seq_id: i32, frame_id: i32, overlay_seq_id: i32, overlay_frame_id: i32, face_profile: Option<i32>) -> Option<render.npc.DynamicNpcFrameGeometry> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let loader = match move r.dynamic_npc_anim_loader {
+        .Some(found) => found,
+        .None => {
+            r.dynamic_npc_anim_loader = .None
+            return .None
+        },
+    }
+    let request = render.npc.NpcFrameRequest {
+        npc_type_id,
+        seq_id,
+        frame_id,
+        overlay_seq_id,
+        overlay_frame_id,
+        interpolation: .None,
+        face_profile: face_profile.clone()
+    }
+    let geometry = match try loader.get_frame_geometry(request) {
+        .Ok(found) => found,
+        .Err(error) => {
+            r.dynamic_npc_anim_loader = .Some(loader)
+            fail error
+        }
+    }
+    r.dynamic_npc_anim_loader = .Some(loader)
+    match geometry {
+        .Some(found) => .Some(found),
+        .None => {
+            match face_profile {
+                .Some(profile) => {
+                    let loader = match move r.dynamic_npc_anim_loader {
+                        .Some(found_loader) => found_loader,
+                        .None => {
+                            r.dynamic_npc_anim_loader = .None
+                            return .None
+                        },
+                    }
+                    let base_geometry = match try loader.get_base_geometry(npc_type_id, .Some(profile)) {
+                        .Ok(found_base) => found_base,
+                        .Err(error) => {
+                            r.dynamic_npc_anim_loader = .Some(loader)
+                            fail error
+                        }
+                    }
+                    r.dynamic_npc_anim_loader = .Some(loader)
+                    base_geometry
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+pub fn npc_pass_extra_anim_present(map: render.WebGLMapSquare, npc_index: i32, seq_id: i32) -> bool {
+    if npc_index < 0 || npc_index.to_u64() >= map.npc_extra_anims.len() {
+        return false
+    }
+    match map.npc_extra_anims[npc_index.to_u64()].clone() {
+        .Some(pairs) => {
+            for pair in pairs.view_of() {
+                if pair.0 == seq_id {
+                    return true
+                }
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+/// The world-graphics alpha pass for a map with no NPCs to draw here.
+fn draw_world_gfx_only(mut r: render.WebGLOsrsRenderer, mut app: game.App, map: render.WebGLMapSquare, npc_data_texture_index: i32, npc_data_texture: picogl.Texture) needs { gl.Gl, host.Audio, host.Cache, host.Clock, host.Log, host.Random, host.Storage, host.Dom } {
+    let world_offset: i32 = npc_pass_offset_at(map.world_gfx_data_texture_offsets.view_of(), npc_data_texture_index)
+    if world_offset == -1 {
+        return
+    }
+    match move r.gfx_renderer.clone() {
+        .Some(gfx_renderer) => { let gfx_renderer = gfx_renderer
+            match move r.gfx_manager.clone() {
+                .Some(gfx_manager) => { let gfx_manager = gfx_manager
+                    gfx_renderer.render_map_pass(mut app, mut r, mut gfx_manager, map, .Some(npc_data_texture.clone()), .Alpha, -1, -1, world_offset)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn npc_pass_texture(mut dc: picogl.DrawCall, mut r: render.WebGLOsrsRenderer, name: str, texture: picogl.Texture) {
+    match move r.npc_program.clone() {
+        .Some(program) => dc.texture(program, name, texture),
+        .None => {}
+    }
+}
+
+/// The transparent NPC pass (`renderTransparentNpcPass`): baked alpha
+/// faces back-to-front, deck NPCs regrouped by move, then every dynamic
+/// pose on its own.
+pub fn render.WebGLOsrsRenderer.render_transparent_npc_pass(mut r: render.WebGLOsrsRenderer, mut app: game.App, npc_data_texture_index: i32, npc_data_texture: Option<picogl.Texture>) needs { gl.Gl, host.Audio, host.Cache, host.Clock, host.Log, host.Random, host.Storage, host.Dom } fails { rs.cache.CacheError } {
+    if !r.load_npcs {
+        return
+    }
+    let npc_texture = match npc_data_texture.clone() {
+        .Some(texture) => texture,
+        .None => return
+    }
+    let cull_tile = r.get_render_cull_tile()
+    let render_distance_raw: i32 = r.get_frame_render_distance_tiles(mut app)
+    let render_distance_tiles: i32 = if render_distance_raw > 0 { render_distance_raw } else { 0 }
+    let dynamic_npcs: Vec<DynamicNpcDrawEntry> = []
+    let i: i32 = r.map_manager.visible_map_count() - 1
+    while i >= 0 {
+        let iu: u64 = i.to_u64()
+        let map = r.map_manager.visible_maps[iu].clone()
+        if r.is_map_within_render_distance(map, cull_tile.x, cull_tile.y, render_distance_tiles, 0) {
+            let npc_count: i32 = map.npc_entity_ids.len().to_i32()
+            let data_offset: i32 = npc_pass_offset_at(map.npc_data_texture_offsets.view_of(), npc_data_texture_index)
+            if npc_count == 0 || data_offset == -1 {
+                draw_world_gfx_only(mut r, mut app, map.clone(), npc_data_texture_index, npc_texture.clone())
+            } else {
+                match map.draw_call_npc.clone() {
+                    .Some(batch) => {
+                        let dc = batch.draw_call
+                        let ranges = batch.draw_ranges.clone()
+                        dc.uniform("u_npcDataOffset", .I(data_offset))
+                        dc.uniform("u_modelYOffset", .F(r.get_npc_model_y_offset(0).to_f32()))
+                        dc.uniform_matrix("u_worldEntityTransform", render.identity_mat4())
+                        npc_pass_texture(mut dc, mut r, "u_npcDataTexture", npc_texture.clone())
+                        let npc_program: Option<picogl.Program> = r.npc_program.clone()
+                        let npc_va: picogl.VertexArray = match map.npc_vertex_array.clone() {
+                            .Some(found) => found,
+                            .None => picogl.VertexArray { token: 0 }
+                        }
+                        let npc_has_va: bool = map.npc_vertex_array.is_some()
+                        let ids: Vec<i32> = map.npc_entity_ids.clone()
+                        let we_rows: Vec<i32> = []
+                        let j: i32 = 0
+                        while j < npc_count {
+                            let id: i32 = ids[j.to_u64()]
+                            if !r.should_render_npc_from_map(mut app, map.clone(), id) || r.should_draw_npc_unbatched(mut app, id) {
+                                npc_pass_set_slot(mut dc, mut ranges, j, render.NULL_DRAW_RANGE)
+                            } else {
+                                // Draw world-entity NPCs separately so their transparent faces
+                                // receive the same deck height and transform as their opaque faces. A pose
+                                // the baked frames don't have goes through the dynamic draw, as in the
+                                // opaque pass.
+                                let on_deck: bool = app.npc_ecs.get_world_view_id(id) >= 0
+                                let seq_id: i32 = app.npc_ecs.get_seq_id(id)
+                                let seq_delay: i32 = app.npc_ecs.get_seq_delay(id)
+                                let npc_type_id: i32 = app.npc_ecs.get_npc_type_id(id)
+                                let movement = r.resolve_npc_movement_sequence_ids(mut app, id)
+                                let action_active: bool = seq_id >= 0 && seq_delay == 0
+                                let render_seq_id: i32 = if action_active { seq_id } else { movement.movement_seq_id }
+                                let overlay_seq_id: i32 = if action_active && r.should_layer_npc_movement_sequence(mut app, seq_id, movement.movement_seq_id, movement.idle_seq_id) {
+                                    movement.movement_seq_id
+                                } else {
+                                    -1
+                                }
+                                let frame_id: i32 = if action_active {
+                                    app.npc_ecs.get_frame_index(id)
+                                } else {
+                                    app.npc_ecs.get_movement_frame_index(id)
+                                }
+                                let overlay_frame_id: i32 = if overlay_seq_id >= 0 {
+                                    app.npc_ecs.get_movement_frame_index(id)
+                                } else {
+                                    -1
+                                }
+                                let has_static_movement_anim: bool = movement.movement_seq_id == movement.idle_seq_id || movement.movement_seq_id == movement.walk_seq_id || npc_pass_extra_anim_present(map, j, movement.movement_seq_id)
+                                let force_dynamic: bool = overlay_seq_id >= 0 || (!action_active && !has_static_movement_anim)
+                                let dynamic_meta: bool = if render_seq_id >= 0 && npc_type_id >= 0 {
+                                    match r.ensure_npc_dynamic_sequence_meta(mut app, mut map, j, npc_type_id, render_seq_id, force_dynamic)? {
+                                        .Some(_) => true,
+                                        .None => false
+                                    }
+                                } else {
+                                    false
+                                }
+                                let face_profile: Option<i32> = render.npc.resolve_live_npc_face_profile(r.dynamic_npc_anim_loader, r, map.clone(), id)
+                                let pushed_dynamic: bool = false
+                                if dynamic_meta || face_profile.is_some() {
+                                    let geometry = npc_pass_dynamic_geometry(mut r, npc_type_id, render_seq_id, frame_id, overlay_seq_id, overlay_frame_id, face_profile.clone())?
+                                    match geometry {
+                                        .Some(found_geometry) => {
+                                            if npc_pass_has_graphics(found_geometry.clone()) {
+                                                npc_pass_set_slot(mut dc, mut ranges, j, render.NULL_DRAW_RANGE)
+                                                dynamic_npcs.push(DynamicNpcDrawEntry {
+                                                    map: map.clone(),
+                                                    npc_index: j,
+                                                    ecs_id: id,
+                                                    npc_type_id,
+                                                    seq_id: render_seq_id,
+                                                    overlay_seq_id,
+                                                    overlay_frame_id,
+                                                    data_offset,
+                                                    frame_id,
+                                                    geometry: found_geometry
+                                                })
+                                                pushed_dynamic = true
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                if !pushed_dynamic {
+                                    if on_deck {
+                                        we_rows.push(j)
+                                        npc_pass_set_slot(mut dc, mut ranges, j, render.NULL_DRAW_RANGE)
+                                    } else {
+                                        let anim = r._resolve_npc_animation(mut app, map.clone(), j, id)
+                                        let frame = npc_pass_frame_at(anim, frame_id, true)
+                                        npc_pass_set_slot(mut dc, mut ranges, j, frame)
+                                    }
+                                }
+                            }
+                            j += 1
+                        }
+                        match move npc_program.clone() {
+                            .Some(program) => { let program = program
+                                r.draw(mut app, mut dc, mut program, npc_va.clone(), npc_has_va, ranges, .None)
+                            }
+                            .None => {}
+                        }
+                        if !we_rows.is_empty() {
+                            let we_deck_h: i32 = r.get_world_entity_deck_height(0, 0)
+                            for (we_transform, indices) in npc_pass_group_we_rows(app, we_rows.clone(), ids.clone()) {
+                                dc.uniform("u_modelYOffset", .F(r.get_npc_model_y_offset(we_deck_h).to_f32()))
+                                dc.uniform_matrix("u_worldEntityTransform", mat4_to_vec(we_transform))
+                                let all: i32 = 0
+                                while all < npc_count {
+                                    npc_pass_set_slot(mut dc, mut ranges, all, render.NULL_DRAW_RANGE)
+                                    all += 1
+                                }
+                                for wj in indices.view_of() {
+                                    let wid: i32 = ids[wj.to_u64()]
+                                    let anim = r._resolve_npc_animation(mut app, map.clone(), wj, wid)
+                                    let w_frame_id: i32 = if app.npc_ecs.get_seq_id(wid) >= 0 && app.npc_ecs.get_seq_delay(wid) == 0 {
+                                        app.npc_ecs.get_frame_index(wid)
+                                    } else {
+                                        app.npc_ecs.get_movement_frame_index(wid)
+                                    }
+                                    let frame = npc_pass_frame_at(anim, w_frame_id, true)
+                                    npc_pass_set_slot(mut dc, mut ranges, wj, frame)
+                                }
+                                match move npc_program.clone() {
+                                    .Some(program) => { let program = program
+                                        r.draw(mut app, mut dc, mut program, npc_va.clone(), npc_has_va, ranges, .None)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        match move r.gfx_renderer.clone() {
+                            .Some(gfx_renderer) => { let gfx_renderer = gfx_renderer
+                                match move r.gfx_manager.clone() {
+                                    .Some(gfx_manager) => { let gfx_manager = gfx_manager
+                                        let world_offset: i32 = npc_pass_offset_at(map.world_gfx_data_texture_offsets.view_of(), npc_data_texture_index)
+                                        gfx_renderer.render_map_pass(mut app, mut r, mut gfx_manager, map.clone(), .Some(npc_texture.clone()), .Alpha, -1, data_offset, world_offset)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                        r.map_manager.visible_maps[iu] = map
+                    }
+                    .None => {
+                        draw_world_gfx_only(mut r, mut app, map.clone(), npc_data_texture_index, npc_texture.clone())
+                    }
+                }
+            }
+        }
+        i -= 1
+    }
+    let entries = r.unbatched_npc_render_entries.clone()
+    for entry in entries.view_of() {
+        if r.is_map_within_render_distance(entry.map.clone(), cull_tile.x, cull_tile.y, render_distance_tiles, 0) {
+            match r.resolve_unbatched_npc_geometry(mut app, entry.ecs_id, .Some(entry.map.clone())) {
+                .Some(geometry) => {
+                    let overlay_seq_id: i32 = match geometry.overlay_seq_id {
+                        .Some(value) => value,
+                        .None => -1
+                    }
+                    let overlay_frame_id: i32 = match geometry.overlay_frame_id {
+                        .Some(value) => value,
+                        .None => -1
+                    }
+                    dynamic_npcs.push(DynamicNpcDrawEntry {
+                        map: entry.map.clone(),
+                        npc_index: 0,
+                        ecs_id: entry.ecs_id,
+                        npc_type_id: geometry.npc_type_id,
+                        seq_id: geometry.seq_id,
+                        overlay_seq_id,
+                        overlay_frame_id,
+                        data_offset: entry.data_offset,
+                        frame_id: geometry.frame_id,
+                        geometry
+                    })
+                }
+                .None => {}
+            }
+        }
+    }
+    let dyn_index: u64 = 0
+    while dyn_index < dynamic_npcs.len() {
+        let dyn = dynamic_npcs[dyn_index].clone()
+        let index_count: i32 = r.upload_dynamic_npc_geometry(dyn.geometry.clone(), true)
+        if index_count > 0 {
+            match move r.dynamic_npc_draw_call.clone() {
+                .Some(dyn_draw_call) => { let dyn_draw_call = dyn_draw_call
+                    npc_pass_texture(mut dyn_draw_call, mut r, "u_npcDataTexture", npc_texture.clone())
+                    let npc_data_offset: i32 = dyn.data_offset + dyn.npc_index
+                    dyn_draw_call.uniform("u_npcDataOffset", .I(npc_data_offset))
+                    let map_pos: Vec<f32> = []
+                    map_pos.push(dyn.map.render_pos_x.to_f32())
+                    map_pos.push(dyn.map.render_pos_y.to_f32())
+                    dyn_draw_call.uniform_matrix("u_mapPos", map_pos)
+                    dyn_draw_call.uniform("u_timeLoaded", .F(dyn.map.time_loaded))
+                    let dyn_wv_id: i32 = app.npc_ecs.get_world_view_id(dyn.ecs_id)
+                    if dyn_wv_id >= 0 {
+                        let dyn_deck_h: i32 = r.get_world_entity_deck_height(0, 0)
+                        dyn_draw_call.uniform("u_modelYOffset", .F(r.get_npc_model_y_offset(dyn_deck_h).to_f32()))
+                        dyn_draw_call.uniform_matrix("u_worldEntityTransform", mat4_to_vec(content.npc_move(app, dyn.ecs_id)))
+                    } else {
+                        dyn_draw_call.uniform("u_modelYOffset", .F(r.get_npc_model_y_offset(0).to_f32()))
+                        dyn_draw_call.uniform_matrix("u_worldEntityTransform", render.identity_mat4())
+                    }
+                    npc_pass_texture(mut dyn_draw_call, mut r, "u_heightMap", dyn.map.height_map_texture.clone())
+                    dyn_draw_call.uniform("u_sceneBorderSize", .I(dyn.map.border_size))
+                    npc_pass_texture(mut dyn_draw_call, mut r, "u_waterMask", dyn.map.water_mask_texture.clone())
+                    r.dynamic_npc_single_draw_range.offset = 0
+                    r.dynamic_npc_single_draw_range.elements = index_count
+                    r.dynamic_npc_single_draw_range.instances = 1
+                    while dyn_draw_call.offsets.len() < 1 {
+                        dyn_draw_call.offsets.push(0)
+                    }
+                    while dyn_draw_call.num_elements.len() < 1 {
+                        dyn_draw_call.num_elements.push(0)
+                    }
+                    while dyn_draw_call.num_instances.len() < 1 {
+                        dyn_draw_call.num_instances.push(1)
+                    }
+                    dyn_draw_call.offsets[0] = 0
+                    dyn_draw_call.num_elements[0] = index_count
+                    dyn_draw_call.num_instances[0] = 1
+                    let dyn_va: picogl.VertexArray = match move r.dynamic_npc_vertex_array.clone() {
+                        .Some(found) => found,
+                        .None => picogl.VertexArray { token: 0 }
+                    }
+                    let dyn_has_va: bool = r.dynamic_npc_vertex_array.is_some()
+                    match move r.npc_program.clone() {
+                        .Some(program) => { let program = program
+                            r.draw(mut app, mut dyn_draw_call, mut program, dyn_va, dyn_has_va, r.dynamic_npc_single_draw_ranges.clone(), .None)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        dyn_index += 1
+    }
+}

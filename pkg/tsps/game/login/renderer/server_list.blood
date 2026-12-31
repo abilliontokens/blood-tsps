@@ -1,0 +1,766 @@
+namespace game.login.renderer
+
+// The login server list: configured servers or the fetched list, relay
+// (WebRTC) world discovery, and per-world player-count probing. Async work
+// is request-id based: fetches complete through the `complete_*` handlers
+// the game.App routes `tsps_http_done`/`tsps_net_*` results to.
+
+fn valid_public_text(value: str, max_length: u64) -> bool {
+    let n = game.login.char_count(value)
+    if n < 1u64 || n > max_length { return false }
+    let ok: bool = true
+    for (bi, _) in std.text.char_indices(value) {
+        let v = std.text.scalar_at(value, bi)
+        if v < 32u32 || v == 127u32 { ok = false }
+    }
+    ok
+}
+
+fn char_count_pub(s: str) -> u64 {
+    game.login.char_count(s)
+}
+
+fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+fn json_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_i64(),
+        .None => .None,
+    }
+}
+
+fn decode_ice_servers(v: std.json.Value) -> Vec<IceServer> {
+    let servers: Vec<IceServer> = []
+    let n = v.len()
+    let i: u64 = 0
+    while i < n {
+        match v.at_view(i) {
+            .Some(item) => {
+                let urls: Vec<str> = []
+                match item.get_view("urls") {
+                    .Some(u) => match u.as_str() {
+                        .Some(one) => { urls.push(one.clone()) }
+                        .None => {
+                            let m = u.len()
+                            let j: u64 = 0
+                            while j < m {
+                                match u.at_view(j) {
+                                    .Some(x) => match x.as_str() {
+                                        .Some(s) => { urls.push(s.clone()) }
+                                        .None => {}
+                                    },
+                                    .None => {}
+                                }
+                                j += 1
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+                let username: Option<str> = match item.get_view("username") {
+                    .Some(x) => x.as_str(),
+                    .None => .None,
+                }
+                let credential: Option<str> = match item.get_view("credential") {
+                    .Some(x) => x.as_str(),
+                    .None => .None,
+                }
+                servers.push(IceServer { urls: move urls, username: username, credential: credential })
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    servers
+}
+
+fn entry_ice_servers(v: std.json.Value) -> Vec<IceServer> {
+    match v.get_view("iceServers") {
+        .Some(arr) => decode_ice_servers(arr.to_owned()),
+        .None => [],
+    }
+}
+
+/// The host (with port) of a URL string, or "" when it has none.
+fn url_host_of(url: str) -> str {
+    let after_scheme = match try std.text.split_once(url.clone(), "://") {
+        .Ok(pair) => pair.after.clone(),
+        .Err(_) => { return "".clone() }
+    }
+    let end: u64 = char_count_pub(after_scheme.clone())
+    let pos: u64 = 0
+    for (bi, _) in std.text.char_indices(after_scheme) {
+        let v = std.text.scalar_at(after_scheme, bi)
+        if (v == 47u32 || v == 63u32 || v == 35u32) && end == char_count_pub(after_scheme.clone()) {
+            end = pos
+        }
+        pos += 1
+    }
+    game.login.slice_chars(after_scheme, 0u64, end)
+}
+
+fn is_local_page(hostname: str) -> bool {
+    let host = std.text.lower(hostname)
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+}
+
+/// The default server is always pickable, and on a non-local page local
+/// servers are hidden (they would dial the player's own machine).
+pub fn filter_servers_for_current_host(mut servers: Vec<ServerListEntry>, boot: game.login.LoginBootConfig) -> Vec<ServerListEntry> {
+    let preferred = boot.configured_default_server.clone()
+    match preferred {
+        .Some(p) => {
+            let present: bool = false
+            let scan_i: u64 = 0
+            while scan_i < servers.len() {
+                if servers[scan_i].address == p.address { present = true }
+                scan_i += 1
+            }
+            if !present {
+                let merged: Vec<ServerListEntry> = []
+                merged.push(p.clone())
+                for e in servers.view_of() {
+                    merged.push(e.clone())
+                }
+                servers = merged
+            }
+        }
+        .None => {}
+    }
+    if is_local_page(boot.page_hostname.clone()) {
+        return servers.clone()
+    }
+    let kept: Vec<ServerListEntry> = []
+    for e in servers.view_of() {
+        if !game.login.is_local_only_server_address(e.address.clone()) {
+            kept.push(e.clone())
+        }
+    }
+    kept
+}
+
+/// One server list JSON object to an entry (the TS `serverEntry`).
+pub fn server_entry(v: std.json.Value) -> ServerListEntry {
+    let is_webrtc = json_str(v.clone(), "transport") == .Some("webrtc")
+    let signal_url = json_str(v.clone(), "signalUrl")
+    let address: str = match json_str(v.clone(), "address") {
+        .Some(a) => a,
+        .None => {
+            if is_webrtc {
+                match signal_url.clone() {
+                    .Some(u) => url_host_of(u),
+                    .None => "".clone(),
+                }
+            } else {
+                "".clone()
+            }
+        }
+    }
+    let name: str = json_str(v.clone(), "name") ?? "Unknown"
+    let id: Option<str> = match json_str(v.clone(), "id") {
+        .Some(s) => {
+            let good = char_count_pub(s.clone()) >= 1u64 && char_count_pub(s.clone()) <= 40u64 && valid_id_text(s.clone())
+            if good { .Some(s) } else { .None }
+        }
+        .None => .None,
+    }
+    let number: Option<i32> = match json_i64(v.clone(), "number") {
+        .Some(n) => if n > 0i64 { .Some(n.to_i32()) } else { .None },
+        .None => .None,
+    }
+    let location: Option<str> = match json_str(v.clone(), "location") {
+        .Some(s) => if valid_public_text(s.clone(), 40u64) { .Some(s) } else { .None },
+        .None => .None,
+    }
+    ServerListEntry {
+        name: name,
+        address: address,
+        secure: json_bool(v.clone(), "secure", false),
+        player_count: .None,
+        max_players: (json_i64(v.clone(), "maxPlayers") ?? 2047i64).to_i32(),
+        transport: if is_webrtc { .Some(.Webrtc) } else { .None },
+        signal_url: signal_url,
+        world_id: json_str(v.clone(), "worldId"),
+        owner_username: json_str(v.clone(), "ownerUsername"),
+        ice_servers: entry_ice_servers(v.clone()),
+        relay_discovered: false,
+        id: id,
+        number: number,
+        location: location,
+    }
+}
+
+fn valid_id_text(s: str) -> bool {
+    let ok: bool = true
+    for (bi, _) in std.text.char_indices(s) {
+        let v = std.text.scalar_at(s, bi)
+        let good = (v >= 97u32 && v <= 122u32) || (v >= 48u32 && v <= 57u32) || v == 45u32
+        if !good { ok = false }
+    }
+    ok
+}
+
+fn valid_world_id_text(s: str) -> bool {
+    let n = char_count_pub(s.clone())
+    if n < 1u64 || n > 64u64 { return false }
+    let ok: bool = true
+    for (bi, _) in std.text.char_indices(s) {
+        let v = std.text.scalar_at(s, bi)
+        let good = (v >= 97u32 && v <= 122u32) || (v >= 65u32 && v <= 90u32) || (v >= 48u32 && v <= 57u32) || v == 46u32 || v == 95u32 || v == 45u32
+        if !good { ok = false }
+    }
+    ok
+}
+
+/// The forum profile URL for a world owner username.
+pub fn forum_profile_url(owner_username: str) -> str {
+    "https://rsps.app/public/u/${percent_encode(owner_username)}"
+}
+
+fn percent_encode(s: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let unreserved = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 33u8 || b == 126u8 || b == 42u8 || b == 39u8 || b == 40u8 || b == 41u8
+        if unreserved {
+            out = "${out}${game.login.slice_chars(s, byte_to_char_index(s, i), byte_to_char_index(s, i) + 1u64)}"
+        } else {
+            out = "${out}%${hex2_pub(b.to_u32() / 16u32)}${hex2_pub(b.to_u32() % 16u32)}"
+        }
+        i += 1
+    }
+    out
+}
+
+fn byte_to_char_index(s: str, byte_index: u64) -> u64 {
+    let pos: u64 = 0
+    for (bi, _) in std.text.char_indices(s) {
+        if bi == byte_index { return pos }
+        pos += 1
+    }
+    pos
+}
+
+fn hex2_pub(v: u32) -> str {
+    let digits: str = "0123456789abcdef"
+    game.login.slice_chars(digits, v.to_u64(), v.to_u64() + 1u64)
+}
+
+/// The relay's world list payload to entries (the TS `relayWorldEntries`).
+pub fn relay_world_entries(signal_url: str, ice_servers: Vec<IceServer>, payload: std.json.Value) -> Vec<ServerListEntry> {
+    let entries: Vec<ServerListEntry> = []
+    let worlds = match payload.get_view("worlds") {
+        .Some(w) => w.to_owned(),
+        .None => { return entries }
+    }
+    let n = worlds.len()
+    let i: u64 = 0
+    while i < n {
+        match worlds.at_view(i) {
+            .Some(world_view) => {
+                let world = world_view.to_owned()
+                match relay_entry(signal_url.clone(), ice_servers.clone(), world) {
+                    .Some(e) => { entries.push(move e) }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    entries
+}
+
+fn relay_entry(signal_url: str, ice_servers: Vec<IceServer>, world: std.json.Value) -> Option<ServerListEntry> {
+    let world_id: str = match json_str(world.clone(), "worldId") {
+        .Some(id) => {
+            if valid_world_id_text(id.clone()) { id } else { return .None }
+        }
+        .None => { return .None }
+    }
+    let online_false: bool = match world.get_view("online") {
+        .Some(x) => x.as_bool() == .Some(false),
+        .None => false,
+    }
+    if online_false { return .None }
+    let transport_str = json_str(world.clone(), "transport") ?? ""
+    let is_websocket = transport_str == "websocket"
+    // endpoint (host, path+query, secure) starts as the relay itself.
+    let host = url_host_of(signal_url.clone())
+    let path_query: str = "".clone()
+    let secure = std.text.starts_with(signal_url.clone(), "wss://")
+    if is_websocket {
+        let ws_url: str = json_str(world.clone(), "webSocketUrl") ?? ""
+        match websocket_endpoint(ws_url) {
+            .Some(ep) => {
+                host = ep.0
+                path_query = ep.1
+                secure = ep.2
+            }
+            .None => { return .None }
+        }
+    }
+    let name_raw: str = json_str(world.clone(), "name") ?? ""
+    let name: str = if valid_public_text(name_raw.clone(), 64u64) && name_raw == std.text.trim(name_raw.clone()) {
+        name_raw
+    } else {
+        world_id.clone()
+    }
+    let player_count: i32 = match json_i64(world.clone(), "playerCount") {
+        .Some(c) => {
+            if c >= 0i64 && c <= 2047i64 { c.to_i32() } else { -1 }
+        }
+        .None => -1,
+    }
+    let owner: Option<str> = match json_str(world.clone(), "ownerUsername") {
+        .Some(o) => if valid_public_text(o.clone(), 100u64) { .Some(o) } else { .None },
+        .None => .None,
+    }
+    let address = if is_websocket { "${host}${path_query}" } else { host }
+    .Some(ServerListEntry {
+        name: name,
+        address: address,
+        secure: secure,
+        player_count: .Some(player_count),
+        max_players: 2047,
+        transport: if is_websocket { .Some(.Websocket) } else { .Some(.Webrtc) },
+        signal_url: .Some(signal_url.clone()),
+        world_id: .Some(world_id),
+        owner_username: owner,
+        ice_servers: ice_servers.clone(),
+        relay_discovered: true,
+        id: .None,
+        number: .None,
+        location: .None,
+    })
+}
+
+/// `(host, path+query, secure)` for a websocket endpoint URL, rejecting
+/// non-ws(s) schemes and URLs with credentials or a fragment.
+fn websocket_endpoint(url: str) -> Option<(str, str, bool)> {
+    let scheme_end = match try std.text.split_once(url.clone(), "://") {
+        .Ok(pair) => pair.before.clone(),
+        .Err(_) => { return .None }
+    }
+    let secure = if scheme_end == "wss" {
+        true
+    } else if scheme_end == "ws" {
+        false
+    } else {
+        return .None
+    }
+    if std.text.contains(url, "#") { return .None }
+    let rest = match try std.text.split_once(url.clone(), "://") {
+        .Ok(pair) => pair.after.clone(),
+        .Err(_) => { return .None }
+    }
+    // Authority ends at the first '/'; userinfo ('@') in it is rejected.
+    let auth_end: u64 = char_count_pub(rest.clone())
+    let pos: u64 = 0
+    for (bi, _) in std.text.char_indices(rest) {
+        let v = std.text.scalar_at(rest, bi)
+        if v == 64u32 { return .None }
+        if v == 47u32 && auth_end == char_count_pub(rest.clone()) {
+            auth_end = pos
+        }
+        pos += 1
+    }
+    let host = game.login.slice_chars(rest.clone(), 0u64, auth_end)
+    let path_query = game.login.slice_chars(rest, auth_end, char_count_pub(rest.clone()))
+    .Some((host, path_query, secure))
+}
+
+/// Merge discovered relay worlds into the current list (discovered ones
+/// never duplicate a configured relay world).
+pub fn replace_relay_worlds(current: Vec<ServerListEntry>, discovered: Vec<ServerListEntry>) -> Vec<ServerListEntry> {
+    let merged: Vec<ServerListEntry> = []
+    let kept_keys: Vec<str> = []
+    for e in current.view_of() {
+        if !e.relay_discovered {
+            merged.push(e.clone())
+            match e.signal_url.clone() {
+                .Some(sig) => match e.world_id.clone() {
+                    .Some(wid) => { kept_keys.push("${sig}|${wid}") }
+                    .None => {}
+                },
+                .None => {}
+            }
+        }
+    }
+    for e in discovered.view_of() {
+        let duplicate: bool = false
+        match e.signal_url.clone() {
+            .Some(sig) => match e.world_id.clone() {
+                .Some(wid) => {
+                    let key = "${sig}|${wid}"
+                    for k in kept_keys.view_of() {
+                        if k == key { duplicate = true }
+                    }
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+        if !duplicate {
+            merged.push(e.clone())
+        }
+    }
+    merged
+}
+
+fn relay_worlds_url(signal_url: str) -> str {
+    let http = if std.text.starts_with(signal_url, "wss://") {
+        "https://${game.login.slice_chars(signal_url, 6u64, char_count_pub(signal_url))}"
+    } else if std.text.starts_with(signal_url, "ws://") {
+        "http://${game.login.slice_chars(signal_url, 5u64, char_count_pub(signal_url))}"
+    } else {
+        signal_url.clone()
+    }
+    let base = match try std.text.split_once(http.clone(), "://") {
+        .Ok(pair) => {
+            let rest = pair.after.clone()
+            let end = {
+                let found: bool = false
+                let at: u64 = char_count_pub(rest.clone())
+                let p: u64 = 0
+                for (bi, _) in std.text.char_indices(rest) {
+                    let v = std.text.scalar_at(rest, bi)
+                    if !found && (v == 47u32 || v == 63u32 || v == 35u32) {
+                        at = p
+                        found = true
+                    }
+                    p += 1
+                }
+                at
+            }
+            "${pair.before}://${game.login.slice_chars(rest, 0u64, end)}"
+        }
+        .Err(_) => http.clone(),
+    }
+    "${base}/worlds"
+}
+
+/// Start relay discovery (the public WebRTC relay's `/worlds`). Returns true
+/// when a request was posted; the answer arrives through
+/// `complete_discover_relay_worlds`.
+pub fn discover_relay_worlds(mut renderer: game.login.LoginRenderer) -> bool needs { host.Http } {
+    if renderer.relay_signal_url.is_empty() {
+        return false
+    }
+    if renderer.relay_request != -1 {
+        return true
+    }
+    let req = renderer.next_http_id
+    renderer.next_http_id += 1
+    renderer.relay_request = req
+    renderer.discover_pending = true
+    let url = relay_worlds_url(renderer.relay_signal_url.clone())
+    let ub: [u8] = url
+    host.Http.get(req, ub, 5000)
+    true
+}
+
+/// The relay discovery answer: entries join the refresh in flight, or merge
+/// straight into the server list when no probe is running.
+pub fn complete_discover_relay_worlds(mut renderer: game.login.LoginRenderer, req: i32, status: i32, body: [u8]) needs { host.Net } {
+    if req != renderer.relay_request { return }
+    renderer.relay_request = -1
+    renderer.discover_pending = false
+    let discovered: Vec<ServerListEntry> = []
+    if status >= 200 && status < 300 && !body.is_empty() {
+        match try std.json.Value.parse_bytes(body) {
+            .Ok(payload) => {
+                discovered = relay_world_entries(renderer.relay_signal_url.clone(), renderer.relay_ice_servers.clone(), payload)
+            }
+            .Err(_) => {}
+        }
+    }
+    if renderer.probing {
+        renderer.probe_discovered = discovered
+        renderer.probe_discover_done = true
+        finish_probe_if_done(mut renderer)
+    } else {
+        renderer.server_list = replace_relay_worlds(renderer.server_list.clone(), discovered)
+    }
+}
+
+/// Fetch the server list once: configured servers win; otherwise the
+/// configured list URL. The answer arrives through
+/// `complete_fetch_server_list`.
+pub fn fetch_server_list(mut renderer: game.login.LoginRenderer) needs { host.Http } {
+    if renderer.server_list_fetched {
+        return
+    }
+    if !renderer.boot.configured_servers.is_empty() {
+        renderer.server_list = filter_servers_for_current_host(mut renderer.boot.configured_servers.clone(), renderer.boot.clone())
+        renderer.server_list_fetched = true
+        return
+    }
+    let req = renderer.next_http_id
+    renderer.next_http_id += 1
+    renderer.server_list_request = req
+    let ub: [u8] = renderer.server_list_url.clone()
+    host.Http.get(req, ub, 5000)
+}
+
+/// The server list fetch answer (fallback entries stay on any failure).
+pub fn complete_fetch_server_list(mut renderer: game.login.LoginRenderer, req: i32, status: i32, body: [u8]) {
+    if req != renderer.server_list_request { return }
+    renderer.server_list_request = -1
+    if status >= 200 && status < 300 && !body.is_empty() {
+        match try std.json.Value.parse_bytes(body) {
+            .Ok(v) => {
+                let n = v.len()
+                if n > 0u64 {
+                    let entries: Vec<ServerListEntry> = []
+                    let i: u64 = 0
+                    while i < n {
+                        match v.at_view(i) {
+                            .Some(item) => { entries.push(server_entry(item.to_owned())) }
+                            .None => {}
+                        }
+                        i += 1
+                    }
+                    if !entries.is_empty() {
+                        renderer.server_list = filter_servers_for_current_host(mut entries, renderer.boot.clone())
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    renderer.server_list_fetched = true
+}
+
+/// Ask every listed world how it is. A second call while probing is a no-op
+/// (the in-flight probes answer both askers). Answers arrive through
+/// `complete_server_probe_conn`, `complete_server_probe_http` and
+/// `complete_discover_relay_worlds`; `poll_server_probe` enforces the
+/// websocket probe timeout.
+pub fn refresh_server_list(mut renderer: game.login.LoginRenderer) needs { host.Http, host.Net, host.Clock } {
+    if renderer.probing {
+        return
+    }
+    renderer.probed = false
+    renderer.probing = true
+    renderer.probe_discover_done = false
+    renderer.probe_discovered = []
+    renderer.probe_conns = []
+    renderer.probe_https = []
+    let snapshot: Vec<ServerListEntry> = []
+    for e in renderer.server_list.view_of() {
+        if !e.relay_discovered {
+            snapshot.push(e.clone())
+        }
+    }
+    renderer.probe_visible_servers = snapshot
+    let count = renderer.probe_visible_servers.len()
+    let idx: u64 = 0
+    while idx < count {
+        let entry = renderer.probe_visible_servers[idx].clone()
+        let indexed = idx.to_i32()
+        match entry.signal_url.clone() {
+            .Some(signal) => match entry.world_id.clone() {
+                .Some(wid) => {
+                    let _ = wid
+                    let req = renderer.next_http_id
+                    renderer.next_http_id += 1
+                    renderer.probe_https.push((req, indexed))
+                    let url = relay_worlds_url(signal)
+                    let ub: [u8] = url
+                    host.Http.get(req, ub, 8000)
+                }
+                .None => {
+                    probe_websocket(mut renderer, indexed)
+                }
+            },
+            .None => {
+                probe_websocket(mut renderer, indexed)
+            }
+        }
+        idx += 1
+    }
+    renderer.probe_started_ms = host.Clock.now_ms()
+    if !discover_relay_worlds(mut renderer) {
+        renderer.probe_discover_done = true
+    }
+    finish_probe_if_done(mut renderer)
+}
+
+fn probe_websocket(mut renderer: game.login.LoginRenderer, indexed: i32) needs { host.Net } {
+    let entry = renderer.probe_visible_servers[indexed.to_u64()].clone()
+    let proto = if entry.secure { "wss" } else { "ws" }
+    let url = "${proto}://${entry.address}"
+    let conn = renderer.probe_next_conn
+    renderer.probe_next_conn += 1
+    renderer.probe_conns.push((conn, indexed))
+    let ub: [u8] = url
+    let empty: [u8] = []
+    host.Net.open(conn, ub, empty, empty, host.NET_TRANSPORT_WEBSOCKET)
+}
+
+/// A websocket probe answered (opened or failed/closed).
+pub fn complete_server_probe_conn(mut renderer: game.login.LoginRenderer, conn: i32, opened: bool) -> bool needs { host.Net } {
+    let found: i32 = -1
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < renderer.probe_conns.len() {
+        let entry = renderer.probe_conns[i]
+        if entry.0 == conn {
+            found = entry.1
+            pos = i
+        }
+        i += 1
+    }
+    if found == -1 {
+        return false
+    }
+    match try renderer.probe_conns.remove(pos) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    host.Net.close(conn, 1000)
+    let idx = found.to_u64()
+    if idx < renderer.probe_visible_servers.len() {
+        renderer.probe_visible_servers[idx].player_count = if opened { .Some(-1) } else { .None }
+    }
+    finish_probe_if_done(mut renderer)
+    true
+}
+
+/// Enforce the 5s websocket probe timeout from the game.App tick.
+pub fn poll_server_probe(mut renderer: game.login.LoginRenderer, now_ms: f64) needs { host.Net } {
+    if !renderer.probing { return }
+    if renderer.probe_conns.is_empty() { return }
+    if now_ms - renderer.probe_started_ms < 5000.0 { return }
+    let pending = renderer.probe_conns.clone()
+    renderer.probe_conns = []
+    for entry in pending.view_of() {
+        let idx = entry.1.to_u64()
+        if idx < renderer.probe_visible_servers.len() {
+            renderer.probe_visible_servers[idx].player_count = .None
+        }
+        host.Net.close(entry.0, 1000)
+    }
+    finish_probe_if_done(mut renderer)
+}
+
+/// A relay status answer for one probed world.
+pub fn complete_server_probe_http(mut renderer: game.login.LoginRenderer, req: i32, status: i32, body: [u8]) -> bool {
+    let found: i32 = -1
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < renderer.probe_https.len() {
+        let entry = renderer.probe_https[i]
+        if entry.0 == req {
+            found = entry.1
+            pos = i
+        }
+        i += 1
+    }
+    if found == -1 {
+        return false
+    }
+    match try renderer.probe_https.remove(pos) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let idx = found.to_u64()
+    if idx < renderer.probe_visible_servers.len() {
+        let old_name = renderer.probe_visible_servers[idx].name.clone()
+        let player_count: Option<i32> = .None
+        if status >= 200 && status < 300 && !body.is_empty() {
+            match try std.json.Value.parse_bytes(body) {
+                .Ok(payload) => {
+                    let wanted = renderer.probe_visible_servers[idx].world_id.clone() ?? ""
+                    match payload.get_view("worlds") {
+                        .Some(arr) => {
+                            let n = arr.len()
+                            let j: u64 = 0
+                            let world_value: Option<std.json.Value> = .None
+                            while j < n {
+                                match arr.at_view(j) {
+                                    .Some(item) => {
+                                        let wid: str = match item.get_view("worldId") {
+                                            .Some(x) => x.as_str() ?? "",
+                                            .None => "",
+                                        }
+                                        let online_false: bool = match item.get_view("online") {
+                                            .Some(x) => x.as_bool() == .Some(false),
+                                            .None => false,
+                                        }
+                                        if wid == wanted && !online_false {
+                                            world_value = .Some(item.to_owned())
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                j += 1
+                            }
+                            match world_value {
+                                .Some(w) => {
+                                    match json_i64(w.clone(), "playerCount") {
+                                        .Some(c) => { player_count = .Some(c.to_i32()) }
+                                        .None => { player_count = .Some(-1) }
+                                    }
+                                    let single = relay_world_entries(renderer.probe_visible_servers[idx].signal_url.clone() ?? "".clone(), renderer.probe_visible_servers[idx].ice_servers.clone(), one_world_payload(w))
+                                    if !single.is_empty() {
+                                        let entry = single[0].clone()
+                                        entry.name = old_name
+                                        entry.relay_discovered = false
+                                        renderer.probe_visible_servers[idx] = entry
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        renderer.probe_visible_servers[idx].player_count = player_count
+    }
+    finish_probe_if_done(mut renderer)
+    true
+}
+
+fn one_world_payload(world: std.json.Value) -> std.json.Value {
+    let text = "{\"worlds\":[${world.encode()}]}"
+    match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+}
+
+fn finish_probe_if_done(mut renderer: game.login.LoginRenderer) {
+    if !renderer.probing { return }
+    if !renderer.probe_conns.is_empty() || !renderer.probe_https.is_empty() {
+        return
+    }
+    if renderer.discover_pending || !renderer.probe_discover_done {
+        return
+    }
+    let visible = renderer.probe_visible_servers.clone()
+    let discovered = renderer.probe_discovered.clone()
+    renderer.server_list = replace_relay_worlds(visible, discovered)
+    renderer.probe_visible_servers = []
+    renderer.probe_discovered = []
+    renderer.probing = false
+    renderer.probed = true
+}

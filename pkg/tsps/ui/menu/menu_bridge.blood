@@ -1,0 +1,586 @@
+namespace ui.menu
+
+// Bridges between the game's menu entries (world `OsrsMenuEntry[]` and widget-derived entries)
+// and the normalized `SimpleMenuEntry[]` the GL menu draws and dispatches. The original's
+// per-entry `onClick` closures cannot be stored in Blood: world rows become `MenuHandler.Action`
+// payloads (the entry's own click was dropped by the OsrsMenuEntry port, so opcode/identifier/
+// params are rebuilt from the entry fields — see `world_entry_to_simple`), and widget rows
+// become `MenuHandler.WidgetOp` (the examine/cancel host hooks were plugin-era callbacks and
+// are dropped: examine rows dispatch an "Examine" widget op, cancel rows dispatch nothing and
+// rely on the invoker closing the menu).
+
+/// Options for `osrs_target_label`.
+pub struct TargetLabelOptions {
+    /// Show debug ids on Examine rows (OSRS doesn't show IDs).
+    pub include_examine_ids: bool = false,
+    /// Show NPC/player combat levels (default true).
+    pub include_npc_level: Option<bool> = .None,
+    /// The local player's combat level, for the level colour (none = default yellow).
+    pub local_player_combat_level: Option<i32> = .None
+}
+
+fn color_start_tag(rgb: i32) -> str {
+    "<col=${js.uint_to_string_radix(rgb.to_u32(), 16)}>"
+}
+
+/// Combat-level colour relative to the local player: green when lower (down to 10+ below),
+/// yellow when equal/close, red/orange when higher (up to 10+ above).
+pub fn combat_level_color_tag(target_level: i32, local_player_level: i32) -> str {
+    let diff: i32 = local_player_level - target_level
+    if diff < -9 { return color_start_tag(16711680) }
+    if diff < -6 { return color_start_tag(16723968) }
+    if diff < -3 { return color_start_tag(16740352) }
+    if diff < 0 { return color_start_tag(16756736) }
+    if diff > 9 { return color_start_tag(65280) }
+    if diff > 6 { return color_start_tag(4259584) }
+    if diff > 3 { return color_start_tag(8453888) }
+    if diff > 0 { color_start_tag(12648192) } else { color_start_tag(16776960) }
+}
+
+fn has_color_tag(s: str) -> bool {
+    let lower = std.text.lower(s)
+    std.text.contains(lower, "<col=") || std.text.contains(lower, "<color=")
+}
+
+fn has_color_reset_tag(s: str) -> bool {
+    let lower = std.text.lower(s)
+    std.text.contains(lower, "</col>") || std.text.contains(lower, "</color>")
+}
+
+fn split_arrow(raw: str) -> Option<(str, str)> {
+    if raw.is_empty() { return .None }
+    if !std.text.contains(raw, "->") { return .None }
+    // Prefer the OSRS formatted delimiter " -> " when present.
+    let delim: str = if std.text.contains(raw, " -> ") { " -> " } else { "->" }
+    let at: u64 = match try std.text.find(raw, delim) {
+        .Ok(idx) => idx,
+        .Err(_) => return .None
+    }
+    let left = std.text.trim(raw[0..at])
+    let right = std.text.trim(raw[at + delim.len()..raw.len()])
+    if left.is_empty() && right.is_empty() { return .None }
+    .Some((left.clone(), right.clone()))
+}
+
+/// Appends `  (level-N)` with combat-relative colour (NPC and player targets).
+pub fn format_actor_name_with_level(name: str, combat_level: i32, local_player_combat_level: Option<i32>, include_level: Option<bool>) -> str {
+    let include: bool = match include_level {
+        .Some(b) => b,
+        .None => false
+    }
+    let out: str = name.clone()
+    if include && combat_level > 0 {
+        let lp: i32 = match local_player_combat_level {
+            .Some(v) => v,
+            .None => 0
+        }
+        let tag: str = if lp != 0 { combat_level_color_tag(combat_level, lp) } else { color_start_tag(16776960) }
+        out = "${out}${tag}  (level-${combat_level})"
+    }
+    out
+}
+
+fn append_debug_id_label(move target: Option<str>, item_id: Option<i32>, position: Option<(i32, i32)>) -> Option<str> {
+    let id: i32 = match item_id {
+        .Some(v) => {
+            if v < 0 { return target }
+            v
+        }
+        .None => return target
+    }
+    let id_label: str = "ID: ${id}"
+    match position {
+        .Some(pos) => {
+            id_label = "${id_label} ${pos.0},${pos.1}"
+        }
+        .None => {}
+    }
+    match target {
+        .Some(t) => {
+            if !t.is_empty() { .Some("${t} (${id_label})") } else { .Some(id_label) }
+        }
+        .None => .Some(id_label)
+    }
+}
+
+/// Format the right-side target label for an OsrsMenuEntry in OSRS style. `base_x`/`base_y`
+/// are the client's base tile (for the debug id label's world position on locs).
+pub fn osrs_target_label(e: rs.OsrsMenuEntry, opts: TargetLabelOptions, base_x: i32, base_y: i32) -> str {
+    // Opcode 23 (Walk here) can have a non-empty target (e.g. when hovering a player).
+    // In that case the target string already contains any necessary <col> tags.
+    if e.target_type == .None { return e.target_name.clone() }
+    let include_ids: bool = opts.include_examine_ids
+    let include_levels: bool = match opts.include_npc_level {
+        .Some(b) => b,
+        .None => true
+    }
+    let raw_name: str = e.target_name.clone()
+    let base_color: i32 = match e.target_type {
+        .Npc => 16776960,
+        .Loc => 65535,
+        .Obj => 16748608,
+        .Item => 16748608,
+        .Player => 16777215,
+        .WorldEntity => 0xeda6ed,
+        .None => 16777215
+    }
+    let t: str = ""
+    match split_arrow(raw_name) {
+        .Some((left0, right0)) => {
+            let is_use: bool = std.text.lower(e.option) == "use"
+            let left: str = left0.clone()
+            if !has_color_tag(left) {
+                // OSRS default: selected item names are orange; selected spell names are green.
+                let left_color: i32 = if is_use { 16748608 } else { 65280 }
+                left = "${color_start_tag(left_color)}${left}</col>"
+            } else if !has_color_reset_tag(left) {
+                // Avoid color bleed into the arrow if the left side has an opening <col> without a close.
+                left = "${left}</col>"
+            }
+            let right_base: str = if e.target_type == .Npc || e.target_type == .Player {
+                format_actor_name_with_level(right0, e.target_level, opts.local_player_combat_level, .Some(include_levels))
+            } else {
+                right0.clone()
+            }
+            let right: str = if !right_base.is_empty() { "${color_start_tag(base_color)}${right_base}" } else { "".clone() }
+            // OSRS ends the selected name with a white colour tag, so the arrow never takes the
+            // hovered row's yellow.
+            if !left.is_empty() && !right.is_empty() {
+                t = "${left}${color_start_tag(0xffffff)} -> ${right}"
+            } else {
+                t = "${left}${right}"
+            }
+        }
+        .None => {
+            let base: str = if e.target_type == .Npc || e.target_type == .Player {
+                format_actor_name_with_level(raw_name, e.target_level, opts.local_player_combat_level, .Some(include_levels))
+            } else {
+                raw_name.clone()
+            }
+            t = if !base.is_empty() { "${color_start_tag(base_color)}${base}" } else { "".clone() }
+        }
+    }
+    let is_examine: bool = std.text.lower(e.option) == "examine"
+    let id_eligible: bool = e.target_type == .Npc || e.target_type == .Loc || e.target_type == .Obj || e.target_type == .Item
+    if include_ids && is_examine && id_eligible {
+        let position: Option<(i32, i32)> = if e.target_type == .Loc {
+            match (e.map_x, e.map_y) {
+                (.Some(mx), .Some(my)) => .Some((base_x + mx, base_y + my)),
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        let target_in: Option<str> = if t.is_empty() { .None } else { .Some(t.clone()) }
+        match append_debug_id_label(move target_in, .Some(e.target_id), position) {
+            .Some(labelled) => { t = labelled }
+            .None => {}
+        }
+    }
+    t
+}
+
+fn world_entry_to_simple(e: view rs.OsrsMenuEntry, label: TargetLabelOptions, base_x: i32, base_y: i32) -> SimpleMenuEntry {
+    let action: Option<MenuAction> = if e.spell_cast.is_some() {
+        .Some(.Cast)
+    } else {
+        infer_menu_action(e.option, e.target_type)
+    }
+    // osrsTargetLabel already includes the level text for NPCs/players.
+    let label_str = osrs_target_label(e.clone(), label, base_x, base_y)
+    let target: Option<str> = if label_str.is_empty() { .None } else { .Some(label_str.clone()) }
+    let npc_server_id: Option<i32> = match e.npc_server_id {
+        .Some(v) => .Some(v),
+        .None => {
+            match e.spell_cast.clone() {
+                .Some(sc) => sc.npc_server_id,
+                .None => .None
+            }
+        }
+    }
+    let player_server_id: Option<i32> = match e.player_server_id {
+        .Some(v) => .Some(v),
+        .None => {
+            match e.spell_cast.clone() {
+                .Some(sc) => sc.player_server_id,
+                .None => .None
+            }
+        }
+    }
+    let action_index: Option<i32> = match e.action_index {
+        .Some(v) => {
+            if v >= 0 { .Some(v) } else { .None }
+        }
+        .None => .None
+    }
+    let sub_entries: Option<Vec<SimpleMenuEntry>> = if e.sub_entries.is_empty() {
+        .None
+    } else {
+        let subs: Vec<SimpleMenuEntry> = []
+        for sub in e.sub_entries.view_of() {
+            subs.push(world_entry_to_simple(sub, label, base_x, base_y))
+        }
+        .Some(subs)
+    }
+    // The payload the original's per-entry onClick closure captured, rebuilt from the entry:
+    // identifier falls back npc -> player -> target id (the registration arg0 chain), params
+    // are the entry's map tile, and items carry their target id as the item id.
+    let identifier: i32 = match npc_server_id {
+        .Some(v) => v,
+        .None => {
+            match player_server_id {
+                .Some(v) => v,
+                .None => e.target_id
+            }
+        }
+    }
+    let item_id: i32 = if e.target_type == .Obj || e.target_type == .Item { e.target_id } else { -1 }
+    let param0: i32 = match e.map_x {
+        .Some(v) => v,
+        .None => {
+            match e.tile.clone() {
+                .Some(tile) => tile.tile_x,
+                .None => 0
+            }
+        }
+    }
+    let param1: i32 = match e.map_y {
+        .Some(v) => v,
+        .None => {
+            match e.tile.clone() {
+                .Some(tile) => tile.tile_y,
+                .None => 0
+            }
+        }
+    }
+    let opcode: i32 = match e.opcode {
+        .Some(v) => v,
+        .None => 0
+    }
+    SimpleMenuEntry {
+        option: e.option.clone(),
+        target,
+        handler: .Action(MenuActionPayload {
+            param0,
+            param1,
+            opcode,
+            identifier,
+            item_id,
+            option: e.option.clone(),
+            target: label_str.clone()
+        }),
+        action,
+        target_type: .Some(e.target_type),
+        target_id: .Some(e.target_id),
+        map_x: e.map_x,
+        map_y: e.map_y,
+        npc_server_id,
+        player_server_id,
+        action_index,
+        opcode: e.opcode,
+        deprioritized: e.deprioritized,
+        swap_pinned: e.swap_pinned,
+        sub_entries,
+        sub_op: e.sub_op
+    }
+}
+
+fn reversed_entries(move entries: Vec<SimpleMenuEntry>) -> Vec<SimpleMenuEntry> {
+    let out: Vec<SimpleMenuEntry> = []
+    let i: u64 = entries.len()
+    while i > 0 {
+        out.push(entries[i - 1].clone())
+        i -= 1
+    }
+    out
+}
+
+/// Convert world OsrsMenuEntry[] into normalized SimpleMenuEntry[] suitable for the GL overlay.
+/// `menu_state` (when present and `register_with_state`) also registers each row there and
+/// stamps its `menu_state_index`, as the original does. The screen-position event converter
+/// is gone with the entry onClick closures: handlers receive screen coordinates at invoke time.
+pub fn world_entries_to_simple(source: Vec<rs.OsrsMenuEntry>, label: TargetLabelOptions, block_modes: Vec<i32>, mut menu_state: Option<MenuState>, register_with_state: bool, reset_menu_state: bool, base_x: i32, base_y: i32, mut app: game.App, with_orb_menu: bool) -> Vec<SimpleMenuEntry> {
+    let register: bool = register_with_state
+    match menu_state.take() {
+        .Some(ms) => {
+            let ms = ms
+            if register && reset_menu_state {
+                ms.reset()
+            }
+            menu_state = .Some(ms)
+        }
+        .None => {}
+    }
+    let filtered = filter_minimenu_entries(source.view_of(), block_modes.view_of())
+    let intermediate: Vec<SimpleMenuEntry> = []
+    for e in filtered.view_of() {
+        intermediate.push(world_entry_to_simple(e, label, base_x, base_y))
+    }
+    // The plugin-menu prepare step was an identity without hooks (dropped with the plugins);
+    // the reverse/prepare/reverse dance collapses to it, keeping normalize + transform order.
+    let prepared = reversed_entries(reversed_entries(move intermediate))
+    let context = MenuTransformContext.World
+    let list = apply_menu_transform(normalize_menu_entries(prepared), context, true)
+    // The server-content orbs' right-click entries go on top of a world menu
+    // (the original's overlay transformMenuEntries, world surface only here).
+    if with_orb_menu {
+        let mouse = content.Point { x: js.to_int32(app.input_manager.mouse_x), y: js.to_int32(app.input_manager.mouse_y) }
+        let orb_entries = content.orb_menu_entries_at(mut app, mouse)
+        if !orb_entries.is_empty() {
+            let merged: Vec<SimpleMenuEntry> = []
+            for e in orb_entries.view_of() {
+                merged.push(e.clone())
+            }
+            for e in list.view_of() {
+                merged.push(e.clone())
+            }
+            list = merged
+        }
+    }
+    if register {
+        match menu_state.take() {
+            .Some(ms) => {
+                let ms = ms
+                let i: u64 = 0
+                while i < list.len() {
+                    let entry = list[i].clone()
+                    let npc_arg0: Option<i32> = match entry.target_type {
+                        .Some(.Npc) => entry.npc_server_id,
+                        _ => .None
+                    }
+                    let player_arg0: Option<i32> = match entry.target_type {
+                        .Some(.Player) => entry.player_server_id,
+                        _ => .None
+                    }
+                    let arg0: Option<i32> = match entry.identifier {
+                        .Some(v) => .Some(v),
+                        .None => {
+                            match npc_arg0 {
+                                .Some(v) => .Some(v),
+                                .None => player_arg0
+                            }
+                        }
+                    }
+                    let handler: Option<MenuHandler> = match entry.handler.clone() {
+                        .None => .None,
+                        h => .Some(h)
+                    }
+                    let row = MenuStateRow {
+                        option: entry.option.clone(),
+                        target: entry.target.clone(),
+                        action: entry.action,
+                        target_type: entry.target_type,
+                        target_id: entry.target_id,
+                        arg0,
+                        arg1: entry.param0,
+                        arg2: entry.param1,
+                        item_id: entry.item_id,
+                        map_x: entry.map_x,
+                        map_y: entry.map_y,
+                        player_server_id: entry.player_server_id,
+                        action_index: entry.action_index,
+                        opcode: entry.opcode,
+                        handler
+                    }
+                    let idx = ms.add(row)
+                    list[i].menu_state_index = .Some(idx)
+                    i += 1
+                }
+                menu_state = .Some(ms)
+            }
+            .None => {}
+        }
+    }
+    list
+}
+
+/// Context for `widget_entries_to_simple`: the widget the menu was opened on, the debug-id
+/// label flag, and the selection facts the widget-menu transform reads.
+pub struct WidgetMenuContext {
+    pub chosen_widget_uid: i32,
+    pub label_include_ids: bool = false,
+    pub selection: widgets.menu.MenuSelectionState = widgets.menu.MenuSelectionState {}
+}
+
+fn is_widget_inspect_operation(e: view widgets.menu.SimpleMenuEntry) -> bool {
+    std.text.lower(std.text.trim(e.option)) == "inspect"
+        && widgets.menu.has_native_widget_operation(e.op_index, e.opcode)
+}
+
+fn resolve_widget_item_id(chosen: view widgets.WidgetNode) -> Option<i32> {
+    if chosen.item_id >= 0 { .Some(chosen.item_id) } else { .None }
+}
+
+fn widget_format_target(e: view widgets.menu.SimpleMenuEntry, include_ids: bool, row_widget: view widgets.WidgetNode, chosen: view widgets.WidgetNode) -> Option<str> {
+    let target = e.target.clone()
+    let _ = row_widget
+    let lower: str = std.text.lower(std.text.trim(e.option))
+    if !include_ids || (lower != "examine" && lower != "inspect") || is_widget_inspect_operation(e) {
+        return target
+    }
+    append_debug_id_label(move target, resolve_widget_item_id(chosen), .None)
+}
+
+fn widget_entry_to_simple(mut mgr: widgets.WidgetManager, e: view widgets.menu.SimpleMenuEntry, ctx: WidgetMenuContext, chosen: view widgets.WidgetNode) -> SimpleMenuEntry {
+    let row_widget: widgets.WidgetNode = if e.widget_uid >= 0 {
+        match mgr.widget_cloned(e.widget_uid) {
+            .Some(node) => node,
+            .None => chosen.to_owned()
+        }
+    } else {
+        chosen.to_owned()
+    }
+    let formatted_target: Option<str> = widget_format_target(e, ctx.label_include_ids, row_widget, chosen)
+    let lower: str = std.text.lower(std.text.trim(e.option))
+    // Item Examine (including static equipment slots) keeps its local text/price owner. An
+    // itemless CC_CREATE row can instead configure Examine as an op. (The original also
+    // required no entry onClick; the port's entries carry no closures.)
+    let inspect_op: bool = is_widget_inspect_operation(e)
+    let examine_op: bool = lower == "examine"
+        && widgets.menu.has_native_widget_operation(e.op_index, e.opcode)
+        && (row_widget.file_id == -1 || row_widget.examine_as_operation)
+        && row_widget.item_id < 0
+    let resolved_item: Option<i32> = resolve_widget_item_id(chosen)
+    let slot: i32 = row_widget.child_index
+    let pinned: Option<i32> = match e.op_sub_index {
+        .Some(v) => if v >= 1 { .Some(v) } else { .None },
+        .None => .None
+    }
+    let handler: MenuHandler = widget_row_handler(e, row_widget, resolved_item, slot, pinned, examine_op, inspect_op, lower, formatted_target.clone())
+    let is_inspect_text: bool = lower == "inspect"
+    let action: Option<MenuAction> = if is_inspect_text && !inspect_op {
+        .Some(.Examine)
+    } else {
+        infer_menu_action(e.option, .None)
+    }
+    let target_type: rs.MenuTargetType = match formatted_target.clone() {
+        .Some(t) => {
+            if t.is_empty() { .None } else { .Item }
+        }
+        .None => .None
+    }
+    let identifier: i32 = match e.op_index {
+        .Some(v) => v,
+        .None => {
+            if e.opcode == .Some(25) { 0 } else { 1 }
+        }
+    }
+    let entry = SimpleMenuEntry {
+        option: e.option.clone(),
+        option_text: e.option_text.clone(),
+        target: formatted_target.clone(),
+        handler,
+        action,
+        target_type: .Some(target_type),
+        opcode: e.opcode,
+        identifier: .Some(identifier),
+        op_index: e.op_index,
+        param0: .Some(slot),
+        param1: .Some(row_widget.uid),
+        item_id: .Some(match resolved_item {
+            .Some(v) => v,
+            .None => -1
+        }),
+        force_left_click: e.force_left_click,
+        op_sub_index: pinned,
+        swap_pinned: e.swap_pinned
+    }
+    // Submenu entries dispatch the same widget op with a 1-based opSubIndex. The submenu
+    // header shows the parent entry's target; sub rows have no target. A pinned submenu row
+    // is itself one row: it keeps no copy of its op's submenu.
+    if pinned.is_none() && !e.sub_options.is_empty() {
+        let subs: Vec<SimpleMenuEntry> = []
+        let i: u64 = 0
+        while i < e.sub_options.len() {
+            let text: str = e.sub_options[i].clone()
+            if !text.is_empty() {
+                subs.push(SimpleMenuEntry {
+                    option: text.clone(),
+                    target: .Some(""),
+                    handler: .WidgetOp {
+                        widget_id: row_widget.uid,
+                        child_index: slot,
+                        item_id: match resolved_item {
+                            .Some(v) => v,
+                            .None => -1
+                        },
+                        op_index: match e.op_index {
+                            .Some(v) => v,
+                            .None => -1
+                        },
+                        op_sub_index: (i + 1).to_i32(),
+                        option: text,
+                        target: ""
+                    }
+                })
+            }
+            i += 1
+        }
+        entry.sub_entries = .Some(subs)
+    }
+    entry
+}
+
+fn widget_row_handler(e: view widgets.menu.SimpleMenuEntry, row_widget: view widgets.WidgetNode, resolved_item: Option<i32>, slot: i32, pinned: Option<i32>, examine_op: bool, inspect_op: bool, lower: str, formatted_target: Option<str>) -> MenuHandler {
+    let item_id: i32 = match resolved_item {
+        .Some(v) => v,
+        .None => -1
+    }
+    let op_index: i32 = match e.op_index {
+        .Some(v) => v,
+        .None => -1
+    }
+    let op_sub_index: i32 = match pinned {
+        .Some(v) => v,
+        .None => -1
+    }
+    let target: str = match formatted_target {
+        .Some(t) => t,
+        .None => ""
+    }
+    // Cancel rows only close the menu (the original additionally invoked the examine/details
+    // hook with the chosen widget; that host hook is dropped with the plugins).
+    if lower == "cancel" {
+        return .None
+    }
+    // Examine/Inspect rows that are not native widget operations show the widget's details:
+    // dispatched as an "Examine" widget op.
+    if (lower == "examine" && !examine_op) || (lower == "inspect" && !inspect_op) {
+        return .WidgetOp {
+            widget_id: row_widget.uid,
+            child_index: slot,
+            item_id,
+            op_index,
+            op_sub_index,
+            option: "Examine",
+            target: target.clone()
+        }
+    }
+    .WidgetOp {
+        widget_id: row_widget.uid,
+        child_index: slot,
+        item_id,
+        op_index,
+        op_sub_index,
+        option: e.option.clone(),
+        target: target.clone()
+    }
+}
+
+/// Convert widget-origin menu entries into SimpleMenuEntry[] (OSRS display order) and wire
+/// default widget action/examine hooks. This centralizes the mapping logic used by the GL UI.
+/// The entries are first run through the widget-menu transform (shift-click drop) on the
+/// manager, as the original does last; the transform is already applied by the derive step
+/// for derived entries, and reapplying it here keeps raw-builder entries consistent.
+pub fn widget_entries_to_simple(mut mgr: widgets.WidgetManager, entries: Vec<widgets.menu.SimpleMenuEntry>, ctx: WidgetMenuContext) -> Vec<SimpleMenuEntry> {
+    let chosen: widgets.WidgetNode = match mgr.widget_cloned(ctx.chosen_widget_uid) {
+        .Some(node) => node,
+        .None => widgets.WidgetNode.new(ctx.chosen_widget_uid)
+    }
+    let transformed = widgets.menu.transform_widget_menu_entries(mut mgr, chosen.clone(), entries.clone(), true, ctx.selection.clone())
+    let out: Vec<SimpleMenuEntry> = []
+    for e in transformed.view_of() {
+        out.push(widget_entry_to_simple(mut mgr, e, ctx, chosen.clone()))
+    }
+    out
+}

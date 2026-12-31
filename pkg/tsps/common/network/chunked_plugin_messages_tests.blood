@@ -1,0 +1,168 @@
+namespace common.network.tests
+
+// Ported behaviours from tests/chunked-plugin-messages.test.ts:
+// small messages pass through, large ones chunk and reassemble,
+// bad sessions and conflicting chunks are refused.
+
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let builder: std.json.ObjectBuilder = std.json.object()
+    for (key, value) in pairs.clone() {
+        builder.push(key.clone(), value.clone())
+    }
+    builder.finish()
+}
+
+fn total_of(frames: Vec<std.json.Value>) -> i64 {
+    match frames[0].get_view("total") {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n,
+            .None => 0
+        },
+        .None => 0
+    }
+}
+
+fn str_v(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn long_string(n: i32) -> str {
+    let out: str = ""
+    let i: i32 = 0
+    while i < n {
+        out = "${out}a"
+        i += 1
+    }
+    out
+}
+
+test "small message passes through unchunked" {
+    let data: std.json.Value = obj([
+        ("session".clone(), str_v("s1")),
+        ("type".clone(), str_v("hello"))
+    ])
+    match try common.network.prepare_plugin_message(data.clone()) {
+        .Ok(.None) => {},
+        .Ok(.Some(_)) => assert false,
+        .Err(_) => assert false
+    }
+    match try common.network.encode_chunked_plugin_message(move data.clone()) {
+        .Ok(frames) => {
+            assert frames.len() == 1u64
+            assert frames[0].encode() == data.encode()
+        },
+        .Err(_) => assert false
+    }
+}
+
+test "invalid session is refused" {
+    let data: std.json.Value = obj([
+        ("session".clone(), str_v("bad session!")),
+        ("type".clone(), str_v("hello"))
+    ])
+    match try common.network.prepare_plugin_message(data.clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == common.network.ChunkedPluginError.InvalidSession
+    }
+    let missing: std.json.Value = obj([("type".clone(), str_v("hello"))])
+    match try common.network.prepare_plugin_message(missing) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == common.network.ChunkedPluginError.InvalidSession
+    }
+}
+
+test "large message chunks and reassembles" {
+    let data: std.json.Value = obj([
+        ("session".clone(), str_v("s1")),
+        ("type".clone(), str_v("snapshot")),
+        ("blob".clone(), str_v(long_string(14500)))
+    ])
+    let pending: common.network.PendingPluginMessage = match try common.network.prepare_plugin_message(data.clone()) {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => {
+            assert false
+            common.network.PendingPluginMessage {}
+        },
+        .Err(_) => {
+            assert false
+            common.network.PendingPluginMessage {}
+        }
+    }
+    assert pending.session == "s1"
+    let frames: Vec<std.json.Value> = match try common.network.compress_plugin_message(pending) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert frames.len() >= 2u64
+    let assembler: common.network.ChunkedPluginMessageAssembler =
+        common.network.ChunkedPluginMessageAssembler.new(.Some("s1".clone()))
+    let result: Option<std.json.Value> = .None
+    let idx: u64 = 0
+    for frame in frames.clone() {
+        match try assembler.accept(move frame.clone(), 1000.0 + idx.to_f64()) {
+            .Ok(done) => {
+                result = done
+            },
+            .Err(_) => assert false
+        }
+        idx += 1
+    }
+    match result {
+        .Some(value) => {
+            assert value.encode() == data.encode()
+        },
+        .None => assert false
+    }
+}
+
+test "conflicting chunk is refused and clears the assembly" {
+    let data: std.json.Value = obj([
+        ("session".clone(), str_v("s1")),
+        ("type".clone(), str_v("snapshot")),
+        ("blob".clone(), str_v(long_string(14500)))
+    ])
+    let frames: Vec<std.json.Value> = match try common.network.encode_chunked_plugin_message(move data.clone()) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert frames.len() >= 2u64
+    let assembler: common.network.ChunkedPluginMessageAssembler =
+        common.network.ChunkedPluginMessageAssembler.new(.Some("s1".clone()))
+    match try assembler.accept(move frames[0].clone(), 1000.0) {
+        .Ok(.None) => {},
+        .Ok(.Some(_)) => assert false,
+        .Err(_) => assert false
+    }
+    let conflict: std.json.Value = obj([
+        ("type".clone(), str_v("chunk")),
+        ("protocol".clone(), std.json.Value.from_i64(1)),
+        ("session".clone(), str_v("s1")),
+        ("id".clone(), match frames[0].get_view("id") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => str_v(s.clone()),
+                .None => str_v("")
+            },
+            .None => str_v("")
+        }),
+        ("index".clone(), std.json.Value.from_i64(0)),
+        ("total".clone(), std.json.Value.from_i64(total_of(frames))),
+        ("encoding".clone(), str_v("deflate-base64-json")),
+        ("payload".clone(), str_v("AAAA"))
+    ])
+    match try assembler.accept(move conflict, 1001.0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == common.network.ChunkedPluginError.ConflictingChunk
+    }
+}
+
+test "base64 round trip" {
+    let bytes: [u8] = [0u8, 1u8, 2u8, 250u8, 251u8, 252u8]
+    let encoded: str = common.network.encode_base64(bytes)
+    assert encoded == "AAEC+vv8"
+}

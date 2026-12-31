@@ -1,0 +1,169 @@
+namespace game.worker
+
+/// One minimap floor set, built on demand. Every terrain array is indexed
+/// by plane. This replaces the original's Blob-per-plane: the minimap
+/// travels to the page as raw pixels (terrain sections in the worker
+/// result), and the page draws it from there.
+pub struct MinimapData {
+    pub map_x: i32,
+    pub map_y: i32,
+    /// Per plane; `None` = not built by this job (the original's sparse
+    /// array hole for the other planes).
+    pub terrain: Vec<Option<Vec<i32>>>,
+    pub placements: Vec<Option<rs.map.MinimapPlacements>>,
+}
+
+priv fn png_chunk(chunk_type: str, bytes: [u8]) -> Vec<u8> {
+    let chunk: Vec<u8> = Vec.filled(bytes.len() + 12u64, 0u8)
+    chunk.push_u32_be(bytes.len().to_u32())
+    let type_bytes: [u8] = chunk_type
+    let i: u64 = 0
+    while i < 4u64 {
+        chunk[4u64 + i] = type_bytes[i]
+        i += 1
+    }
+    let at: u64 = 8u64
+    let j: u64 = 0
+    while j < bytes.len() {
+        chunk[at + j] = bytes[j]
+        j += 1
+    }
+    let crc_input: Vec<u8> = chunk[4u64..chunk.len() - 4u64].to_vec()
+    let crc: u32 = rs.util.crc32(crc_input.view_of()).to_u32()
+    let end: u64 = chunk.len() - 4u64
+    chunk[end] = crc.to_u8()
+    chunk[end + 1u64] = (crc >> 8u32).to_u8()
+    chunk[end + 2u64] = (crc >> 16u32).to_u8()
+    chunk[end + 3u64] = (crc >> 24u32).to_u8()
+    chunk
+}
+
+/// Encodes one minimap floor as PNG bytes (`loadMinimapBlob`): the
+/// border-cropped opaque-RGB picture the world map and map editor show.
+/// Kept for callers that need an image; the worker result path uses the
+/// raw terrain instead.
+pub fn load_minimap_blob(mut renderer: rs.map.MinimapImageRenderer, scene: rs.scene.Scene, level: i32, border_size: i32) -> Vec<u8> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let minimap_pixels: Vec<i32> = renderer.render_minimap(scene.clone(), level)?
+    let width: i32 = (scene.size_x - border_size * 2) * 4
+    let height: i32 = (scene.size_y - border_size * 2) * 4
+    let stride: i64 = width.to_i64() * 3i64 + 1i64
+    let rows_len: u64 = (stride * height.to_i64()).to_u64()
+    let rows: Vec<u8> = Vec.filled(rows_len, 0u8)
+    let y: i32 = 0
+    while y < height {
+        let source: i64 = (y.to_i64() + border_size.to_i64() * 4i64) * scene.size_x.to_i64() * 4i64 + border_size.to_i64() * 4i64
+        let target: i64 = y.to_i64() * stride + 1i64
+        let x: i32 = 0
+        while x < width {
+            let pixel: i32 = if source >= 0i64 && source.to_u64() < minimap_pixels.len() {
+                minimap_pixels[source.to_u64()]
+            } else { 0 }
+            rows[target.to_u64()] = (pixel >> 16).to_u8()
+            rows[(target + 1i64).to_u64()] = (pixel >> 8).to_u8()
+            rows[(target + 2i64).to_u64()] = pixel.to_u8()
+            source += 1i64
+            target += 3i64
+            x += 1
+        }
+        y += 1
+    }
+    let header: Vec<u8> = Vec.filled(13u64, 0u8)
+    let w: u32 = width.to_u32()
+    header[0u64] = (w >> 24u32).to_u8()
+    header[1u64] = (w >> 16u32).to_u8()
+    header[2u64] = (w >> 8u32).to_u8()
+    header[3u64] = w.to_u8()
+    let h: u32 = height.to_u32()
+    header[4u64] = (h >> 24u32).to_u8()
+    header[5u64] = (h >> 16u32).to_u8()
+    header[6u64] = (h >> 8u32).to_u8()
+    header[7u64] = h.to_u8()
+    header[8u64] = 8u8
+    header[9u64] = 2u8
+    let out: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8].to_vec()
+    out.push_bytes(png_chunk("IHDR", header.view_of()))
+    out.push_bytes(png_chunk("IDAT", std.compress.deflate.deflate_zlib(rows.view_of())))
+    out.push_bytes(png_chunk("IEND", []))
+    out
+}
+
+/// One placements record in the packed head (the landed
+/// `rs.map.MinimapPlacements` carries no Pack derive).
+@derive(bind.Pack, Eq, Show)
+pub struct PlacementsHead {
+    pub walls: Vec<u8>,
+    pub sprites: Vec<i16>,
+}
+
+/// The packed minimap result head: plane sections plus placements.
+@derive(bind.Pack, Eq, Show)
+pub struct MinimapHead {
+    pub map_x: i32,
+    pub map_y: i32,
+    pub terrain: Vec<Option<Section>>,
+    pub placements: Vec<Option<PlacementsHead>>,
+}
+
+/// Packs one minimap result: each plane's pixels as a section, placements
+/// in the head.
+pub fn MinimapData.pack(data: MinimapData) -> WorkerResult {
+    let sections: Sections = Sections {}
+    let terrain_sections: Vec<Option<Section>> = []
+    for plane in data.terrain.view_of() {
+        match plane.clone() {
+            .Some(p) => terrain_sections.push(.Some(sections.add_i32(p))),
+            .None => terrain_sections.push(.None),
+        }
+    }
+    let placements: Vec<Option<PlacementsHead>> = []
+    for placement in data.placements.view_of() {
+        match placement.clone() {
+            .Some(p) => placements.push(.Some(PlacementsHead { walls: p.walls.clone(), sprites: p.sprites.clone() })),
+            .None => placements.push(.None),
+        }
+    }
+    let head = MinimapHead {
+        map_x: data.map_x,
+        map_y: data.map_y,
+        terrain: terrain_sections,
+        placements,
+    }
+    let header: Vec<u8> = []
+    bind.Pack.pack(head, mut header.items)
+    WorkerResult { header, sections: sections.bytes }
+}
+
+/// Unpacks a minimap result on the main thread. Malformed input is
+/// `None`, never a trap.
+pub fn unpack_minimap_data(header: [u8], sections: [u8]) -> Option<MinimapData> {
+    let head: MinimapHead = match try bind.reader(header) {
+        .Ok(reader) => {
+            let reader = reader
+            match try MinimapHead.unpack(header, mut reader) {
+                .Ok(h) => h,
+                .Err(_) => return .None,
+            }
+        }
+        .Err(_) => return .None,
+    }
+    let terrain: Vec<Option<Vec<i32>>> = []
+    for section in head.terrain.view_of() {
+        match section.clone() {
+            .Some(s) => terrain.push(.Some(section_i32s(sections, s))),
+            .None => terrain.push(.None),
+        }
+    }
+    let placements: Vec<Option<rs.map.MinimapPlacements>> = []
+    for placement in head.placements.view_of() {
+        match placement.clone() {
+            .Some(p) => placements.push(.Some(rs.map.MinimapPlacements { walls: p.walls.clone(), sprites: p.sprites.clone() })),
+            .None => placements.push(.None),
+        }
+    }
+    .Some(MinimapData {
+        map_x: head.map_x,
+        map_y: head.map_y,
+        terrain,
+        placements,
+    })
+}

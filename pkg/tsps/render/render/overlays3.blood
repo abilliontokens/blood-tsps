@@ -1,0 +1,407 @@
+// Port of render/render/overlays3.ts: actor health-bar trimming and
+// appending, player overhead text, and player overlay heights. Methods
+// on render.WebGLOsrsRenderer (TS `host.`); `host.osrsClient.*` becomes
+// `app.*`. The TS `kind: "player" | "npc"` options become
+// ActorHealthBarKind, and the health-bar map argument (always one of the
+// renderer's two maps, selected by kind) is dropped.
+namespace render
+
+/// TS `{ kind: "player" | "npc" }` options.
+@derive(Copy, Eq, Show)
+pub enum ActorHealthBarKind {
+    Player,
+    Npc
+}
+
+/// One health-bar update event (`registerPlayerHealthBarUpdate`'s `bar`).
+pub struct PlayerHealthBarUpdate {
+    pub id: i32
+    pub cycle: i32
+    pub health: i32
+    pub health2: i32
+    pub cycle_offset: i32
+    pub removed: Option<bool> = .None
+}
+
+/// TS `registerPlayerHealthBarUpdate`'s event argument.
+pub struct PlayerHealthBarUpdateEvent {
+    pub server_id: i32
+    pub bar: PlayerHealthBarUpdate
+}
+
+fn health_bar_map_remove(mut r: render.WebGLOsrsRenderer, kind: ActorHealthBarKind, server_id: i32) -> Option<game.actor.ActorHealthBarsState> {
+    match kind {
+        .Player => r.player_health_bars.remove(server_id),
+        .Npc => r.npc_health_bars.remove(server_id)
+    }
+}
+
+fn health_bar_map_insert(mut r: render.WebGLOsrsRenderer, kind: ActorHealthBarKind, server_id: i32, move state: game.actor.ActorHealthBarsState) {
+    match kind {
+        .Player => r.player_health_bars.insert(server_id, move state),
+        .Npc => r.npc_health_bars.insert(server_id, move state)
+    }
+}
+
+fn health_bar_map_keys(r: render.WebGLOsrsRenderer, kind: ActorHealthBarKind) -> Vec<i32> {
+    let keys: Vec<i32> = []
+    match kind {
+        .Player => {
+            for key in r.player_health_bars.keys_view() {
+                keys.push(key)
+            }
+        }
+        .Npc => {
+            for key in r.npc_health_bars.keys_view() {
+                keys.push(key)
+            }
+        }
+    }
+    keys
+}
+
+/// TS trimActorHealthBars: drops entries for despawned actors, expires
+/// old bar updates, and removes actors whose bars are all gone.
+pub fn WebGLOsrsRenderer.trim_actor_health_bars(mut r: render.WebGLOsrsRenderer, mut app: game.App, tick: i32, kind: ActorHealthBarKind) needs { host.Cache, host.Log, host.Clock } {
+    let ids: Vec<i32> = health_bar_map_keys(r, kind)
+    if ids.is_empty() {
+        return
+    }
+    let now: i32 = tick
+    let controlled_id: i32 = r.get_effective_controlled_player_id(app)
+    for server_id in ids.view_of() {
+        let state: game.actor.ActorHealthBarsState = match health_bar_map_remove(mut r, kind, server_id) {
+            .Some(s) => s,
+            .None => continue
+        }
+        // Drop entries for despawned actors.
+        let despawned: bool = match kind {
+            .Player => {
+                let is_controlled: bool = controlled_id > 0 && server_id == controlled_id
+                app.player_ecs.get_index_for_server_id(server_id).is_none() && !is_controlled
+            }
+            .Npc => {
+                match app.npc_ecs.get_ecs_id_for_server(server_id) {
+                    .Some(ecs_id) => !app.npc_ecs.is_active(ecs_id),
+                    .None => true
+                }
+            }
+        }
+        if despawned {
+            continue
+        }
+        // Expire old updates from the tail; remove empty bars.
+        let idx: u64 = state.bars.len()
+        while idx > 0 {
+            idx -= 1
+            let bar: game.actor.HealthBarBarState = state.bars[idx].clone()
+            let got: Option<game.actor.HealthBarUpdateState> = r.health_bar_get(mut bar, now)
+            state.bars[idx] = bar
+            let bar_empty: bool = state.bars[idx].updates.is_empty()
+            if got.is_none() && bar_empty {
+                match try state.bars.remove(idx) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+        }
+        if !state.bars.is_empty() {
+            health_bar_map_insert(mut r, kind, server_id, move state)
+        }
+    }
+}
+
+/// TS makeActorGroupKey: stacks 2D elements for the same actor.
+@overflow(wrap)
+pub fn WebGLOsrsRenderer.make_actor_group_key(r: render.WebGLOsrsRenderer, is_npc: bool, server_id: i32) -> i32 {
+    let npc_bit: i32 = if is_npc { 1 } else { 0 }
+    js.shl(npc_bit, 24) | (server_id & 0xffffff)
+}
+
+/// TS appendPlayerOverheadText: the overhead chat entry for one player.
+pub fn WebGLOsrsRenderer.append_player_overhead_text(mut r: render.WebGLOsrsRenderer, mut app: game.App, index: i32, mut output: Vec<ui.devoverlay.OverheadTextEntry>, max_entries: i32, player_default_height_tiles: Option<f64>) needs { host.Cache, host.Log, host.Clock } {
+    if output.len().to_i32() >= max_entries {
+        return
+    }
+    if !r.should_show_player_overheads(app, index) {
+        return
+    }
+    let chat_state: game.ecs.OverheadChat = match app.player_ecs.get_overhead_chat(index) {
+        .Some(state) => state,
+        .None => return
+    }
+    let text: str = chat_state.text.clone()
+    if text.is_empty() {
+        return
+    }
+    let x: f64 = app.player_ecs.get_x(index).to_f64()
+    let y: f64 = app.player_ecs.get_y(index).to_f64()
+    // On a boat the player stands in deck coordinates; place the text
+    // where the deck is drawn.
+    let world_view_id: i32 = app.player_ecs.get_world_view_id(index)
+    if world_view_id >= 0 {
+        match r.project_deck_to_world(world_view_id, x, y) {
+            .Some(projected) => {
+                x = projected.x
+                y = projected.y
+            }
+            .None => return
+        }
+    }
+    let plane: i32 = app.player_ecs.get_level(index)
+    let server_id: i32 = match app.player_ecs.get_server_id_for_index(index) {
+        .Some(id) => id,
+        .None => 0
+    }
+
+    let overhead: ui.devoverlay.OverheadTextEntry = r.acquire_overhead_text_entry()
+    overhead.world_x = x / 128.0
+    overhead.world_z = y / 128.0
+    overhead.plane = plane
+    overhead.footprint_radius = .Some(render.RENDER_CONSTANTS.player_footprint_radius.to_f64())
+    overhead.group_key = .Some(r.make_actor_group_key(false, server_id))
+    overhead.text = text
+    if r.chat_effects_shown(app) {
+        overhead.color = r.map_overhead_color(.Some(chat_state.color))
+        overhead.color_id = if chat_state.color >= 0 && chat_state.color < 256 { .Some(chat_state.color) } else { .None }
+        overhead.effect = chat_state.effect
+        overhead.pattern = chat_state.pattern.clone()
+    } else {
+        // "Show chat effects" off: every player's overhead chat is plain
+        // yellow and static.
+        overhead.color = r.map_overhead_color(.Some(render.DEFAULT_OVERHEAD_CHAT_COLOR_ID))
+        overhead.color_id = .Some(render.DEFAULT_OVERHEAD_CHAT_COLOR_ID)
+        overhead.effect = 0
+        overhead.pattern = .None
+    }
+    // OSRS draws the chat crown in the chatbox only, never over the head.
+    overhead.mod_icon = .None
+    let raw_duration: f64 = chat_state.duration.to_f64()
+    let duration: f64 = if raw_duration > 0.0 { raw_duration } else { 1.0 }
+    let raw_remaining: f64 = chat_state.remaining.to_f64()
+    let remaining: f64 = if raw_remaining < 0.0 { 0.0 } else if raw_remaining > duration { duration } else { raw_remaining }
+    overhead.duration = duration
+    overhead.remaining = remaining
+    overhead.life = r.compute_overhead_alpha(overhead)
+    overhead.height_offset_tiles = r.resolve_player_logical_height_tiles(mut app, index, player_default_height_tiles)
+    output.push(move overhead)
+}
+
+/// Varp 171 `option_chat`, the "Show chat effects" row: 1 turns chat
+/// colours and effects off.
+pub const OPTION_CHAT_VARP: i32 = 171
+
+/// TS chatEffectsShown.
+pub fn WebGLOsrsRenderer.chat_effects_shown(r: render.WebGLOsrsRenderer, app: game.App) -> bool {
+    app.var_manager.get_varp(OPTION_CHAT_VARP) == 0
+}
+
+/// TS appendActorHealthBars: appends one entry per live bar of an actor.
+pub fn WebGLOsrsRenderer.append_actor_health_bars(mut r: render.WebGLOsrsRenderer, mut app: game.App, server_id: i32, kind: ActorHealthBarKind, world_x: f64, world_z: f64, plane: i32, footprint_radius: f64, base_height_tiles: f64, mut output: Vec<ui.devoverlay.HealthBarEntry>, client_cycle: i32, max_output: i32) needs { host.Cache, host.Log, host.Clock } {
+    if output.len().to_i32() >= max_output {
+        return
+    }
+    let state: game.actor.ActorHealthBarsState = match health_bar_map_remove(mut r, kind, server_id) {
+        .Some(s) => s,
+        .None => return
+    }
+    let group_key: i32 = r.make_actor_group_key(kind == .Npc, server_id)
+    let idx: u64 = state.bars.len()
+    while idx > 0 {
+        if output.len().to_i32() >= max_output {
+            break
+        }
+        idx -= 1
+        let bar: game.actor.HealthBarBarState = state.bars[idx].clone()
+        let update: Option<game.actor.HealthBarUpdateState> = r.health_bar_get(mut bar, client_cycle)
+        state.bars[idx] = bar
+        match update {
+            .Some(u) => {
+                let entry: ui.devoverlay.HealthBarEntry = r.acquire_health_bar_entry()
+                entry.world_x = world_x
+                entry.world_z = world_z
+                entry.plane = plane
+                entry.footprint_radius = .Some(js.to_int32(footprint_radius).to_f64())
+                // base_height_tiles already includes the +15 offset.
+                entry.height_offset_tiles = .Some(base_height_tiles)
+                entry.health = u.health
+                entry.health2 = u.health2
+                entry.cycle = u.cycle
+                entry.cycle_offset = u.cycle_offset
+                entry.def_id = .Some(state.bars[idx].def.def_id)
+                entry.group_key = .Some(group_key)
+                output.push(move entry)
+            }
+            .None => {
+                if state.bars[idx].updates.is_empty() {
+                    match try state.bars.remove(idx) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    if !state.bars.is_empty() {
+        health_bar_map_insert(mut r, kind, server_id, move state)
+    }
+}
+
+/// TS mapOverheadColor: a raw overhead chat colour to the drawn colour.
+pub fn WebGLOsrsRenderer.map_overhead_color(r: render.WebGLOsrsRenderer, raw_color: Option<i32>) -> i32 {
+    let color_id: i32 = match raw_color {
+        .Some(c) => c,
+        .None => return render.DEFAULT_OVERHEAD_CHAT_COLOR
+    }
+    if color_id >= 0 && color_id.to_u64() < render.OVERHEAD_CHAT_COLOR_TABLE.len() {
+        return render.OVERHEAD_CHAT_COLOR_TABLE[color_id.to_u64()]
+    }
+    if color_id > 0 {
+        return color_id
+    }
+    render.DEFAULT_OVERHEAD_CHAT_COLOR
+}
+
+/// TS resolvePlayerAnimationHeightOffsetTiles.
+pub fn WebGLOsrsRenderer.resolve_player_animation_height_offset_tiles(mut r: render.WebGLOsrsRenderer, mut app: game.App, index: i32) -> f64 needs { host.Cache, host.Log, host.Clock } {
+    let seq_lookup = game.PreloadedSeqLookup.for_app(mut app, [app.player_ecs.get_anim_seq_id(index), app.player_ecs.get_anim_movement_seq_id(index)])
+    game.scene.player_height_offset(app.player_ecs, mut app.seq_height_cache, mut seq_lookup, index).to_f64() / 128.0
+}
+
+/// How far above the ground somebody is who is on a raised deck, in tiles.
+fn raised_height(app: game.App, index: i32) -> f64 {
+    match content.aboard_raised(app, .Some(content.ActorRef { kind: .Player, index })) {
+        .Some(aboard) => aboard.at.over + aboard.lift,
+        .None => 0.0
+    }
+}
+
+/// TS resolvePlayerLogicalHeightTiles.
+pub fn WebGLOsrsRenderer.resolve_player_logical_height_tiles(mut r: render.WebGLOsrsRenderer, mut app: game.App, index: i32, fallback: Option<f64>) -> f64 needs { host.Cache, host.Log, host.Clock } {
+    let ecs_height: Option<f64> = app.player_ecs.get_default_height_tiles(app.gear_visuals, index)
+    let base: f64 = match ecs_height {
+        .Some(h) => if h.is_finite() && h > 0.0 { h } else { match fallback {
+            .Some(f) => if f.is_finite() && f > 0.0 { f } else { r.player_default_height_tiles },
+            .None => r.player_default_height_tiles
+        } },
+        .None => match fallback {
+            .Some(f) => if f.is_finite() && f > 0.0 { f } else { r.player_default_height_tiles },
+            .None => r.player_default_height_tiles
+        }
+    }
+    let with_anim: f64 = base + r.resolve_player_animation_height_offset_tiles(mut app, index)
+    let raised: f64 = raised_height(app, index)
+    (if with_anim < 0.5 { 0.5 } else { with_anim }) + raised
+}
+
+/// TS resolvePlayerHitsplatOffset.
+pub fn WebGLOsrsRenderer.resolve_player_hitsplat_offset(mut r: render.WebGLOsrsRenderer, mut app: game.App, index: i32, fallback: Option<f64>) -> f64 needs { host.Cache, host.Log, host.Clock } {
+    let ride: f64 = raised_height(app, index)
+    (r.resolve_player_logical_height_tiles(mut app, index, fallback) - ride) * 0.5 + ride
+}
+
+/// TS resolvePlayerHeadIconOffset: OSRS actor2d draws player icons at
+/// logicalHeight + 15 world units.
+pub fn WebGLOsrsRenderer.resolve_player_head_icon_offset(mut r: render.WebGLOsrsRenderer, mut app: game.App, index: i32, fallback: Option<f64>) -> f64 needs { host.Cache, host.Log, host.Clock } {
+    r.resolve_player_logical_height_tiles(mut app, index, fallback) + 15.0 / 128.0
+}
+
+/// TS computeOverheadAlpha.
+pub fn WebGLOsrsRenderer.compute_overhead_alpha(r: render.WebGLOsrsRenderer, entry: ui.devoverlay.OverheadTextEntry) -> f64 {
+    if entry.duration <= 0.0 {
+        return 1.0
+    }
+    if entry.remaining > 0.0 { 1.0 } else { 0.0 }
+}
+
+/// TS getNpcTypeIdForServer.
+pub fn WebGLOsrsRenderer.get_npc_type_id_for_server(r: render.WebGLOsrsRenderer, app: game.App, server_id: i32) -> Option<i32> {
+    match app.npc_ecs.get_ecs_id_for_server(server_id) {
+        .Some(ecs_id) => .Some(app.npc_ecs.get_npc_type_id(ecs_id)),
+        .None => .None
+    }
+}
+
+/// TS estimateNpcMaxHp: param 10 (max health), else combat level, else
+/// the default estimate, sized up for big NPCs.
+pub fn WebGLOsrsRenderer.estimate_npc_max_hp(mut r: render.WebGLOsrsRenderer, mut app: game.App, npc_type_id: Option<i32>) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let estimate: i32 = render.DEFAULT_NPC_HEALTH
+    match npc_type_id {
+        .Some(type_id) => {
+            if type_id >= 0 {
+                match try app.npc_type_loader.load_cloned(type_id) {
+                    .Ok(t) => {
+                        match t.params.clone() {
+                            .Some(params) => {
+                                match params.get_cloned(10) {
+                                    .Some(rs.config.ParamValue.Int(hp_param)) => {
+                                        if hp_param > 0 && hp_param > estimate {
+                                            estimate = hp_param
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                        let combat: i32 = t.combat_level
+                        if combat > 0 {
+                            let from_combat: i32 = js.to_int32((combat.to_f64() * 1.5 + 10.0).round())
+                            if from_combat > estimate {
+                                estimate = from_combat
+                            }
+                        }
+                        let size: i32 = t.size
+                        if size > 1 {
+                            estimate = estimate + js.imul(size, 10)
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let floored: i32 = if estimate < 10 { 10 } else { estimate }
+    if floored > render.MAX_ESTIMATED_HEALTH { render.MAX_ESTIMATED_HEALTH } else { floored }
+}
+
+/// TS trimHealthBars.
+pub fn WebGLOsrsRenderer.trim_health_bars(mut r: render.WebGLOsrsRenderer, mut app: game.App, tick: i32) needs { host.Cache, host.Log, host.Clock } {
+    r.trim_actor_health_bars(mut app, tick, .Player)
+    r.trim_actor_health_bars(mut app, tick, .Npc)
+}
+
+/// TS registerPlayerHealthBarUpdate.
+pub fn WebGLOsrsRenderer.register_player_health_bar_update(mut r: render.WebGLOsrsRenderer, mut app: game.App, event: PlayerHealthBarUpdateEvent) needs { host.Cache, host.Log, host.Clock } {
+    let server_id: i32 = event.server_id
+    if server_id <= 0 {
+        return
+    }
+    let bar: PlayerHealthBarUpdate = event.bar
+    let def_id: i32 = bar.id
+    let removed: bool = match bar.removed {
+        .Some(v) => v,
+        .None => false
+    }
+    let state: game.actor.ActorHealthBarsState = match r.player_health_bars.get_cloned(server_id) {
+        .Some(existing) => existing,
+        .None => {
+            if removed {
+                return
+            }
+            game.actor.create_actor_health_bars_state()
+        }
+    }
+    if removed {
+        r.actor_remove_health_bar(mut state, def_id)
+        if state.bars.is_empty() {
+            r.player_health_bars.remove(server_id)
+        } else {
+            r.player_health_bars.insert(server_id, move state)
+        }
+        return
+    }
+    r.actor_add_health_bar(mut state, def_id, game.actor.HealthBarUpdateState { cycle: bar.cycle, health: bar.health, health2: bar.health2, cycle_offset: bar.cycle_offset })
+    r.player_health_bars.insert(server_id, move state)
+}

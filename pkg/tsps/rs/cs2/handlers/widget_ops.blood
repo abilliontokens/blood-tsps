@@ -1,0 +1,833 @@
+// Widget operations: CC_* and IF_* setters, getters, and management.
+//
+// Port of rs/cs2/handlers/WidgetOps.ts. Handlers are plain functions with
+// the agreed shape (mut app, mut vm, int_op, string_op) -> rs.cs2.HandlerResult;
+// TS `throw new Error("RuntimeException")` sites are `fail rs.cs2.Cs2Error.Runtime` inside
+// the handler's try, caught per-handler into an Aborted result (Cs2B's
+// boundary). Widgets are handled by uid (i32, -1 = none): the manager resolves
+// them, and field writes clone out via widget_mut and replace_widget back.
+//
+// Shared APIs (landed): widgets.WidgetManager in namespace widgets
+// (widget_by_uid/widget_mut/widget_cloned/register_widget/replace_widget/
+// unregister_widget_tree/allocate_dynamic_uid/find_component_child/
+// get_static_children_by_parent_uid/is_server_owned_widget/
+// invalidate_widget/invalidate_widget_content/invalidate_widget_render/
+// invalidate_scroll/begin_child_rebuild/ensure_layout/before_script_layout_change/
+// update_shortcut_widget/get_widget_flags/get_sub_interface/
+// get_interface_parent_container_uid, fields root_interface/widgets/
+// interface_parents, free fn load_group_for_cs2_lookup, const SCRIPT_LAYOUT);
+// rs.cs2.Cs2Vm in rs.cs2 (checked stack helpers failing Cs2Error, queue_resize/
+// queue_trigger_op/set_drag_source/forward_if_trigger_op_local,
+// active_widget/dot_widget uid fields, widget_query_widgets/cursor fields,
+// Cs2ArrayArena.alloc); Opcodes as i32 consts in rs.cs2.opcodes.
+// Expected game.App fields (see unit report): widget_manager,
+// param_type_loader/obj_type_loader (Option<loader>), obj/inv/npc/loc/
+// map_element/enum/struct loaders as needed, transmit_cycles, spawn_search,
+// entity_overlay_manager (Option), client_revision, cs2_arrays, width/height,
+// var_manager, local_player_appearance() accessor, send_resume_pause_button().
+namespace rs.cs2.handlers
+
+/// Mobile top-level gameframe widget uid (601 root).
+pub const MOBILE_TOPLEVEL_GAMEFRAME_UID: i32 = 0x02590014
+/// Trade inventory root (336:0).
+pub const TRADE_INVENTORY_ROOT_UID: i32 = 336 << 16
+pub const TRADE_INVENTORY_COLUMNS: i32 = 4
+pub const TRADE_INVENTORY_COLUMN_PITCH: i32 = 42
+pub const TRADE_INVENTORY_ROW_PITCH: i32 = 36
+
+/// The handler failure boundary (Cs2B's pattern): handlers wrap their body
+/// in try/catch; a checked stack failure or `fail rs.cs2.Cs2Error.Runtime` throw site
+/// records the error on the VM and returns an Aborted result, stopping the
+/// opcode immediately as the original's throw does.
+pub fn abort_result(mut vm: rs.cs2.Cs2Vm, error: rs.cs2.Cs2Error) -> rs.cs2.HandlerResult {
+    vm.last_error = .Some(error.clone())
+    rs.cs2.HandlerResult { state: .Some(.Aborted) }
+}
+
+/// Group id of a widget uid: `(uid >>> 16) & 0xffff`.
+pub fn widget_group_id(uid: i32) -> i32 {
+    js.ushr(uid, 16) & 0xffff
+}
+
+/// Looked up every time, never cached: a closed interface is unloaded, and
+/// its next open has new widgets under the same uids. A component of a group
+/// that isn't loaded loads the group first (its onLoad not run), so an IF_ op
+/// on a closed interface still applies. Returns the uid, or -1 for none.
+pub fn get_widget(mut app: game.App, uid: i32) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    if app.widget_manager.widget_by_uid(uid).is_some() {
+        return uid
+    }
+    if uid < 0 {
+        return -1
+    }
+    let group_id = widget_group_id(uid)
+    if group_id == 0 {
+        return -1
+    }
+    widgets.load_group_for_cs2_lookup(mut app.widget_manager, group_id)
+    if app.widget_manager.widget_by_uid(uid).is_some() { uid } else { -1 }
+}
+
+/// True when uid names a widget currently in the manager.
+pub fn widget_exists(app: game.App, uid: i32) -> bool {
+    uid >= 0 && app.widget_manager.widget_by_uid(uid).is_some()
+}
+
+/// The target widget uid for CC_* operations: intOp=1 is the dot variant
+/// (.cc_*), operating on dotWidget; intOp=0 operates on activeWidget.
+pub fn get_target_widget(vm: rs.cs2.Cs2Vm, int_op: i32) -> i32 {
+    if int_op == 1 { vm.dot_widget } else { vm.active_widget }
+}
+
+/// Set the target widget for CC_CREATE/CC_FIND operations based on intOp.
+pub fn set_target_widget(mut vm: rs.cs2.Cs2Vm, int_op: i32, uid: i32) {
+    if int_op == 1 {
+        vm.dot_widget = uid
+    } else {
+        vm.active_widget = uid
+    }
+}
+
+/// Stock cache container 336:0 already sits at (16, 8) sized 162x250, whereas
+/// scripts 3617 -> 3619 lay out its 4x7 slots at x = 16 + col * 42,
+/// y = 8 + row * 36 assuming a full (0, 0, 190, 261) container like normal
+/// inventory 149:0. Strip the doubled origin offsets at the opcode boundary
+/// whenever 336:0 carries them.
+pub fn get_corrected_trade_inventory_position(
+    app: game.App,
+    widget_uid: i32,
+    x: i32,
+    y: i32,
+    x_mode: i32,
+    y_mode: i32,
+) -> (i32, i32) {
+    let .Some(w) = app.widget_manager.widget_by_uid(widget_uid) else { return (x, y) }
+    if w.parent_uid == TRADE_INVENTORY_ROOT_UID
+        && w.group_id == 336
+        && w.child_index >= 0
+        && w.child_index < 28 {
+        let .Some(parent) = app.widget_manager.widget_by_uid(TRADE_INVENTORY_ROOT_UID) else { return (x, y) }
+        let parent_x = parent.raw_x ?? 0
+        let parent_y = parent.raw_y ?? 0
+        let corrected_x = if x_mode == 0 && parent_x > 0 {
+            (w.child_index % TRADE_INVENTORY_COLUMNS) * TRADE_INVENTORY_COLUMN_PITCH
+        } else {
+            x
+        }
+        let corrected_y = if y_mode == 0 && parent_y > 0 {
+            (w.child_index / TRADE_INVENTORY_COLUMNS) * TRADE_INVENTORY_ROW_PITCH
+        } else {
+            y
+        }
+        return (corrected_x, corrected_y)
+    }
+    (x, y)
+}
+
+/// Script-visible widget height. The mobile root (601) keeps layout in
+/// gameplay-canvas space, but compact mobile arrangement scripts branch on
+/// CSS-viewport-sized gameframe heights, so that widget rescales by
+/// viewportHeight / canvasHeight.
+pub fn get_widget_script_height(app: game.App, uid: i32) -> i32 {
+    let .Some(w) = app.widget_manager.widget_by_uid(uid) else { return 0 }
+    let height = w.height
+    if height <= 0 {
+        return height
+    }
+    if app.widget_manager.root_interface != 601 || uid != MOBILE_TOPLEVEL_GAMEFRAME_UID {
+        return height
+    }
+    let viewport_height = app.height
+    let canvas_height = app.height
+    if viewport_height <= 0 || canvas_height <= 0 {
+        return height
+    }
+    // Math.max(1, Math.round(height * viewportHeight / canvasHeight));
+    // game.App width/height are the canvas size the shell reported, so this is
+    // the identity until the shell records a separate CSS viewport height.
+    let scaled = (height.to_f64() * viewport_height.to_f64() / canvas_height.to_f64()).round()
+    if scaled < 1.0 { 1 } else { scaled.to_i32() }
+}
+
+/// Current client clock (game ticks), matching the CLIENTCLOCK opcode.
+pub fn get_client_clock(app: game.App) -> i32 {
+    app.transmit_cycles.cycle_cntr
+}
+
+/// A blank dynamic widget as CC_CREATE/CC_CREATECHILD/CC_CREATESIBLING build
+/// it (and, with uid -1, the detached widget handed out for server-owned
+/// parents). Children start empty; the manager holds the flat index.
+pub fn new_dynamic_widget(
+    uid: i32,
+    id: i32,
+    parent_uid: i32,
+    group_id: i32,
+    widget_type: i32,
+    child_index: i32,
+) -> widgets.WidgetNode {
+    widgets.WidgetNode {
+        uid: uid,
+        id: .Some(id),
+        parent_uid: parent_uid,
+        group_id: group_id,
+        file_id: -1,
+        widget_type: .Some(widget_type),
+        content_type: 0,
+        child_index: child_index,
+        is_if3: .Some(true),
+        hidden: false,
+        is_hidden: false,
+        children: [],
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        raw_x: .Some(0),
+        raw_y: .Some(0),
+        raw_width: .Some(0),
+        raw_height: .Some(0),
+        width_mode: .Some(0),
+        height_mode: .Some(0),
+        x_position_mode: .Some(0),
+        y_position_mode: .Some(0),
+        scroll_x: 0,
+        scroll_y: 0,
+        scroll_width: 0,
+        scroll_height: 0,
+        item_id: -1,
+        item_quantity: 0,
+        is_draggable: false,
+        actions: [],
+        root_index: -1,
+        cycle: -1,
+        model_frame: 0,
+        model_frame_cycle: 0,
+        aspect_width: 1,
+        aspect_height: 1,
+        is_layout_valid: false,
+        color: .Some(0),
+        text_color: .Some(0),
+        filled: false,
+        transparency: .Some(0),
+        sprite_id: -1,
+        sprite_id2: -1,
+        params: .Some(std.OrderedMap.new()),
+    }
+}
+
+/// The detached dynamic widget for a server-owned parent: same blank shape,
+/// uid -1, never registered with the manager.
+pub fn create_detached_dynamic_widget(app: game.App, parent_uid: i32, widget_type: i32, child_index: i32) -> widgets.WidgetNode {
+    let group_id = match app.widget_manager.widget_by_uid(parent_uid) {
+        .Some(p) => p.group_id,
+        .None => widget_group_id(parent_uid),
+    }
+    new_dynamic_widget(-1, parent_uid, parent_uid, group_id, widget_type, child_index)
+}
+
+/// Pop a CS2 value using the script-var-type id from the int stack:
+/// -1 = null sentinel, 0 = int, 2 = object (string stack). Anything else is
+/// a RuntimeException in the original.
+pub fn pop_value_by_script_var_type(mut vm: rs.cs2.Cs2Vm, script_var_type_id: i32) -> rs.cs2.Cs2Value fails { rs.cs2.Cs2Error } {
+    if script_var_type_id == -1 {
+        return .Null
+    }
+    if script_var_type_id == 0 {
+        return .Int(vm.pop_int()?)
+    }
+    if script_var_type_id == 2 {
+        return vm.pop_string()?
+    }
+    fail rs.cs2.Cs2Error.Runtime
+}
+
+/// Default value of a param: its type's string/int default, empty/0 when the
+/// param type (or loader) is missing.
+pub fn get_param_default_value(mut app: game.App, param_id: i32) -> rs.cs2.Cs2Value needs { host.Cache, host.Log, host.Clock } {
+    match move app.param_type_loader {
+        .Some(l) => {
+            let loader = l
+            let loaded = match try loader.load_cloned(param_id) {
+                .Ok(pt) => if pt.is_string() {
+                    .Str(pt.default_string.clone())
+                } else {
+                    .Int(pt.default_int)
+                },
+                .Err(_) => .Int(0),
+            }
+            app.param_type_loader = .Some(move loader)
+            loaded
+        },
+        .None => { app.param_type_loader = .None; .Int(0) },
+    }
+}
+
+/// A widget param's value, or its type default when unset.
+pub fn get_widget_param_value(mut app: game.App, uid: i32, param_id: i32) -> rs.cs2.Cs2Value needs { host.Cache, host.Log, host.Clock } {
+    let .Some(w) = app.widget_manager.widget_by_uid(uid) else {
+        return get_param_default_value(mut app, param_id)
+    }
+    match w.params {
+        .Some(params) => match params.get_cloned(param_id) {
+            .Some(.Int(v)) => .Int(v),
+            .Some(.Str(s)) => .Str(s.clone()),
+            .None => get_param_default_value(mut app, param_id),
+        },
+        .None => get_param_default_value(mut app, param_id),
+    }
+}
+
+/// A layer's own script-created children (slot order, holes stripped),
+/// lowest component index first.
+pub fn children_in_index_order(app: game.App, layer_uid: i32) -> Vec<i32> {
+    let .Some(layer) = app.widget_manager.widget_by_uid(layer_uid) else { return [] }
+    let pairs: Vec<(i32, i32)> = []
+    for child_uid in layer.children.clone() {
+        if child_uid < 0 {
+            continue
+        }
+        let ci = match app.widget_manager.widget_by_uid(child_uid) {
+            .Some(c) => c.child_index,
+            .None => continue,
+        }
+        pairs.push((ci, child_uid))
+    }
+    pairs.sort()
+    let out: Vec<i32> = []
+    for p in pairs {
+        out.push(p.1)
+    }
+    out
+}
+
+/// Every script-created child under a component, nested ones included,
+/// lowest component index first: the order of OSRS's single child array per
+/// component. Preorder collection, then a stable-by-index sort.
+pub fn all_dynamic_children(app: game.App, root_uid: i32) -> Vec<i32> {
+    let collected: Vec<i32> = []
+    collect_dynamic_children(app, root_uid, mut collected)
+    let pairs: Vec<(i32, i32)> = []
+    for child_uid in collected.clone() {
+        let ci = match app.widget_manager.widget_by_uid(child_uid) {
+            .Some(c) => c.child_index,
+            .None => continue,
+        }
+        pairs.push((ci, child_uid))
+    }
+    pairs.sort()
+    let out: Vec<i32> = []
+    for p in pairs {
+        out.push(p.1)
+    }
+    out
+}
+
+fn collect_dynamic_children(app: game.App, widget_uid: i32, mut collected: Vec<i32>) {
+    let .Some(w) = app.widget_manager.widget_by_uid(widget_uid) else { return }
+    for child_uid in w.children.clone() {
+        if child_uid < 0 {
+            continue
+        }
+        collected.push(child_uid)
+        collect_dynamic_children(app, child_uid, mut collected)
+    }
+}
+
+/// The static component a widget's children belong to: itself, or its own
+/// component when it is a script-created layer.
+pub fn component_id_of(app: game.App, parent_uid: i32) -> i32 {
+    let .Some(parent) = app.widget_manager.widget_by_uid(parent_uid) else { return parent_uid }
+    if parent.child_index < 0 {
+        return parent_uid
+    }
+    match parent.id {
+        .Some(own) => if own > 0 { own } else { parent_uid },
+        .None => parent_uid,
+    }
+}
+
+/// Depth-first search for a nested script-created child with this component
+/// index. Returns its uid or -1.
+pub fn find_nested_dynamic_child(app: game.App, widget_uid: i32, child_index: i32) -> i32 {
+    let .Some(w) = app.widget_manager.widget_by_uid(widget_uid) else { return -1 }
+    for child_uid in w.children.clone() {
+        if child_uid < 0 {
+            continue
+        }
+        let .Some(child) = app.widget_manager.widget_by_uid(child_uid) else { continue }
+        if child.child_index == child_index {
+            return child_uid
+        }
+        let nested = find_nested_dynamic_child(app, child_uid, child_index)
+        if nested >= 0 {
+            return nested
+        }
+    }
+    -1
+}
+
+/// The CC holding a static component's child slot `index`, at any depth of
+/// its layers. Returns the uid or -1.
+pub fn slot_occupant(app: game.App, component_uid: i32, index: i32) -> i32 {
+    let .Some(component) = app.widget_manager.widget_by_uid(component_uid) else { return -1 }
+    if index >= 0 && index.to_u64() < component.children.len() {
+        let direct = component.children[index.to_u64()]
+        if direct >= 0 {
+            return direct
+        }
+    }
+    // Every CC is registered, and so indexed by its static component: a miss
+    // there is a free slot. Walking the tree on every free slot would make
+    // each create cost the whole tree again.
+    if component.child_index == -1 {
+        return app.widget_manager.find_component_child(component_uid, index) ?? -1
+    }
+    find_nested_dynamic_child(app, component_uid, index)
+}
+
+/// Removes a CC (and any CCs inside it) from its layer and the widget index:
+/// OSRS removeWidgetChildRecursive. Returns the parent uid, or -1.
+pub fn delete_cc(mut app: game.App, uid: i32) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let .Some(w) = app.widget_manager.widget_by_uid(uid) else { return -1 }
+    let parent_uid = w.parent_uid
+    let child_index = w.child_index
+    let parent_uid_out: i32 = -1
+    if app.widget_manager.widget_by_uid(parent_uid).is_some() {
+        parent_uid_out = parent_uid
+        let .Some(parent) = app.widget_manager.widget_mut(parent_uid) else { return -1 }
+        if child_index >= 0 && child_index.to_u64() < parent.children.len() && parent.children[child_index.to_u64()] == uid {
+            parent.children[child_index.to_u64()] = -1
+            app.widget_manager.replace_widget(move parent)
+        } else {
+            let i: u64 = 0
+            while i < parent.children.len() {
+                if parent.children[i] == uid {
+                    parent.children[i] = -1
+                    break
+                }
+                i += 1
+            }
+            app.widget_manager.replace_widget(move parent)
+        }
+        // Dynamic-children cache invalidation is manager-internal
+        // (maybe_invalidate_dynamic_children_cache runs on register/replace
+        // paths in the manager); replace_widget above is the put-back.
+    }
+    app.widget_manager.unregister_widget_tree(uid)
+    if parent_uid_out >= 0 {
+        invalidate_widget_render(mut app, parent_uid_out)
+    }
+    parent_uid_out
+}
+
+/// OSRS Widget.ensureWidgetChildSlot: before a CC goes into slot `index` of
+/// a static component, a CC already there (in whichever layer) is an error
+/// when throw_if_occupied, and is removed otherwise. Returns false when the
+/// runtime error was raised.
+pub fn ensure_slot(mut app: game.App, vm: rs.cs2.Cs2Vm, component_uid: i32, index: i32, throw_if_occupied: bool) needs { host.Cache, host.Log, host.Clock } fails { rs.cs2.Cs2Error } {
+    let occupant = slot_occupant(app, component_uid, index)
+    if occupant < 0 {
+        return
+    }
+    if throw_if_occupied {
+        fail rs.cs2.Cs2Error.Runtime
+    }
+    let _ = delete_cc(mut app, occupant)
+}
+
+/// The static component a layer's new CC belongs to: the layer itself when
+/// it is static. Returns its uid or -1.
+pub fn static_component_of(app: game.App, layer_uid: i32) -> i32 {
+    let uid = component_id_of(app, layer_uid)
+    if uid == layer_uid {
+        layer_uid
+    } else if app.widget_manager.widget_by_uid(uid).is_some() {
+        uid
+    } else {
+        -1
+    }
+}
+
+/// The drag parent named by cc_setdraggable / if_setdraggable(component,
+/// child index): the component's child at that index, searched in its
+/// layers too. An index past the component's children falls back to the
+/// component itself; a free in-range slot gives -1.
+pub fn resolve_drag_render_area(app: game.App, parent_uid: i32, child_index: i32) -> i32 {
+    if parent_uid < 0 {
+        return -1
+    }
+    if child_index < 0 {
+        return parent_uid
+    }
+    let .Some(parent) = app.widget_manager.widget_by_uid(parent_uid) else { return -1 }
+    let found: i32 = -1
+    if child_index.to_u64() < parent.children.len() {
+        found = parent.children[child_index.to_u64()]
+    }
+    if found < 0 {
+        found = find_nested_dynamic_child(app, parent_uid, child_index)
+    }
+    if found >= 0 {
+        return found
+    }
+    if child_index.to_u64() < parent.children.len() { -1 } else { parent_uid }
+}
+
+/// The static component a CC belongs to (OSRS Widget.parentId for CCs,
+/// however deeply nested).
+pub fn resolve_static_layer_uid(app: game.App, uid: i32) -> i32 {
+    let cur: i32 = match app.widget_manager.widget_by_uid(uid) {
+        .Some(w) => w.parent_uid,
+        .None => -1,
+    }
+    let depth: i32 = 0
+    while depth < 32 && cur != -1 {
+        let .Some(parent) = app.widget_manager.widget_by_uid(cur) else { break }
+        if parent.child_index == -1 {
+            break
+        }
+        cur = parent.parent_uid
+        depth += 1
+    }
+    cur
+}
+
+/// Lay the widget's direct children (holes stripped) into `out`, recursing
+/// when requested. Widget-query collection shared by the query modes.
+fn collect_query_children(app: game.App, widget_uid: i32, recursive: bool, mut out: Vec<i32>) {
+    let .Some(w) = app.widget_manager.widget_by_uid(widget_uid) else { return }
+    for child_uid in w.children.clone() {
+        if child_uid < 0 {
+            continue
+        }
+        out.push(child_uid)
+        if recursive {
+            collect_query_children(app, child_uid, true, mut out)
+        }
+    }
+}
+
+/// initWidgetQuery: fill the VM's widget query (mode 0 = whole subtree in
+/// component-index order, mode 1 = anchor's direct children, mode 2 = anchor
+/// subtree). Returns false when the runtime error was raised.
+pub fn init_widget_query(mut app: game.App, mut vm: rs.cs2.Cs2Vm, mode: i32, root_uid: i32, anchor_index: i32, anchor_uid: i32) needs { host.Cache, host.Log, host.Clock } fails { rs.cs2.Cs2Error } {
+    if mode < 0 || mode > 2 {
+        fail rs.cs2.Cs2Error.Runtime
+    }
+    vm.widget_query_widgets = []
+    vm.widget_query_cursor = 0
+    if root_uid < 0 {
+        return
+    }
+    let .Some(root) = app.widget_manager.widget_by_uid(root_uid) else { return }
+    if root.child_index != -1 || (root.widget_type ?? -1) != 0 {
+        fail rs.cs2.Cs2Error.Runtime
+    }
+    if mode == 0 {
+        let collected: Vec<i32> = []
+        collect_query_children(app, root_uid, true, mut collected)
+        let pairs: Vec<(i32, i32)> = []
+        for child_uid in collected.clone() {
+            let ci = match app.widget_manager.widget_by_uid(child_uid) {
+                .Some(c) => c.child_index,
+                .None => continue,
+            }
+            pairs.push((ci, child_uid))
+        }
+        pairs.sort()
+        for p in pairs {
+            vm.widget_query_widgets.push(p.1)
+        }
+        return
+    }
+    let anchor: i32 = anchor_uid
+    if anchor < 0 {
+        if anchor_index == -1 {
+            anchor = root_uid
+        } else {
+            anchor = app.widget_manager.find_component_child(root_uid, anchor_index) ?? -1
+            if anchor < 0 {
+                anchor = find_nested_dynamic_child(app, root_uid, anchor_index)
+            }
+        }
+    }
+    if anchor >= 0 {
+        collect_query_children(app, anchor, mode == 2, mut vm.widget_query_widgets)
+    }
+}
+
+/// The query's widgets' component indices, in query order.
+pub fn widget_query_indices(app: game.App, vm: rs.cs2.Cs2Vm) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for uid in vm.widget_query_widgets.clone() {
+        out.push(match app.widget_manager.widget_by_uid(uid) {
+            .Some(w) => w.child_index,
+            .None => -1,
+        })
+    }
+    out
+}
+
+/// Widget by (parent uid, child index): loads the parent's group, then
+/// dynamic children, then the static uid fallback. Returns uid or -1.
+pub fn get_widget_by_uid_and_child(mut app: game.App, widget_uid: i32, child_index: i32) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let group_id = widget_group_id(widget_uid)
+    if group_id != 0 {
+        widgets.load_group_for_cs2_lookup(mut app.widget_manager, group_id)
+    }
+    let .Some(parent) = app.widget_manager.widget_by_uid(widget_uid) else { return -1 }
+    if child_index == -1 {
+        return widget_uid
+    }
+    if child_index < -1 {
+        return -1
+    }
+    // Dynamic children (CC_CREATE/CC_COPY path).
+    if child_index >= 0 && child_index.to_u64() < parent.children.len() {
+        let direct = parent.children[child_index.to_u64()]
+        if direct >= 0 {
+            return direct
+        }
+    }
+    let found = app.widget_manager.find_component_child(widget_uid, child_index) ?? -1
+    if found >= 0 {
+        return found
+    }
+    let nested = find_nested_dynamic_child(app, widget_uid, child_index)
+    if nested >= 0 {
+        return nested
+    }
+    // Static IF1/IF3 child fallback: child id is group-local in the low 16 bits.
+    let direct_uid = ((widget_uid.to_u32() & 0xffff0000) | (child_index.to_u32() & 0xffff)).to_i32()
+    let .Some(direct) = app.widget_manager.widget_by_uid(direct_uid) else { return -1 }
+    if direct.parent_uid == widget_uid {
+        return direct_uid
+    }
+    // Fallback to parentUid index for cases where direct uid lookup is insufficient.
+    for child_uid in app.widget_manager.get_static_children_by_parent_uid(widget_uid) {
+        let .Some(child) = app.widget_manager.widget_by_uid(child_uid) else { continue }
+        if (child.uid & 0xffff) == (child_index & 0xffff) {
+            return child_uid
+        }
+    }
+    -1
+}
+
+/// Shallow copy of a widget for CC_COPY: field arrays/map cloned by the
+/// derived clone, dynamic children not shared (OSRS copies base widget
+/// properties, not live refs).
+pub fn clone_widget_for_copy(app: game.App, src_uid: i32) -> Option<widgets.WidgetNode> {
+    let .Some(copy) = app.widget_manager.widget_cloned(src_uid) else { return .None }
+    copy.children = []
+    .Some(move copy)
+}
+
+/// Invalidate a widget's layout (script-side changes).
+pub fn invalidate_widget_layout(mut app: game.App, uid: i32) needs { host.Cache, host.Log, host.Clock } {
+    app.widget_manager.invalidate_widget(uid, widgets.SCRIPT_LAYOUT)
+}
+
+/// Invalidate a widget's render without affecting layout. The original's
+/// helper prefers the manager's content invalidation when present (it is),
+/// so this forwards to invalidate_widget_content.
+pub fn invalidate_widget_render(mut app: game.App, uid: i32) needs { host.Cache, host.Log, host.Clock } {
+    app.widget_manager.invalidate_widget_content(uid, "cs2-widget-op")
+}
+
+/// The manager's render-only invalidation, for the ops that call it
+/// directly in the original (CC_DELETEALL, CC_SET2DANGLE rotations).
+pub fn invalidate_widget_render_only(mut app: game.App, uid: i32) needs { host.Cache, host.Log, host.Clock } {
+    app.widget_manager.invalidate_widget_render(uid, "cs2-widget-op")
+}
+
+/// Ensure layout is valid before reading computed values.
+pub fn ensure_widget_layout(mut app: game.App, uid: i32) {
+    widgets.WidgetManager.ensure_layout_app(mut app, uid)
+}
+
+/// Shared arc setter: no-op when unchanged.
+pub fn apply_set_arc(mut app: game.App, uid: i32, start: i32, end: i32) needs { host.Cache, host.Log, host.Clock } {
+    let changed = {
+        let .Some(w) = app.widget_manager.widget_mut(uid) else { return }
+        if w.arc_start == .Some(start) && w.arc_end == .Some(end) {
+            false
+        } else {
+            w.arc_start = .Some(start)
+            w.arc_end = .Some(end)
+            app.widget_manager.replace_widget(move w)
+            true
+        }
+    }
+    if changed {
+        invalidate_widget_render(mut app, uid)
+    }
+}
+
+/// Apply an item (or npc-search row icon) to a widget: item id/amount/quantity
+/// mode, item model initialization from the obj type, dirtied for redraw.
+pub fn apply_set_object_widget(mut app: game.App, uid: i32, item_id: i32, amount: i32, quantity_mode: i32) needs { host.Cache, host.Log, host.Clock } {
+    if uid < 0 {
+        return
+    }
+    // An npc search reuses the item-search rows: the row shows the npc, not
+    // item id `itemId`. One clone-out session: the clone is owned, so the
+    // loader call (a disjoint game.App field) can happen while holding it.
+    let .Some(w) = app.widget_manager.widget_mut(uid) else { return }
+    if app.spawn_search.apply_npc_row_icon(mut w, item_id) {
+        app.widget_manager.replace_widget(move w)
+        return
+    }
+    w.item_id = item_id
+    w.item_quantity = amount
+    w.item_amount = .Some(amount)
+    w.item_quantity_mode = quantity_mode
+    w.item_show_quantity = if quantity_mode == 0 {
+        .Some(false)
+    } else if quantity_mode == 1 {
+        .Some(true)
+    } else {
+        .None
+    }
+    match try app.obj_type_loader.load_cloned(item_id) {
+        .Ok(obj) => widgets.initialize_widget_item_model(mut w, obj),
+        .Err(_) => {},
+    }
+    widgets.mark_widget_interaction_dirty(mut w)
+    app.widget_manager.replace_widget(move w)
+    invalidate_widget_render(mut app, uid)
+}
+
+/// The current script's interface group: the event source widget's group, or
+/// -1 for top-level runs (whose active widget must not become the origin).
+pub fn get_current_widget_group_id(vm: rs.cs2.Cs2Vm) -> i32 {
+    let event_com = vm.event_context.component_id
+    if event_com != -1 {
+        return widget_group_id(event_com)
+    }
+    -1
+}
+
+/// A fresh mutable int Cs2 array from values (WIDGET_QUERY_GETINDICES),
+/// allocated into the game.App's CS2 array arena (values are arena handles).
+pub fn make_int_array_value(mut app: game.App, values: Vec<i32>) -> rs.cs2.Cs2Value fails { rs.cs2.Cs2Error } {
+    let n = values.len().to_i32()
+    let mut_array = rs.cs2.Cs2ArrayObject.new(.Int, .Int(0), n, n, true)?
+    let i: u64 = 0
+    while i < values.len() {
+        rs.cs2.Cs2ArrayObject.set_at_int(mut mut_array, i.to_i32(), values[i])?
+        i += 1
+    }
+    rs.cs2.alloc_array_value(mut app, move mut_array)
+}
+
+/// Widget by uid popped from the int stack (the IF_ ops' operand). Looked up
+/// every time, never cached.
+pub fn get_widget_from_stack(mut app: game.App, mut vm: rs.cs2.Cs2Vm) -> i32 needs { host.Cache, host.Log, host.Clock } fails { rs.cs2.Cs2Error } {
+    let uid = vm.pop_int()?
+    get_widget(mut app, uid)
+}
+
+/// The interface-parent mount group of a container widget, when mounted.
+pub fn is_mount_group(app: game.App, container_uid: i32, current_group: i32) -> bool {
+    match app.widget_manager.interface_parents.get_cloned(container_uid) {
+        .Some(mp) => mp.group == current_group,
+        .None => false,
+    }
+}
+
+/// Bump a widget's interaction revision (markWidgetInteractionDirty) through
+/// a clone-out: the manager has no mut-view accessor, so the clone is put
+/// back with replace_widget.
+pub fn mark_widget_dirty(mut app: game.App, uid: i32) {
+    let .Some(w) = app.widget_manager.widget_mut(uid) else { return }
+    widgets.mark_widget_interaction_dirty(mut w)
+    let _ = app.widget_manager.replace_widget(move w)
+}
+
+/// Script-visible parent layer (CC_GETLAYER and kin): a mounted interface's
+/// container link is hidden from scripts running inside the mounted group,
+/// and a mounted root (parent -1) exposes its container to outside scripts
+/// so hierarchy walks can compute absolute coordinates.
+pub fn script_parent_uid(app: game.App, vm: rs.cs2.Cs2Vm, w_uid: i32, initial_parent: i32) -> i32 {
+    let current = get_current_widget_group_id(vm)
+    if initial_parent != -1 {
+        if is_mount_group(app, initial_parent, current) { -1 } else { initial_parent }
+    } else {
+        match app.widget_manager.widget_by_uid(w_uid) {
+            .Some(w) => match app.widget_manager.get_interface_parent_container_uid(w.group_id) {
+                .Some(c) => if current != w.group_id { c } else { -1 },
+                .None => -1,
+            },
+            .None => -1,
+        }
+    }
+}
+
+/// Mounted-interface coordinate origin: a widget that is itself a mount
+/// container reads x/y as 0 in scripts running inside its group.
+pub fn mount_origin_zero(app: game.App, vm: rs.cs2.Cs2Vm, w_uid: i32) -> bool {
+    is_mount_group(app, w_uid, get_current_widget_group_id(vm))
+}
+
+/// Push a widget param's value: string params push the stored string or the
+/// type default string; int params push the stored int or the type default.
+pub fn push_widget_param(mut app: game.App, mut vm: rs.cs2.Cs2Vm, uid: i32, param_id: i32) needs { host.Cache, host.Log, host.Clock } fails { rs.cs2.Cs2Error } {
+    let pt: Option<rs.config.paramtype.ParamType> = match move app.param_type_loader {
+        .Some(l) => {
+            let loader = l
+            let loaded = match try loader.load_cloned(param_id) {
+                .Ok(t) => .Some(t),
+                .Err(_) => .None,
+            }
+            app.param_type_loader = .Some(move loader)
+            loaded
+        },
+        .None => { app.param_type_loader = .None; .None },
+    }
+    let (is_string, default_string, default_int): (bool, str, i32) = match pt {
+        .Some(p) => (p.is_string(), p.default_string.clone(), p.default_int),
+        .None => (false, "", 0),
+    }
+    let raw: Option<rs.config.ParamValue> = match app.widget_manager.widget_by_uid(uid) {
+        .Some(w) => match w.params {
+            .Some(params) => match params.get_cloned(param_id) {
+                .Some(p) => .Some(p.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if is_string {
+        vm.push_string(match raw {
+            .Some(.Str(s)) => s,
+            _ => default_string.clone(),
+        })?
+    } else {
+        vm.push_int(match raw {
+            .Some(.Int(v)) => v,
+            _ => default_int,
+        })?
+    }
+}
+
+/// Set a widget param from a popped CS2 value. Null/array values clear the
+/// param (the original stores them, and every reader falls back to the type
+/// default for non-int/non-string values, which a missing param also does).
+pub fn set_widget_param(mut app: game.App, uid: i32, param_id: i32, value: rs.cs2.Cs2Value) -> bool {
+    let .Some(w) = app.widget_manager.widget_mut(uid) else { return false }
+    let params: std.OrderedMap<i32, rs.config.ParamValue> = match w.params {
+        .Some(p) => p,
+        .None => std.OrderedMap.new(),
+    }
+    match value {
+        .Int(v) => params.insert(param_id, rs.config.ParamValue.Int(v)),
+        .Str(s) => params.insert(param_id, rs.config.ParamValue.Str(s.clone())),
+        .Null => { let _ = params.remove(param_id); },
+        .Array(_) => { let _ = params.remove(param_id); },
+    }
+    w.params = .Some(move params)
+    let _ = app.widget_manager.replace_widget(move w)
+    true
+}
+

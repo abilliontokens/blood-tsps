@@ -1,0 +1,512 @@
+// custom/PluginAssets.ts: asset packs by hash, downloaded once, verified
+// against their hash, and sliced into the sprites, models and animations
+// rows ask for.
+//
+// Blood adaptations: the hub the packs live on (the plugin hub release
+// module, dropped with the plugin system) is the constant and preview flag
+// below; the browser cache storage layer has no host service, so packs are
+// fetched every session and verified by their SHA-256 instead. Downloads
+// are `host.Http` requests completed through `asset_pack_fetched`, and
+// `wait_for_assets` polls `assets_progress` instead of a promise.
+namespace custom
+
+/// Where asset packs are fetched from (the plugin hub's raw content root).
+pub const RAW_HUB: str = "https://raw.githubusercontent.com/RSPSApp/tsps-plugins"
+
+/// The most a pack may weigh, in bytes.
+pub const ASSET_PACK_LIMIT: i64 = 67108864
+
+/// One downloaded (or downloading) pack.
+pub struct AssetPack {
+    pub bytes: Option<Vec<u8>> = .None,
+    pub progress: f64 = 0.0,
+    pub pending_req: Option<i32> = .None,
+    pub failed: bool = false,
+    pub hash: str = ""
+}
+
+/// Every pack asked for, by hash, plus the request counter. `generation`
+/// rolls on reset so late completions from before it are dropped.
+pub struct PluginAssets {
+    pub packs: std.OrderedMap<str, AssetPack> = std.OrderedMap.new(),
+    pub generation: i32 = 0,
+    pub next_req: i32 = 6000000,
+    pub preview: bool = false
+}
+
+pub fn PluginAssets.new() -> PluginAssets {
+    PluginAssets {}
+}
+
+/// One pack completion, reported: true when a pack was waiting on `req`
+/// (the completion drain's routing signal; `asset_pack_fetched` itself
+/// stays the plain store).
+pub fn complete_asset_pack(mut assets: PluginAssets, req: i32, status: i32, body: [u8]) -> bool {
+    let waiting: bool = false
+    for (_, pack) in assets.packs.entries() {
+        if pack.pending_req == .Some(req) {
+            waiting = true
+        }
+    }
+    if !waiting {
+        return false
+    }
+    asset_pack_fetched(mut assets, req, status, body)
+    true
+}
+
+/// Whether any asked-for pack failed to download (the login wait rejects
+/// on a failed pack, as `waitForAssets`'s promise does).
+pub fn assets_failed(assets: view PluginAssets) -> bool {
+    for (_, pack) in assets.packs.entries() {
+        if pack.failed {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether any pack `rows` resolve against has failed (the TS
+/// `resolveAssetRows` rejection for exactly those packs).
+pub fn asset_rows_failed(assets: view PluginAssets, rows: [std.json.Value]) -> bool {
+    for row in rows {
+        let hash = row_hash(row.clone())
+        match assets.packs.get_cloned(hash) {
+            .Some(pack) => {
+                if pack.failed {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+/// Another attempt at every failed pack (`waitForAssets` re-asks through
+/// `getPack`, whose failed entry has no pending download left).
+pub fn retry_failed_asset_packs(mut assets: PluginAssets) needs { host.Http } {
+    let hashes: Vec<str> = []
+    for (hash, pack) in assets.packs.entries() {
+        if pack.failed {
+            hashes.push(hash.clone())
+        }
+    }
+    for hash in hashes.view_of() {
+        match assets.packs.get_cloned(hash.clone()) {
+            .Some(pack) => {
+                let pack = pack
+                pack.failed = false
+                assets.packs.insert(hash.clone(), move pack)
+            }
+            .None => {}
+        }
+        ensure_pack(mut assets, hash.clone())
+    }
+}
+
+/// Whether `hash` is a SHA-256 hex digest (`^[a-f0-9]{64}$`).
+fn is_hash(hash: str) -> bool {
+    if hash.len() != 64 {
+        return false
+    }
+    let at: u64 = 0
+    while at < 64 {
+        let b = hash.byte(at)
+        let digit = b >= 48 && b <= 57
+        let lower = b >= 97 && b <= 102
+        if !digit && !lower {
+            return false
+        }
+        at += 1
+    }
+    true
+}
+
+fn pack_url(preview: bool, hash: str) -> str {
+    if preview {
+        "/plugin-preview/cache/${hash}.bin"
+    } else {
+        "${RAW_HUB}/cache-v1/${hash}.bin"
+    }
+}
+
+/// Starts the download for `hash` unless it is already here or on its way.
+fn ensure_pack(mut assets: PluginAssets, hash: str) needs { host.Http } {
+    let pack: AssetPack = match assets.packs.get_cloned(hash) {
+        .Some(pack) => pack,
+        .None => AssetPack { hash: hash.clone() },
+    }
+    if pack.bytes.is_some() || pack.pending_req.is_some() || pack.failed {
+        assets.packs.insert(hash.clone(), move pack)
+        return
+    }
+    if !is_hash(hash) {
+        pack.failed = true
+        assets.packs.insert(hash.clone(), move pack)
+        return
+    }
+    let req = assets.next_req
+    assets.next_req += 1
+    pack.pending_req = .Some(req)
+    pack.progress = 0.0
+    let url = pack_url(assets.preview, hash)
+    assets.packs.insert(hash.clone(), move pack)
+    host.Http.get(req, url, 60000)
+}
+
+/// Whether `req` is an in-flight pack download (the drain's claim check).
+pub fn PluginAssets.has_pending_pack(assets: PluginAssets, req: i32) -> bool {
+    for pack in assets.packs.values() {
+        if pack.pending_req == .Some(req) {
+            return true
+        }
+    }
+    false
+}
+
+/// Completion of one pack request (`tsps_http_done`): the bytes are kept
+/// only when the digest matches the hash they were asked for.
+pub fn asset_pack_fetched(mut assets: PluginAssets, req: i32, status: i32, body: [u8]) {
+    let found_key: str = ""
+    for (hash, pack) in assets.packs.entries() {
+        if pack.pending_req == .Some(req) {
+            found_key = hash.clone()
+        }
+    }
+    if found_key.is_empty() {
+        return
+    }
+    let pack = match assets.packs.get_cloned(found_key) {
+        .Some(pack) => pack,
+        .None => return,
+    }
+    pack.pending_req = .None
+    let ok = status >= 200 && status < 300 && body.len().to_i64() <= ASSET_PACK_LIMIT && std.text.lower(common.utils.sha256_hex(body)) == found_key
+    if ok {
+        pack.bytes = .Some(body.to_vec())
+        pack.progress = 1.0
+    } else {
+        pack.failed = true
+    }
+    assets.packs.insert(found_key, move pack)
+}
+
+/// Forgets every pack. Completions still in flight find no pack asking for
+/// their request id (ids are never reused), so they are dropped.
+pub fn reset_asset_packs(mut assets: PluginAssets) {
+    assets.generation += 1
+    assets.packs.clear()
+}
+
+/// Starts downloads for the well-formed hashes among `hashes` (a failed
+/// prefetch gets another attempt at login: its pack here is dropped next
+/// login by `reset_asset_packs`).
+pub fn prefetch_asset_packs(mut assets: PluginAssets, hashes: [std.json.Value]) needs { host.Http } {
+    for value in hashes {
+        match value.as_str() {
+            .Some(hash) => {
+                if is_hash(hash) {
+                    ensure_pack(mut assets, hash)
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+/// The login progress percent while packs are still coming, or `None` when
+/// every pack asked for has its bytes (the original's undefined return).
+pub fn assets_progress(assets: view PluginAssets) -> Option<i32> {
+    let waiting: bool = false
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    for (_, pack) in assets.packs.entries() {
+        count += 1.0
+        match pack.bytes {
+            .Some(_) => sum += 1.0,
+            .None => {
+                waiting = true
+                sum += pack.progress
+            },
+        }
+    }
+    if !waiting {
+        return .None
+    }
+    .Some((100.0 * sum / count).floor().to_i32())
+}
+
+/// Whether every pack asked for is here and verified.
+pub fn all_asset_packs_ready(assets: view PluginAssets) -> bool {
+    assets_progress(assets).is_none()
+}
+
+/// Whether the pack for `hash` is here (drives a retry of `resolve_asset_rows`).
+pub fn asset_pack_ready(assets: PluginAssets, hash: str) -> bool {
+    match assets.packs.get_view(hash.clone()) {
+        .Some(pack) => pack.bytes.is_some(),
+        .None => false,
+    }
+}
+
+/// The integer in a JSON value, when it is one.
+fn json_int(value: std.json.Value) -> Option<i32> {
+    match value.as_i64() {
+        .Some(n) => {
+            if n >= -2147483648 && n <= 2147483647 {
+                .Some(n.to_i32())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// One `[offset, length]` range as base64 of the pack slice, or `None`
+/// when the range is not safely inside the pack.
+fn slice_base64(bytes: [u8], range: std.json.Value) -> Option<str> {
+    if range.len() != 2 {
+        return .None
+    }
+    let offset = match try range.at(0) {
+        .Ok(v) => match json_int(v) {
+            .Some(n) => n,
+            .None => return .None,
+        },
+        .Err(_) => return .None,
+    }
+    let length = match try range.at(1) {
+        .Ok(v) => match json_int(v) {
+            .Some(n) => n,
+            .None => return .None,
+        },
+        .Err(_) => return .None,
+    }
+    if offset < 0 || length < 1 {
+        return .None
+    }
+    let start = offset.to_u64()
+    let end = start + length.to_u64()
+    if end > bytes.len() {
+        return .None
+    }
+    let part: Vec<u8> = bytes[start..end].to_vec()
+    .Some(std.enc.base64_str(part.view_of(), std.enc.Base64.Standard))
+}
+
+/// What `resolve_asset_rows` produces: the sprites to install, the model
+/// rows, and the animation rows with their frames filled in. `error` is a
+/// bad range or asset id (the original throws); `ready` false means a pack
+/// is still downloading and the caller retries when it lands.
+pub struct ResolvedAssetRows {
+    pub ready: bool = false,
+    pub error: bool = false,
+    pub sprites: Vec<(i32, str)> = [],
+    pub models: Vec<(i32, str)> = [],
+    pub animations: Vec<std.json.Value> = []
+}
+
+fn row_hash(row: std.json.Value) -> str {
+    match row.get_view("hash") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => match row.get_view("pack") {
+                .Some(v2) => match v2.as_str() {
+                    .Some(s) => s.clone(),
+                    .None => "",
+                },
+                .None => "",
+            },
+        },
+        .None => match row.get_view("pack") {
+            .Some(v2) => match v2.as_str() {
+                .Some(s) => s.clone(),
+                .None => "",
+            },
+            .None => "",
+        },
+    }
+}
+
+/// Builds one animation row: the original row without `pack`/`mapRanges`,
+/// its `frames` filled from the pack, and `framemaps` when the row had any.
+fn animation_row(mut error: bool, bytes: Vec<u8>, row: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    match row.clone() {
+        .Object { keys, values } => {
+            let at: u64 = 0
+            while at < keys.len() && at < values.len() {
+                let key = keys[at].clone()
+                if key != "pack" && key != "mapRanges" && key != "frames" && key != "framemaps" {
+                    out.push(key, values[at].clone())
+                }
+                at += 1
+            }
+        },
+        _ => {},
+    }
+    let frames: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match row.get_view("frames") {
+        .Some(list) => {
+            let count = list.len()
+            let at: u64 = 0
+            while at < count {
+                match try list.at(at) {
+                    .Ok(range) => {
+                        match slice_base64(bytes.view_of(), range.clone()) {
+                            .Some(data) => frames.push(.Str { value: data }),
+                            .None => {
+                                error = true
+                            },
+                        }
+                    },
+                    .Err(_) => {
+                        error = true
+                    },
+                }
+                at += 1
+            }
+        },
+        .None => {},
+    }
+    out.push("frames", .List { items: move frames })
+    match row.get_view("mapRanges") {
+        .Some(ranges) => {
+            let framed = std.json.object()
+            match ranges.clone() {
+                .Object { keys, values } => {
+                    let at: u64 = 0
+                    while at < keys.len() && at < values.len() {
+                        match slice_base64(bytes.view_of(), values[at].clone()) {
+                            .Some(data) => framed.push(keys[at].clone(), .Str { value: data }),
+                            .None => {
+                                error = true
+                            },
+                        }
+                        at += 1
+                    }
+                },
+                _ => {},
+            }
+            out.push("framemaps", framed.finish())
+        },
+        .None => {},
+    }
+    out.finish()
+}
+
+/// Resolves login mappings against their packs, as the original does once
+/// every pack has landed. A not-ready result asks the caller to retry when
+/// the pack's completion arrives; login mappings are authoritative even
+/// when the selected world restarted during prefetch.
+pub fn resolve_asset_rows(mut assets: PluginAssets, rows: [std.json.Value]) -> ResolvedAssetRows needs { host.Http } {
+    let result = ResolvedAssetRows { ready: true }
+    for row in rows {
+        let hash = row_hash(row.clone())
+        ensure_pack(mut assets, hash)
+        let bytes: Vec<u8> = match assets.packs.get_cloned(hash.clone()) {
+            .Some(pack) => {
+                match pack.bytes {
+                    .Some(bytes) => bytes.clone(),
+                    .None => {
+                        result.ready = false
+                        Vec.new()
+                    },
+                }
+            },
+            .None => {
+                result.ready = false
+                Vec.new()
+            },
+        }
+        if !result.ready {
+            continue
+        }
+        let kind: str = match row.get_view("kind") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => "",
+            },
+            .None => "",
+        }
+        if kind == "seq" {
+            let error: bool = false
+            let animated = animation_row(mut error, bytes.clone(), row.clone())
+            if error {
+                result.error = true
+            }
+            result.animations.push(move animated)
+            continue
+        }
+        match row.get_view("assets") {
+            .Some(list) => {
+                let count = list.len()
+                let at: u64 = 0
+                while at < count {
+                    match try list.at(at) {
+                        .Ok(asset) => {
+                            let asset_id: i32 = match asset.get_view("id") {
+                                .Some(v) => match json_int(v.clone()) {
+                                    .Some(n) => n,
+                                    .None => {
+                                        result.error = true
+                                        -1
+                                    },
+                                },
+                                .None => {
+                                    result.error = true
+                                    -1
+                                },
+                            }
+                            let asset_kind: str = match asset.get_view("kind") {
+                                .Some(v) => match v.as_str() {
+                                    .Some(s) => s.clone(),
+                                    .None => "",
+                                },
+                                .None => "",
+                            }
+                            let in_range: bool = if asset_kind == "sprite" {
+                                asset_id >= 2500000 && asset_id <= 2599999
+                            } else if asset_kind == "model" {
+                                asset_id >= 5000000 && asset_id <= 5999999
+                            } else {
+                                false
+                            }
+                            if !in_range {
+                                result.error = true
+                                continue
+                            }
+                            match asset.get_view("range") {
+                                .Some(range) => {
+                                    match slice_base64(bytes.view_of(), range.clone()) {
+                                        .Some(data) => {
+                                            if asset_kind == "sprite" {
+                                                result.sprites.push((asset_id, data))
+                                            } else if asset_kind == "model" {
+                                                result.models.push((asset_id, data))
+                                            }
+                                        },
+                                        .None => {
+                                            result.error = true
+                                        },
+                                    }
+                                },
+                                .None => {
+                                    result.error = true
+                                },
+                            }
+                        },
+                        .Err(_) => {
+                            result.error = true
+                        },
+                    }
+                    at += 1
+                }
+            },
+            .None => {},
+        }
+    }
+    result
+}

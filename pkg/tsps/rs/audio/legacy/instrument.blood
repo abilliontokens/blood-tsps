@@ -1,0 +1,353 @@
+namespace rs.audio.legacy
+
+/// Java's `(int) ((long) a * b >> 16)` for two ints, before the cast. The
+/// TS splits `b` so doubles stay exact; the i64 product is exact too and
+/// the arithmetic shift matches `(BigInt(a) * BigInt(b)) >> 16`.
+pub fn multiply_as_long(a: i32, b: i32) -> i64 {
+    (a.to_i64() * b.to_i64()) >> 16
+}
+
+/// The deterministic noise/sine tables the original builds once (statically)
+/// for every instrument. Built eagerly here and held by the caller (the
+/// sound-effect loader / decode job); values are identical.
+pub struct InstrumentTables {
+    pub noise: Vec<i32>,
+    pub sine: Vec<i32>
+}
+
+/// Builds the noise (Java Random(0), bit 1) and sine tables.
+pub fn InstrumentTables.new() -> InstrumentTables {
+    let pi: f64 = 3.141592653589793
+    let noise: Vec<i32> = Vec.filled(32768, 0)
+    let random = js.JavaRandom.new(0)
+    let i: i32 = 0
+    while i < 32768 {
+        noise[i.to_u64()] = (random.next_int() & 2) - 1
+        i += 1
+    }
+    let sine: Vec<i32> = Vec.filled(32768, 0)
+    let si: i32 = 0
+    while si < 32768 {
+        sine[si.to_u64()] = js.to_int32((si.to_f64() * pi * 2.0 / 32768.0).sin() * 16384.0)
+        si += 1
+    }
+    InstrumentTables { noise, sine }
+}
+
+priv fn evaluate_wave(tables: InstrumentTables, phase: i32, amplitude: i32, form: i32) -> i32 {
+    let idx = phase & 32767
+    match form {
+        1 => if idx < 16384 { amplitude } else { -amplitude },
+        2 => js.sar(js.imul(tables.sine[idx.to_u64()], amplitude), 14),
+        3 => js.sar(js.imul(amplitude, idx), 14) - amplitude,
+        4 => amplitude * tables.noise[(js.to_int32(phase.to_f64() / 2607.0) & 32767).to_u64()],
+        _ => 0,
+    }
+}
+
+/// One synthesized instrument of a sound effect. The optional modifier
+/// envelopes are always-present values plus `*_set` flags (the TS
+/// `undefined` fields), which coincides because decode sets each pair
+/// together and synthesis only reads a pair when both are set.
+pub struct Instrument {
+    pub pitch: SoundEnvelope,
+    pub volume: SoundEnvelope,
+    pub pitch_modifier: SoundEnvelope,
+    pub pitch_modifier_set: bool = false,
+    pub pitch_modifier_amplitude: SoundEnvelope,
+    pub pitch_modifier_amplitude_set: bool = false,
+    pub volume_multiplier: SoundEnvelope,
+    pub volume_multiplier_set: bool = false,
+    pub volume_multiplier_amplitude: SoundEnvelope,
+    pub volume_multiplier_amplitude_set: bool = false,
+    pub release: SoundEnvelope,
+    pub release_set: bool = false,
+    pub attack: SoundEnvelope,
+    pub attack_set: bool = false,
+    pub oscillator_volume: Vec<i32> = [],
+    pub oscillator_pitch: Vec<i32> = [],
+    pub oscillator_delays: Vec<i32> = [],
+    pub delay_time: i32 = 0,
+    pub delay_decay: i32 = 100,
+    pub filter: AudioFilter,
+    pub filter_envelope: SoundEnvelope,
+    pub duration: i32 = 500,
+    pub offset: i32 = 0
+}
+
+/// A blank instrument (the TS `new Instrument()` field initializers).
+pub fn Instrument.new() -> Instrument {
+    Instrument {
+        pitch: SoundEnvelope.new(),
+        volume: SoundEnvelope.new(),
+        pitch_modifier: SoundEnvelope.new(),
+        pitch_modifier_amplitude: SoundEnvelope.new(),
+        volume_multiplier: SoundEnvelope.new(),
+        volume_multiplier_amplitude: SoundEnvelope.new(),
+        release: SoundEnvelope.new(),
+        attack: SoundEnvelope.new(),
+        oscillator_volume: Vec.filled(10, 0),
+        oscillator_pitch: Vec.filled(10, 0),
+        oscillator_delays: Vec.filled(10, 0),
+        filter: AudioFilter.new(),
+        filter_envelope: SoundEnvelope.new(),
+    }
+}
+
+/// Decodes one instrument from the effect stream (the TS static `decode`).
+pub fn Instrument.decode(mut buffer: rs.io.ByteBuffer) -> Instrument fails { rs.io.DataError } {
+    let inst = Instrument.new()
+    inst.pitch.decode(mut buffer)?
+    inst.volume.decode(mut buffer)?
+    let opcode = buffer.read_unsigned_byte()?
+    if opcode != 0 {
+        buffer.offset -= 1
+        inst.pitch_modifier.decode(mut buffer)?
+        inst.pitch_modifier_set = true
+        inst.pitch_modifier_amplitude.decode(mut buffer)?
+        inst.pitch_modifier_amplitude_set = true
+    }
+    let opcode2 = buffer.read_unsigned_byte()?
+    if opcode2 != 0 {
+        buffer.offset -= 1
+        inst.volume_multiplier.decode(mut buffer)?
+        inst.volume_multiplier_set = true
+        inst.volume_multiplier_amplitude.decode(mut buffer)?
+        inst.volume_multiplier_amplitude_set = true
+    }
+    let opcode3 = buffer.read_unsigned_byte()?
+    if opcode3 != 0 {
+        buffer.offset -= 1
+        inst.release.decode(mut buffer)?
+        inst.release_set = true
+        inst.attack.decode(mut buffer)?
+        inst.attack_set = true
+    }
+    let i: i32 = 0
+    while i < 10 {
+        let volume = buffer.read_unsigned_smart()?
+        if volume == 0 { break }
+        inst.oscillator_volume[i.to_u64()] = volume
+        inst.oscillator_pitch[i.to_u64()] = buffer.read_smart2()?
+        inst.oscillator_delays[i.to_u64()] = buffer.read_unsigned_smart()?
+        i += 1
+    }
+    inst.delay_time = buffer.read_unsigned_smart()?
+    inst.delay_decay = buffer.read_unsigned_smart()?
+    inst.duration = buffer.read_unsigned_short()?
+    inst.offset = buffer.read_unsigned_short()?
+    inst.filter = AudioFilter.new()
+    inst.filter_envelope = SoundEnvelope.new()
+    inst.filter.decode(mut buffer, mut inst.filter_envelope)?
+    inst
+}
+
+priv fn sample_at(samples: [i32], idx: i32) -> i32 {
+    if idx < 0 || idx.to_u64() >= samples.len() { 0 } else { samples[idx.to_u64()] }
+}
+
+/// Synthesizes `sample_count` signed samples over `duration_ms` ms (the TS
+/// `synthesize`; the original returns its shared static buffer, here a
+/// fresh vector the caller owns). Integer arithmetic wraps at 32 bits.
+@overflow(wrap)
+pub fn Instrument.synthesize(mut inst: Instrument, tables: InstrumentTables, sample_count_in: i32, duration_ms: i32) -> Vec<i32> {
+    let sample_count = if sample_count_in < 0 { 0 } else { sample_count_in }
+    let samples: Vec<i32> = Vec.filled(sample_count.to_u64(), 0)
+    if duration_ms < 10 {
+        return samples
+    }
+    let sample_rate = sample_count.to_f64() / duration_ms.to_f64()
+    inst.pitch.reset()
+    inst.volume.reset()
+    let pitch_mod_step: i32 = 0
+    let pitch_mod_base_step: i32 = 0
+    let pitch_mod_phase: i32 = 0
+    if inst.pitch_modifier_set && inst.pitch_modifier_amplitude_set {
+        inst.pitch_modifier.reset()
+        inst.pitch_modifier_amplitude.reset()
+        pitch_mod_step = js.to_int32((inst.pitch_modifier.end.to_i64() - inst.pitch_modifier.start.to_i64()).to_f64() * 32.768 / sample_rate)
+        pitch_mod_base_step = js.to_int32(inst.pitch_modifier.start.to_f64() * 32.768 / sample_rate)
+    }
+    let volume_mod_step: i32 = 0
+    let volume_mod_base_step: i32 = 0
+    let volume_mod_phase: i32 = 0
+    if inst.volume_multiplier_set && inst.volume_multiplier_amplitude_set {
+        inst.volume_multiplier.reset()
+        inst.volume_multiplier_amplitude.reset()
+        volume_mod_step = js.to_int32((inst.volume_multiplier.end.to_i64() - inst.volume_multiplier.start.to_i64()).to_f64() * 32.768 / sample_rate)
+        volume_mod_base_step = js.to_int32(inst.volume_multiplier.start.to_f64() * 32.768 / sample_rate)
+    }
+    let phases: Vec<i32> = Vec.filled(5, 0)
+    let delays: Vec<i32> = Vec.filled(5, 0)
+    let volume_steps: Vec<i32> = Vec.filled(5, 0)
+    let pitch_steps: Vec<i32> = Vec.filled(5, 0)
+    let pitch_base_steps: Vec<i32> = Vec.filled(5, 0)
+    let two_pow_base: f64 = 1.0057929410678534
+    let osc: i32 = 0
+    while osc < 5 {
+        if inst.oscillator_volume[osc.to_u64()] != 0 {
+            phases[osc.to_u64()] = 0
+            delays[osc.to_u64()] = js.to_int32(inst.oscillator_delays[osc.to_u64()].to_f64() * sample_rate)
+            volume_steps[osc.to_u64()] = js.to_int32(js.shl(inst.oscillator_volume[osc.to_u64()], 14).to_f64() / 100.0)
+            pitch_steps[osc.to_u64()] = js.to_int32((inst.pitch.end.to_i64() - inst.pitch.start.to_i64()).to_f64() * 32.768 * two_pow_base.pow(inst.oscillator_pitch[osc.to_u64()].to_f64()) / sample_rate)
+            pitch_base_steps[osc.to_u64()] = js.to_int32(inst.pitch.start.to_f64() * 32.768 / sample_rate)
+        }
+        osc += 1
+    }
+    let sample: i32 = 0
+    while sample < sample_count {
+        let pitch_value = inst.pitch.do_step(sample_count)
+        let volume_value = inst.volume.do_step(sample_count)
+        if inst.pitch_modifier_set && inst.pitch_modifier_amplitude_set {
+            let mod_value = inst.pitch_modifier.do_step(sample_count)
+            let mod_amp = inst.pitch_modifier_amplitude.do_step(sample_count)
+            pitch_value += js.sar(evaluate_wave(tables, pitch_mod_phase, mod_amp, inst.pitch_modifier.form), 1)
+            pitch_mod_phase += js.sar(js.imul(mod_value, pitch_mod_step), 16) + pitch_mod_base_step
+        }
+        if inst.volume_multiplier_set && inst.volume_multiplier_amplitude_set {
+            let mod_value = inst.volume_multiplier.do_step(sample_count)
+            let mod_amp = inst.volume_multiplier_amplitude.do_step(sample_count)
+            volume_value = js.sar(js.imul(volume_value, js.sar(evaluate_wave(tables, volume_mod_phase, mod_amp, inst.volume_multiplier.form), 1) + 32768), 15)
+            volume_mod_phase += js.sar(js.imul(mod_value, volume_mod_step), 16) + volume_mod_base_step
+        }
+        let osc2: i32 = 0
+        while osc2 < 5 {
+            if inst.oscillator_volume[osc2.to_u64()] != 0 {
+                let delay = delays[osc2.to_u64()] + sample
+                if delay >= 0 && delay < sample_count {
+                    samples[delay.to_u64()] += evaluate_wave(tables, phases[osc2.to_u64()], js.sar(js.imul(volume_value, volume_steps[osc2.to_u64()]), 15), inst.pitch.form)
+                    phases[osc2.to_u64()] += js.sar(js.imul(pitch_value, pitch_steps[osc2.to_u64()]), 16) + pitch_base_steps[osc2.to_u64()]
+                }
+            }
+            osc2 += 1
+        }
+        sample += 1
+    }
+    if inst.release_set && inst.attack_set {
+        inst.release.reset()
+        inst.attack.reset()
+        let toggle = true
+        let step: i32 = 0
+        let gi: i32 = 0
+        while gi < sample_count {
+            let release_value = inst.release.do_step(sample_count)
+            let attack_value = inst.attack.do_step(sample_count)
+            let range = inst.release.end.to_i64() - inst.release.start.to_i64()
+            let threshold = inst.release.start + js.sar(js.to_int32(range.to_f64() * (if toggle { release_value } else { attack_value }).to_f64()), 8)
+            step += 256
+            if step >= threshold {
+                step = 0
+                toggle = !toggle
+            }
+            if toggle {
+                samples[gi.to_u64()] = 0
+            }
+            gi += 1
+        }
+    }
+    if inst.delay_time > 0 && inst.delay_decay > 0 {
+        let delay = js.to_int32(inst.delay_time.to_f64() * sample_rate)
+        let di = if delay < 0 { 0 } else { delay }
+        let i = di
+        while i < sample_count {
+            samples[i.to_u64()] += js.to_int32(samples[(i - delay).to_u64()].to_f64() * inst.delay_decay.to_f64() / 100.0)
+            i += 1
+        }
+    }
+    let filter_pairs0 = inst.filter.pairs[0]
+    let filter_pairs1 = inst.filter.pairs[1]
+    if filter_pairs0 > 0 || filter_pairs1 > 0 {
+        inst.filter_envelope.reset()
+        let envelope_value = inst.filter_envelope.do_step(sample_count + 1)
+        let len0 = inst.filter.compute(0, envelope_value.to_f64() / 65536.0)
+        let len1 = inst.filter.compute(1, envelope_value.to_f64() / 65536.0)
+        if sample_count >= len0 + len1 {
+            let sample = 0
+            let target = len1
+            if len1 > sample_count - len0 {
+                target = sample_count - len0
+            }
+            while sample < target {
+                let coeff0 = inst.filter.get_coefficients(0)
+                let coeff1 = inst.filter.get_coefficients(1)
+                let acc = multiply_as_long(sample_at(samples.view_of(), sample + len0), inst.filter.get_forward_multiplier())
+                let ci: i32 = 0
+                while ci < len0 {
+                    acc += multiply_as_long(sample_at(samples.view_of(), sample + len0 - 1 - ci), coeff_at_local(coeff0, ci))
+                    ci += 1
+                }
+                let cj: i32 = 0
+                while cj < sample {
+                    acc -= multiply_as_long(sample_at(samples.view_of(), sample - 1 - cj), coeff_at_local(coeff1, cj))
+                    cj += 1
+                }
+                samples[sample.to_u64()] = acc.to_i32()
+                envelope_value = inst.filter_envelope.do_step(sample_count + 1)
+                sample += 1
+            }
+            let block: i32 = 128
+            loop () {
+                if block > sample_count - len0 {
+                    block = sample_count - len0
+                }
+                while sample < block {
+                    let coeff0 = inst.filter.get_coefficients(0)
+                    let coeff1 = inst.filter.get_coefficients(1)
+                    let acc = multiply_as_long(sample_at(samples.view_of(), sample + len0), inst.filter.get_forward_multiplier())
+                    let ci: i32 = 0
+                    while ci < len0 {
+                        acc += multiply_as_long(sample_at(samples.view_of(), sample + len0 - 1 - ci), coeff_at_local(coeff0, ci))
+                        ci += 1
+                    }
+                    let cj: i32 = 0
+                    while cj < len1 {
+                        acc -= multiply_as_long(sample_at(samples.view_of(), sample - 1 - cj), coeff_at_local(coeff1, cj))
+                        cj += 1
+                    }
+                    samples[sample.to_u64()] = acc.to_i32()
+                    envelope_value = inst.filter_envelope.do_step(sample_count + 1)
+                    sample += 1
+                }
+                if sample >= sample_count - len0 { break }
+                len0 = inst.filter.compute(0, envelope_value.to_f64() / 65536.0)
+                len1 = inst.filter.compute(1, envelope_value.to_f64() / 65536.0)
+                block += 128
+            }
+            while sample < sample_count {
+                let coeff0 = inst.filter.get_coefficients(0)
+                let coeff1 = inst.filter.get_coefficients(1)
+                let acc: i64 = 0
+                let start_i = sample + len0 - sample_count
+                let ci = if start_i < 0 { 0 } else { start_i }
+                let cii = ci
+                while cii < len0 {
+                    acc += multiply_as_long(sample_at(samples.view_of(), sample + len0 - 1 - cii), coeff_at_local(coeff0, cii))
+                    cii += 1
+                }
+                let cj: i32 = 0
+                while cj < len1 {
+                    acc -= multiply_as_long(sample_at(samples.view_of(), sample - 1 - cj), coeff_at_local(coeff1, cj))
+                    cj += 1
+                }
+                samples[sample.to_u64()] = acc.to_i32()
+                inst.filter_envelope.do_step(sample_count + 1)
+                sample += 1
+            }
+        }
+    }
+    let ci2: i32 = 0
+    while ci2 < sample_count {
+        if samples[ci2.to_u64()] < -32768 {
+            samples[ci2.to_u64()] = -32768
+        }
+        if samples[ci2.to_u64()] > 32767 {
+            samples[ci2.to_u64()] = 32767
+        }
+        ci2 += 1
+    }
+    samples
+}
+
+priv fn coeff_at_local(coeffs: [i32], idx: i32) -> i32 {
+    if idx < 0 || idx.to_u64() >= coeffs.len() { 0 } else { coeffs[idx.to_u64()] }
+}

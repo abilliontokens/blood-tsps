@@ -1,0 +1,394 @@
+// common/network/ChunkedPluginMessages.ts — bounded UTF-8 JSON
+// framing inside the existing 16KiB plugin packet codec: small
+// messages pass through untouched, large ones are zlib-deflated,
+// base64-wrapped and split into chunk frames the peer reassembles.
+// The TS module's `Error` throws become ChunkedPluginError fails.
+
+namespace common.network
+
+pub const MAX_CHUNKED_PLUGIN_BYTES: i32 = 4194304
+pub const MAX_COMPRESSED_PLUGIN_BYTES: i32 = 524288
+pub const PLUGIN_CHUNK_PAYLOAD_CHARS: i32 = 12000
+pub const MAX_PLUGIN_CHUNKS: i32 = 64
+
+const SINGLE_MESSAGE_BYTES: i32 = 14000
+const ASSEMBLY_TTL_MS: i32 = 10000
+
+/// Why a chunked plugin message was refused (the TS `Error` messages).
+@derive(Copy, Eq, Show)
+pub enum ChunkedPluginError {
+    InvalidSession,
+    TooLarge,
+    CompressedTooLarge,
+    TooManyChunks,
+    UnframedTooLarge,
+    InvalidEnvelope,
+    IncompleteConflict,
+    ConflictingChunk,
+    AssemblyTooLarge,
+    ExpandedTooLarge,
+    InvalidCompressed,
+    InvalidAssembled
+}
+
+/// A large plugin message frozen for compression at a tick boundary.
+pub struct PendingPluginMessage {
+    pub session: str = ""
+    pub bytes: Vec<u8> = []
+}
+
+fn is_session_char(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 46 || b == 58 || b == 45
+}
+
+fn valid_session(s: str) -> bool {
+    if s.len() < 1 || s.len() > 128 {
+        return false
+    }
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len() {
+        if !is_session_char(bytes[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn is_base64_char(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 47
+}
+
+/// Base64 of raw bytes (the TS `encodeBase64`).
+pub fn encode_base64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+fn decode_base64_bytes(text: str) -> Vec<u8> fails { ChunkedPluginError } {
+    match try std.enc.base64_decode_vec(text, std.enc.Base64.Standard) {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail .InvalidEnvelope
+    }
+}
+
+/// Small messages go directly through the existing codec. Freeze larger
+/// ones at the tick boundary. Returns None for a message that fits.
+pub fn prepare_plugin_message(data: std.json.Value) -> Option<PendingPluginMessage> fails { ChunkedPluginError } {
+    if !data.is_object() {
+        fail .InvalidSession
+    }
+    let session: str = match data.get_view("session") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => fail .InvalidSession
+        },
+        .None => fail .InvalidSession
+    }
+    if !valid_session(session.clone()) {
+        fail .InvalidSession
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(data.encode())
+    if bytes.len().to_i64() > MAX_CHUNKED_PLUGIN_BYTES.to_i64() {
+        fail .TooLarge
+    }
+    if bytes.len() <= SINGLE_MESSAGE_BYTES.to_u64() {
+        return .None
+    }
+    .Some(PendingPluginMessage { session: session, bytes: bytes })
+}
+
+fn chunk_id(bytes: [u8]) -> str {
+    let hi: u32 = js.xxh32(bytes, 0u32)
+    let lo: u32 = js.xxh32(bytes, 2654435761u32)
+    "${js.uint_to_string_radix(hi, 16)}${js.uint_to_string_radix(lo, 16)}"
+}
+
+/// Compress one frozen message into its chunk frames.
+pub fn compress_plugin_message(pending: PendingPluginMessage) -> Vec<std.json.Value> fails { ChunkedPluginError } {
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib(pending.bytes.view_of())
+    if compressed.len() > MAX_COMPRESSED_PLUGIN_BYTES.to_u64() {
+        fail .CompressedTooLarge
+    }
+    let payload: str = encode_base64(compressed.view_of())
+    let total: i32 = ((payload.len() + PLUGIN_CHUNK_PAYLOAD_CHARS.to_u64() - 1) / PLUGIN_CHUNK_PAYLOAD_CHARS.to_u64()).to_i32()
+    if total > MAX_PLUGIN_CHUNKS {
+        fail .TooManyChunks
+    }
+    let id: str = chunk_id(pending.bytes.view_of())
+    let frames: Vec<std.json.Value> = []
+    let index: i32 = 0
+    while index < total {
+        let start: u64 = (index * PLUGIN_CHUNK_PAYLOAD_CHARS).to_u64()
+        let end: u64 = start + PLUGIN_CHUNK_PAYLOAD_CHARS.to_u64()
+        if end > payload.len() {
+            end = payload.len()
+        }
+        let builder: std.json.ObjectBuilder = std.json.object()
+        builder.push("type", .Str { value: "chunk".clone() })
+        builder.push("protocol", std.json.Value.from_i64(1))
+        builder.push("session", .Str { value: pending.session.clone() })
+        builder.push("id", .Str { value: id.clone() })
+        builder.push("index", std.json.Value.from_i64(index.to_i64()))
+        builder.push("total", std.json.Value.from_i64(total.to_i64()))
+        builder.push("encoding", .Str { value: "deflate-base64-json".clone() })
+        builder.push("payload", .Str { value: payload[start..end].clone() })
+        frames.push(builder.finish())
+        index += 1
+    }
+    frames
+}
+
+/// Frame one plugin message end to end (the TS
+/// `encodeChunkedPluginMessage`).
+pub fn encode_chunked_plugin_message(move data: std.json.Value) -> Vec<std.json.Value> fails { ChunkedPluginError } {
+    match prepare_plugin_message(data.clone())? {
+        .Some(pending) => compress_plugin_message(pending)?,
+        .None => [data.clone()]
+    }
+}
+
+struct Assembly {
+    session: str = ""
+    id: str = ""
+    encoding: str = ""
+    total: i32 = 0
+    started: f64 = 0.0
+    parts: std.Map<i32, str> = std.Map.new()
+    size: i32 = 0
+}
+
+/// Reassembles chunk frames from one peer session (the TS
+/// `ChunkedPluginMessageAssembler`).
+pub struct ChunkedPluginMessageAssembler {
+    pub expected_session: Option<str> = .None
+    assembly: Option<Assembly> = .None
+}
+
+pub fn ChunkedPluginMessageAssembler.new(expected_session: Option<str>) -> ChunkedPluginMessageAssembler {
+    ChunkedPluginMessageAssembler { expected_session: expected_session.clone(), assembly: .None }
+}
+
+/// Drop any partial assembly.
+pub fn ChunkedPluginMessageAssembler.clear(mut a: ChunkedPluginMessageAssembler) {
+    a.assembly = .None
+}
+
+fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None
+        },
+        .None => .None
+    }
+}
+
+fn json_int_field(v: std.json.Value, key: str) -> Option<i32> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => .Some(n.to_i32()),
+            .None => .None
+        },
+        .None => .None
+    }
+}
+
+fn valid_base64_payload(payload: str, index: i32, total: i32) -> bool {
+    if payload.is_empty() || payload.len() > PLUGIN_CHUNK_PAYLOAD_CHARS.to_u64() {
+        return false
+    }
+    let bytes: [u8] = payload
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 61 {
+            // Padding: only a short run at the very end, and only on
+            // the last chunk.
+            if index < total - 1 {
+                return false
+            }
+            let j: u64 = i
+            while j < bytes.len() {
+                if bytes[j] != 61 {
+                    return false
+                }
+                j += 1
+            }
+            return bytes.len() - i <= 2
+        }
+        if !is_base64_char(b) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Accept one frame. Returns the assembled message when a chunk set
+/// completes, None while incomplete (or on a duplicate chunk), and
+/// fails on any protocol violation.
+pub fn ChunkedPluginMessageAssembler.accept(
+    mut a: ChunkedPluginMessageAssembler,
+    move frame: std.json.Value,
+    now_ms: f64
+) -> Option<std.json.Value> fails { ChunkedPluginError } {
+    if !frame.is_object() {
+        fail .InvalidSession
+    }
+    let session: str = match json_str_field(frame.clone(), "session") {
+        .Some(s) => s,
+        .None => fail .InvalidSession
+    }
+    if !valid_session(session.clone()) {
+        fail .InvalidSession
+    }
+    match a.expected_session.clone() {
+        .Some(expected) => {
+            if session != expected {
+                fail .InvalidSession
+            }
+        },
+        .None => {}
+    }
+    let frame_type: str = match json_str_field(frame.clone(), "type") {
+        .Some(s) => s,
+        .None => ""
+    }
+    if frame_type != "chunk" {
+        if std.bytes.of_str(frame.encode()).len() > SINGLE_MESSAGE_BYTES.to_u64() {
+            fail .UnframedTooLarge
+        }
+        return .Some(frame.clone())
+    }
+    let protocol: Option<i32> = json_int_field(frame.clone(), "protocol")
+    let encoding: str = match json_str_field(frame.clone(), "encoding") {
+        .Some(s) => s,
+        .None => "".clone()
+    }
+    let id: str = match json_str_field(frame.clone(), "id") {
+        .Some(s) => s,
+        .None => "".clone()
+    }
+    let index: Option<i32> = json_int_field(frame.clone(), "index")
+    let total_v: Option<i32> = json_int_field(frame.clone(), "total")
+    let payload: str = match json_str_field(frame.clone(), "payload") {
+        .Some(s) => s,
+        .None => "".clone()
+    }
+    let index: i32 = match index {
+        .Some(v) => v,
+        .None => fail .InvalidEnvelope
+    }
+    let total: i32 = match total_v {
+        .Some(v) => v,
+        .None => fail .InvalidEnvelope
+    }
+    if protocol != .Some(1)
+        || (encoding != "base64-json" && encoding != "deflate-base64-json")
+        || !valid_session(id.clone())
+        || index < 0
+        || total < 1
+        || total > MAX_PLUGIN_CHUNKS
+        || index >= total
+        || !valid_base64_payload(payload.clone(), index, total) {
+        fail .InvalidEnvelope
+    }
+    match a.assembly.clone() {
+        .Some(current) => {
+            if now_ms - current.started >= ASSEMBLY_TTL_MS.to_f64() {
+                a.assembly = .None
+            }
+        },
+        .None => {}
+    }
+    let assembly: Assembly = match a.assembly.clone() {
+        .Some(current) => current,
+        .None => Assembly {
+            session: session.clone(),
+            id: id.clone(),
+            encoding: encoding.clone(),
+            total: total,
+            started: now_ms,
+            parts: std.Map.new(),
+            size: 0
+        }
+    }
+    if assembly.session != session || assembly.id != id || assembly.total != total || assembly.encoding != encoding {
+        fail .IncompleteConflict
+    }
+    match assembly.parts.lookup(index) {
+        .Some(previous) => {
+            if previous != payload {
+                a.assembly = .None
+                fail .ConflictingChunk
+            }
+            a.assembly = .Some(assembly.clone())
+            return .None
+        },
+        .None => {}
+    }
+    assembly.parts.insert(index, payload.clone())
+    assembly.size += payload.len().to_i32()
+    let size_cap: i32 = (MAX_COMPRESSED_PLUGIN_BYTES + 2) / 3 * 4
+    if assembly.size > size_cap {
+        a.assembly = .None
+        fail .AssemblyTooLarge
+    }
+    if assembly.parts.len() != total.to_u64() {
+        a.assembly = .Some(assembly)
+        return .None
+    }
+    a.assembly = .None
+    let joined: str = ""
+    let i: i32 = 0
+    while i < total {
+        match assembly.parts.lookup(i) {
+            .Some(part) => {
+                joined = "${joined}${part}"
+            },
+            .None => fail .InvalidEnvelope
+        }
+        i += 1
+    }
+    let bytes: Vec<u8> = decode_base64_bytes(joined)?
+    if bytes.len() > MAX_COMPRESSED_PLUGIN_BYTES.to_u64() {
+        fail .AssemblyTooLarge
+    }
+    if encoding == "deflate-base64-json" {
+        match try std.compress.deflate.inflate_zlib(bytes.view_of(), std.compress.deflate.Options { max_out: 67108864u64 }) {
+            .Ok(inflated) => {
+                let out: Vec<u8> = inflated.view_of().to_vec()
+                if out.len() > MAX_CHUNKED_PLUGIN_BYTES.to_u64() {
+                    fail .ExpandedTooLarge
+                }
+                bytes = out
+            },
+            .Err(_) => fail .InvalidCompressed
+        }
+    }
+    let value: std.json.Value = match try std.json.Value.parse_bytes(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => fail .InvalidAssembled
+    }
+    if !value.is_object() {
+        fail .InvalidAssembled
+    }
+    match json_str_field(value.clone(), "session") {
+        .Some(s) => {
+            if s != assembly.session {
+                fail .InvalidAssembled
+            }
+        },
+        .None => fail .InvalidAssembled
+    }
+    match json_str_field(value.clone(), "type") {
+        .Some(s) => {
+            if s == "chunk" {
+                fail .InvalidAssembled
+            }
+        },
+        .None => {}
+    }
+    .Some(value)
+}

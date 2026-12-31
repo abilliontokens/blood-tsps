@@ -1,0 +1,160 @@
+// GPU meshes for spot animation frames (`render/gfx/SpotAnimGpuCache.ts`):
+// one vertex array per frame geometry (LRU, 192 by default in the
+// original), with a draw call per program variant. The original creates
+// them through its renderer's PicoGL app; here the app arrives as a
+// parameter, and the CPU geometry cache is passed to `get_or_create`.
+namespace render.gfx
+
+/// One GPU frame mesh and its program-variant draw call.
+pub struct SpotAnimGpuRecord {
+    pub vao: picogl.VertexArray,
+    pub vb: picogl.VertexBuffer,
+    pub ib: picogl.VertexBuffer,
+    pub draw_call: picogl.DrawCall,
+    pub index_count: i32,
+    /// The painter-order key the index buffer currently holds ("" = the
+    /// geometry's own order); see `set_painter_indices`.
+    pub painter_key: str = ""
+}
+
+struct SpotAnimGpuEntry {
+    vao: picogl.VertexArray,
+    vb: picogl.VertexBuffer,
+    ib: picogl.VertexBuffer,
+    index_count: i32,
+    draw_calls: std.Map<str, picogl.DrawCall> = std.Map.new(),
+    painter_key: str = ""
+}
+
+/// LRU cache of GPU spot-anim meshes, keyed by frame geometry.
+pub struct SpotAnimGpuCache {
+    priv entries: std.OrderedMap<str, SpotAnimGpuEntry> = std.OrderedMap.new(),
+    priv limit: i32
+}
+
+/// A GPU cache keeping at most `limit` frame meshes (the original's 192).
+pub fn SpotAnimGpuCache.new(limit: i32) -> SpotAnimGpuCache {
+    SpotAnimGpuCache { limit }
+}
+
+fn delete_entry(move entry: SpotAnimGpuEntry, mut picogl_app: picogl.App) needs { gl.Gl } {
+    entry.vao.delete(mut picogl_app.state)
+    entry.vb.delete()
+    entry.ib.delete()
+}
+
+fn evict_if_needed(mut c: SpotAnimGpuCache, mut picogl_app: picogl.App) needs { gl.Gl } {
+    while c.entries.len().to_i32() > c.limit {
+        match try c.entries.key_at(0u64) {
+            .Ok(key) => {
+                match c.entries.remove(key) {
+                    .Some(entry) => delete_entry(move entry, mut picogl_app),
+                    .None => break,
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+/// The GPU record for one frame geometry, building the mesh and the
+/// draw call for `program_key` on first use. `None` when the frame has
+/// no geometry (or no indices).
+pub fn SpotAnimGpuCache.get_or_create(
+    mut c: SpotAnimGpuCache,
+    mut cache: GfxCache,
+    mut app: game.App,
+    mut r: render.WebGLOsrsRenderer,
+    spot_id: i32,
+    frame_idx: i32,
+    transparent: bool,
+    program_key: str,
+    program: picogl.Program,
+    frame_cycle: i32 = 0,
+    kind: GfxGeometryKind = .Gfx,
+    face_profile: Option<i32> = .None,
+) -> Option<SpotAnimGpuRecord> needs { gl.Gl, host.Cache, host.Log, host.Clock } {
+    let key = cache.get_frame_geometry_key(spot_id, frame_idx, transparent, frame_cycle, kind, face_profile)
+    let entry = match c.entries.get_view(key.clone()) {
+        .Some(v) => {
+            // Refresh recency, as the original's delete/set does.
+            let e = v.to_owned()
+            let _ = c.entries.remove(key.clone())
+            c.entries.insert(key.clone(), e.clone())
+            e
+        },
+        .None => {
+            let geom = match cache.ensure_frame_geometry(mut app, mut r, spot_id, frame_idx, transparent, frame_cycle, kind, face_profile) {
+                .Some(g) => g,
+                .None => return .None,
+            }
+            if geom.indices.is_empty() {
+                return .None
+            }
+            let stride = render.buffer.ACTOR_VERTEX_STRIDE
+            let vb = r.app.create_interleaved_buffer(stride, .U8(geom.vertices.clone()), gl.STATIC_DRAW)
+            let ib = r.app.create_index_buffer(gl.UNSIGNED_INT, .I32(geom.indices.clone()), gl.STATIC_DRAW)
+            let vao = r.app.create_vertex_array()
+            vao.vertex_attribute_buffer(mut r.app.state, 0, vb, picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(3), stride, integer: .Some(true) })
+            vao.vertex_attribute_buffer(mut r.app.state, 3, vb, picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(1), stride, offset: 16, integer: .Some(true) })
+            vao.vertex_attribute_buffer(mut r.app.state, 4, vb, picogl.AttribOptions { type_: .Some(gl.UNSIGNED_INT), size: .Some(1), stride, offset: render.buffer.ACTOR_AUTHORED_MATERIAL_OFFSET, integer: .Some(true) })
+            vao.index_buffer(mut r.app.state, ib)
+            let entry = SpotAnimGpuEntry {
+                vao,
+                vb,
+                ib,
+                index_count: geom.indices.len().to_i32()
+            }
+            c.entries.insert(key.clone(), entry.clone())
+            evict_if_needed(mut c, mut r.app)
+            entry
+        },
+    }
+    let draw_call = match entry.draw_calls.get_view_str(program_key.clone()) {
+        .Some(dc) => dc.to_owned(),
+        .None => {
+            let dc = r.app.create_draw_call(program, entry.vao, true)
+            entry.draw_calls.insert(program_key.clone(), dc.clone())
+            dc
+        },
+    }
+    .Some(SpotAnimGpuRecord {
+        vao: entry.vao.clone(),
+        vb: entry.vb.clone(),
+        ib: entry.ib.clone(),
+        draw_call,
+        index_count: entry.index_count,
+        painter_key: entry.painter_key.clone()
+    })
+}
+
+/// Replaces the index data of one cached mesh when its painter order
+/// changed (returns whether it rewrote). The draw calls keep referencing
+/// the same buffer, as in the original.
+pub fn SpotAnimGpuCache.set_painter_indices(
+    mut c: SpotAnimGpuCache,
+    mut picogl_app: picogl.App,
+    key: str,
+    indices: Vec<i32>,
+    painter_key: str,
+) -> bool needs { gl.Gl } {
+    let entry = match c.entries.get_view(key.clone()) {
+        .Some(v) => v.to_owned(),
+        .None => return false,
+    }
+    if entry.painter_key == painter_key {
+        return false
+    }
+    entry.ib.data(mut picogl_app.state, 0, .I32(indices.clone()))
+    entry.painter_key = painter_key.clone()
+    c.entries.insert(key.clone(), move entry)
+    true
+}
+
+/// Drops every GPU mesh (custom graphics changed).
+pub fn SpotAnimGpuCache.clear(mut c: SpotAnimGpuCache, mut picogl_app: picogl.App) needs { gl.Gl } {
+    for entry in c.entries.values().view_of() {
+        delete_entry(move entry.clone(), mut picogl_app)
+    }
+    c.entries = std.OrderedMap.new()
+}

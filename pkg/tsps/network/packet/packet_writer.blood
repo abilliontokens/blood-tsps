@@ -1,0 +1,598 @@
+namespace network.packet
+
+/// One queued packet: `[opcode][length prefix?][payload]`. Fixed packets
+/// omit the prefix; variable-byte (-1) carries one length byte and
+/// variable-short (-2) two. The prefix space is reserved at construction
+/// and written in place by `finalize`, as the original did.
+pub struct PacketBufferNode {
+    pub packet_type: common.network.ClientPacketId,
+    pub packet_buffer: PacketBuffer,
+    pub fixed_length: i32,
+    /// Finalized packet size in bytes (set by `finalize`).
+    pub index: i32 = 0,
+    priv payload_start: u64 = 0,
+    priv finalized: bool = false,
+    priv default_buffer_size: i32 = 5000
+}
+
+fn length_prefix_size(fixed_length: i32) -> u64 {
+    if fixed_length == -2 {
+        2
+    } else if fixed_length == -1 {
+        1
+    } else {
+        0
+    }
+}
+
+fn set_data_byte(mut b: PacketBuffer, at: u64, value: u8) {
+    if at < b.data.len() {
+        b.data[at] = value
+    }
+}
+
+/// A node for `packet_type` with the default 5000-byte variable capacity.
+pub fn PacketBufferNode.new(packet_type: common.network.ClientPacketId) -> PacketBufferNode {
+    PacketBufferNode.with_size(packet_type, 5000)
+}
+
+/// A node whose variable packets get `buffer_size` bytes of capacity.
+pub fn PacketBufferNode.with_size(packet_type: common.network.ClientPacketId, buffer_size: i32) -> PacketBufferNode {
+    let fixed_length = common.network.get_packet_length(packet_type)
+    let prefix = length_prefix_size(fixed_length)
+    let header = 1 + prefix
+    let size: u64 = if fixed_length >= 0 {
+        (fixed_length + 1).to_u64()
+    } else if buffer_size > 0 {
+        buffer_size.to_u64()
+    } else {
+        0
+    }
+    let packet_buffer = PacketBuffer.with_size(size + prefix)
+    packet_buffer.write_byte(packet_type.value())
+    packet_buffer.offset = header
+    PacketBufferNode {
+        packet_type,
+        packet_buffer,
+        fixed_length,
+        payload_start: header,
+        default_buffer_size: buffer_size
+    }
+}
+
+/// Reset the node for reuse under a new packet type, growing the buffer
+/// when the new packet needs more room than the pooled one has.
+pub fn PacketBufferNode.reset(mut node: PacketBufferNode, packet_type: common.network.ClientPacketId) {
+    node.packet_type = packet_type
+    node.fixed_length = common.network.get_packet_length(packet_type)
+    node.index = 0
+    node.finalized = false
+    let prefix = length_prefix_size(node.fixed_length)
+    let header = 1 + prefix
+    node.payload_start = header
+    let size: i32 = if node.fixed_length >= 0 {
+        node.fixed_length + 1
+    } else if node.default_buffer_size < 1 {
+        1
+    } else {
+        node.default_buffer_size
+    }
+    let required = size.to_u64() + prefix
+    if node.packet_buffer.length() < required {
+        node.packet_buffer = PacketBuffer.with_size(required)
+    }
+    node.packet_buffer.offset = 0
+    node.packet_buffer.write_byte(packet_type.value())
+    node.packet_buffer.offset = header
+}
+
+/// Write the length prefix in place and seal the packet; returns the total
+/// size including header. Calling twice returns the sealed size again.
+pub fn PacketBufferNode.finalize(mut node: PacketBufferNode) -> i32 {
+    if node.finalized {
+        return node.index
+    }
+    if node.fixed_length >= 0 {
+        node.index = node.packet_buffer.offset.to_i32()
+    } else {
+        let payload_length = node.packet_buffer.offset.to_i64() - node.payload_start.to_i64()
+        if node.fixed_length == -2 {
+            set_data_byte(mut node.packet_buffer, 1, ((payload_length >> 8) & 255).to_u8())
+            set_data_byte(mut node.packet_buffer, 2, (payload_length & 255).to_u8())
+        } else {
+            set_data_byte(mut node.packet_buffer, 1, (payload_length & 255).to_u8())
+        }
+        node.index = node.packet_buffer.offset.to_i32()
+    }
+    node.finalized = true
+    node.index
+}
+
+/// The finalized packet bytes (a copy; the TS returned a view).
+pub fn PacketBufferNode.to_array(mut node: PacketBufferNode) -> Vec<u8> {
+    if !node.finalized {
+        node.finalize()
+    }
+    if node.index <= 0 {
+        return []
+    }
+    let n = node.index.to_u64()
+    let clamped = if n < node.packet_buffer.data.len() { n } else { node.packet_buffer.data.len() }
+    std.slice.to_vec(node.packet_buffer.data[0..clamped])
+}
+
+/// Copy the finalized packet into `dest[dest_offset..]` (slots past the
+/// destination end are dropped) and return the byte count. `dest` is a
+/// `Vec`: the batch buffer's slots always fit by construction in `flush`.
+pub fn PacketBufferNode.write_into(mut node: PacketBufferNode, mut dest: Vec<u8>, dest_offset: u64) -> i32 {
+    if !node.finalized {
+        node.finalize()
+    }
+    let i: u64 = 0
+    let total = if node.index > 0 { node.index.to_u64() } else { 0 }
+    while i < total {
+        let at = dest_offset + i
+        if at < dest.len() && i < node.packet_buffer.data.len() {
+            dest[at] = node.packet_buffer.data[i]
+        }
+        i += 1
+    }
+    node.index
+}
+
+/// Reuse pool for packet nodes (the TS `PacketBufferNodePool`, max 32).
+struct PacketBufferNodePool {
+    pool: Vec<PacketBufferNode> = [],
+    max_size: u64 = 32
+}
+
+pub fn PacketBufferNodePool.acquire(mut p: PacketBufferNodePool, packet_type: common.network.ClientPacketId) -> PacketBufferNode {
+    match p.pool.try_pop() {
+        .Some(node) => {
+            node.reset(packet_type)
+            node
+        },
+        .None => PacketBufferNode.new(packet_type),
+    }
+}
+
+pub fn PacketBufferNodePool.release(mut p: PacketBufferNodePool, move node: PacketBufferNode) {
+    if p.pool.len() < p.max_size {
+        node.packet_buffer.release_array()
+        p.pool.push(move node)
+    }
+}
+
+pub fn PacketBufferNodePool.clear(mut p: PacketBufferNodePool) {
+    p.pool = []
+}
+
+/// Queues packet nodes and batches them into `host.Net` sends under one
+/// 5000-byte buffer, oldest first, encrypting each opcode with the ISAAC
+/// cipher when one is set. Held in `game.App.packets`; the TS singleton
+/// `getPacketWriter()` becomes that field (see the free functions below).
+pub struct PacketWriter {
+    priv packet_buffer_nodes: Vec<PacketBufferNode> = [],
+    priv buffer_size: i32 = 0,
+    priv buffer: Vec<u8> = [],
+    priv buffer_offset: u64 = 0,
+    /// `host.Net` connection id the socket was opened on; -1 for none
+    /// (the TS socket object in the Blood boundary is this id).
+    pub socket_conn: i32 = -1,
+    /// Whether that socket has reported open (the TS `readyState` check).
+    pub socket_open: bool = false,
+    priv isaac_cipher: Option<IsaacCipher> = .None,
+    priv pending_writes: i32 = 0,
+    priv node_pool: PacketBufferNodePool = PacketBufferNodePool {}
+}
+
+pub fn PacketWriter.new() -> PacketWriter {
+    PacketWriter { buffer: Vec.filled(5000, 0u8) }
+}
+
+pub fn PacketWriter.ensure_buffer(mut w: PacketWriter) {
+    if w.buffer.len() != 5000 {
+        w.buffer = Vec.filled(5000, 0u8)
+    }
+}
+
+/// Point the writer at a `host.Net` connection (-1 clears it, as
+/// `setPacketSocket(null)` did). The host layer owns the socket's
+/// `binaryType`; there is nothing to set here.
+pub fn PacketWriter.set_socket(mut w: PacketWriter, conn: i32) {
+    w.socket_conn = conn
+}
+
+/// Record whether the socket is open (the page/server-connection lane
+/// reports open/closed here; the TS read `readyState` live).
+pub fn PacketWriter.set_socket_open(mut w: PacketWriter, open: bool) {
+    w.socket_open = open
+}
+
+/// Set (or clear, with `.None`) the opcode ISAAC cipher.
+pub fn PacketWriter.set_isaac_cipher(mut w: PacketWriter, move cipher: Option<IsaacCipher>) {
+    w.isaac_cipher = cipher
+}
+
+/// A fresh (or pooled) node for `packet_type`.
+pub fn PacketWriter.create_packet(mut w: PacketWriter, packet_type: common.network.ClientPacketId) -> PacketBufferNode {
+    w.node_pool.acquire(packet_type)
+}
+
+/// Seal `node` and queue it. Returns nothing; the size folds into the
+/// queued total, as the original's deque did.
+pub fn PacketWriter.add_node(mut w: PacketWriter, move node: PacketBufferNode) {
+    let size = node.finalize()
+    w.packet_buffer_nodes.push(move node)
+    w.buffer_size += size
+}
+
+/// Drop every queued packet without sending (nodes return to the pool).
+pub fn PacketWriter.clear_buffer(mut w: PacketWriter) {
+    loop () {
+        match w.packet_buffer_nodes.try_pop() {
+            .Some(node) => w.node_pool.release(move node),
+            .None => break,
+        }
+    }
+    w.buffer_size = 0
+}
+
+fn remove_first_node(mut w: PacketWriter) -> PacketBufferNode fails { PacketError } {
+    match w.packet_buffer_nodes.try_remove(0) {
+        .Some(node) => node,
+        .None => fail .Truncated,
+    }
+}
+
+fn encrypt_data_with_cipher(mut cipher: Option<IsaacCipher>, mut data: Vec<u8>, at: u64) {
+    if at >= data.len() || cipher.is_none() {
+        return
+    }
+    let c = match move cipher {
+        .Some(c) => c,
+        .None => IsaacCipher.new(),
+    }
+    let k = c.next_int()
+    cipher = .Some(move c)
+    data[at] = (((data[at].to_i32() & 255) + (k & 255)) & 255).to_u8()
+}
+
+pub fn PacketWriter.encrypt_opcode(mut w: PacketWriter, mut data: Vec<u8>, at: u64) {
+    encrypt_data_with_cipher(mut w.isaac_cipher, mut data, at)
+}
+
+/// Send queued packets oldest-first in 5000-byte batches. A packet larger
+/// than the batch buffer goes on its own send. When disconnected the
+/// queue is dropped unsent, exactly as the original did.
+pub fn PacketWriter.flush(mut w: PacketWriter) needs { host.Net } {
+    if w.socket_conn < 0 || !w.socket_open || w.buffer_size == 0 {
+        w.clear_buffer()
+        return
+    }
+    w.ensure_buffer()
+    w.buffer_offset = 0
+    while !w.packet_buffer_nodes.is_empty() {
+        let packet_size = w.packet_buffer_nodes[0u64].index
+        if packet_size.to_i64() > (w.buffer.len() - w.buffer_offset).to_i64() {
+            if w.buffer_offset > 0 {
+                let batch = std.slice.to_vec(w.buffer[0..w.buffer_offset])
+                host.Net.send(w.socket_conn, batch.view_of())
+                w.pending_writes = 0
+                w.buffer_offset = 0
+            }
+            if packet_size.to_i64() > w.buffer.len().to_i64() {
+                let data = w.packet_buffer_nodes[0u64].to_array()
+                w.encrypt_opcode(mut data, 0)
+                host.Net.send(w.socket_conn, data.view_of())
+                w.buffer_size -= packet_size
+                match try remove_first_node(mut w) {
+                    .Ok(node) => w.node_pool.release(move node),
+                    .Err(_) => {},
+                }
+                continue
+            }
+        }
+        let opcode_offset = w.buffer_offset
+        let written = w.packet_buffer_nodes[0u64].write_into(mut w.buffer, w.buffer_offset)
+        encrypt_data_with_cipher(mut w.isaac_cipher, mut w.buffer, opcode_offset)
+        if written > 0 {
+            w.buffer_offset += written.to_u64()
+        }
+        w.buffer_size -= packet_size
+        match try remove_first_node(mut w) {
+            .Ok(node) => w.node_pool.release(move node),
+            .Err(_) => {},
+        }
+    }
+    if w.buffer_offset > 0 {
+        let batch = std.slice.to_vec(w.buffer[0..w.buffer_offset])
+        host.Net.send(w.socket_conn, batch.view_of())
+        w.pending_writes = 0
+    }
+    w.buffer_offset = 0
+}
+
+/// Send one packet immediately, bypassing the queue (and dropping it
+/// silently when disconnected, as the original did).
+pub fn PacketWriter.send_immediate(mut w: PacketWriter, move node: PacketBufferNode) needs { host.Net } {
+    if w.socket_conn < 0 || !w.socket_open {
+        return
+    }
+    let data = node.to_array()
+    w.encrypt_opcode(mut data, 0)
+    host.Net.send(w.socket_conn, data.view_of())
+    w.node_pool.release(move node)
+}
+
+pub fn PacketWriter.is_connected(w: PacketWriter) -> bool {
+    w.socket_conn >= 0 && w.socket_open
+}
+
+pub fn PacketWriter.queue_size(w: PacketWriter) -> u64 {
+    w.packet_buffer_nodes.len()
+}
+
+pub fn PacketWriter.get_buffer_size(w: PacketWriter) -> i32 {
+    w.buffer_size
+}
+
+/// Clear the queue without sending (the `clearQueue` alias).
+pub fn PacketWriter.clear_queue(mut w: PacketWriter) {
+    w.clear_buffer()
+}
+
+// ========================================
+// ISAAC CIPHER
+// ========================================
+
+/// ISAAC stream cipher for opcode encryption (`PacketWriter.ts`). All
+/// arithmetic wraps at 32 bits, as in JS.
+pub struct IsaacCipher {
+    priv count: i32 = 0,
+    priv results: Vec<i32> = [],
+    priv memory: Vec<i32> = [],
+    priv accumulator: i32 = 0,
+    priv last_result: i32 = 0,
+    priv counter: i32 = 0
+}
+
+/// An unseeded cipher (all-zero seed state; `init` seeds it properly).
+pub fn IsaacCipher.new() -> IsaacCipher {
+    IsaacCipher { results: Vec.filled(256, 0), memory: Vec.filled(256, 0) }
+}
+
+/// A cipher seeded with `seed` (words past 256 are dropped, as the
+/// Int32Array assignments did).
+pub fn IsaacCipher.with_seed(seed: [i32]) -> IsaacCipher {
+    let c = IsaacCipher.new()
+    let i: u64 = 0
+    while i < seed.len() && i < 256 {
+        c.results[i] = seed[i]
+        i += 1
+    }
+    c.init_internal()
+    c
+}
+
+/// Seed the cipher and run the initialization passes.
+pub fn IsaacCipher.init(mut c: IsaacCipher, seed: [i32]) {
+    let i: u64 = 0
+    while i < seed.len() && i < 256 {
+        c.results[i] = seed[i]
+        i += 1
+    }
+    c.init_internal()
+}
+
+@overflow(wrap)
+pub fn IsaacCipher.init_internal(mut c: IsaacCipher) {
+    let a: i32 = -1640531527
+    let b: i32 = -1640531527
+    let c0: i32 = -1640531527
+    let d: i32 = -1640531527
+    let e: i32 = -1640531527
+    let f: i32 = -1640531527
+    let g: i32 = -1640531527
+    let h: i32 = -1640531527
+    let pass: i32 = 0
+    while pass < 4 {
+        a ^= b << 11
+        d += a
+        b += c0
+        b ^= js.ushr(c0, 2)
+        e += b
+        c0 += d
+        c0 ^= d << 8
+        f += c0
+        d += e
+        d ^= js.ushr(e, 16)
+        g += d
+        e += f
+        e ^= f << 10
+        h += e
+        f += g
+        f ^= js.ushr(g, 4)
+        a += f
+        g += h
+        g ^= h << 8
+        b += g
+        h += a
+        h ^= js.ushr(a, 9)
+        c0 += h
+        a += b
+        pass += 1
+    }
+    let i: i32 = 0
+    while i < 256 {
+        let at = i.to_u64()
+        a += c.results[at]
+        b += c.results[at + 1]
+        c0 += c.results[at + 2]
+        d += c.results[at + 3]
+        e += c.results[at + 4]
+        f += c.results[at + 5]
+        g += c.results[at + 6]
+        h += c.results[at + 7]
+        a ^= b << 11
+        d += a
+        b += c0
+        b ^= js.ushr(c0, 2)
+        e += b
+        c0 += d
+        c0 ^= d << 8
+        f += c0
+        d += e
+        d ^= js.ushr(e, 16)
+        g += d
+        e += f
+        e ^= f << 10
+        h += e
+        f += g
+        f ^= js.ushr(g, 4)
+        a += f
+        g += h
+        g ^= h << 8
+        b += g
+        h += a
+        h ^= js.ushr(a, 9)
+        c0 += h
+        a += b
+        c.memory[at] = a
+        c.memory[at + 1] = b
+        c.memory[at + 2] = c0
+        c.memory[at + 3] = d
+        c.memory[at + 4] = e
+        c.memory[at + 5] = f
+        c.memory[at + 6] = g
+        c.memory[at + 7] = h
+        i += 8
+    }
+    let j: i32 = 0
+    while j < 256 {
+        let at = j.to_u64()
+        a += c.memory[at]
+        b += c.memory[at + 1]
+        c0 += c.memory[at + 2]
+        d += c.memory[at + 3]
+        e += c.memory[at + 4]
+        f += c.memory[at + 5]
+        g += c.memory[at + 6]
+        h += c.memory[at + 7]
+        a ^= b << 11
+        d += a
+        b += c0
+        b ^= js.ushr(c0, 2)
+        e += b
+        c0 += d
+        c0 ^= d << 8
+        f += c0
+        d += e
+        d ^= js.ushr(e, 16)
+        g += d
+        e += f
+        e ^= f << 10
+        h += e
+        f += g
+        f ^= js.ushr(g, 4)
+        a += f
+        g += h
+        g ^= h << 8
+        b += g
+        h += a
+        h ^= js.ushr(a, 9)
+        c0 += h
+        a += b
+        c.memory[at] = a
+        c.memory[at + 1] = b
+        c.memory[at + 2] = c0
+        c.memory[at + 3] = d
+        c.memory[at + 4] = e
+        c.memory[at + 5] = f
+        c.memory[at + 6] = g
+        c.memory[at + 7] = h
+        j += 8
+    }
+    c.isaac()
+    c.count = 256
+}
+
+@overflow(wrap)
+pub fn IsaacCipher.isaac(mut c: IsaacCipher) {
+    c.counter += 1
+    c.last_result += c.counter
+    let i: i32 = 0
+    while i < 256 {
+        let at = i.to_u64()
+        let x = c.memory[at]
+        match i & 3 {
+            0 => c.accumulator ^= js.shl(c.accumulator, 13),
+            1 => c.accumulator ^= js.ushr(c.accumulator, 6),
+            2 => c.accumulator ^= js.shl(c.accumulator, 2),
+            _ => c.accumulator ^= js.ushr(c.accumulator, 16),
+        }
+        c.accumulator += c.memory[((i + 128) & 255).to_u64()]
+        let y = c.memory[(js.ushr(x, 2) & 255).to_u64()] + c.accumulator + c.last_result
+        c.memory[at] = y
+        c.last_result = c.memory[(js.ushr(y, 10) & 255).to_u64()] + x
+        c.results[at] = c.last_result
+        i += 1
+    }
+}
+
+/// The next stream word; regenerates the block when the current one runs out.
+pub fn IsaacCipher.next_int(mut c: IsaacCipher) -> i32 {
+    let old = c.count
+    c.count -= 1
+    if old == 0 {
+        c.isaac()
+        c.count = 255
+    }
+    c.results[c.count.to_u64()]
+}
+
+/// The word `next_int` would return next, without consuming it. (The TS
+/// class had no `peekInt`; `PacketBuffer.peek_isaac_smart_is_short` needs
+/// one, and peeking at an empty block generates it exactly as `next_int`
+/// would.)
+pub fn IsaacCipher.peek_int(mut c: IsaacCipher) -> i32 {
+    if c.count == 0 {
+        c.isaac()
+        c.count = 255
+    }
+    c.results[c.count.to_u64()]
+}
+
+// ========================================
+// game.App-held writer conveniences
+//
+// The TS module singleton (`getPacketWriter()` and friends) becomes the
+// writer field on `game.App` (`app.packets`); these free functions are
+// the call shape the other units already use.
+// ========================================
+
+/// A fresh node for `packet_type` (the TS pool behind `createPacket`
+/// lives on the writer; a pooled node is indistinguishable on the wire).
+pub fn create_packet(packet_type: common.network.ClientPacketId) -> PacketBufferNode {
+    PacketBufferNode.new(packet_type)
+}
+
+/// Seal and queue `node` on the app's writer.
+pub fn queue_packet(mut app: game.App, move node: PacketBufferNode) {
+    app.packets.add_node(move node)
+}
+
+/// Flush the app's writer to its socket.
+pub fn flush_packets(mut app: game.App) needs { host.Net } {
+    app.packets.flush()
+}
+
+/// Point the app's writer at a `host.Net` connection (-1 clears it).
+pub fn set_packet_socket(mut app: game.App, conn: i32) {
+    app.packets.set_socket(conn)
+}
+
+/// Record the app socket's open state on its writer.
+pub fn set_packet_socket_open(mut app: game.App, open: bool) {
+    app.packets.set_socket_open(open)
+}

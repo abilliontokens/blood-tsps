@@ -1,0 +1,253 @@
+namespace ui.devoverlay
+
+// Pure planning helpers for the widget overlay pass: dirty rects, the scene-viewport clip and
+// the overlay redraw plan. The original's `WidgetOverlay` list was the plugin overlays plus the
+// click cross; with the plugins dropped the live pass only ever carries the click cross, but
+// the planning functions keep their general shape (the trait below is what the tests' fake
+// overlays implement; the overlay class itself drives the click cross concretely, as its
+// landed API — signature/coverage/draw with renderer and scales — does not fit the trait).
+
+/// A device-pixel rect on the widget canvas (the original's `DirtyRect`).
+@derive(Copy, Eq, Show)
+pub struct DirtyRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32
+}
+
+/// A scene viewport rect in widget (layout) pixels, as the renderer reports it.
+@derive(Copy, Eq, Show)
+pub struct SceneViewport {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64
+}
+
+/// The welcome screen group: shown as the root interface after login. It hides the scene,
+/// which natively it covers; overlays that draw over the scene and under interfaces would show
+/// around its widgets, so they wait for the game.
+pub const WELCOME_SCREEN_GROUP_ID: i32 = 378
+
+/// A widget overlay the redraw planner can poll (the original's `WidgetOverlay` interface,
+/// reduced to the three readings the planner makes).
+pub trait WidgetOverlay {
+    fn signature(o: Self) -> str
+    fn coverage(o: Self) -> Option<Vec<DirtyRect>>
+    fn draw_below_widgets(o: Self) -> bool
+}
+
+/// The overlays to draw under this root interface: on the welcome screen, the below-widget
+/// (scene) overlays are dropped; every other root draws everything.
+pub fn overlays_for_root_interface<T: WidgetOverlay + std.Clone>(overlays: [T], root_interface: i32) -> Vec<T> {
+    if root_interface != WELCOME_SCREEN_GROUP_ID {
+        let out: Vec<T> = []
+        for overlay in overlays {
+            out.push(overlay.clone())
+        }
+        return out
+    }
+    let out: Vec<T> = []
+    for overlay in overlays {
+        if !overlay.draw_below_widgets() {
+            out.push(overlay.clone())
+        }
+    }
+    out
+}
+
+/// How the overlays' changes since the last pass redraw.
+pub struct OverlayRedrawPlan {
+    /// The overlays drawn differ from last pass (a plugin toggled): everything redraws.
+    pub set_changed: bool,
+    /// A changed overlay cannot say where it draws: everything redraws.
+    pub needs_full_redraw: bool,
+    /// Where the changed overlays were and will be, when every one of them could say.
+    pub dirty_rects: Vec<DirtyRect> = []
+}
+
+impl std.Eq for OverlayRedrawPlan {
+    fn eq(a: OverlayRedrawPlan, b: OverlayRedrawPlan) -> bool { a.set_changed == b.set_changed && a.needs_full_redraw == b.needs_full_redraw && a.dirty_rects == b.dirty_rects }
+}
+
+/// Per-overlay signatures/rects remembered between passes (the original's two WeakMaps), plus
+/// the ordered signatures of the previous overlay set. Keyed by position in the overlay list.
+pub struct OverlayRedrawState {
+    pub signatures: std.Map<u64, str> = std.Map.new(),
+    pub rects: std.Map<u64, Vec<DirtyRect>> = std.Map.new(),
+    pub last_signatures: Vec<str> = [],
+    pub has_last: bool = false
+}
+
+pub fn clean_overlay_plan() -> OverlayRedrawPlan {
+    OverlayRedrawPlan { set_changed: false, needs_full_redraw: false, dirty_rects: [] }
+}
+
+/// Clamps a rect to the canvas (the original's `clampRectToCanvas`): whole pixels, at least a
+/// pixel wide and tall, or nothing when it lands off-canvas.
+pub fn clamp_rect_to_canvas(x: i32, y: i32, w: i32, h: i32, canvas_w: i32, canvas_h: i32) -> Option<DirtyRect> {
+    let x0: i32 = if x > 0 { x } else { 0 }
+    let y0: i32 = if y > 0 { y } else { 0 }
+    let w_pos: i32 = if w > 0 { w } else { 0 }
+    let h_pos: i32 = if h > 0 { h } else { 0 }
+    let x1: i32 = if x + w_pos < canvas_w { x + w_pos } else { canvas_w }
+    let y1: i32 = if y + h_pos < canvas_h { y + h_pos } else { canvas_h }
+    if x1 <= x0 || y1 <= y0 { return .None }
+    .Some(DirtyRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+fn clamp_overlay_rect(rect: DirtyRect, below: bool, canvas_w: i32, canvas_h: i32, scene_clip: Option<DirtyRect>) -> Option<DirtyRect> {
+    let clamped = clamp_rect_to_canvas(rect.x, rect.y, rect.w, rect.h, canvas_w, canvas_h)
+    match clamped {
+        .Some(r) => {
+            if below {
+                match scene_clip {
+                    .Some(clip) => intersect_rect(r, clip),
+                    .None => .Some(r)
+                }
+            } else {
+                .Some(r)
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Decides how the overlays' changes since the last pass redraw. Polls every overlay's
+/// signature (and records it): a changed overlay with `coverage()` contributes its previous and
+/// coming rects, one without forces a full redraw. `scene_clip` is this pass's scene viewport
+/// on the widget canvas, which below-widget overlays are clipped to.
+pub fn plan_widget_overlay_redraw<T: WidgetOverlay>(overlays: [T], mut state: OverlayRedrawState, canvas_w: i32, canvas_h: i32, scene_clip: Option<DirtyRect>) -> OverlayRedrawPlan {
+    let signatures: Vec<str> = []
+    let set_changed = false
+    let i: u64 = 0
+    while i < overlays.len() {
+        signatures.push(overlays[i].signature())
+        i += 1
+    }
+    // The original compares overlay identity per index; with value overlays only the count
+    // (and first pass) is observable, and a swapped overlay's changed signature still takes
+    // the coverage/full-redraw path below.
+    if !state.has_last || signatures.len() != state.last_signatures.len() {
+        set_changed = true
+    }
+    let dirty_rects: Vec<DirtyRect> = []
+    let needs_full_redraw = false
+    let k: u64 = 0
+    while k < overlays.len() {
+        let signature = signatures[k].clone()
+        let previous = state.signatures.get_cloned(k)
+        let unchanged = match previous {
+            .Some(prev) => prev == signature,
+            .None => false
+        }
+        if !unchanged {
+            state.signatures.insert(k, signature.clone())
+            if !needs_full_redraw {
+                match overlays[k].coverage() {
+                    .Some(coverage) => {
+                        match state.rects.get_cloned(k) {
+                            .Some(prev_rects) => {
+                                for rect in prev_rects.view_of() {
+                                    dirty_rects.push(rect.clone())
+                                }
+                            }
+                            .None => {}
+                        }
+                        let below = overlays[k].draw_below_widgets()
+                        for r in coverage.view_of() {
+                            let grown = DirtyRect { x: r.x, y: r.y, w: r.w + 1, h: r.h + 1 }
+                            match clamp_overlay_rect(grown, below, canvas_w, canvas_h, scene_clip) {
+                                .Some(rect) => dirty_rects.push(rect),
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => { needs_full_redraw = true }
+                }
+            }
+        }
+        k += 1
+    }
+    state.last_signatures = signatures
+    state.has_last = true
+    if !set_changed && !needs_full_redraw && dirty_rects.is_empty() {
+        return clean_overlay_plan()
+    }
+    OverlayRedrawPlan { set_changed, needs_full_redraw, dirty_rects }
+}
+
+/// The part two rects share, or nothing when they do not overlap.
+pub fn intersect_rect(a: DirtyRect, b: DirtyRect) -> Option<DirtyRect> {
+    let x0: i32 = if a.x > b.x { a.x } else { b.x }
+    let y0: i32 = if a.y > b.y { a.y } else { b.y }
+    let ax1 = a.x + a.w
+    let bx1 = b.x + b.w
+    let x1: i32 = if ax1 < bx1 { ax1 } else { bx1 }
+    let ay1 = a.y + a.h
+    let by1 = b.y + b.h
+    let y1: i32 = if ay1 < by1 { ay1 } else { by1 }
+    if x1 > x0 && y1 > y0 {
+        .Some(DirtyRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+    } else {
+        .None
+    }
+}
+
+/// The scene viewport (main canvas device pixels) on the widget canvas, where the below-widget
+/// (ABOVE_SCENE) overlays may draw. Nothing when there is no usable viewport, or one covering
+/// the whole canvas (resizable mode, the HUD hidden).
+pub fn scene_viewport_clip(viewport: Option<SceneViewport>, scale_x: f64, scale_y: f64, canvas_w: i32, canvas_h: i32) -> Option<DirtyRect> {
+    let vp = match viewport {
+        .Some(v) => v,
+        .None => return .None
+    }
+    if !vp.x.is_finite() || !vp.y.is_finite() || !vp.width.is_finite() || !vp.height.is_finite() { return .None }
+    let x0: i32 = {
+        let v = (vp.x * scale_x).round().to_i32()
+        if v > 0 { v } else { 0 }
+    }
+    let y0: i32 = {
+        let v = (vp.y * scale_y).round().to_i32()
+        if v > 0 { v } else { 0 }
+    }
+    let x1: i32 = {
+        let v = ((vp.x + vp.width) * scale_x).round().to_i32()
+        if v < canvas_w { v } else { canvas_w }
+    }
+    let y1: i32 = {
+        let v = ((vp.y + vp.height) * scale_y).round().to_i32()
+        if v < canvas_h { v } else { canvas_h }
+    }
+    if !(x1 - x0 > 2 && y1 - y0 > 2) { return .None }
+    if x0 == 0 && y0 == 0 && x1 == canvas_w && y1 == canvas_h { return .None }
+    .Some(DirtyRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+pub fn same_rect(a: DirtyRect, b: DirtyRect) -> bool {
+    a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+}
+
+/// The mouseover label's visual state for one pass (`MouseOverTextVisualState`).
+pub struct MouseOverTextVisualState {
+    pub signature: str,
+    pub text: Option<str> = .None,
+    pub rect: Option<DirtyRect> = .None,
+    pub x: Option<i32> = .None,
+    pub y: Option<i32> = .None
+}
+
+pub fn hidden_mouse_over_text() -> MouseOverTextVisualState {
+    MouseOverTextVisualState { signature: "hidden" }
+}
+
+/// The open menu's visual state for one pass: its signature and the rect it covers.
+pub struct MenuVisualState {
+    pub signature: str,
+    pub rect: Option<DirtyRect> = .None
+}
+
+pub fn closed_menu_visual() -> MenuVisualState {
+    MenuVisualState { signature: "closed" }
+}

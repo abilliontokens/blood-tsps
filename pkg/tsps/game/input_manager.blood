@@ -1,0 +1,1343 @@
+// Port of game/InputManager.ts (state, wheel, frame lifecycle and the
+// OSRS-style helpers; pointer/touch handlers are in
+// input_manager_pointer.blood, keyboard handlers in
+// input_manager_keyboard.blood).
+//
+// There is no DOM here: DOM events arrive from the page through the
+// game.App handlers (pointer/wheel/key/text/focus in game/app.blood), which
+// forward to the `on_*` entry points in the pointer/keyboard files.
+// Listener registration (key/mouse handlers, input filters) and the
+// on* callbacks become drained flags and direct calls: consumers read
+// state each frame, and the flags below say what fired since.
+namespace game
+
+/// The wheel delta browsers report for one notch (pixel mode).
+pub const WHEEL_NOTCH_DELTA: f64 = 100.0
+/// Wheel events further apart than this, or turning the other way,
+/// start a new gesture.
+pub const WHEEL_GESTURE_GAP_MS: f64 = 200.0
+
+/// A wheel delta as whole notches, the unit OSRS scripts and scroll
+/// lists count in (at least one).
+/// JS Math.round to an integer (halves go toward +infinity).
+fn js_round_i32(x: f64) -> i32 {
+    js.to_int32((x + 0.5).floor())
+}
+
+pub fn wheel_notches(delta: f64) -> i32 {
+    if delta == 0.0 { return 0 }
+    let sign: i32 = if delta > 0.0 { 1 } else { -1 }
+    let magnitude: f64 = if delta < 0.0 { -delta } else { delta }
+    let whole: i32 = js_round_i32(magnitude / WHEEL_NOTCH_DELTA)
+    let at_least_one: i32 = if whole < 1 { 1 } else { whole }
+    sign * at_least_one
+}
+
+/// One wheel event's deltas (the original's WheelEventDeltas).
+pub struct WheelEventDeltas {
+    pub delta_y: f64,
+    /// 0 pixels, 1 lines, 2 pages.
+    pub delta_mode: Option<i32> = .None,
+    /// The legacy value Chrome and Safari still send: 120 per wheel
+    /// click, upwards positive.
+    pub wheel_delta_y: Option<f64> = .None,
+}
+
+const LINES_PER_WHEEL_CLICK: f64 = 3.0
+const LEGACY_WHEEL_CLICK: f64 = 120.0
+
+/// The clicks (signed, down positive) of an event that comes from a
+/// wheel with detents, or None for a pixel stream (a trackpad or a
+/// free-spinning wheel).
+pub fn discrete_wheel_notches(event: WheelEventDeltas) -> Option<i32> {
+    let delta_y: f64 = event.delta_y
+    if delta_y == 0.0 || !delta_y.is_finite() { return .None }
+    let sign: i32 = if delta_y > 0.0 { 1 } else { -1 }
+    let magnitude: f64 = if delta_y < 0.0 { -delta_y } else { delta_y }
+    match event.delta_mode {
+        .Some(1) => {
+            let clicks: i32 = js_round_i32(magnitude / LINES_PER_WHEEL_CLICK)
+            return .Some(sign * if clicks < 1 { 1 } else { clicks })
+        }
+        .Some(2) => {
+            let clicks: i32 = js_round_i32(magnitude)
+            return .Some(sign * if clicks < 1 { 1 } else { clicks })
+        }
+        _ => {}
+    }
+    let legacy: f64 = match event.wheel_delta_y {
+        .Some(v) => {
+            if v < 0.0 { -v } else { v }
+        }
+        .None => 0.0,
+    }
+    if legacy == 0.0 { return .None }
+    let remainder: f64 = legacy - (legacy / LEGACY_WHEEL_CLICK).floor() * LEGACY_WHEEL_CLICK
+    if remainder != 0.0 { return .None }
+    if legacy == magnitude * 3.0 { return .None }
+    .Some(sign * js.to_int32(legacy / LEGACY_WHEEL_CLICK))
+}
+
+/// The whole notches the wheel turned this frame. An input source
+/// without a counter (a test double) falls back to one notch per 100
+/// of delta, at least one.
+pub fn input_wheel_notches(wheel_delta_y: f64, wheel_notches_y: Option<i32>) -> i32 {
+    match wheel_notches_y {
+        .Some(n) => n,
+        .None => wheel_notches(wheel_delta_y),
+    }
+}
+
+/// Turns browser wheel events into whole notches, the unit the native
+/// client scrolls in. Detented wheel clicks count as they come; a
+/// pixel stream's travel is added up per gesture (first event is a
+/// notch at once, each further 100 of travel another).
+pub struct WheelNotchCounter {
+    priv travel: f64 = 0.0,
+    priv emitted: i32 = 0,
+    priv last_event_ms: f64 = -1.0e30,
+}
+
+pub fn WheelNotchCounter.new() -> WheelNotchCounter {
+    WheelNotchCounter {}
+}
+
+/// The whole notches (signed) a wheel event adds.
+pub fn WheelNotchCounter.add_event(mut c: WheelNotchCounter, event: WheelEventDeltas, time_ms: f64) -> i32 {
+    match discrete_wheel_notches(event.clone()) {
+        .Some(clicks) => {
+            c.reset()
+            clicks
+        }
+        .None => c.add(event.delta_y, time_ms),
+    }
+}
+
+/// The whole notches (signed) this much pixel travel adds.
+pub fn WheelNotchCounter.add(mut c: WheelNotchCounter, delta_y: f64, time_ms: f64) -> i32 {
+    if delta_y == 0.0 || !delta_y.is_finite() { return 0 }
+    let sign: i32 = if delta_y > 0.0 { 1 } else { -1 }
+    let travel_sign: i32 = if c.travel > 0.0 {
+        1
+    } else if c.travel < 0.0 {
+        -1
+    } else {
+        0
+    }
+    if time_ms - c.last_event_ms > WHEEL_GESTURE_GAP_MS || sign != travel_sign {
+        c.travel = 0.0
+        c.emitted = 0
+    }
+    c.last_event_ms = time_ms
+    c.travel = c.travel + delta_y
+    // Half a unit of slack: wheels report 100.0002 and the like.
+    let magnitude: f64 = if c.travel < 0.0 { -c.travel } else { c.travel }
+    let due_float: f64 = ((magnitude - 0.5) / WHEEL_NOTCH_DELTA).ceil()
+    let due: i32 = if due_float < 1.0 { 1 } else { js.to_int32(due_float) }
+    let notches: i32 = due - c.emitted
+    c.emitted = due
+    if notches == 0 { 0 } else { notches * sign }
+}
+
+pub fn WheelNotchCounter.reset(mut c: WheelNotchCounter) {
+    c.travel = 0.0
+    c.emitted = 0
+    c.last_event_ms = -1.0e30
+}
+
+/// Forced-landscape portrait mode rotates the root 90deg clockwise;
+/// the page reports it, this just reads the fact.
+pub fn is_ios_landscape_rotated() -> bool needs { host.Dom } {
+    host.Dom.ios_safari_rotated()
+}
+
+/// Canvas-buffer coordinates for a client point, from the canvas rect
+/// and buffer size (the original's getMousePos, pure form; the page
+/// normally does this conversion before calling the game.App handlers).
+/// `clamp: false` keeps a position past the canvas edge, for drags
+/// that go on outside it.
+pub fn get_mouse_pos(client_x: f64, client_y: f64, rect_left: f64, rect_top: f64, base_w: f64, base_h: f64, canvas_w: f64, canvas_h: f64, rotated: bool, clamp: bool) -> (f64, f64) {
+    let css_x0: f64 = client_x - rect_left
+    let css_y0: f64 = client_y - rect_top
+    let css_x: f64 = if rotated { css_y0 } else { css_x0 }
+    let css_y: f64 = if rotated { base_h - css_x0 } else { css_y0 }
+    let clamped_x: f64 = if clamp {
+        if css_x < 0.0 {
+            0.0
+        } else if css_x > base_w {
+            base_w
+        } else {
+            css_x
+        }
+    } else {
+        css_x
+    }
+    let clamped_y: f64 = if clamp {
+        if css_y < 0.0 {
+            0.0
+        } else if css_y > base_h {
+            base_h
+        } else {
+            css_y
+        }
+    } else {
+        css_y
+    }
+    let scale_x: f64 = if canvas_w != 0.0 && base_w != 0.0 { canvas_w / base_w } else { 1.0 }
+    let scale_y: f64 = if canvas_h != 0.0 && base_h != 0.0 { canvas_h / base_h } else { 1.0 }
+    ((clamped_x * scale_x).floor(), (clamped_y * scale_y).floor())
+}
+
+pub fn get_axis_deadzone(axis: f64, zone: f64) -> f64 {
+    let magnitude: f64 = if axis < 0.0 { -axis } else { axis }
+    if magnitude < zone {
+        0.0
+    } else if axis < 0.0 {
+        axis + zone
+    } else {
+        axis - zone
+    }
+}
+
+/// Click modes: 0 = no click / released, 1 = left, 2 = right.
+pub const CLICK_MODE_NONE: i32 = 0
+pub const CLICK_MODE_LEFT: i32 = 1
+pub const CLICK_MODE_RIGHT: i32 = 2
+
+@derive(Copy, Eq, Show)
+pub enum ClickMode {
+    None,
+    Left,
+    Right,
+}
+
+pub fn ClickMode.value(mode: ClickMode) -> i32 {
+    match mode {
+        .None => CLICK_MODE_NONE,
+        .Left => CLICK_MODE_LEFT,
+        .Right => CLICK_MODE_RIGHT,
+    }
+}
+
+pub fn ClickMode.from_value(v: i32) -> Option<ClickMode> {
+    match v {
+        0 => .Some(.None),
+        1 => .Some(.Left),
+        2 => .Some(.Right),
+        _ => .None,
+    }
+}
+
+/// OSRS internal key code table (index = DOM keyCode, -1 = unmapped).
+fn osrs_key_map() -> Vec<i32> {
+    [
+        -1, -1, -1, -1, -1, -1, -1, -1, 85, 80, 84, -1, 91, 84, -1, -1,
+        81, 82, 86, -1, -1, -1, -1, -1, -1, -1, -1, 13, -1, -1, -1, -1,
+        83, 104, 105, 103, 102, 96, 98, 97, 99, -1, -1, -1, -1, -1, -1, -1,
+        25, 16, 17, 18, 19, 20, 21, 22, 23, 24, -1, -1, -1, -1, -1, -1,
+        -1, 48, 68, 66, 50, 34, 51, 52, 53, 39, 54, 55, 56, 70, 69, 40,
+        41, 32, 35, 49, 36, 38, 67, 33, 65, 37, 64, -1, -1, -1, -1, -1,
+        228, 231, 227, 233, 224, 219, 225, 230, 226, 232, 89, 87, -1, 88, 229, 90,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -1, -1, -1, 101,
+    ]
+}
+
+/// Convert a legacy DOM keyCode to the OSRS internal key code.
+pub fn to_osrs_key_code(dom_key_code: i32) -> i32 {
+    if dom_key_code < 0 || dom_key_code >= 128 { return -1 }
+    let map: Vec<i32> = osrs_key_map()
+    map[dom_key_code.to_u64()]
+}
+
+/// A key for the widgets' onKey handlers. `edit` marks a mobile soft
+/// keyboard edit: the keys it stands for are only known one by one as
+/// the game takes them, so the widget key pass expands it through
+/// `game.chat.MobileChatKeyboard` (begin_next_edit / next_edit_key)
+/// instead of reading the fields.
+pub struct KeyEvent {
+    pub key_typed: i32,
+    pub key_pressed: i32,
+    pub code: str,
+    /// Skips the chatbox's own typing listener (see KeyRemapper).
+    pub chat_blocked: bool = false,
+    /// Reaches nothing but the text being typed (see MobileChatKeyboard).
+    pub text_only: bool = false,
+    /// Stands for the keys of a mobile-keyboard edit.
+    pub edit: bool = false,
+}
+
+/// One DOM key event as the page reports it (the remappable currency):
+/// `code` is KeyboardEvent.code, `key` is KeyboardEvent.key, and
+/// `key_code` the legacy keyCode derived from `code`.
+pub struct RawKeyEvent {
+    pub code: str,
+    pub key: str,
+    pub key_code: i32,
+    pub repeat: bool = false,
+    pub ctrl: bool = false,
+    pub alt: bool = false,
+    pub meta: bool = false,
+    pub shift: bool = false,
+}
+
+/// The legacy DOM keyCode for a KeyboardEvent.code (0 when unmapped).
+pub fn legacy_key_code_for(code: str) -> i32 {
+    match code {
+        "Backspace" => return 8,
+        "Tab" => return 9,
+        "Enter" => return 13,
+        "NumpadEnter" => return 13,
+        "ShiftLeft" => return 16,
+        "ShiftRight" => return 16,
+        "ControlLeft" => return 17,
+        "ControlRight" => return 17,
+        "AltLeft" => return 18,
+        "AltRight" => return 18,
+        "Pause" => return 19,
+        "CapsLock" => return 20,
+        "Escape" => return 27,
+        "Space" => return 32,
+        "PageUp" => return 33,
+        "PageDown" => return 34,
+        "End" => return 35,
+        "Home" => return 36,
+        "ArrowLeft" => return 37,
+        "ArrowUp" => return 38,
+        "ArrowRight" => return 39,
+        "ArrowDown" => return 40,
+        "PrintScreen" => return 44,
+        "Insert" => return 45,
+        "Delete" => return 46,
+        "MetaLeft" => return 91,
+        "MetaRight" => return 91,
+        "ContextMenu" => return 93,
+        "NumLock" => return 144,
+        "ScrollLock" => return 145,
+        "Semicolon" => return 186,
+        "Equal" => return 187,
+        "Comma" => return 188,
+        "Minus" => return 189,
+        "Period" => return 190,
+        "Slash" => return 191,
+        "Backquote" => return 192,
+        "BracketLeft" => return 219,
+        "Backslash" => return 220,
+        "BracketRight" => return 221,
+        "Quote" => return 222,
+        _ => {}
+    }
+    if std.text.starts_with(code.clone(), "Digit") {
+        let digit: str = code[5..].clone()
+        return 48 + digit_code(digit)
+    }
+    if std.text.starts_with(code.clone(), "Numpad") {
+        let rest: str = code[6..].clone()
+        match rest {
+            "Add" => return 107,
+            "Subtract" => return 109,
+            "Multiply" => return 106,
+            "Divide" => return 111,
+            "Decimal" => return 110,
+            _ => return 96 + digit_code(rest)
+        }
+    }
+    if std.text.starts_with(code.clone(), "Key") {
+        let letter: str = code[3..].clone()
+        let codes: [u8] = letter.clone()
+        if codes.len() == 1 {
+            return codes[0].to_i32()
+        }
+        return 0
+    }
+    if std.text.starts_with(code.clone(), "F") {
+        let number: str = code[1..].clone()
+        let n: i32 = parse_small_int(number.clone())
+        if n >= 1 && n <= 12 { return 111 + n }
+    }
+    0
+}
+
+fn digit_code(s: str) -> i32 {
+    match s {
+        "0" => 0,
+        "1" => 1,
+        "2" => 2,
+        "3" => 3,
+        "4" => 4,
+        "5" => 5,
+        "6" => 6,
+        "7" => 7,
+        "8" => 8,
+        "9" => 9,
+        _ => -1,
+    }
+}
+
+fn parse_small_int(s: str) -> i32 {
+    let bytes: [u8] = s.clone()
+    let value: i32 = 0
+    let i: u64 = 0
+    let seen_digit: bool = false
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 48 || b > 57 { break }
+        seen_digit = true
+        value = value * 10 + (b.to_i32() - 48)
+        i += 1
+    }
+    if seen_digit { value } else { 0 }
+}
+
+/// Builds a RawKeyEvent from the page's key report (code, typed text,
+/// modifier bitmask alt 1 / ctrl 2 / meta 4 / shift 8, repeat).
+pub fn raw_key_event(code: str, text: str, mods: i32, repeat: bool) -> RawKeyEvent {
+    RawKeyEvent {
+        code: code.clone(),
+        key: text.clone(),
+        key_code: legacy_key_code_for(code.clone()),
+        repeat: repeat,
+        ctrl: (mods & MOD_CTRL) != 0,
+        alt: (mods & MOD_ALT) != 0,
+        meta: (mods & MOD_META) != 0,
+        shift: (mods & MOD_SHIFT) != 0,
+    }
+}
+
+/// Rewrites keys before filters, handlers or the game see them (RuneLite's
+/// Key Remapping listener; WASD camera). Each method returns the key to
+/// use instead, None to drop it, or the event itself to keep it.
+pub trait KeyRemapper {
+    fn remap_key_down(mut k: Self, event: RawKeyEvent) -> Option<RawKeyEvent>
+    fn remap_key_up(mut k: Self, event: RawKeyEvent) -> Option<RawKeyEvent>
+    fn is_chat_input_blocked(k: Self) -> bool
+    fn keys_processed(mut k: Self)
+}
+
+/// The storable form of the active key remapper: Blood has no trait
+/// objects, so InputManager holds this and dispatches through the
+/// inherent methods. The RuneLite Key Remapping plugin that filled the
+/// second slot is dropped with the plugins.
+pub enum ActiveKeyRemapper {
+    None,
+    Wasd(game.input.WasdCamera),
+}
+
+pub fn ActiveKeyRemapper.is_some(r: ActiveKeyRemapper) -> bool {
+    match r {
+        .Wasd(_) => true,
+        .None => false,
+    }
+}
+
+pub fn ActiveKeyRemapper.remap_key_down(mut r: ActiveKeyRemapper, event: RawKeyEvent) -> Option<RawKeyEvent> {
+    let out: Option<RawKeyEvent> = match move r {
+        .Wasd(w) => {
+            let w2: game.input.WasdCamera = w
+            let mapped: Option<RawKeyEvent> = w2.remap_key_down(event.clone())
+            r = .Wasd(move w2)
+            mapped
+        }
+        .None => {
+            r = .None
+            .Some(event.clone())
+        }
+    }
+    out
+}
+
+pub fn ActiveKeyRemapper.remap_key_up(mut r: ActiveKeyRemapper, event: RawKeyEvent) -> Option<RawKeyEvent> {
+    let out: Option<RawKeyEvent> = match move r {
+        .Wasd(w) => {
+            let w2: game.input.WasdCamera = w
+            let mapped: Option<RawKeyEvent> = w2.remap_key_up(event.clone())
+            r = .Wasd(move w2)
+            mapped
+        }
+        .None => {
+            r = .None
+            .Some(event.clone())
+        }
+    }
+    out
+}
+
+pub fn ActiveKeyRemapper.is_chat_input_blocked(r: ActiveKeyRemapper) -> bool {
+    match r {
+        .Wasd(w) => w.is_chat_input_blocked(),
+        .None => false,
+    }
+}
+
+pub fn ActiveKeyRemapper.keys_processed(mut r: ActiveKeyRemapper) {
+    match move r {
+        .Wasd(w) => {
+            let w2: game.input.WasdCamera = w
+            w2.keys_processed()
+            r = .Wasd(move w2)
+        }
+        .None => {
+            r = .None
+        }
+    }
+}
+
+/// UI frames a tap keeps its pointer position after the finger lifts:
+/// long enough for the press, the release and a menu the tap opens to
+/// be handled where it landed.
+pub const TOUCH_HOVER_RELEASE_FRAMES: i32 = 4
+
+/// Finger travel equivalent to one mouse-wheel notch (CSS px).
+const PINCH_PX_PER_WHEEL_NOTCH: f64 = 20.0
+/// Pixels a right press moves before it turns the camera.
+pub const RIGHT_DRAG_THRESHOLD: f64 = 5.0
+/// Milliseconds a touch's synthetic mouse events are suppressed for.
+const SYNTHETIC_MOUSE_SUPPRESS_MS: f64 = 700.0
+
+/// One active touch pointer, by its DOM pointer id.
+pub struct TouchPoint {
+    pub id: i32,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// A held-back right press: where it went down.
+struct PendingRightPress {
+    pub x: f64,
+    pub y: f64,
+}
+
+fn zero_fill(n: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let i: i32 = 0
+    while i < n {
+        out.push(0)
+        i += 1
+    }
+    out
+}
+
+/// OSRS-parity input state. Mouse state mirrors the original's:
+/// clickMode1 is the raw press (cleared per frame into clickMode3),
+/// clickMode2 the held mode, clickX/clickY the raw press spool and
+/// saveClickX/Y their frame-synchronized copies.
+pub struct InputManager {
+    /// When true, double-click may request Pointer Lock (hides cursor).
+    pub enable_pointer_lock: bool = false,
+    pub mouse_x: f64 = -1.0,
+    pub mouse_y: f64 = -1.0,
+    pub click_mode1: i32 = CLICK_MODE_NONE,
+    pub click_mode2: i32 = CLICK_MODE_NONE,
+    pub click_mode3: i32 = CLICK_MODE_NONE,
+    pub click_x: f64 = -1.0,
+    pub click_y: f64 = -1.0,
+    pub save_click_x: f64 = -1.0,
+    pub save_click_y: f64 = -1.0,
+    /// The middle button turns the camera (mousecam, from varbit 4134
+    /// being 0).
+    pub mouse_cam_enabled: bool = true,
+    pub middle_click_x: f64 = -1.0,
+    pub middle_click_y: f64 = -1.0,
+    pub middle_click_sequence: i32 = 0,
+    /// Middle mouse button held.
+    pub mouse_wheel_down: bool = false,
+    pub mouse_wheel_x: f64 = -1.0,
+    pub mouse_wheel_y: f64 = -1.0,
+    /// The right button turns the camera when dragged (Camera plugin,
+    /// off by default). Set through set_right_drag_camera so turning it
+    /// off mid-press ends the gesture.
+    pub right_drag_camera: bool = false,
+    priv pending_right_press: Option<PendingRightPress> = .None,
+    priv right_camera_dragging: bool = false,
+    priv camera_drag_delta_x: f64 = 0.0,
+    priv camera_drag_delta_y: f64 = 0.0,
+    /// Frames since last user input.
+    pub idle_time: i32 = 0,
+    /// Timestamp of last click, in ms.
+    pub click_time: f64 = 0.0,
+    priv last_key_time_ms: f64 = 0.0,
+    priv last_input_time_ms: f64 = 0.0,
+    /// Device option 23. 5 minutes until the AFK logout row says otherwise.
+    priv idle_logout_ms: f64 = 300000.0,
+    priv idle_logout_at_ms: f64 = -1.0,
+    priv idle_logout_retry_at_ms: f64 = 0.0,
+    /// Set once when the idle window reaches zero; the caller logs out
+    /// and clears it.
+    pub idle_logout_requested: bool = false,
+    /// Accumulated wheel delta for current frame.
+    pub wheel_delta_y: f64 = 0.0,
+    priv wheel_notch_counter: WheelNotchCounter = WheelNotchCounter {},
+    priv counted_wheel_notches: i32 = 0,
+    priv counted_wheel_delta_y: f64 = 0.0,
+    /// Continuous wheel/pinch delta accepted by viewport zoom, after
+    /// foreground UI ownership.
+    pub viewport_wheel_delta_y: f64 = 0.0,
+    pub wheel_cam_delta_x: f64 = 0.0,
+    pub wheel_cam_delta_y: f64 = 0.0,
+    /// Whether a pinch gesture is active (2 fingers on screen).
+    priv is_pinching: bool = false,
+    priv pinch_start_distance: f64 = 0.0,
+    priv last_pinch_distance: f64 = 0.0,
+    priv pinch_center_x: f64 = 0.0,
+    priv pinch_center_y: f64 = 0.0,
+    /// Continuous pinch wheel units this frame; positive zooms out.
+    pub pinch_zoom_delta: f64 = 0.0,
+    priv pinch_wheel_delta_y: f64 = 0.0,
+    priv pinch_zoom_remainder: f64 = 0.0,
+    priv pinch_notch_remainder: f64 = 0.0,
+    priv prev_touch_y: f64 = -1.0,
+    priv prev_touch_time: f64 = 0.0,
+    /// Touch scroll velocity Y (pixels/frame).
+    pub touch_scroll_velocity_y: f64 = 0.0,
+    pub is_touch_scrolling: bool = false,
+    priv last_touch_input_time_ms: f64 = -1.0,
+    priv touch_tap_release_after_frames: i32 = 0,
+    priv touch_widget_dragging: bool = false,
+    /// The last touch press came from a finger that had already moved:
+    /// a drag, never a click.
+    pub touch_press_moved: bool = false,
+    priv keyboard_click_pending: bool = false,
+    priv touch_hover_release_after_frames: i32 = 0,
+    /// Key states array (indexed by OSRS key code, 1=pressed).
+    pub key_array: Vec<i32> = [],
+    priv char_queue: Vec<i32> = [],
+    priv read_index: i32 = 0,
+    priv write_index: i32 = 0,
+    /// Map of held keys by code (for camera controls etc).
+    pub keys: std.Map<str, bool> = std.Map.new(),
+    /// Key events queued this frame (for widget onKey handlers).
+    pub key_events: Vec<KeyEvent> = [],
+    /// The WASD camera remapper when active (All Settings > Controls).
+    pub key_remapper: ActiveKeyRemapper = .None,
+    /// OSRS key codes pressed this frame, for widget key-down listeners.
+    pub key_down_codes: Vec<i32> = [],
+    /// OSRS key codes released this frame, for widget key-up listeners.
+    pub key_up_codes: Vec<i32> = [],
+    /// Shift key state (also OSRS keybind 81; see set_shift_held).
+    pub shift_down: bool = false,
+    /// Shift changed since the last game.App sync (menu rebuilds follow it).
+    pub shift_changed_pending: bool = false,
+    /// A ClientState keybind (81 shift / 82 ctrl) awaits syncing.
+    pub keybind_sync_pending: bool = false,
+    /// The frame's keys have been processed (mobile keyboard resync).
+    pub keys_processed_pending: bool = false,
+    /// Key states by OSRS internal key code (1=held, 0=released).
+    pub osrs_key_state: Vec<i32> = [],
+    priv osrs_key_pressed_this_frame: std.Set<i32> = std.Set.new(),
+    pub is_touch: bool = false,
+    /// What the gesture starting now drags, as the client reports it
+    /// before the touch (the original's onCanvasTouchStart).
+    pub next_touch_item_drag: Option<game.input.TouchItemDrag> = .None,
+    /// Whether the gesture starting now may open the soft keyboard.
+    pub next_touch_tap_keeps_default: bool = false,
+    /// A stationary tap fired this event round (onCanvasTouchTap).
+    pub pending_touch_tap: Option<(f64, f64)> = .None,
+    /// A long press fired this event round (onCanvasTouchLongPress).
+    pub pending_touch_long_press: Option<(f64, f64)> = .None,
+    /// A touch drag was cancelled this event round (onCanvasTouchCancel).
+    pub pending_touch_cancel: bool = false,
+    /// The compatibility click of a keyboard tap (onCanvasTapClick).
+    pub pending_tap_click: Option<(f64, f64)> = .None,
+    /// True while something anchored at the pointer still needs it
+    /// after a tap; set by the client (the original's keepsTouchHover).
+    pub keeps_touch_hover: bool = false,
+    /// Canvas pixels per interface pixel for touch tolerances (the
+    /// original reads the element's __uiRenderScale).
+    pub ui_render_scale: f64 = 1.0,
+    /// The minimenu long-press time in ms (600 by default).
+    pub minimenu_long_press_ms: f64 = 600.0,
+    priv active_touches: Vec<TouchPoint> = [],
+    /// The widgets under the last left press, as uids, as they were
+    /// before any script answered it.
+    pub press_widget_hits: Vec<i32> = [],
+    pub last_mouse_x: f64 = -1.0,
+    pub last_mouse_y: f64 = -1.0,
+    pub delta_mouse_x: f64 = 0.0,
+    pub delta_mouse_y: f64 = 0.0,
+    priv drag_start_x: f64 = -1.0,
+    priv drag_start_y: f64 = -1.0,
+    pub gamepad_index: Option<i32> = .None,
+    /// The canvas this manager serves (the page id the DOM listeners
+    /// were bound to in the original; the page forwards its events).
+    pub canvas_id: u32 = 0,
+    /// Haptic switches and last-touch state (the original's module
+    /// state; held here so `InputManager.haptic` is the one call form).
+    pub haptics: game.input.HapticsState = game.input.HapticsState.new(),
+    priv interaction_pointer_override: Option<(f64, f64, bool)> = .None,
+    priv context_menu_anchor_override: Option<(f64, f64)> = .None,
+    // Legacy compatibility getters, maintained by refresh_legacy_clicks.
+    pub left_click_x: f64 = -1.0,
+    pub left_click_y: f64 = -1.0,
+    pub pick_x: f64 = -1.0,
+    pub pick_y: f64 = -1.0,
+    pub drag_x: f64 = -1.0,
+    pub drag_y: f64 = -1.0,
+    pub middle_drag_x: f64 = -1.0,
+    pub middle_drag_y: f64 = -1.0,
+}
+
+/// Binds the manager to a canvas (the original's `init(element)`
+/// listener registration; in the port the page forwards the canvas's
+/// DOM events through the App handlers, so this records the canvas
+/// and re-syncs the haptic touch source, tearing down any previous
+/// binding's gestures first, as the original does).
+pub fn InputManager.init(mut mgr: InputManager, canvas_id: u32) needs { host.Clock } {
+    mgr.clean_up()
+    mgr.canvas_id = canvas_id
+    // Idle clocks start here: App's field default is the clock-free `detached`.
+    let now: f64 = host.Clock.now_ms()
+    mgr.last_key_time_ms = now
+    mgr.last_input_time_ms = now
+    let h: game.input.HapticsState = mgr.haptics.clone()
+    game.input.set_haptic_touch_source(mut h, mgr.is_touch)
+    mgr.haptics = h
+}
+
+/// Unbinds the manager (the original's `cleanUp()`): the page stops
+/// forwarding the canvas's events, and the gestures in flight end —
+/// the held-back right press and any touch drag are cancelled, as
+/// the original's cancelRightGesture + touch-adapter destroy did
+/// (the adapter's own timer state lives in app.touch_adapter).
+pub fn InputManager.clean_up(mut mgr: InputManager) {
+    mgr.cancel_right_gesture()
+    mgr.cancel_touch_gesture()
+    mgr.keyboard_click_pending = false
+}
+
+pub fn InputManager.new() -> InputManager needs { host.Clock } {
+    let now: f64 = host.Clock.now_ms()
+    let mgr: InputManager = InputManager.detached()
+    mgr.last_key_time_ms = now
+    mgr.last_input_time_ms = now
+    mgr
+}
+
+/// Clock-free manager for field defaults; `init` starts the idle clocks.
+pub fn InputManager.detached() -> InputManager {
+    InputManager {
+        key_array: zero_fill(128),
+        char_queue: zero_fill(128),
+        osrs_key_state: zero_fill(256),
+    }
+}
+
+/// Recomputes the legacy click getters (leftClickX/pickX/dragX/...) from
+/// the frame-synchronized state and the interaction pointer override.
+pub fn InputManager.refresh_legacy_clicks(mut m: InputManager) {
+    let (ox, oy): (f64, f64) = match m.interaction_pointer_override {
+        .Some((x, y, _)) => (x, y),
+        .None => (m.save_click_x, m.save_click_y),
+    }
+    m.left_click_x = if m.click_mode3 == CLICK_MODE_LEFT { ox } else { -1.0 }
+    m.left_click_y = if m.click_mode3 == CLICK_MODE_LEFT { oy } else { -1.0 }
+    m.pick_x = if m.click_mode3 == CLICK_MODE_RIGHT { ox } else { -1.0 }
+    m.pick_y = if m.click_mode3 == CLICK_MODE_RIGHT { oy } else { -1.0 }
+    m.drag_x = if m.click_mode2 == CLICK_MODE_LEFT { m.mouse_wheel_x } else { -1.0 }
+    m.drag_y = if m.click_mode2 == CLICK_MODE_LEFT { m.mouse_wheel_y } else { -1.0 }
+    m.middle_drag_x = if m.mouse_wheel_down { m.mouse_wheel_x } else { -1.0 }
+    m.middle_drag_y = if m.mouse_wheel_down { m.mouse_wheel_y } else { -1.0 }
+}
+
+/// Records Shift from every key and mouse event, before any handler can
+/// consume the event, so widget input and the menus never disagree. The
+/// ClientState keybind mirror is synced by game.App.drain_input_sync.
+pub fn InputManager.set_shift_held(mut m: InputManager, down: bool) {
+    if m.shift_down == down { return }
+    m.shift_down = down
+    m.shift_changed_pending = true
+    m.keybind_sync_pending = true
+}
+
+/// True once when Shift changed since the last drain (menus that follow
+/// it, shift-click drop, must be rebuilt).
+pub fn InputManager.take_shift_changed(mut m: InputManager) -> bool {
+    let changed: bool = m.shift_changed_pending
+    m.shift_changed_pending = false
+    changed
+}
+
+pub fn InputManager.is_shift_down(m: InputManager) -> bool {
+    m.shift_down
+}
+
+/// Whether Ctrl is held (OSRS keybind 82).
+pub fn InputManager.ctrl_down(m: InputManager) -> bool {
+    m.is_key_held(82)
+}
+
+pub fn InputManager.is_key_down(m: InputManager, key: str) -> bool {
+    m.keys.contains_str(key.clone())
+}
+
+pub fn InputManager.is_key_down_event(m: InputManager, key: str) -> bool {
+    match m.keys.get_cloned_str(key.clone()) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+/// Check if left mouse is currently held (OSRS: clickMode2 == 1).
+pub fn InputManager.is_dragging(m: InputManager) -> bool {
+    m.click_mode2 == CLICK_MODE_LEFT
+}
+
+/// Check if middle mouse is currently held for camera.
+pub fn InputManager.is_camera_dragging(m: InputManager) -> bool {
+    m.mouse_wheel_down
+}
+
+pub fn InputManager.is_pointer_lock(m: InputManager) -> bool needs { host.Dom } {
+    host.Dom.pointer_lock_active()
+}
+
+pub fn InputManager.request_pointer_lock(m: InputManager) needs { host.Dom } {
+    if !host.Dom.pointer_lock_active() {
+        host.Dom.pointer_lock(1)
+    }
+}
+
+pub fn InputManager.release_pointer_lock(m: InputManager) needs { host.Dom } {
+    if host.Dom.pointer_lock_active() {
+        host.Dom.pointer_lock(0)
+    }
+}
+
+/// Turns the right-drag camera option on or off. Turning it off
+/// mid-press ends the held-back press and any drag here, not on a
+/// later move (the original's setter).
+pub fn InputManager.set_right_drag_camera(mut m: InputManager, enabled: bool) {
+    m.right_drag_camera = enabled
+    if !enabled {
+        m.cancel_right_gesture()
+    }
+}
+
+pub fn InputManager.set_interaction_pointer_override(mut m: InputManager, x: f64, y: f64, widgets: bool) {
+    m.interaction_pointer_override = .Some((x, y, widgets))
+    m.refresh_legacy_clicks()
+}
+
+pub fn InputManager.clear_interaction_pointer_override(mut m: InputManager) {
+    m.interaction_pointer_override = .None
+    m.refresh_legacy_clicks()
+}
+
+pub fn InputManager.has_interaction_pointer_override(m: InputManager) -> bool {
+    m.interaction_pointer_override.is_some()
+}
+
+pub fn InputManager.is_widget_interaction_pointer(m: InputManager) -> bool {
+    match m.interaction_pointer_override {
+        .Some((_, _, widgets)) => widgets,
+        .None => false,
+    }
+}
+
+pub fn InputManager.set_context_menu_anchor_override(mut m: InputManager, x: f64, y: f64) {
+    m.context_menu_anchor_override = .Some((x, y))
+}
+
+pub fn InputManager.clear_context_menu_anchor_override(mut m: InputManager) {
+    m.context_menu_anchor_override = .None
+}
+
+pub fn InputManager.get_context_menu_anchor(m: InputManager, fallback_x: f64, fallback_y: f64) -> (f64, f64) {
+    match m.context_menu_anchor_override {
+        .Some(v) => v,
+        .None => (fallback_x, fallback_y),
+    }
+}
+
+pub fn InputManager.get_interaction_mouse_x(m: InputManager) -> f64 {
+    match m.interaction_pointer_override {
+        .Some((x, _, _)) => x,
+        .None => m.mouse_x,
+    }
+}
+
+pub fn InputManager.get_interaction_mouse_y(m: InputManager) -> f64 {
+    match m.interaction_pointer_override {
+        .Some((_, y, _)) => y,
+        .None => m.mouse_y,
+    }
+}
+
+pub fn InputManager.is_focused(m: InputManager) -> bool {
+    m.mouse_x != -1.0 && m.mouse_y != -1.0
+}
+
+pub fn InputManager.has_moved_mouse(m: InputManager) -> bool {
+    m.last_mouse_x != m.mouse_x || m.last_mouse_y != m.mouse_y
+}
+
+/// Flush all buffered key events and char queue (call when
+/// transitioning away from game).
+pub fn InputManager.flush_input(mut m: InputManager) {
+    m.read_index = m.write_index
+    m.key_events.clear()
+    m.key_down_codes.clear()
+    m.key_up_codes.clear()
+}
+
+/// Queues a mobile soft-keyboard edit for widget onKey handlers. The
+/// edit's keys are expanded one by one from MobileChatKeyboard's queue
+/// (see KeyEvent.edit).
+pub fn InputManager.enqueue_edit(mut m: InputManager) needs { host.Clock } {
+    m.key_events.push(KeyEvent { key_typed: -1, key_pressed: 0, code: "Unidentified".clone(), edit: true })
+    m.note_activity()
+    // Typed text (a paste, the mobile keyboard) is keyboard input.
+    m.last_key_time_ms = m.last_input_time_ms
+}
+
+/// A key, click, wheel notch, or controller stick counts as activity.
+pub fn InputManager.note_activity(mut m: InputManager) needs { host.Clock } {
+    m.idle_time = 0
+    m.last_input_time_ms = host.Clock.now_ms()
+}
+
+/// Combat (and anything else) can refuse once. Ask again after that
+/// hold while still idle.
+pub fn InputManager.note_idle_logout_refused(mut m: InputManager) needs { host.Clock } {
+    m.idle_logout_at_ms = m.last_input_time_ms - 1.0
+    m.idle_logout_retry_at_ms = host.Clock.now_ms() + 9600.0
+}
+
+/// Inject an OSRS internal key press (Enter/Backspace/Escape/etc) for
+/// onKey handlers. One-shot pulse — does not leave the key in a held
+/// state.
+pub fn InputManager.enqueue_osrs_key_press(mut m: InputManager, osrs_key_code: i32, code: str) needs { host.Clock } {
+    if osrs_key_code < 0 { return }
+    m.key_events.push(KeyEvent { key_typed: osrs_key_code, key_pressed: 0, code: code.clone() })
+    if osrs_key_code >= 0 && osrs_key_code < m.osrs_key_state.len().to_i32() {
+        m.osrs_key_pressed_this_frame.insert(osrs_key_code)
+    }
+    m.idle_time = 0
+    m.last_input_time_ms = host.Clock.now_ms()
+    m.last_key_time_ms = m.last_input_time_ms
+}
+
+/// Read next character from queue (OSRS: readChar).
+pub fn InputManager.read_char(mut m: InputManager) -> i32 {
+    if m.write_index == m.read_index { return -1 }
+    let ch: i32 = m.char_queue[m.read_index.to_u64()]
+    m.read_index = (m.read_index + 1) & 0x7f
+    ch
+}
+
+/// Check if a key is currently held by OSRS internal key code.
+/// Used by CS2 KEYHELD opcode (3500).
+pub fn InputManager.is_key_held(m: InputManager, osrs_key_code: i32) -> bool {
+    if osrs_key_code < 0 || osrs_key_code >= m.osrs_key_state.len().to_i32() { return false }
+    m.osrs_key_state[osrs_key_code.to_u64()] == 1
+}
+
+/// Check if a key was pressed this frame by OSRS internal key code.
+/// Used by CS2 KEYPRESSED opcode (3501).
+pub fn InputManager.was_key_pressed(m: InputManager, osrs_key_code: i32) -> bool {
+    m.osrs_key_pressed_this_frame.contains(osrs_key_code)
+}
+
+pub fn InputManager.get_delta_mouse_x(m: InputManager) -> f64 needs { host.Dom } {
+    if m.is_pointer_lock() { return m.delta_mouse_x }
+    if m.is_dragging() { return m.drag_start_x - m.mouse_x }
+    0.0
+}
+
+pub fn InputManager.get_delta_mouse_y(m: InputManager) -> f64 needs { host.Dom } {
+    if m.is_pointer_lock() { return m.delta_mouse_y }
+    if m.is_dragging() { return m.drag_start_y - m.mouse_y }
+    0.0
+}
+
+pub fn InputManager.get_delta_camera_x(m: InputManager) -> f64 {
+    m.camera_drag_delta_x
+}
+
+pub fn InputManager.get_delta_camera_y(m: InputManager) -> f64 {
+    m.camera_drag_delta_y
+}
+
+/// Drop this frame's camera-drag delta when a UI element claims the gesture.
+pub fn InputManager.consume_camera_drag(mut m: InputManager) {
+    m.camera_drag_delta_x = 0.0
+    m.camera_drag_delta_y = 0.0
+}
+
+/// The gamepad connected (page gamepadconnected event).
+pub fn InputManager.on_gamepad_connected(mut m: InputManager, index: i32) {
+    m.gamepad_index = .Some(index)
+}
+
+/// The gamepad disconnected (page gamepaddisconnected event).
+pub fn InputManager.on_gamepad_disconnected(mut m: InputManager) {
+    m.gamepad_index = .None
+}
+
+/// A snapshot of the gamepad at `gamepad_index`, or None when there is
+/// none (the original's getGamepad). Data source is the page op
+/// `host.Dom.gamepad_state(index) -> Option<host.GamepadState>`: its
+/// buttons are flat [pressed01, value] pairs and its mapping is a code
+/// (host.GAMEPAD_MAPPING_*), converted here to the renderer input's
+/// `string` mapping and `Vec<GamepadButton>` shape.
+pub fn InputManager.get_gamepad(m: InputManager) -> Option<game.GamepadState> needs { host.Dom } {
+    let index: i32 = match m.gamepad_index {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let host_state: host.GamepadState = match host.Dom.gamepad_state(index) {
+        .Some(s) => s.clone(),
+        .None => return .None,
+    }
+    let buttons: Vec<game.GamepadButton> = []
+    let bi: u64 = 0
+    while bi < host_state.buttons.len() {
+        let pressed: bool = host_state.buttons[bi] != 0.0
+        let value: f64 = if bi + 1 < host_state.buttons.len() {
+            host_state.buttons[bi + 1]
+        } else {
+            0.0
+        }
+        buttons.push(game.GamepadButton { pressed: pressed, value: value })
+        bi += 2
+    }
+    let mapping: str = if host_state.mapping == host.GAMEPAD_MAPPING_STANDARD {
+        "standard".clone()
+    } else {
+        "".clone()
+    }
+    .Some(game.GamepadState {
+        connected: host_state.connected,
+        mapping: mapping.clone(),
+        buttons: buttons.clone(),
+        axes: host_state.axes.clone(),
+    })
+}
+
+/// Plays one haptic pulse when the event's switch is on and the last
+/// input was a touch (the original's free `haptic(event)`, here a
+/// method so the state has one home). Returns whether it played.
+pub fn InputManager.haptic(mut m: InputManager, event: game.input.HapticEvent) -> bool needs { host.Dom } {
+    let h: game.input.HapticsState = m.haptics.clone()
+    game.input.set_haptic_touch_source(mut h, m.is_touch)
+    m.haptics = h.clone()
+    game.input.haptic(h.clone(), event)
+}
+
+/// Drops this frame's click pulse once the widget pass has taken it.
+pub fn InputManager.consume_click(mut m: InputManager) {
+    m.click_mode3 = CLICK_MODE_NONE
+    m.save_click_x = -1.0
+    m.save_click_y = -1.0
+    m.refresh_legacy_clicks()
+}
+
+/// Milliseconds since the last key press.
+pub fn InputManager.get_keyboard_idle_ms(m: InputManager) -> f64 needs { host.Clock } {
+    let elapsed: f64 = host.Clock.now_ms() - m.last_key_time_ms
+    if elapsed < 0.0 { 0.0 } else { elapsed }
+}
+
+/// Milliseconds left before the AFK logout. The row (device option 23)
+/// chooses 5 to 30 minutes.
+pub fn InputManager.get_idle_logout_remaining_ms(m: InputManager) -> f64 needs { host.Clock } {
+    let raw_elapsed: f64 = host.Clock.now_ms() - m.last_input_time_ms
+    let elapsed: f64 = if raw_elapsed < 0.0 { 0.0 } else { raw_elapsed }
+    let remaining: f64 = m.idle_logout_ms - elapsed
+    if remaining > 0.0 { remaining.floor() } else { 0.0 }
+}
+
+/// The AFK logout row. A value outside 5, 10, 15, 20, 25 and 30
+/// minutes stays at 5.
+pub fn InputManager.set_idle_logout_minutes(mut m: InputManager, minutes: i32) {
+    m.idle_logout_ms = game.settings.afk_logout_minutes(minutes).to_f64() * 60000.0
+}
+
+/// Minimenu long-press. 0 keeps the 600 ms hold.
+pub fn InputManager.set_minimenu_long_press_ms(mut m: InputManager, ms: i32) {
+    m.minimenu_long_press_ms = game.settings.minimenu_long_press_ms(ms).to_f64()
+}
+
+/// True while a finger's synthetic mouse events should be ignored.
+pub fn InputManager.should_suppress_synthetic_mouse(m: InputManager) -> bool needs { host.Clock } {
+    if m.last_touch_input_time_ms < 0.0 { return false }
+    host.Clock.now_ms() - m.last_touch_input_time_ms <= SYNTHETIC_MOUSE_SUPPRESS_MS
+}
+
+/// The whole notches of this frame (see WheelNotchCounter); cleared
+/// with the wheel. A wheelDeltaY set from outside the wheel events
+/// counts one notch per 100, at least one.
+pub fn InputManager.wheel_notches_y(m: InputManager) -> i32 {
+    if m.wheel_delta_y == m.counted_wheel_delta_y {
+        m.counted_wheel_notches
+    } else {
+        wheel_notches(m.wheel_delta_y)
+    }
+}
+
+/// Adds counted notches; a delta set from outside before them is
+/// counted the simple way first.
+pub fn InputManager.add_wheel_notches(mut m: InputManager, notches: i32) {
+    if m.wheel_delta_y != m.counted_wheel_delta_y {
+        m.counted_wheel_notches = wheel_notches(m.wheel_delta_y)
+    }
+    m.counted_wheel_notches = m.counted_wheel_notches + notches
+}
+
+pub fn InputManager.clear_wheel(mut m: InputManager) {
+    m.wheel_delta_y = 0.0
+    m.counted_wheel_delta_y = 0.0
+    m.counted_wheel_notches = 0
+    m.pinch_zoom_delta = 0.0
+    m.pinch_wheel_delta_y = 0.0
+}
+
+pub fn InputManager.get_camera_zoom_delta(m: InputManager) -> f64 {
+    m.wheel_delta_y - m.pinch_wheel_delta_y + m.pinch_zoom_delta
+}
+
+pub fn InputManager.consume_pinch_zoom_increment(mut m: InputManager, increment: f64) -> i32 {
+    let zoom: f64 = m.get_camera_zoom_delta()
+    let delta: f64 = zoom * increment / WHEEL_NOTCH_DELTA + m.pinch_zoom_remainder
+    let whole: i32 = js.to_int32(delta.trunc())
+    m.pinch_zoom_remainder = delta - whole.to_f64()
+    let sign: i32 = if zoom > 0.0 {
+        1
+    } else if zoom < 0.0 {
+        -1
+    } else {
+        0
+    }
+    whole * sign
+}
+
+/// Called at start of each game loop iteration: clickMode3 =
+/// clickMode1, saveClick = click, clickMode1 cleared.
+pub fn InputManager.on_frame_start(mut m: InputManager) {
+    m.viewport_wheel_delta_y = 0.0
+    m.click_mode3 = m.click_mode1
+    m.save_click_x = m.click_x
+    m.save_click_y = m.click_y
+    m.click_mode1 = CLICK_MODE_NONE
+    m.refresh_legacy_clicks()
+}
+
+/// Called at end of each frame: held keys settle to "seen", per-frame
+/// deltas and queues clear, the idle-logout check runs.
+pub fn InputManager.on_frame_end(mut m: InputManager) needs { host.Clock, host.Dom } {
+    let codes: Vec<str> = []
+    for e in m.keys.entries().view_of() {
+        codes.push(e.0.clone())
+    }
+    let ci: u64 = 0
+    while ci < codes.len() {
+        m.keys.insert(codes[ci].clone(), false)
+        ci += 1
+    }
+    if m.is_dragging() && !m.is_touch {
+        m.drag_start_x = m.mouse_x
+        m.drag_start_y = m.mouse_y
+    }
+    m.delta_mouse_x = 0.0
+    m.delta_mouse_y = 0.0
+    m.clear_wheel()
+    m.viewport_wheel_delta_y = 0.0
+    m.camera_drag_delta_x = 0.0
+    m.camera_drag_delta_y = 0.0
+    m.middle_click_x = -1.0
+    m.middle_click_y = -1.0
+    m.last_mouse_x = m.mouse_x
+    m.last_mouse_y = m.mouse_y
+    m.key_remapper.keys_processed()
+    m.key_events.clear()
+    m.key_down_codes.clear()
+    m.key_up_codes.clear()
+    m.osrs_key_pressed_this_frame.clear()
+    m.keys_processed_pending = true
+    if m.touch_tap_release_after_frames > 0 {
+        m.touch_tap_release_after_frames = m.touch_tap_release_after_frames - 1
+        if m.touch_tap_release_after_frames == 0 && m.click_mode2 == CLICK_MODE_LEFT {
+            m.click_mode2 = CLICK_MODE_NONE
+        }
+    }
+    // A finger that has lifted is not a resting cursor.
+    if m.touch_hover_release_after_frames > 0 {
+        m.touch_hover_release_after_frames = m.touch_hover_release_after_frames - 1
+        if m.touch_hover_release_after_frames == 0 {
+            let held: bool = m.click_mode2 != CLICK_MODE_NONE || m.mouse_wheel_down || m.touch_widget_dragging
+            if m.is_touch && !held && !m.keeps_touch_hover {
+                m.mouse_x = -1.0
+                m.mouse_y = -1.0
+            }
+        }
+    }
+    m.idle_time = m.idle_time + 1
+    let now: f64 = host.Clock.now_ms()
+    let raw_elapsed: f64 = now - m.last_input_time_ms
+    let elapsed: f64 = if raw_elapsed < 0.0 { 0.0 } else { raw_elapsed }
+    let remaining: f64 = m.idle_logout_ms - elapsed
+    let remaining_ms: f64 = if remaining > 0.0 { remaining.floor() } else { 0.0 }
+    if remaining_ms == 0.0 && m.idle_logout_at_ms < m.last_input_time_ms && now >= m.idle_logout_retry_at_ms {
+        m.idle_logout_at_ms = now
+        m.idle_logout_requested = true
+    }
+    m.refresh_legacy_clicks()
+}
+
+pub fn InputManager.reset_mouse(mut m: InputManager) {
+    m.cancel_right_gesture()
+    m.mouse_x = -1.0
+    m.mouse_y = -1.0
+    m.click_mode2 = CLICK_MODE_NONE
+    m.mouse_wheel_down = false
+    m.drag_start_x = -1.0
+    m.drag_start_y = -1.0
+    m.refresh_legacy_clicks()
+}
+
+// === Touch adapter sinks (called from TouchInputAdapter only) ===
+
+pub fn InputManager.apply_touch_pointer_move(mut m: InputManager, x: f64, y: f64) {
+    m.mouse_x = x
+    m.mouse_y = y
+}
+
+pub fn InputManager.apply_touch_tap(mut m: InputManager, x: f64, y: f64) needs { host.Clock } {
+    m.pending_touch_tap = .Some((x, y))
+    m.touch_press_moved = false
+    m.click_x = x
+    m.click_y = y
+    m.click_time = host.Clock.now_ms()
+    m.click_mode1 = CLICK_MODE_LEFT
+    // Hold LEFT for one UI frame so onPointerDown/Up both fire (see
+    // on_frame_end).
+    m.click_mode2 = CLICK_MODE_LEFT
+    m.touch_tap_release_after_frames = 1
+    m.touch_hover_release_after_frames = TOUCH_HOVER_RELEASE_FRAMES
+    m.mouse_x = x
+    m.mouse_y = y
+}
+
+pub fn InputManager.begin_touch_widget_drag(mut m: InputManager, x: f64, y: f64) needs { host.Clock } {
+    m.touch_widget_dragging = true
+    m.touch_press_moved = m.mouse_x != x || m.mouse_y != y
+    m.click_x = x
+    m.click_y = y
+    m.click_time = host.Clock.now_ms()
+    m.click_mode1 = CLICK_MODE_LEFT
+    m.click_mode2 = CLICK_MODE_LEFT
+    m.touch_tap_release_after_frames = 0
+}
+
+pub fn InputManager.end_touch_widget_drag(mut m: InputManager) {
+    m.touch_widget_dragging = false
+    // A quick tap may begin and end between UI frames; preserve its
+    // press for one frame.
+    if m.click_mode1 == CLICK_MODE_LEFT {
+        m.touch_tap_release_after_frames = 1
+    } else {
+        m.click_mode2 = CLICK_MODE_NONE
+    }
+    m.touch_hover_release_after_frames = TOUCH_HOVER_RELEASE_FRAMES
+}
+
+pub fn InputManager.apply_touch_long_press(mut m: InputManager, x: f64, y: f64) needs { host.Clock, host.Dom } {
+    m.pending_touch_long_press = .Some((x, y))
+    // The long-press opens the minimenu on the next UI frame.
+    m.haptic(game.input.HapticEvent.MinimenuOpen)
+    m.click_x = x
+    m.click_y = y
+    m.click_time = host.Clock.now_ms()
+    m.click_mode1 = CLICK_MODE_RIGHT
+    m.click_mode2 = CLICK_MODE_RIGHT
+    m.mouse_x = x
+    m.mouse_y = y
+}
+
+pub fn InputManager.begin_touch_camera_drag(mut m: InputManager, x: f64, y: f64) {
+    m.click_mode1 = CLICK_MODE_NONE
+    m.click_mode2 = CLICK_MODE_NONE
+    m.is_touch_scrolling = false
+    m.touch_scroll_velocity_y = 0.0
+    m.prev_touch_y = -1.0
+    m.mouse_wheel_down = true
+    m.mouse_wheel_x = x
+    m.mouse_wheel_y = y
+    m.mouse_x = x
+    m.mouse_y = y
+}
+
+pub fn InputManager.add_touch_camera_drag_delta(mut m: InputManager, x: f64, y: f64, delta_x: f64, delta_y: f64) {
+    m.camera_drag_delta_x = m.camera_drag_delta_x + delta_x
+    m.camera_drag_delta_y = m.camera_drag_delta_y + delta_y
+    m.mouse_wheel_x = x
+    m.mouse_wheel_y = y
+    m.mouse_x = x
+    m.mouse_y = y
+}
+
+pub fn InputManager.end_touch_camera_drag(mut m: InputManager) {
+    m.touch_hover_release_after_frames = TOUCH_HOVER_RELEASE_FRAMES
+    m.mouse_wheel_down = false
+    m.drag_start_x = -1.0
+    m.drag_start_y = -1.0
+}
+
+pub fn InputManager.apply_touch_scroll_sample(mut m: InputManager, y: f64, delta_y: f64, delta_time_ms: f64) needs { host.Clock } {
+    if delta_time_ms <= 0.0 { return }
+    m.is_touch_scrolling = true
+    m.touch_scroll_velocity_y = (delta_y / delta_time_ms) * 16.0
+    m.prev_touch_y = y
+    m.prev_touch_time = host.Clock.now_ms()
+}
+
+pub fn InputManager.cancel_touch_gesture(mut m: InputManager) {
+    if m.touch_widget_dragging {
+        m.pending_touch_cancel = true
+        m.click_mode1 = CLICK_MODE_NONE
+        m.click_mode3 = CLICK_MODE_NONE
+        m.touch_widget_dragging = false
+    }
+    m.click_mode2 = CLICK_MODE_NONE
+    m.mouse_wheel_down = false
+    m.drag_start_x = -1.0
+    m.drag_start_y = -1.0
+    m.touch_tap_release_after_frames = 0
+    m.refresh_legacy_clicks()
+}
+
+/// CS2 KEYHELD (3500) reads through the game.App.
+pub fn App.is_key_held(app: game.App, osrs_key_code: i32) -> bool {
+    app.input_manager.is_key_held(osrs_key_code)
+}
+
+/// CS2 KEYPRESSED (3501) reads through the game.App.
+pub fn App.was_key_pressed(app: game.App, osrs_key_code: i32) -> bool {
+    app.input_manager.was_key_pressed(osrs_key_code)
+}
+
+/// Inventory interface group (runelite InterfaceID.INVENTORY), whose
+/// top entry follows Shift.
+const INVENTORY_GROUP_ID: i32 = 149
+
+/// Syncs the ClientState keybind mirror (81 shift, 82 ctrl) from the
+/// input manager, as the TS does immediately in setShiftHeld/release.
+/// When Shift changed, the inventory's top entry follows it, so its
+/// render is invalidated (OsrsClient's onShiftChanged). Returns true
+/// when Shift changed.
+pub fn App.drain_input_sync(mut app: game.App) -> bool needs { host.Clock } {
+    let shift_changed: bool = app.input_manager.take_shift_changed()
+    if app.input_manager.keybind_sync_pending {
+        app.client_state.set_keybind_state(81, app.input_manager.shift_down)
+        app.client_state.set_keybind_state(82, app.input_manager.ctrl_down())
+        app.input_manager.keybind_sync_pending = false
+    }
+    if shift_changed && app.widget_manager.is_group_loaded(INVENTORY_GROUP_ID) {
+        let root_uid: i32 = match app.widget_manager.get_loaded_group_root(INVENTORY_GROUP_ID) {
+            .Some(instance) => instance.root_uid,
+            .None => -1,
+        }
+        if root_uid != -1 {
+            app.widget_manager.invalidate_widget_render(root_uid, "shift")
+        }
+    }
+    shift_changed
+}

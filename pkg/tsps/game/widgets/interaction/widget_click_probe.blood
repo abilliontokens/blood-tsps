@@ -1,0 +1,227 @@
+namespace game.widgets.interaction
+
+// Click probing from `game/widgets/interaction/widgetClickProbe.ts`: which
+// widget blocks a world click, whether the minimap is covered, and chat
+// request lines. Widget identity is by uid throughout.
+
+fn finite_positive(v: f64) -> bool {
+    v.is_finite() && v > 0.0
+}
+
+/// Whether the pointer is over the minimap's click-to-walk target. The click
+/// registry and its input scales are set by the GL renderer port on `game.App`.
+pub fn is_pointer_over_minimap_click_target(mut app: game.App, screen_x: f64, screen_y: f64) -> bool {
+    let clicks = match app.ui_clicks.clone() {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let scale_x: f64 = if finite_positive(app.ui_input_scale_x) { app.ui_input_scale_x } else { 1.0 }
+    let scale_y: f64 = if finite_positive(app.ui_input_scale_y) { app.ui_input_scale_y } else { 1.0 }
+    match clicks.pick((screen_x * scale_x).round().to_i32(), (screen_y * scale_y).round().to_i32()) {
+        .Some(hit) => hit.id == "minimap:click-to-walk",
+        .None => false,
+    }
+}
+
+/// Whether a window of another interface lies over the minimap, among the widgets hit at a point.
+/// The hit test drops what a no-click-through widget covers, so the minimap is missing from them.
+/// The frame and the minimap's own interface are not windows, and neither is a mounted interface's
+/// empty stretch root: a modal pane reaches over the minimap where the modal draws nothing.
+pub fn is_minimap_under_window(app: game.App, hits: std.Vec<i32>, minimap_uid: i32, root_interface: i32) -> bool {
+    if hits.is_empty() { return false }
+    for uid in hits.view_of() {
+        if uid == minimap_uid { return false }
+    }
+    for uid in hits.view_of() {
+        let w = match app.widget_manager.get_widget_by_uid(uid) {
+            .Some(w) => w,
+            .None => continue,
+        }
+        if (w.widget_type ?? 0) == 0 && (uid & 65535) == 0 && !(w.no_click_through) { continue }
+        let group = js.ushr(uid, 16)
+        if group != js.ushr(minimap_uid, 16) && group != root_interface { return true }
+    }
+    false
+}
+
+pub fn is_input_capture_widget(app: game.App, uid: i32) -> bool {
+    match app.widget_manager.interface_parents.get_cloned(uid) {
+        .Some(parent) => parent.type_ == 0,
+        .None => false,
+    }
+}
+
+// Widgets under a point across every input root, bottom to top, as input picking sees them.
+// `pass_through` names modal panes that do not cut off the widgets drawn before them.
+pub fn collect_input_widgets_at_point(mut app: game.App, px: f64, py: f64, pass_through: std.Set<i32>) -> std.Vec<i32> {
+    let all_roots = app.widget_manager.get_input_roots()
+    if all_roots.is_empty() { return [] }
+    let built: (std.Map<i32, Vec<i32>>, Vec<i32>) = game.widgets.input.build_mounts_and_capture(mut app)
+    let capture: Vec<i32> = []
+    for uid in built.1.view_of() {
+        if !pass_through.contains(uid) { capture.push(uid) }
+    }
+    let visible: std.Map<i32, bool> = std.Map.new()
+    widgets.menu.collect_widgets_at_point_across_roots(mut app.widget_manager, all_roots, js.to_int32(px), js.to_int32(py), visible, built.0, capture)
+}
+
+fn hit_is_group_content(app: game.App, hits: std.Vec<i32>, widget_uid: i32, root_uid: i32, group: i32) -> bool {
+    for hit_uid in hits.view_of() {
+        if hit_uid == widget_uid { continue }
+        let hit_type: i32 = match app.widget_manager.get_widget_by_uid(hit_uid) {
+            .Some(w) => w.widget_type ?? 0,
+            .None => 0,
+        }
+        if hit_uid != root_uid || hit_type != 0 {
+            if js.ushr(hit_uid, 16) == group { return true }
+        }
+    }
+    false
+}
+
+pub fn get_world_click_blocking_widget_at_point(mut app: game.App, clicked_widget_uid: std.Option<i32>, px: f64, py: f64, chat_click_through: bool) -> std.Option<i32> {
+    match clicked_widget_uid {
+        .Some(uid) => return .Some(uid),
+        .None => {}
+    }
+    if app.widget_manager.root_interface == -1 { return .None }
+    let hits = collect_input_widgets_at_point(mut app, px, py, std.Set.new())
+    // A click-through chatbox's message area passes clicks to the world (its lines' options
+    // join the world's right-click menu instead).
+    if chat_click_through {
+        let kept: std.Vec<i32> = []
+        for hit_uid in hits.view_of() {
+            if !game.widgets.interaction.is_chat_message_area_widget(app, hit_uid) {
+                kept.push(hit_uid)
+            }
+        }
+        hits = kept
+    }
+    if hits.is_empty() { return .None }
+    // A main or side modal is mounted into a pane that can be much larger than the
+    // interface itself (the standard mainmodal is the whole 512x334 viewport), and
+    // the mounted group's own root is usually an empty stretch container. The pane
+    // must not swallow a world click that landed outside the group's visible content:
+    // that click closes the modal and still reaches the world. A hit on a content
+    // widget keeps the pane blocking, as does a hit on an ordinary child of it.
+    let hosts_without_content: std.Set<i32> = std.Set.new()
+    for widget_uid in hits.view_of() {
+        let parent = match app.widget_manager.interface_parents.get_cloned(widget_uid) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        if !parent.close_on_outside_click { continue }
+        let group = parent.group
+        let root_uid = group << 16
+        if !hit_is_group_content(app, hits.clone(), widget_uid, root_uid, group) {
+            hosts_without_content.insert(widget_uid)
+        }
+    }
+    let blocking_hits: std.Vec<i32> = if hosts_without_content.is_empty() {
+        hits.clone()
+    } else {
+        let kept: std.Vec<i32> = []
+        for hit_uid in hits.view_of() {
+            if !hosts_without_content.contains(hit_uid) {
+                kept.push(hit_uid)
+            }
+        }
+        kept
+    }
+    let blocker: i32 = if blocking_hits.is_empty() {
+        -1
+    } else {
+        let built: (std.Map<i32, Vec<i32>>, Vec<i32>) = game.widgets.input.build_mounts_and_capture(mut app)
+        widgets.menu.find_blocking_widget_in_hits(mut app.widget_manager, blocking_hits, built.1, mut app.text_templates)
+    }
+    if blocker >= 0 { return .Some(blocker) }
+    if hosts_without_content.is_empty() { return .None }
+    // A modal pane cuts every widget drawn before it out of the hit stack. Where the click
+    // missed the modal's content that cut also removed the frame under it: a side modal
+    // (trade, shop) sits on the side panel's background, which still takes the click, as
+    // OSRS draws it with no-click-through whatever is open. Widgets under a modal stay
+    // inactive; only their no-click-through surface keeps the world from the click.
+    let under = collect_input_widgets_at_point(mut app, px, py, hosts_without_content.clone())
+    let i: i64 = under.len().to_i64() - 1
+    while i >= 0 {
+        let uid = under[i.to_u64()]
+        let w = match app.widget_manager.get_widget_by_uid(uid) {
+            .Some(w) => w,
+            .None => {
+                i -= 1
+                continue
+            }
+        }
+        if !(w.no_click_through) || hosts_without_content.contains(uid) {
+            i -= 1
+            continue
+        }
+        if chat_click_through && game.widgets.interaction.is_chat_message_area_widget(app, uid) {
+            i -= 1
+            continue
+        }
+        return .Some(uid)
+    }
+    .None
+}
+
+/// Remove `<...>` spans, as the original's tag-strip regex does (an unclosed `<` stays).
+fn strip_tags(text: str) -> str {
+    let bytes: [u8] = text
+    let out: std.Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 60 {
+            let j: u64 = i + 1
+            while j < bytes.len() && bytes[j] != 62 {
+                j += 1
+            }
+            if j < bytes.len() {
+                i = j + 1
+                continue
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Cache chatbox scripts render request lines as ordinary text widgets, so
+// they do not expose a React-style row onClick. Consume a click on a rendered
+// request line here (a trade, a challenge, a load-out share) and send the
+// player option that answers it.
+pub fn handle_trade_request_chat_click(mut app: game.App, widgets: std.Vec<i32>) -> bool {
+    let requests: std.Vec<(str, game.ChatRequest)> = []
+    for (name, request) in app.chat_requests_by_name.entries() {
+        requests.push((name.clone(), request.clone()))
+    }
+    let i: i64 = widgets.len().to_i64() - 1
+    while i >= 0 {
+        let w = match app.widget_manager.get_widget_by_uid(widgets[i.to_u64()]) {
+            .Some(w) => w,
+            .None => {
+                i -= 1
+                continue
+            }
+        }
+        let raw = w.text.clone() ?? ""
+        if !game.is_chat_request_line(raw.clone()) {
+            i -= 1
+            continue
+        }
+        let text = std.text.lower(std.text.trim(strip_tags(raw)))
+        for (name, request) in requests.view_of() {
+            if !std.text.contains(text.clone(), name.clone()) { continue }
+            match game.chat_request_slot(app.client_state, request.option.clone()) {
+                .Some(slot) => {
+                    network.server_connection.outgoing.interact.send_player_option(mut app, request.player_id, slot)
+                    return true
+                }
+                .None => {}
+            }
+        }
+        i -= 1
+    }
+    false
+}

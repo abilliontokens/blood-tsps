@@ -1,0 +1,197 @@
+// Port of render/render/worldEntityMotion.ts: placing each world entity's
+// deck scene in the world and projecting deck coordinates to world tiles.
+// Methods on render.WebGLOsrsRenderer (TS `host.`); `host.osrsClient.*`
+// becomes `app.*`. The TS scratch vec3s become locals (the gl-matrix port
+// is functional, returning new values).
+namespace render
+
+pub const FINE_UNITS_PER_TILE: i32 = 128
+
+/// TS `Math.PI / 1024`: RS angle units (2048 per turn) to radians.
+pub const RS_ANGLE_TO_RADIANS: f64 = 0.0030679615757712823
+
+/// A fine position in an entity's deck scene mapped to world fine units
+/// (`projectDeckToWorld`'s `{ x, y }`).
+pub struct DeckProjectedPoint {
+    pub x: f64
+    pub y: f64
+}
+
+/// Where an actor's overlays go, in world tiles (`actorOverlayPosition`'s
+/// `{ x, z }`).
+pub struct ActorOverlayTilePos {
+    pub x: f64
+    pub z: f64
+}
+
+/// A point on the sea around a boat, in world fine units (`pickSeaPoint`'s
+/// `{ x, y }`).
+pub struct SeaWorldPoint {
+    pub x: f64
+    pub y: f64
+}
+
+/// TS updateWorldEntityMotion: places each world entity's deck scene in the
+/// world for this frame. A deck scene is built in its own coordinates; the
+/// entity's synced position is where the deck centre sits in the world, and
+/// its angle rotates the deck about that centre (0 = template orientation,
+/// 512 = a quarter turn clockwise seen from above). Call after
+/// `WorldViewManager.interpolateEntities`.
+pub fn WebGLOsrsRenderer.update_world_entity_motion(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Cache, host.Log, host.Clock } {
+    r.place_decks(mut app)
+    content.lift_decks(mut app)
+}
+
+pub fn WebGLOsrsRenderer.place_decks(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Cache, host.Log, host.Clock } {
+    if r.world_entity_animator.is_none() {
+        return
+    }
+    // Overlay keys first: the animator is borrowed mutably per entity below.
+    let entity_indices: Vec<i32> = r.world_entity_overlays.keys()
+    for entity_index in entity_indices.view_of() {
+        let overlay = match r.world_entity_overlays.get_cloned(entity_index) {
+            .Some(o) => o,
+            .None => continue
+        }
+        let entity = match app.world_view_manager.get_world_entity(entity_index) {
+            .Some(e) => e,
+            .None => {
+                match move r.world_entity_animator {
+                    .Some(animator) => {
+                        animator.set_movement(entity_index, .None, .None, .None)
+                        r.world_entity_animator = .Some(move animator)
+                    }
+                    .None => {
+                        r.world_entity_animator = .None
+                    }
+                }
+                continue
+            }
+        }
+        if !entity.has_position {
+            match move r.world_entity_animator {
+                .Some(animator) => {
+                    animator.set_movement(entity_index, .None, .None, .None)
+                    r.world_entity_animator = .Some(move animator)
+                }
+                .None => {
+                    r.world_entity_animator = .None
+                }
+            }
+            continue
+        }
+        let (type_base_x, type_base_y): (i32, i32) = match overlay.config_id >= 0 {
+            true => match move app.world_entity_type_loader {
+                .Some(loader) => {
+                    let v: (i32, i32) = match try loader.load_cloned(overlay.config_id) {
+                        .Ok(t) => (t.base_x_offset, t.base_y_offset),
+                        .Err(_) => (0, 0)
+                    }
+                    app.world_entity_type_loader = .Some(move loader)
+                    v
+                }
+                .None => {
+                    app.world_entity_type_loader = .None
+                    (0, 0)
+                }
+            },
+            false => (0, 0)
+        }
+        let centre_x: f64 = overlay.region_x.to_f64() * 8.0 + (overlay.size_x.to_f64() * 64.0 + type_base_x.to_f64()) / 128.0
+        let centre_y: f64 = overlay.region_y.to_f64() * 8.0 + (overlay.size_z.to_f64() * 64.0 + type_base_y.to_f64()) / 128.0
+
+        let position = entity.position
+        let m: js.Mat4 = {
+            let existing: js.Mat4 = match r.world_entity_animator {
+                .Some(animator) => match animator.get_movement(entity_index) {
+                    .Some(v) => v.to_owned(),
+                    .None => js.Mat4.create()
+                },
+                .None => js.Mat4.create()
+            }
+            existing
+        }
+        m = js.Mat4.from_translation(js.Vec3.from_values((position.x / 128.0).to_f32(), 0.0, (position.z / 128.0).to_f32()))
+        // World x = tile x, world z = tile y; rotateY maps (x, z) to
+        // (x cos + z sin, z cos - x sin), matching the server's heading convention.
+        m = js.Mat4.rotate_y(m, position.orientation * RS_ANGLE_TO_RADIANS)
+        m = js.Mat4.translate(m, js.Vec3.from_values((-centre_x).to_f32(), 0.0, (-centre_y).to_f32()))
+        match move r.world_entity_animator {
+            .Some(animator) => {
+                animator.set_movement(entity_index, .Some(m), .Some(centre_x), .Some(centre_y))
+                animator.set_flattened(entity_index, entity.flattened)
+                r.world_entity_animator = .Some(move animator)
+            }
+            .None => {
+                r.world_entity_animator = .None
+            }
+        }
+    }
+}
+
+/// TS projectDeckToWorld: maps a fine position in an entity's deck scene to
+/// world fine units, or None when the entity isn't placed yet.
+pub fn WebGLOsrsRenderer.project_deck_to_world(r: render.WebGLOsrsRenderer, entity_index: i32, fine_x: f64, fine_y: f64) -> Option<DeckProjectedPoint> {
+    let m = match r.world_entity_animator {
+        .Some(animator) => match animator.get_movement(entity_index) {
+            .Some(v) => v.to_owned(),
+            .None => return .None
+        },
+        .None => return .None
+    }
+    let point = js.Vec3.from_values((fine_x / 128.0).to_f32(), 0.0, (fine_y / 128.0).to_f32())
+    let out = js.Vec3.transform_mat4(point, m)
+    .Some(DeckProjectedPoint { x: out.v[0].to_f64() * 128.0, y: out.v[2].to_f64() * 128.0 })
+}
+
+/// TS actorOverlayPosition: where an actor's head icons, health bar and
+/// hitsplats go, in world tiles. An actor aboard a boat stands in deck
+/// coordinates, so theirs follow the drawn deck; None when nothing is to
+/// be shown, as on a flattened boat.
+pub fn WebGLOsrsRenderer.actor_overlay_position(r: render.WebGLOsrsRenderer, app: game.App, world_view_id: i32, tile_x: f64, tile_y: f64) -> Option<ActorOverlayTilePos> {
+    if world_view_id < 0 {
+        return .Some(ActorOverlayTilePos { x: tile_x, z: tile_y })
+    }
+    if app.world_view_manager.is_flattened(world_view_id) {
+        return .None
+    }
+    match r.project_deck_to_world(world_view_id, tile_x * 128.0, tile_y * 128.0) {
+        .Some(at) => .Some(ActorOverlayTilePos { x: at.x / 128.0, z: at.y / 128.0 }),
+        .None => .None
+    }
+}
+
+/// TS pickSeaPoint: where a screen position points on the sea around a
+/// boat, in world fine units. Intersects the mouse ray with the water
+/// surface at the boat's position.
+pub fn WebGLOsrsRenderer.pick_sea_point(mut r: render.WebGLOsrsRenderer, mut app: game.App, entity_index: i32, mouse_x: f64, mouse_y: f64) -> Option<SeaWorldPoint> needs { host.Cache, host.Log, host.Clock } {
+    let entity = match app.world_view_manager.get_world_entity(entity_index) {
+        .Some(e) => e,
+        .None => return .None
+    }
+    if !entity.has_position {
+        return .None
+    }
+    let ray = match r.screen_to_ray(app, mouse_x, mouse_y) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let position = entity.position
+    let boat_x: f64 = position.x / 128.0
+    let boat_z: f64 = position.z / 128.0
+    let sea_height: f64 = r.sample_height_at_exact_plane(mut app, boat_x, boat_z, 0)
+    let origin = ray.origin
+    let direction = ray.direction
+    let dy: f64 = direction.v[1].to_f64()
+    if dy.abs() < 0.000001 {
+        return .None
+    }
+    let t: f64 = (sea_height - origin.v[1].to_f64()) / dy
+    if !(t > 0.0) {
+        return .None
+    }
+    .Some(SeaWorldPoint {
+        x: (origin.v[0].to_f64() + direction.v[0].to_f64() * t) * 128.0,
+        y: (origin.v[2].to_f64() + direction.v[2].to_f64() * t) * 128.0
+    })
+}

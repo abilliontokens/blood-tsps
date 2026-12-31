@@ -1,0 +1,305 @@
+// Chat operations. Port of rs/cs2/handlers/ChatOps.ts.
+//
+// Stack behavior per opcode:
+// 5000 CHAT_GETFILTER_PUBLIC: pop 0, push 1 int (publicChatMode)
+// 5001 CHAT_SETFILTER: pop 3 ints (public, private, trade), push 0
+// 5002 CHAT_SENDABUSEREPORT: pop 1 string + 2 ints, push 0
+// 5003 CHAT_GETHISTORY_BYTYPEANDLINE: pop 2 ints, push 4 ints + 4 strings
+// 5004 CHAT_GETHISTORY_BYUID: pop 1 int, push 4 ints + 4 strings
+// 5005 CHAT_GETFILTER_PRIVATE: pop 0, push 1 int
+// 5008 CHAT_SENDPUBLIC: pop 1 string + 1 int, push 0
+// 5009 CHAT_SENDPRIVATE: pop 2 strings, push 0
+// 5010 CHAT_SENDCLAN: pop 1 string + 2 ints, push 0
+// 5015 CHAT_PLAYERNAME: pop 0, push 1 string
+// 5016 CHAT_GETFILTER_TRADE: pop 0, push 1 int
+// 5017 CHAT_GETHISTORYLENGTH: pop 1 int, push 1 int
+// 5018 CHAT_GETNEXTUID: pop 1 int, push 1 int
+// 5019 CHAT_GETPREVUID: pop 1 int, push 1 int
+// 5020 DOCHEAT: pop 1 string, push 0
+// 5021 CHAT_SETMESSAGEFILTER: pop 1 string, push 0
+// 5022 CHAT_GETMESSAGEFILTER: pop 0, push 1 string
+// 5023 WRITECONSOLE: pop 1 string, push 0
+// 5024 CHAT_SETTIMESTAMPS: pop 1 int, push 0
+// 5025 CHAT_GETTIMESTAMPS: pop 0, push 1 int
+// 5030 CHAT_GETHISTORYEX_BYTYPEANDLINE: pop 2 ints, push 4 ints + 4 strings
+// 5031 CHAT_GETHISTORYEX_BYUID: pop 1 int, push 4 ints + 4 strings
+namespace rs.cs2.handlers
+
+/// What chat_send passes to chat_sendclan for a clan the player belongs to.
+pub const CLAN_CHAT_TYPE: i32 = 3
+/// chat_send's guest line (`///`, chatbox mode 3).
+pub const GUEST_CHAT_TYPE: i32 = 4
+/// The chat type of a line the client itself prints (console output).
+pub const CONSOLE_CHAT_TYPE: i32 = 99
+
+fn chat_result() -> rs.cs2.HandlerResult { rs.cs2.HandlerResult.new() }
+
+/// The 6th value of the chat history instructions: 1 when the sender is a friend, 2 when ignored,
+/// else 0. It follows the lists as they are now, so adding or removing a friend re-colours the
+/// lines already in the chatbox.
+fn sender_status(mut app: game.App, sender: str) -> i32 {
+    if sender.len() == 0 { return 0 }
+    if rs.cs2.list_has_player(app.friend_list.view_of(), .Some(sender.clone())) { return 1 }
+    if rs.cs2.list_has_player(app.ignore_list.view_of(), .Some(sender.clone())) { return 2 }
+    0
+}
+
+/// The commands the client acts on itself before the line goes to the server: `::toggleroof`,
+/// `::renderself`, `::mouseovertext` and `::displayfps` each flip a client setting. Names match
+/// whatever the case.
+fn run_client_command(mut app: game.App, command: str) needs { host.Log } {
+    let name = std.text.lower(command)
+    if name == "toggleroof" {
+        let hidden = !app.roofs_hidden
+        app.set_roofs_hidden(hidden)
+        // The settings interface reads the roof setting from its varbit.
+        app.var_manager.set_varbit(common.VARBIT_ROOF_REMOVAL, if hidden { 1 } else { 0 })
+        let _ = app.chat_history.add_message(CONSOLE_CHAT_TYPE, if hidden { "Roofs are now all hidden" } else { "Roofs will only be removed selectively" }, "", "", false, false, app.now_ms, app.cycle_cntr())
+    } else if name == "renderself" {
+        app.render_self = !app.render_self
+    } else if name == "mouseovertext" {
+        app.show_mouse_over_text = !app.show_mouse_over_text
+    } else if name == "displayfps" {
+        let _ = app.toggle_display_fps()
+    }
+}
+
+fn push_history_miss(mut vm: rs.cs2.Cs2Vm) fails { rs.cs2.Cs2Error } {
+    vm.push_int(-1)?
+    vm.push_int(0)?
+    vm.push_string("")?
+    vm.push_string("")?
+    vm.push_string("")?
+    vm.push_int(0)?
+    vm.push_string("")?
+    vm.push_int(0)?
+}
+
+fn push_timestamp(mut app: game.App, mut vm: rs.cs2.Cs2Vm, timestamp_ms: i64, mode: i32) fails { rs.cs2.Cs2Error } {
+    vm.push_string(rs.cs2.chat_history.format_chat_timestamp(timestamp_ms, mode, app.local_tz_offset_ms))?
+    vm.push_int((timestamp_ms / 1000).to_i32())?
+}
+
+pub fn chat_getfilter_public(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    vm.push_int(vm.public_chat_mode)?
+    chat_result()
+}
+
+pub fn chat_setfilter(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Net, host.Log } fails { rs.cs2.Cs2Error } {
+    let trade_mode = vm.pop_int()?
+    let private_mode = vm.pop_int()?
+    let public_mode = vm.pop_int()?
+    vm.public_chat_mode = public_mode
+    vm.private_chat_mode = private_mode
+    vm.trade_chat_mode = trade_mode
+    app.send_chat_filter(public_mode, private_mode, trade_mode)
+    chat_result()
+}
+
+// CHAT_SENDABUSEREPORT (5002): the report form's submit (interface 875, script 5105).
+// Pops: 1 string (reported name), 2 ints (rule, mute flag). The native op sends
+// SEND_SNAPSHOT with the rule id one less than the script's value.
+pub fn chat_sendabusereport(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Net, host.Log } fails { rs.cs2.Cs2Error } {
+    let name = vm.pop_string_text()?
+    let mute_flag = vm.pop_int()?
+    let rule = vm.pop_int()?
+    app.send_report_abuse(name, rule - 1, mute_flag == 1)
+    chat_result()
+}
+
+pub fn chat_gethistory_bytypeandline(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    let line = vm.pop_int()?
+    let typ = vm.pop_int()?
+    match app.chat_history.get_full_by_type_and_line(typ, line) {
+        .Some(msg) => {
+            let status = sender_status(mut app, msg.sender)
+            vm.push_int(msg.count)?
+            vm.push_int(msg.cycle)?
+            vm.push_string(msg.sender)?
+            vm.push_string(msg.prefix)?
+            vm.push_string(msg.text)?
+            vm.push_int(status)?
+            push_timestamp(mut app, mut vm, msg.timestamp, vm.chat_timestamp_mode)?
+        },
+        .None => { push_history_miss(mut vm)? },
+    }
+    chat_result()
+}
+
+pub fn chat_gethistory_byuid(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    let uid = vm.pop_int()?
+    match app.chat_history.get_by_uid(uid) {
+        .Some(msg) => {
+            let status = sender_status(mut app, msg.from)
+            vm.push_int(msg.typ)?
+            vm.push_int(msg.cycle)?
+            vm.push_string(msg.from)?
+            vm.push_string(msg.prefix)?
+            vm.push_string(msg.text)?
+            vm.push_int(status)?
+            push_timestamp(mut app, mut vm, msg.timestamp, vm.chat_timestamp_mode)?
+        },
+        .None => { push_history_miss(mut vm)? },
+    }
+    chat_result()
+}
+
+pub fn chat_getfilter_private(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    vm.push_int(vm.private_chat_mode)?
+    chat_result()
+}
+
+// CHAT_SENDPUBLIC (5008): sends public or legacy Chat-channel messages. Revision 237's cached
+// script uses chat type 2 and prepends "/" for the legacy channel. Type 1 is autochat.
+pub fn chat_sendpublic(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Net, host.Log } fails { rs.cs2.Cs2Error } {
+    let message = vm.pop_string_text()?
+    let chat_type = vm.pop_int()?
+    let friends_chat_message = if chat_type == 2 && std.text.starts_with(message, "/") {
+        message[1..].clone()
+    } else {
+        message.clone()
+    }
+    if std.text.trim(friends_chat_message).len() > 0 {
+        app.send_chat(friends_chat_message.clone(), if chat_type == 2 { "friends_chat" } else { "public" }, chat_type)
+        // Clear the chat input buffer (varcstring 335) after sending.
+        app.var_manager.set_varc_string_text(335, "")
+    }
+    chat_result()
+}
+
+pub fn chat_sendprivate(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Net, host.Log } fails { rs.cs2.Cs2Error } {
+    let message = vm.pop_string_text()?
+    let recipient = vm.pop_string_text()?
+    app.send_private_message(recipient, message)
+    chat_result()
+}
+
+// CHAT_SENDCLAN (5010): a line for one of the modern Clan channels. Chat type 3 with clan type
+// 0 is the player's own clan; any other clan type is sent on except 1 (Group Ironman, whose
+// server adds its own mark). Chat type 4 is the guest clan, sent as LISTENED_CLAN_TYPE.
+pub fn chat_sendclan(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Net, host.Log } fails { rs.cs2.Cs2Error } {
+    let message = vm.pop_string_text()?
+    let clan_type = vm.pop_int()?
+    let chat_type = vm.pop_int()?
+    if std.text.trim(message).len() == 0 { return chat_result() }
+    if chat_type == CLAN_CHAT_TYPE && clan_type >= 0 && clan_type != 1 {
+        app.send_clan_chat(message.clone(), clan_type)
+        app.var_manager.set_varc_string_text(335, "")
+    } else if chat_type == GUEST_CHAT_TYPE && clan_type == common.social.OWN_CLAN_TYPE {
+        app.send_clan_chat(message.clone(), common.social.LISTENED_CLAN_TYPE)
+        app.var_manager.set_varc_string_text(335, "")
+    }
+    chat_result()
+}
+
+pub fn chat_playername(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Log, host.Cache, host.Clock } fails { rs.cs2.Cs2Error } {
+    let script_id = vm.current_script_id
+    let name = app.resolve_chat_player_name(script_id)
+    vm.push_string(name)?
+    chat_result()
+}
+
+pub fn chat_getfilter_trade(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    vm.push_int(vm.trade_chat_mode)?
+    chat_result()
+}
+
+pub fn chat_gethistorylength(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    let typ = vm.pop_int()?
+    vm.push_int(app.chat_history.get_length(typ))?
+    chat_result()
+}
+
+pub fn chat_getnextuid(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    let current_uid = vm.pop_int()?
+    match app.chat_history.get_by_uid(current_uid) {
+        .Some(msg) => vm.push_int(app.chat_history.get_next_uid(msg.typ, current_uid))?,
+        .None => vm.push_int(-1)?,
+    }
+    chat_result()
+}
+
+pub fn chat_getprevuid(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    let current_uid = vm.pop_int()?
+    match app.chat_history.get_by_uid(current_uid) {
+        .Some(msg) => vm.push_int(app.chat_history.get_prev_uid(msg.typ, current_uid))?,
+        .None => vm.push_int(-1)?,
+    }
+    chat_result()
+}
+
+// DOCHEAT (5020): executes a cheat command. The CS2 script strips the :: prefix; the client
+// acts on its own commands first, then the line goes to the server with :: restored.
+pub fn docheat(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Net, host.Log } fails { rs.cs2.Cs2Error } {
+    let command = vm.pop_string_text()?
+    let trimmed = std.text.trim(command)
+    if trimmed.len() == 0 { return chat_result() }
+    run_client_command(mut app, trimmed)
+    app.send_chat("::${trimmed}", "public", 0)
+    chat_result()
+}
+
+pub fn chat_setmessagefilter(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    let filter = vm.pop_string_text()?
+    vm.message_filter = std.text.trim(std.text.lower(filter)).clone()
+    chat_result()
+}
+
+pub fn chat_getmessagefilter(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    vm.push_string(vm.message_filter.clone())?
+    chat_result()
+}
+
+pub fn writeconsole(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Log } fails { rs.cs2.Cs2Error } {
+    let text = vm.pop_string_text()?
+    app.write_console(text)
+    chat_result()
+}
+
+pub fn chat_settimestamps(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    vm.chat_timestamp_mode = vm.pop_int()?
+    chat_result()
+}
+
+pub fn chat_gettimestamps(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    vm.push_int(vm.chat_timestamp_mode)?
+    chat_result()
+}
+
+// CHAT_GETHISTORYEX_* (5030/5031): same pushes as the plain history ops in this client.
+pub fn chat_gethistoryex_bytypeandline(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    chat_gethistory_bytypeandline(mut app, mut vm, int_op, string_op)?
+}
+
+pub fn chat_gethistoryex_byuid(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    chat_gethistory_byuid(mut app, mut vm, int_op, string_op)?
+}
+
+/// Runs `opcode` if this module implements it; `None` otherwise.
+pub fn dispatch_chat_ops(mut app: game.App, mut vm: rs.cs2.Cs2Vm, opcode: i32, int_op: i32, string_op: Option<str>) -> Option<rs.cs2.HandlerResult> needs { host.Net, host.Log, host.Cache, host.Clock } fails { rs.cs2.Cs2Error } {
+    match opcode {
+        rs.cs2.opcodes.CHAT_GETFILTER_PUBLIC => .Some(chat_getfilter_public(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_SETFILTER => .Some(chat_setfilter(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_SENDABUSEREPORT => .Some(chat_sendabusereport(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_GETHISTORY_BYTYPEANDLINE => .Some(chat_gethistory_bytypeandline(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_GETHISTORY_BYUID => .Some(chat_gethistory_byuid(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_GETFILTER_PRIVATE => .Some(chat_getfilter_private(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_SENDPUBLIC => .Some(chat_sendpublic(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_SENDPRIVATE => .Some(chat_sendprivate(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_SENDCLAN => .Some(chat_sendclan(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_PLAYERNAME => .Some(chat_playername(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_GETFILTER_TRADE => .Some(chat_getfilter_trade(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_GETHISTORYLENGTH => .Some(chat_gethistorylength(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_GETNEXTUID => .Some(chat_getnextuid(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_GETPREVUID => .Some(chat_getprevuid(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.DOCHEAT => .Some(docheat(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_SETMESSAGEFILTER => .Some(chat_setmessagefilter(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_GETMESSAGEFILTER => .Some(chat_getmessagefilter(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.WRITECONSOLE => .Some(writeconsole(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_SETTIMESTAMPS => .Some(chat_settimestamps(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_GETTIMESTAMPS => .Some(chat_gettimestamps(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_GETHISTORYEX_BYTYPEANDLINE => .Some(chat_gethistoryex_bytypeandline(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.CHAT_GETHISTORYEX_BYUID => .Some(chat_gethistoryex_byuid(mut app, mut vm, int_op, string_op)?),
+        _ => .None,
+    }
+}

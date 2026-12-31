@@ -1,0 +1,305 @@
+// render/WorldEntityAnimator.ts: skeletal idle animation and placement
+// transforms for world entities (boats). Loader failures are swallowed
+// exactly as the TS try/catch does (the entity simply gets no animation).
+namespace render
+
+const WORLD_ENTITY_FLATTENED_LIFT: f64 = -1200.0 / 128.0
+const WORLD_ENTITY_FLATTENED_HEIGHT_SCALE: f64 = 0.01
+
+pub struct WorldEntityAnimState {
+    pub skeletal_seq: rs.model.skeletal.SkeletalSeq
+    pub skeletal_base: rs.model.skeletal.SkeletalBase
+    pub skeletal_start: i32
+    pub duration: i32
+    pub start_cycle: i32
+    pub root_transform: js.Mat4
+}
+
+pub struct WorldEntityAnimator {
+    priv world_entity_type_loader: Option<rs.config.worldentitytype.ArchiveWorldEntityTypeLoader>
+    priv seq_type_loader: Option<custom.animations.CustomSeqTypeLoader>
+    priv custom_anims: custom.animations.CustomAnimationRegistry = custom.animations.CustomAnimationRegistry.new()
+    priv sampled_anims: custom.animations.SampledAnimationRegistry = custom.animations.SampledAnimationRegistry.new()
+    priv skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader>
+    priv entities: std.Map<i32, WorldEntityAnimState> = std.Map.new()
+    // World-space placement of each moving entity's deck scene (tile units).
+    priv movement: std.Map<i32, js.Mat4> = std.Map.new()
+    // Each moving entity's hull centre in its own deck scene (tile units): x, 0, z.
+    priv centres: std.Map<i32, [f32; 3]> = std.Map.new()
+    // Bobbing and movement combined for the view-space shader uniform.
+    priv composed: std.Map<i32, js.Mat4> = std.Map.new()
+    // Boats drawn as a flat shape this frame.
+    priv flattened: std.Set<i32> = std.Set.new()
+    priv view_inverse: js.Mat4 = js.Mat4.create()
+    priv animated: js.Mat4 = js.Mat4.create()
+    priv scratch_centre: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+pub fn WorldEntityAnimator.new(move world_entity_type_loader: Option<rs.config.worldentitytype.ArchiveWorldEntityTypeLoader>, move seq_type_loader: Option<custom.animations.CustomSeqTypeLoader>, move custom_anims: custom.animations.CustomAnimationRegistry, move sampled_anims: custom.animations.SampledAnimationRegistry, move skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader>) -> WorldEntityAnimator {
+    WorldEntityAnimator {
+        world_entity_type_loader,
+        seq_type_loader,
+        custom_anims,
+        sampled_anims,
+        skeletal_seq_loader
+    }
+}
+
+/// Consumes the animator: releases the registry handles and the skeletal
+/// loader; the type loaders and animation state drop.
+pub fn WorldEntityAnimator.release(move a: WorldEntityAnimator) {
+    let WorldEntityAnimator { world_entity_type_loader, seq_type_loader, custom_anims, sampled_anims, skeletal_seq_loader, .. } = move a
+    match move world_entity_type_loader {
+        .Some(_) => {}
+        .None => {}
+    }
+    match move seq_type_loader {
+        .Some(_) => {}
+        .None => {}
+    }
+    custom.animations.CustomAnimationRegistry.release(move custom_anims)
+    custom.animations.SampledAnimationRegistry.release(move sampled_anims)
+    match move skeletal_seq_loader {
+        .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+        .None => {}
+    }
+}
+
+fn animator_load_entity_anim(mut a: WorldEntityAnimator, entity_index: i32, anim_id: i32, client_cycle: i32, keep_root: bool) needs { host.Cache, host.Log, host.Clock } {
+    let .Some(seq_loader) = a.seq_type_loader.clone() else { return }
+    let seq_type = match try seq_loader.load_cloned(a.custom_anims, a.sampled_anims, anim_id) {
+        .Ok(v) => v,
+        .Err(_) => return
+    }
+    if !seq_type.is_skeletal_seq() {
+        return
+    }
+    let .Some(skeletal_loader) = rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(a.skeletal_seq_loader) else { return }
+    let loaded_seq: Option<rs.model.skeletal.SkeletalSeq> = match try skeletal_loader.load(seq_type.skeletal_id) {
+        .Ok(.Some(v)) => .Some(v.to_owned()),
+        _ => .None,
+    }
+    rs.model.skeletal.SkeletalSeqLoader.release(move skeletal_loader)
+    let skeletal_seq = match loaded_seq {
+        .Some(v) => v,
+        .None => return,
+    }
+    let duration = seq_type.get_skeletal_duration()
+    if duration <= 0 {
+        return
+    }
+    let root_transform = if keep_root {
+        match a.entities.get_view(entity_index) {
+            .Some(existing) => existing.root_transform,
+            .None => js.Mat4.create()
+        }
+    } else {
+        js.Mat4.create()
+    }
+    a.entities.insert(entity_index, WorldEntityAnimState {
+        skeletal_base: skeletal_seq.skeletal_base.clone(),
+        skeletal_seq: move skeletal_seq,
+        skeletal_start: seq_type.skeletal_start,
+        duration,
+        start_cycle: client_cycle,
+        root_transform
+    })
+}
+
+pub fn WorldEntityAnimator.add_entity(mut a: WorldEntityAnimator, entity_index: i32, config_id: i32, client_cycle: i32) needs { host.Cache, host.Log, host.Clock } {
+    let .Some(we_loader) = a.world_entity_type_loader.clone() else { return }
+    if a.seq_type_loader.is_none() || a.skeletal_seq_loader.is_none() {
+        return
+    }
+    let we_type = match try we_loader.load_cloned(config_id) {
+        .Ok(v) => v,
+        .Err(_) => return
+    }
+    if we_type.idle_animation_id < 0 {
+        return
+    }
+    animator_load_entity_anim(mut a, entity_index, we_type.idle_animation_id, client_cycle, false)
+}
+
+/// Override the active animation for a world entity (sequence animation
+/// from mask update). Pass anim_id = -1 to revert to the config idle.
+pub fn WorldEntityAnimator.set_sequence_animation(mut a: WorldEntityAnimator, entity_index: i32, anim_id: i32, config_id: i32, client_cycle: i32) needs { host.Cache, host.Log, host.Clock } {
+    if anim_id < 0 {
+        a.entities.remove(entity_index)
+        a.add_entity(entity_index, config_id, client_cycle)
+        return
+    }
+    if a.seq_type_loader.is_none() || a.skeletal_seq_loader.is_none() {
+        return
+    }
+    animator_load_entity_anim(mut a, entity_index, anim_id, client_cycle, true)
+}
+
+pub fn WorldEntityAnimator.remove_entity(mut a: WorldEntityAnimator, entity_index: i32) {
+    a.entities.remove(entity_index)
+    a.movement.remove(entity_index)
+    a.centres.remove(entity_index)
+    a.composed.remove(entity_index)
+    let _ = a.flattened.remove(entity_index)
+}
+
+pub fn WorldEntityAnimator.clear(mut a: WorldEntityAnimator) {
+    a.entities.clear()
+    a.movement.clear()
+    a.centres.clear()
+    a.composed.clear()
+    a.flattened.clear()
+}
+
+/// Sets (or clears) where an entity's deck scene is placed in the world
+/// this frame. `centre_x`/`centre_z` are the hull centre in the deck
+/// scene, in tiles: the placement turns the deck about it, and so does
+/// the idle animation.
+pub fn WorldEntityAnimator.set_movement(mut a: WorldEntityAnimator, entity_index: i32, world_transform: Option<js.Mat4>, centre_x: Option<f64>, centre_z: Option<f64>) {
+    match world_transform.clone() {
+        .Some(transform) => {
+            a.movement.insert(entity_index, transform)
+            match (centre_x, centre_z) {
+                (.Some(cx), .Some(cz)) => {
+                    let centre = match a.centres.remove(entity_index) {
+                        .Some(existing) => existing,
+                        .None => [0.0f32, 0.0f32, 0.0f32]
+                    }
+                    let centre0 = [cx.to_f32(), centre[1], cz.to_f32()]
+                    a.centres.insert(entity_index, centre0)
+                }
+                _ => {
+                    let _ = a.centres.remove(entity_index)
+                }
+            }
+        }
+        .None => {
+            let _ = a.movement.remove(entity_index)
+            let _ = a.centres.remove(entity_index)
+            let _ = a.composed.remove(entity_index)
+        }
+    }
+}
+
+/// Whether the deck is squashed flat this frame (WorldEntity.flattened).
+pub fn WorldEntityAnimator.set_flattened(mut a: WorldEntityAnimator, entity_index: i32, flattened: bool) {
+    if flattened {
+        let _ = a.flattened.insert(entity_index)
+    } else {
+        let _ = a.flattened.remove(entity_index)
+    }
+}
+
+pub fn WorldEntityAnimator.get_movement(a: WorldEntityAnimator, entity_index: i32) -> Option<view js.Mat4> from { a } {
+    a.movement.get_view(entity_index)
+}
+
+pub fn WorldEntityAnimator.get_transform(a: WorldEntityAnimator, entity_index: i32) -> Option<js.Mat4> {
+    match a.composed.get_view(entity_index) {
+        .Some(m) => .Some(m.clone()),
+        .None => match a.entities.get_view(entity_index) {
+            .Some(state) => .Some(state.root_transform),
+            .None => .None
+        }
+    }
+}
+
+/// Rebuilds the shader transforms for the current camera. The shader
+/// applies u_worldEntityTransform after the view matrix, so a world-space
+/// placement M becomes V * M * V^-1 in view space. Call whenever the view
+/// matrix changes. The idle animation is part of the placement, as in
+/// OSRS: the deck is moved to its hull centre, animated there, then
+/// turned to its heading and put in the world.
+pub fn WorldEntityAnimator.compose(mut a: WorldEntityAnimator, view_matrix: js.Mat4) {
+    if a.movement.is_empty() {
+        return
+    }
+    let .Some(view_inverse) = js.Mat4.invert(view_matrix) else { return }
+    a.view_inverse = view_inverse
+    let ids: Vec<i32> = []
+    for entity_index in a.movement.keys() {
+        ids.push(entity_index)
+    }
+    for entity_index in ids.view_of() {
+        let .Some(world_view) = a.movement.get_view(entity_index) else { continue }
+        let world_transform = world_view.clone()
+        let bob: Option<js.Mat4> = match a.entities.get_view(entity_index) {
+            .Some(state) => .Some(state.root_transform),
+            .None => .None
+        }
+        let centre: Option<[f32; 3]> = match a.centres.get_view(entity_index) {
+            .Some(c) => .Some(c.clone()),
+            .None => .None
+        }
+        let flat = a.flattened.contains(entity_index)
+        let placement0 = world_transform
+        let use_animated = centre.is_some() && (bob.is_some() || flat)
+        if use_animated {
+            let c = match centre {
+                .Some(v) => v,
+                .None => [0.0f32, 0.0f32, 0.0f32]
+            }
+            let animated0 = js.Mat4.translate(world_transform, js.Vec3.from_values(c[0], c[1], c[2]))
+            let animated1 = match bob {
+                .Some(b) => js.Mat4.multiply(animated0, b),
+                .None => animated0
+            }
+            let animated2 = if flat {
+                js.Mat4.scale(animated1, js.Vec3.from_values(1.0, WORLD_ENTITY_FLATTENED_HEIGHT_SCALE.to_f32(), 1.0))
+            } else {
+                animated1
+            }
+            let animated3 = if flat {
+                js.Mat4.translate(animated2, js.Vec3.from_values(0.0, WORLD_ENTITY_FLATTENED_LIFT.to_f32(), 0.0))
+            } else {
+                animated2
+            }
+            let back = [-c[0], c[1], -c[2]]
+            let animated = js.Mat4.translate(animated3, js.Vec3.from_values(back[0], back[1], back[2]))
+            placement0 = js.Mat4 { m: animated.m }
+        }
+        let composed = js.Mat4.multiply(placement0, a.view_inverse)
+        let composed = js.Mat4.multiply(view_matrix, composed)
+        a.composed.insert(entity_index, composed)
+    }
+}
+
+pub fn WorldEntityAnimator.tick(mut a: WorldEntityAnimator, client_cycle: i32) {
+    let ids: Vec<i32> = []
+    for entity_index in a.entities.keys() {
+        ids.push(entity_index)
+    }
+    for entity_index in ids.view_of() {
+        let .Some(state) = a.entities.remove(entity_index) else { continue }
+        let elapsed = client_cycle - state.start_cycle
+        let frame_in_seq0 = elapsed % state.duration
+        let frame_in_seq = if frame_in_seq0 < 0 { frame_in_seq0 + state.duration } else { frame_in_seq0 }
+        let frame = state.skeletal_start + frame_in_seq
+        state.skeletal_base.update_anim_matrices(state.skeletal_seq, frame)
+        match state.skeletal_base.get_bone(0) {
+            .Some(bone) => {
+                let src = bone.anim_model_matrix.clone()
+                let dst0 = state.root_transform
+                dst0.m[0] = src.m[0]
+                dst0.m[1] = src.m[1]
+                dst0.m[2] = src.m[2]
+                dst0.m[3] = 0.0
+                dst0.m[4] = src.m[4]
+                dst0.m[5] = src.m[5]
+                dst0.m[6] = src.m[6]
+                dst0.m[7] = 0.0
+                dst0.m[8] = src.m[8]
+                dst0.m[9] = src.m[9]
+                dst0.m[10] = src.m[10]
+                dst0.m[11] = 0.0
+                dst0.m[12] = src.m[12] / 128.0
+                dst0.m[13] = -src.m[13] / 128.0
+                dst0.m[14] = src.m[14] / 128.0
+                dst0.m[15] = 1.0
+                state.root_transform = dst0
+            }
+            .None => {}
+        }
+        a.entities.insert(entity_index, move state)
+    }
+}

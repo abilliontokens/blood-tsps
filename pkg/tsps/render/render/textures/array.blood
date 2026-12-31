@@ -1,0 +1,236 @@
+// Port of render/render/textures/array.ts: the world texture array, its
+// filtering, per-texture uploads (with the gear mip chain) and deferred
+// mipmap regeneration. TS `host.x` is `r.x`; `host.osrsClient.x` is `app.x`
+// (second parameter). The world-texture preload runs as a worker job through
+// the pool (`preload_world_textures`/`take_preloaded_textures`, see
+// RenderDataWorkerPool); `poll_texture_preload` applies its result.
+namespace render.render.textures
+
+pub fn render.WebGLOsrsRenderer.init_texture_array(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { gl.Gl, host.Cache, host.Log, host.Clock, host.Jobs } {
+    match move r.texture_array {
+        .Some(tex) => {
+            let tex: picogl.Texture = tex
+            tex.delete(mut r.app.state)
+        }
+        .None => {}
+    }
+    r.loaded_texture_ids.clear()
+    r.texture_mipmaps_dirty = false
+    r.texture_mipmaps_dirty_updates = 0
+    r.texture_layer_count = r.texture_ids.len().to_i32() + 1
+    // Missing layers stay white until the worker or a map loads them.
+    let total: u64 = (r.texture_layer_count * render.TEXTURE_SIZE * render.TEXTURE_SIZE * 4).to_u64()
+    let pixels: Vec<u8> = Vec.filled(total, 255u8)
+    r.texture_array = .Some(r.app.create_texture_array_pico(.Some(picogl.TextureImage.U8(move pixels)), render.TEXTURE_SIZE, render.TEXTURE_SIZE, r.texture_layer_count, picogl.TextureOptions {}))
+    r.update_texture_filtering()
+    // Preload the SD world textures through the worker pool; gear textures
+    // arrive with their models instead.
+    let ids: Vec<i32> = []
+    for id in r.texture_ids.view_of() {
+        if id < custom.items.GEAR_TEXTURE_START {
+            ids.push(id)
+        }
+    }
+    r.texture_preload_job = 0
+    r.texture_preload_texture_id = match r.texture_array.clone() {
+        .Some(t) => t.texture,
+        .None => 0u32,
+    }
+    match move app.worker_pool {
+        .Some(pool) => {
+            let pool: game.worker.RenderDataWorkerPool = pool
+            let job: i32 = pool.preload_world_textures(ids, render.TEXTURE_SIZE)
+            app.worker_pool = .Some(pool)
+            r.texture_preload_job = job
+        }
+        .None => {
+            app.worker_pool = .None
+        }
+    }
+}
+
+/// Apply a finished world-texture preload, if the pool has it and the array
+/// it was started for is still the current one.
+pub fn render.WebGLOsrsRenderer.poll_texture_preload(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { gl.Gl, host.Clock, host.Jobs } {
+    if r.texture_preload_job == 0 {
+        return
+    }
+    let taken: Option<Vec<(i32, Vec<i32>)>> = .None
+    match move app.worker_pool {
+        .Some(pool) => {
+            let pool: game.worker.RenderDataWorkerPool = pool
+            taken = pool.take_preloaded_textures(r.texture_preload_job)
+            app.worker_pool = .Some(pool)
+        }
+        .None => {
+            app.worker_pool = .None
+            return
+        }
+    }
+    match taken {
+        .Some(textures) => {
+            r.texture_preload_job = 0
+            let current_id: u32 = match r.texture_array.clone() {
+                .Some(t) => t.texture,
+                .None => 0u32,
+            }
+            if current_id == r.texture_preload_texture_id {
+                r.update_texture_array(textures)
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn render.WebGLOsrsRenderer.update_texture_filtering(mut r: render.WebGLOsrsRenderer) needs { gl.Gl } {
+    let tex: picogl.Texture = match r.texture_array.clone() {
+        .Some(t) => t,
+        .None => return,
+    }
+    tex.bind(mut r.app.state, 0)
+    if r.texture_filter_mode == .Disabled {
+        gl.Gl.tex_parameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST.to_i32())
+        gl.Gl.tex_parameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST.to_i32())
+    } else if r.texture_filter_mode == .Bilinear {
+        gl.Gl.tex_parameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_NEAREST.to_i32())
+        gl.Gl.tex_parameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR.to_i32())
+    } else {
+        gl.Gl.tex_parameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR.to_i32())
+        gl.Gl.tex_parameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR.to_i32())
+    }
+    let max_anisotropy: i32 = std.num.min(render.get_max_anisotropy(r.texture_filter_mode), r.app.max_anisotropy)
+    gl.Gl.tex_parameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAX_ANISOTROPY_EXT, max_anisotropy)
+}
+
+pub fn render.WebGLOsrsRenderer.update_texture_array(mut r: render.WebGLOsrsRenderer, textures: Vec<(i32, Vec<i32>)>) needs { gl.Gl, host.Clock } {
+    let tex: picogl.Texture = match r.texture_array.clone() {
+        .Some(t) => t,
+        .None => return,
+    }
+    tex.bind(mut r.app.state, 0)
+    let updated_count: i32 = 0
+    for (id, pixels) in textures.view_of() {
+        if r.loaded_texture_ids.contains(id) {
+            continue
+        }
+        let index: i32 = match r.texture_id_index_map.get_cloned(id) {
+            .Some(v) => v,
+            .None => 0,
+        }
+        if index <= 0 {
+            // Unknown texture id for this array; skip to avoid overwriting the base white layer.
+            continue
+        }
+        if custom.items.is_gear_texture_id(id) {
+            upload_gear_texture_levels(index, pixels.clone())
+        } else {
+            upload_texture_level(index, 0, render.TEXTURE_SIZE, pixels.clone())
+            updated_count += 1
+        }
+        r.loaded_texture_ids.insert(id)
+    }
+    if updated_count > 0 {
+        // Mipmap generation for a large TEXTURE_2D_ARRAY is expensive and can stall hard.
+        // Defer it and amortize across frames while maps are streaming in.
+        r.texture_mipmaps_dirty = true
+        r.texture_mipmaps_dirty_at_ms = host.Clock.now_ms()
+        r.texture_mipmaps_dirty_updates += updated_count
+    }
+}
+
+/// One `texSubImage3D` level of a texture layer (the pixels are ARGB i32s
+/// uploaded as their little-endian bytes, as the original's Uint8Array view).
+fn upload_texture_level(layer: i32, level: i32, size: i32, pixels: Vec<i32>) needs { gl.Gl } {
+    let bytes: Vec<u8> = i32s_to_le_bytes(pixels.view_of())
+    gl.Gl.tex_sub_image_3d_u8(gl.TEXTURE_2D_ARRAY, level, 0, 0, layer, size, size, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes.view_of())
+}
+
+fn i32s_to_le_bytes(pixels: [i32]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for word in pixels {
+        let bits: u32 = word.to_u32()
+        bytes.push((bits & 0xffu32).to_u8())
+        bytes.push(((bits >> 8u32) & 0xffu32).to_u8())
+        bytes.push(((bits >> 16u32) & 0xffu32).to_u8())
+        bytes.push(((bits >> 24u32) & 0xffu32).to_u8())
+    }
+    bytes
+}
+
+/// Gear frames change independently of map streaming: build only this
+/// layer's mip chain by successive 2x2 averaging.
+fn upload_gear_texture_levels(layer: i32, pixels_in: Vec<i32>) needs { gl.Gl } {
+    let pixels: Vec<i32> = pixels_in.clone()
+    upload_texture_level(layer, 0, render.TEXTURE_SIZE, pixels.clone())
+    let size: i32 = render.TEXTURE_SIZE
+    let level: i32 = 1
+    while size > 1 {
+        let next_size: i32 = js.sar(size, 1)
+        let next: Vec<i32> = []
+        let n: u64 = 0
+        let total: u64 = (next_size * next_size).to_u64()
+        while n < total {
+            next.push(0)
+            n += 1
+        }
+        let y: i32 = 0
+        while y < next_size {
+            let x: i32 = 0
+            while x < next_size {
+                let offset: i32 = (y * size + x) * 2
+                let a: i32 = pixel_at(pixels.view_of(), offset)
+                let b: i32 = pixel_at(pixels.view_of(), offset + 1)
+                let c: i32 = pixel_at(pixels.view_of(), offset + size)
+                let d: i32 = pixel_at(pixels.view_of(), offset + size + 1)
+                let word: i32 = 0
+                let shift: i32 = 0
+                while shift < 32 {
+                    let sum: i32 = (js.ushr(a, shift) & 255) + (js.ushr(b, shift) & 255) + (js.ushr(c, shift) & 255) + (js.ushr(d, shift) & 255)
+                    word |= js.shl(js.sar(sum + 2, 2), shift)
+                    shift += 8
+                }
+                next[(y * next_size + x).to_u64()] = word
+                x += 1
+            }
+            y += 1
+        }
+        upload_texture_level(layer, level, next_size, next.clone())
+        pixels = next
+        size = next_size
+        level += 1
+    }
+}
+
+fn pixel_at(pixels: [i32], index: i32) -> i32 {
+    if index < 0 || index.to_u64() >= pixels.len() {
+        0
+    } else {
+        pixels[index.to_u64()]
+    }
+}
+
+pub fn render.WebGLOsrsRenderer.maybe_regenerate_texture_mipmaps(mut r: render.WebGLOsrsRenderer, now_ms: f64) needs { gl.Gl } {
+    if !r.texture_mipmaps_dirty || r.texture_array.is_none() {
+        return
+    }
+    // Keep pending uploads dirty in case filtering is enabled later.
+    if r.texture_filter_mode == .Disabled {
+        return
+    }
+    // Off-screen preloads can stay busy after the foreground scene and texture uploads settle.
+    let quiet_for_ms: f64 = now_ms - r.texture_mipmaps_dirty_at_ms
+    let since_last_gen_ms: f64 = now_ms - r.texture_mipmaps_last_gen_at_ms
+    let should_gen: bool = (quiet_for_ms > 250.0 && r.map_manager.is_scene_ready(r.stats.frame_count, r.instance_active)) || (since_last_gen_ms > 750.0 && r.texture_mipmaps_dirty_updates >= 8)
+    if !should_gen {
+        return
+    }
+    let tex: picogl.Texture = match r.texture_array.clone() {
+        .Some(t) => t,
+        .None => return,
+    }
+    tex.bind(mut r.app.state, 0)
+    gl.Gl.generate_mipmap(gl.TEXTURE_2D_ARRAY)
+    r.texture_mipmaps_dirty = false
+    r.texture_mipmaps_dirty_updates = 0
+    r.texture_mipmaps_last_gen_at_ms = now_ms
+}

@@ -1,0 +1,496 @@
+namespace ui.devoverlay
+
+/// One root to render this pass: its node (cloned from the manager / root computation) and the
+/// per-root render options derived from the shared base options.
+pub struct WidgetRenderEntry {
+    pub root_uid: i32,
+    pub root: widgets.WidgetNode,
+    pub opts: widgets.gl.widgets_gl.GLRenderOpts
+}
+
+pub struct SizeCacheEntry {
+    pub w: i32,
+    pub h: i32,
+    pub at: f64,
+    pub size_w: i32,
+    pub size_h: i32
+}
+
+/// Side-panel widgets the widget overlays anchor to: the fixed 317 side panels, the resizable
+/// side container and the modern side background. Overlays are drawn right after one of these
+/// is drawn, so later widgets (tooltips, menus) stay on top of them.
+pub fn widget_overlay_anchors() -> Vec<i32> {
+    [(548 << 16) | 80, (161 << 16) | 73, (164 << 16) | 70]
+}
+
+/// The widget HUD overlay: renders the widget roots into an offscreen GL canvas composited
+/// onto a transparent DOM canvas stacked over the scene canvas, draws the open context menu,
+/// the mouseover label and the trade-amount prompt, and feeds input to the widget click
+/// registry each frame.
+///
+/// The original reaches the whole client through its context getters; the trait's
+/// init/update/draw carry only a PicoGL app, so everything client-shaped arrives as owned
+/// state or snapshots: the factory host/metrics, the scene viewport rects, the CSS canvas
+/// size, camera/input snapshots and the minimap signature source are fields the wiring sets,
+/// and the per-frame work runs through `update_frame`/`draw_frame` in widgets_overlay_frame.blood,
+/// which take the `game.App` the widget-GL entry points thread. The trait `draw` snapshots
+/// the live client into the wiring fields (`sync_client_wiring`), builds the input snapshot
+/// from the InputManager, runs `draw_frame` for the real pass, and dispatches the returned
+/// input events (`dispatch_input_events`) — the manager's AnyOverlay::Widgets dispatch is
+/// the frame loop's PostPresent call, as in the original. Plugin overlays and
+/// the custom gameframe are dropped with the plugins: the only widget overlay left is the
+/// click cross, drawn before the menu. The frame recorder (`common/debug`, dropped) is gone;
+/// `fullReasons` collapses to the boolean it fed.
+/// Consumes the overlay: releases the widget host (if built); the rest
+/// drops.
+pub fn WidgetsOverlay.release(move o: WidgetsOverlay) {
+    match move o.host {
+        .Some(host) => {
+            widgets.gl.WidgetsOverlayHost.release(move host)
+        }
+        .None => {}
+    }
+}
+
+pub struct WidgetsOverlay {
+    pub enabled: bool = true,
+    pub width: i32,
+    pub height: i32,
+    pub has_scene_uniforms: bool = false,
+    /// The backend-neutral host the factory built (lazy item-icon/model renderers, metrics).
+    pub host: Option<widgets.gl.WidgetsOverlayHost> = .None,
+    /// This pass's render metrics, as the renderer's `computeUiRenderMetrics` reported them.
+    pub render_metrics: Option<widgets.gl.WidgetsOverlayRenderMetrics> = .None,
+    /// The renderer's UI render scale (device px per layout px), for overlay-drawn text.
+    pub ui_render_scale: f64 = 0.0,
+    /// Host canvas CSS size (0 = unknown: fall back to the buffer size) and DPR/touch flags
+    /// for the overlay render-size computation.
+    pub host_css_width: f64 = 0.0,
+    pub host_css_height: f64 = 0.0,
+    pub device_pixel_ratio: f64 = 1.0,
+    pub is_touch_device: bool = false,
+    pub is_mobile_mode: bool = false,
+    /// Wiring snapshots from the client: camera, input-adjacent flags, menu/mouseover/trade
+    /// state and the minimap signature source.
+    pub camera_yaw: i32 = 0,
+    pub camera_dragging: bool = false,
+    pub drag_source_widget: bool = false,
+    pub client_menu_open: bool = false,
+    pub show_mouse_over_text: bool = true,
+    pub mouse_over_text_disabled: bool = false,
+    pub menu_active_entries: Vec<ui.menu.SimpleMenuEntry> = [],
+    pub selected_item: bool = false,
+    pub selected_spell_name: str = "",
+    pub spell_selected: bool = false,
+    pub selected_spell_action_name: str = "",
+    pub trade_input_active: bool = false,
+    pub input_dialog_string: str = "",
+    pub minimap_source: Option<widgets.gl.MinimapSignatureSource> = .None,
+    pub font_generation: i32 = 0,
+    /// Fonts and inline images for text this overlay draws itself; text resolves
+    /// through `app.text_templates` at the call sites.
+    pub fonts: std.Map<i32, rs.font.BitmapFont> = std.Map.new(),
+    pub inline_images: std.Map<i32, widgets.components.InlineImage> = std.Map.new(),
+    /// The click cross, the only widget overlay left.
+    pub click_cross: ui.ClickCrossOverlay = ui.ClickCrossOverlay {},
+    pub menu_measure_cache: widgets.gl.MenuMeasureCache = widgets.gl.MenuMeasureCache.new(),
+    priv gl_renderer: Option<widgets.gl.GlRenderer> = .None,
+    priv ui_state: Option<widgets.gl.ui_input.UiState> = .None,
+    priv overlay_canvas: u32 = 0,
+    priv overlay_attached: bool = false,
+    priv overlay_scale_x: f64 = 1.0,
+    priv overlay_scale_y: f64 = 1.0,
+    priv widget_entries: Vec<WidgetRenderEntry> = [],
+    priv current_widget_overlays: Vec<ui.ClickCrossOverlay> = [],
+    priv has_current_overlays: bool = false,
+    priv current_before_menu_overlays: Vec<ui.ClickCrossOverlay> = [],
+    priv overlay_drawn_this_pass: bool = false,
+    priv anchor_drawn_this_pass: bool = false,
+    priv menu_overlay_drawn_this_pass: bool = false,
+    priv anchor_overlay_rects: Vec<DirtyRect> = [],
+    priv above_overlay_rects: Vec<DirtyRect> = [],
+    priv before_menu_overlay_rects: Vec<DirtyRect> = [],
+    priv before_menu_clip: Option<DirtyRect> = .None,
+    priv visible: std.Map<i32, bool> = std.Map.new(),
+    priv has_presented_frame: bool = false,
+    priv cached_base_opts: Option<widgets.gl.widgets_gl.GLRenderOpts> = .None,
+    priv last_root_signature: str = "",
+    priv root_set_changed: bool = true,
+    priv last_menu_visual_signature: str = "",
+    priv redraw_state: OverlayRedrawState = OverlayRedrawState {},
+    priv widget_overlay_rects: Vec<DirtyRect> = [],
+    priv below_widget_overlay_rects: Vec<DirtyRect> = [],
+    priv scene_clip: Option<DirtyRect> = .None,
+    priv scene_viewport_clip_rect: Option<SceneViewport> = .None,
+    priv scene_viewport_widget_rect: Option<SceneViewport> = .None,
+    priv menu_rects: Vec<DirtyRect> = [],
+    priv menu_sub_rect: Option<DirtyRect> = .None,
+    priv menu_needs_restore: bool = false,
+    priv last_trade_amount_signature: str = "",
+    priv last_mouseover_signature: str = "",
+    priv last_mouseover_rect: Option<DirtyRect> = .None,
+    priv last_hover_visual_widgets: Vec<i32> = [],
+    priv size_cache: Option<SizeCacheEntry> = .None,
+    priv last_draw_at: f64 = 0.0,
+    priv last_draw_mouse: i32 = 0,
+    priv next_hud_draw_at: f64 = 0.0,
+    priv last_hud_max_hz: f64 = 0.0,
+    priv resolution_w: i32 = 0,
+    priv resolution_h: i32 = 0,
+    priv text_context: widgets.components.TextDrawContext = widgets.components.TextDrawContext.new()
+}
+
+pub fn WidgetsOverlay.new(width: i32, height: i32, has_scene_uniforms: bool) -> WidgetsOverlay {
+    WidgetsOverlay { width, height, has_scene_uniforms }
+}
+
+/// The GL canvas where the click registry lives (0 when uninitialized).
+pub fn WidgetsOverlay.get_gl_canvas(o: WidgetsOverlay) -> u32 {
+    match o.gl_renderer {
+        .Some(glr) => glr.canvas,
+        .None => 0
+    }
+}
+
+/// HTTP completion for one URL texture load started by the widget texture
+/// cache: hand the bytes to the image decoder. Returns false when `req`
+/// is not a URL load this overlay started (the drain tries the next owner).
+pub fn WidgetsOverlay.url_http_done(mut o: WidgetsOverlay, req: i32, status: i32, bytes: [u8]) -> bool needs { host.Images } {
+    let taken_ui = move o.ui_state
+    match move taken_ui {
+        .Some(ui) => {
+            let ui = ui
+            let taken_tc = move ui.texture_cache
+            match move taken_tc {
+                .Some(tc) => {
+                    let tc = tc
+                    let claimed: bool = tc.has_url_load(req)
+                    if claimed {
+                        tc.url_http_done(req, status, bytes)
+                    }
+                    ui.texture_cache = .Some(tc)
+                    o.ui_state = .Some(move ui)
+                    claimed
+                }
+                .None => {
+                    ui.texture_cache = .None
+                    o.ui_state = .Some(move ui)
+                    false
+                }
+            }
+        }
+        .None => {
+            o.ui_state = .None
+            false
+        }
+    }
+}
+
+/// Image completion for one URL texture load: build the texture on this
+/// overlay's GL renderer. Returns false when `req` is not a URL load.
+pub fn WidgetsOverlay.url_image_done(mut o: WidgetsOverlay, req: i32, width: i32, height: i32, rgba: [u8]) -> bool needs { gl.Gl, host.Canvas2d } {
+    let taken_glr = move o.gl_renderer
+    match move taken_glr {
+        .Some(glr) => {
+            let glr = glr
+            let taken_ui = move o.ui_state
+            match move taken_ui {
+                .Some(ui) => {
+                    let ui = ui
+                    let taken_tc = move ui.texture_cache
+                    match move taken_tc {
+                        .Some(tc) => {
+                            let tc = tc
+                            let claimed: bool = tc.has_url_load(req)
+                            if claimed {
+                                tc.url_image_done(mut glr, req, width, height, rgba)
+                            }
+                            o.gl_renderer = .Some(move glr)
+                            ui.texture_cache = .Some(tc)
+                            o.ui_state = .Some(move ui)
+                            claimed
+                        }
+                        .None => {
+                            ui.texture_cache = .None
+                            o.ui_state = .Some(move ui)
+                            o.gl_renderer = .Some(move glr)
+                            false
+                        }
+                    }
+                }
+                .None => {
+                    o.ui_state = .None
+                    o.gl_renderer = .Some(move glr)
+                    false
+                }
+            }
+        }
+        .None => {
+            o.gl_renderer = .None
+            false
+        }
+    }
+}
+
+/// Sets one widget's visibility override for the render options' visible map.
+pub fn WidgetsOverlay.set_widget_visibility(mut o: WidgetsOverlay, uid: i32, visible: bool) {
+    o.visible.insert(uid, visible)
+}
+
+/// Drops every visibility override.
+pub fn WidgetsOverlay.clear_visibility(mut o: WidgetsOverlay) {
+    o.visible.clear()
+}
+
+/// Records the scene viewport clip rect the renderer reports this frame.
+pub fn WidgetsOverlay.set_scene_viewport_clip_rect(mut o: WidgetsOverlay, rect: SceneViewport) {
+    o.scene_viewport_clip_rect = .Some(rect)
+}
+
+/// Records the scene viewport widget rect the renderer reports this frame.
+pub fn WidgetsOverlay.set_scene_viewport_widget_rect(mut o: WidgetsOverlay, rect: SceneViewport) {
+    o.scene_viewport_widget_rect = .Some(rect)
+}
+
+pub fn WidgetsOverlay.reset_state(mut o: WidgetsOverlay) {
+    o.gl_renderer = .None
+    o.ui_state = .None
+    o.has_presented_frame = false
+    o.root_set_changed = true
+    o.last_root_signature = ""
+    o.widget_entries = []
+    o.current_widget_overlays = []
+    o.has_current_overlays = false
+    o.current_before_menu_overlays = []
+    o.overlay_drawn_this_pass = false
+    o.anchor_drawn_this_pass = false
+    o.menu_overlay_drawn_this_pass = false
+    o.widget_overlay_rects = []
+    o.anchor_overlay_rects = []
+    o.above_overlay_rects = []
+    o.before_menu_overlay_rects = []
+    o.below_widget_overlay_rects = []
+    o.scene_clip = .None
+    o.last_menu_visual_signature = ""
+    o.menu_rects = []
+    o.menu_sub_rect = .None
+    o.menu_needs_restore = false
+    o.last_trade_amount_signature = ""
+    o.last_mouseover_signature = ""
+    o.last_mouseover_rect = .None
+    o.last_hover_visual_widgets = []
+    o.before_menu_clip = .None
+    o.redraw_state = OverlayRedrawState {}
+}
+
+pub fn WidgetsOverlay.attach_overlay_canvas(mut o: WidgetsOverlay) needs { host.Canvas2d } {
+    if o.overlay_canvas == 0 || o.overlay_attached { return }
+    host.Canvas2d.attach(o.overlay_canvas)
+    o.overlay_attached = true
+}
+
+/// Clears the overlay canvas and hides it (the renderer calls this while the login screen or
+/// another full-screen surface replaces the HUD).
+pub fn WidgetsOverlay.clear_and_hide(mut o: WidgetsOverlay) needs { gl.Gl, host.Canvas2d } {
+    let taken = move o.gl_renderer
+    match move taken {
+        .Some(glr) => {
+            let glr = glr
+            glr.clear(0.0, 0.0, 0.0, 0.0)
+            o.gl_renderer = .Some(move glr)
+        }
+        .None => {
+            o.gl_renderer = .None
+        }
+    }
+    if o.overlay_canvas != 0 {
+        let w = host.Canvas2d.width(o.overlay_canvas)
+        let h = host.Canvas2d.height(o.overlay_canvas)
+        host.Canvas2d.clear_rect(o.overlay_canvas, 0.0, 0.0, w.to_f64(), h.to_f64())
+        host.Canvas2d.set_visible(o.overlay_canvas, false)
+    }
+    o.has_presented_frame = false
+}
+
+/// Detaches the widget UI from its GL renderer and drops the canvases (the original's
+/// `detachGLUI` path, for shutdown/rebuild).
+pub fn WidgetsOverlay.detach(mut o: WidgetsOverlay, mut app: game.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    match o.gl_renderer {
+        .Some(_glr) => {
+            match move o.ui_state {
+                .Some(ui) => {
+                    let ui = ui
+                    widgets.gl.detach_gl_ui(mut ui)
+                    o.ui_state = .Some(ui)
+                }
+                .None => { o.ui_state = .None }
+            }
+        }
+        .None => {}
+    }
+    if o.overlay_canvas != 0 {
+        host.Canvas2d.detach(o.overlay_canvas)
+        o.overlay_canvas = 0
+        o.overlay_attached = false
+    }
+    o.reset_state()
+}
+
+/// Rebuilds type-dependent widget models, including portraits already baked into textures,
+/// and drops every baked texture/model cache.
+pub fn WidgetsOverlay.invalidate_definition_caches(mut o: WidgetsOverlay, mut app: game.App) needs { gl.Gl } {
+    let taken_glr = move o.gl_renderer
+    match move taken_glr {
+        .Some(glr) => {
+            let taken_ui = move o.ui_state
+            match move taken_ui {
+                .Some(ui) => {
+                    let keys: Vec<str> = ui.model_render_cache.keys()
+                    for key in keys.view_of() {
+                        glr.delete_texture(key)
+                    }
+                    let uids: Vec<i32> = ui.animated_model_memo.keys()
+                    for uid in uids.view_of() {
+                        glr.delete_texture("wm:dyn:${uid}")
+                    }
+                    ui.model_render_cache.clear()
+                    ui.animated_model_memo.clear()
+                    o.ui_state = .Some(move ui)
+                }
+                .None => { o.ui_state = .None }
+            }
+            o.gl_renderer = .Some(move glr)
+        }
+        .None => { o.gl_renderer = .None }
+    }
+    app.widget_manager.invalidate_all()
+    o.has_presented_frame = false
+    o.root_set_changed = true
+}
+
+/// The centre of a widget in input (layout) coordinates, for click-target cleanup when
+/// interfaces close.
+pub fn WidgetsOverlay.get_widget_input_point(o: WidgetsOverlay, mut app: game.App, uid: i32) -> Option<(f64, f64)> {
+    let mgr = app.widget_manager.clone()
+    let node = match mgr.widget_cloned(uid) {
+        .Some(w) => w,
+        .None => return .None
+    }
+    let abs_x = match node.abs_x {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let abs_y = match node.abs_y {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let w: i32 = match node.abs_width {
+        .Some(v) => v,
+        .None => node.width
+    }
+    let h: i32 = match node.abs_height {
+        .Some(v) => v,
+        .None => node.height
+    }
+    .Some(((abs_x.to_f64() + w.to_f64() / 2.0) / o.overlay_scale_x, (abs_y.to_f64() + h.to_f64() / 2.0) / o.overlay_scale_y))
+}
+
+/// Device pixels per layout pixel for text this overlay draws itself. The overlay scale alone
+/// is 1 on desktop, so it does not account for HiDPI — the widget tree combines it with the
+/// renderer's scale; overlay-drawn text needs the same combination.
+pub fn WidgetsOverlay.get_overlay_text_scale(o: WidgetsOverlay) -> (f64, f64) {
+    let base: f64 = if o.ui_render_scale.is_finite() && o.ui_render_scale > 0.0 { o.ui_render_scale } else { 1.0 }
+    (base * o.overlay_scale_x, base * o.overlay_scale_y)
+}
+
+pub fn WidgetsOverlay.init(mut o: WidgetsOverlay, mut app: picogl.App, _scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        o.reset_state()
+        o.width = app.width
+        o.height = app.height
+        o.resolution_w = app.width
+        o.resolution_h = app.height
+        // Render widgets into a real transparent overlay canvas stacked above the scene
+        // canvas so we avoid re-uploading and re-compositing a full-screen widget texture.
+        o.overlay_canvas = host.Canvas2d.create(app.width, app.height)
+        o.overlay_attached = false
+        o.attach_overlay_canvas()
+        let render_canvas = host.Canvas2d.create(app.width, app.height)
+        let gl_renderer = widgets.gl.GlRenderer.new(render_canvas)
+        let ui = widgets.gl.ui_input.UiState.new(render_canvas, widgets.gl.ClipRect { x0: 0, y0: 0, x1: app.width, y1: app.height })
+        ui.widget_overlay_anchors = widget_overlay_anchors()
+        ui.draw_above_widgets = .AppDefault
+        ui.on_widget_action = .AppDefault
+        ui.bridge.set_menu_handler()
+        o.gl_renderer = .Some(gl_renderer)
+        o.ui_state = .Some(ui)
+        let (ow, oh) = o.compute_overlay_render_size()
+        let taken_glr = move o.gl_renderer
+        match move taken_glr {
+            .Some(glr) => {
+                let glr = glr
+                glr.resize(ow, oh)
+                o.gl_renderer = .Some(move glr)
+            }
+            .None => {
+                o.gl_renderer = .None
+            }
+        }
+        let taken_ui = move o.ui_state
+        match move taken_ui {
+            .Some(ui2) => {
+                let ui2 = ui2
+                ui2.full_clip = widgets.gl.ClipRect { x0: 0, y0: 0, x1: ow, y1: oh }
+                o.ui_state = .Some(move ui2)
+            }
+            .None => {
+                o.ui_state = .None
+            }
+        }
+    }
+
+impl ui.devoverlay.Overlay for WidgetsOverlay {
+    fn update(mut o: WidgetsOverlay, args: OverlayUpdateArgs) {
+        o.resolution_w = args.resolution.width
+        o.resolution_h = args.resolution.height
+        o.width = args.resolution.width
+        o.height = args.resolution.height
+    }
+
+}
+
+pub fn WidgetsOverlay.draw(mut o: WidgetsOverlay, mut app: picogl.App, mut game_app: game.App, mut _renderer: render.WebGLOsrsRenderer, phase: RenderPhase, _clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Log, host.Storage, host.Dom, host.Http, host.Net, host.Jobs, host.Audio, host.Random, host.Timer, host.Images } {
+        match phase {
+            .PostPresent => {}
+            _ => return
+        }
+        if !o.enabled {
+            o.clear_and_hide()
+            return
+        }
+        if o.gl_renderer.is_none() || o.ui_state.is_none() || o.overlay_canvas == 0 {
+            return
+        }
+        // The original reads the InputManager live each frame; snapshot it for the pass.
+        let input = widgets.gl.ui_input.UiInputSnapshot {
+            mouse_x: js.to_int32(game_app.input_manager.mouse_x),
+            mouse_y: js.to_int32(game_app.input_manager.mouse_y),
+            click_mode2: game_app.input_manager.click_mode2,
+            click_mode3: game_app.input_manager.click_mode3,
+            save_click_x: js.to_int32(game_app.input_manager.save_click_x),
+            save_click_y: js.to_int32(game_app.input_manager.save_click_y),
+            middle_click_x: js.to_int32(game_app.input_manager.middle_click_x),
+            middle_click_y: js.to_int32(game_app.input_manager.middle_click_y),
+            middle_click_sequence: game_app.input_manager.middle_click_sequence,
+        }
+        let events = o.draw_frame(mut game_app, input, phase)
+        o.dispatch_input_events(mut game_app, events)
+    }
+
+pub fn WidgetsOverlay.dispose(mut o: WidgetsOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        if o.overlay_canvas != 0 {
+            host.Canvas2d.detach(o.overlay_canvas)
+            o.overlay_canvas = 0
+            o.overlay_attached = false
+        }
+        o.reset_state()
+    }

@@ -1,0 +1,396 @@
+namespace rs.scene
+
+@derive(Copy, Eq, Show)
+pub enum LocLoadType { Models, NoModels }
+
+@derive(Copy, Eq, Show)
+pub struct TerrainOverride {
+    pub underlay: Option<i32> = .None,
+    pub overlay: Option<i32> = .None,
+    pub shape: Option<i32> = .None,
+    pub rotation: Option<i32> = .None,
+    pub render_flags: Option<i32> = .None,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct LocSpawnKey {
+    pub x: i32,
+    pub y: i32,
+    pub level: i32,
+    pub id: i32,
+    // rs.config.loctype.LocModelType.value(), carried as an int so the key needs no Hash on the enum.
+    pub type_value: i32,
+    pub rotation: i32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TerrainOverrideKey {
+    pub x: i32,
+    pub y: i32,
+    pub level: i32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct LocOverrideKey {
+    pub x: i32,
+    pub y: i32,
+    pub level: i32,
+    pub old_id: i32,
+    // matched rs.config.loctype.LocModelType.value(), or -1 for any type.
+    pub match_type_value: i32,
+}
+
+/// Builds scenes from cache map squares (and instance templates), from
+/// `rs/scene/SceneBuilder.ts`. The generator steps of the original are worker
+/// pacing only; the builds here run synchronously.
+pub struct SceneBuilder {
+    pub cache_info: rs.cache.CacheInfo,
+    pub map_file_loader: rs.map.MapFileLoader,
+    pub underlay_type_loader: rs.config.floortype.ArchiveUnderlayFloorTypeLoader,
+    pub overlay_type_loader: rs.config.floortype.ArchiveOverlayFloorTypeLoader,
+    pub loc_type_loader: rs.config.loctype.LocTypeLoader,
+    pub loc_model_loader: rs.config.loctype.LocModelLoader,
+    pub xteas_map: std.OrderedMap<i32, Vec<i32>>,
+    pub new_terrain_format: bool,
+    pub center_loc_height_with_size: bool,
+    // Dynamic loc overrides, keyed by scene tile, plane and matched loc id/type.
+    priv loc_overrides: std.OrderedMap<LocOverrideKey, LocOverride> = std.OrderedMap.new(),
+    // Dynamic loc spawns: locs not present in base map data (e.g. fires on empty ground).
+    priv loc_spawns: std.OrderedMap<LocSpawnKey, rs.config.loctype.LocModelType> = std.OrderedMap.new(),
+    priv terrain_overrides: std.OrderedMap<TerrainOverrideKey, TerrainOverride> = std.OrderedMap.new(),
+}
+
+/// Consumes the builder: releases the loc model loader's gear handle; the
+/// remaining loaders and maps drop.
+pub fn SceneBuilder.release(move b: SceneBuilder) {
+    rs.config.loctype.LocModelLoader.release(move b.loc_model_loader)
+}
+
+pub const BLEND_RADIUS: i32 = 5
+pub const WATER_OVERLAY_ID: i32 = 5
+
+pub const DISPLACEMENT_X: [i32; 4] = [1, 0, -1, 0]
+pub const DISPLACEMENT_Y: [i32; 4] = [0, -1, 0, 1]
+pub const DIAGONAL_DISPLACEMENT_X: [i32; 4] = [1, -1, -1, 1]
+pub const DIAGONAL_DISPLACEMENT_Y: [i32; 4] = [-1, -1, 1, 1]
+
+/// A copy of this builder for a second owner: sub-loaders cloned, the loc
+/// model loader duplicated.
+pub fn SceneBuilder.duplicate(b: SceneBuilder) -> SceneBuilder {
+    SceneBuilder {
+        cache_info: b.cache_info.clone(),
+        map_file_loader: b.map_file_loader.clone(),
+        underlay_type_loader: b.underlay_type_loader.clone(),
+        overlay_type_loader: b.overlay_type_loader.clone(),
+        loc_type_loader: b.loc_type_loader.clone(),
+        loc_model_loader: rs.config.loctype.LocModelLoader.duplicate(b.loc_model_loader),
+        xteas_map: b.xteas_map.clone(),
+        new_terrain_format: b.new_terrain_format,
+        center_loc_height_with_size: b.center_loc_height_with_size,
+        loc_overrides: b.loc_overrides.clone(),
+        loc_spawns: b.loc_spawns.clone(),
+        terrain_overrides: b.terrain_overrides.clone(),
+    }
+}
+
+pub fn SceneBuilder.new(move cache_info: rs.cache.CacheInfo, move map_file_loader: rs.map.MapFileLoader, move underlay_type_loader: rs.config.floortype.ArchiveUnderlayFloorTypeLoader, move overlay_type_loader: rs.config.floortype.ArchiveOverlayFloorTypeLoader, move loc_type_loader: rs.config.loctype.LocTypeLoader, move loc_model_loader: rs.config.loctype.LocModelLoader, move xteas_map: std.OrderedMap<i32, Vec<i32>>) -> SceneBuilder {
+    let new_terrain_format = cache_info.game == .Oldschool && cache_info.revision >= 209
+    let center_loc_height_with_size = cache_info.game == .Oldschool || cache_info.revision >= 465
+    SceneBuilder {
+        cache_info,
+        map_file_loader,
+        underlay_type_loader,
+        overlay_type_loader,
+        loc_type_loader,
+        loc_model_loader,
+        xteas_map,
+        new_terrain_format,
+        center_loc_height_with_size,
+    }
+}
+
+pub fn SceneBuilder.set_loc_override(mut b: SceneBuilder, x: i32, y: i32, level: i32, old_id: i32, new_id: i32, new_rotation: Option<i32>, move_to_x: Option<i32>, move_to_y: Option<i32>, seq_id: Option<i32>, seq_random_start: Option<bool>, match_type: Option<rs.config.loctype.LocModelType>, match_rotation: Option<i32>) needs { host.Log } {
+    let match_type_value = match match_type {
+        .Some(mt) => mt.value(),
+        .None => -1,
+    }
+    let key = LocOverrideKey { x, y, level, old_id, match_type_value }
+    b.loc_overrides.insert(key, LocOverride {
+        new_id,
+        new_rotation,
+        move_to_x,
+        move_to_y,
+        seq_id,
+        seq_random_start,
+        match_type,
+        match_rotation,
+    })
+    host.Log.line("[SceneBuilder] setLocOverride key=\"${x},${y},${level},${old_id}\" -> id ${new_id}")
+}
+
+pub fn SceneBuilder.clear_loc_overrides(mut b: SceneBuilder) {
+    b.loc_overrides = std.OrderedMap.new()
+}
+
+pub fn SceneBuilder.set_loc_spawn(mut b: SceneBuilder, x: i32, y: i32, level: i32, id: i32, type_: rs.config.loctype.LocModelType, rotation: i32) {
+    let key = LocSpawnKey { x, y, level, id, type_value: type_.value(), rotation: rotation & 3 }
+    b.loc_spawns.insert(key, type_)
+}
+
+pub fn SceneBuilder.clear_loc_spawns(mut b: SceneBuilder) {
+    b.loc_spawns = std.OrderedMap.new()
+}
+
+pub fn SceneBuilder.set_terrain_override(mut b: SceneBuilder, x: i32, y: i32, level: i32, override_: TerrainOverride) {
+    let key = TerrainOverrideKey { x, y, level }
+    b.terrain_overrides.insert(key, override_)
+}
+
+pub fn SceneBuilder.clear_terrain_overrides(mut b: SceneBuilder) {
+    b.terrain_overrides = std.OrderedMap.new()
+}
+
+pub fn SceneBuilder.fill_empty_terrain(info: rs.cache.CacheInfo) -> bool {
+    info.game == .Runescape && info.revision <= 225
+}
+
+pub fn SceneBuilder.get_terrain_data(b: SceneBuilder, map_x: i32, map_y: i32) -> Option<Vec<u8>> needs { host.Cache } fails { rs.cache.CacheError } {
+    b.map_file_loader.get_terrain_data(map_x, map_y, b.xteas_map)?
+}
+
+pub fn SceneBuilder.get_loc_data(b: SceneBuilder, map_x: i32, map_y: i32) -> Option<Vec<u8>> needs { host.Cache } fails { rs.cache.CacheError } {
+    b.map_file_loader.get_loc_data(map_x, map_y, b.xteas_map)?
+}
+
+// A bridge tile (flag 0x2 on plane 1) is drawn a plane down, so the server (as OSRS) addresses
+// its locs one plane lower than the map stores them: the Motherlode Mine's upper level is on
+// plane 0 to the server and plane 1 in the map.
+priv fn is_bridge(scene: Scene, x: i32, y: i32) -> bool {
+    if x < 0 || x >= scene.size_x || y < 0 || y >= scene.size_y { return false }
+    scene.tile_render_flags[1u64][x.to_u64()][y.to_u64()] & 2 == 2
+}
+
+/// The server's plane for a loc the map stores on `level`.
+priv fn server_level(scene: Scene, x: i32, y: i32, level: i32) -> i32 {
+    if level > 0 && is_bridge(scene, x, y) { level - 1 } else { level }
+}
+
+/// The map plane of a loc the server spawns on `level`.
+priv fn map_level(scene: Scene, x: i32, y: i32, level: i32) -> i32 {
+    if level < scene.levels - 1 && is_bridge(scene, x, y) { level + 1 } else { level }
+}
+
+priv fn get_loc_override(b: SceneBuilder, x: i32, y: i32, level: i32, id: i32, type_: rs.config.loctype.LocModelType, rotation: i32) -> Option<LocOverride> {
+    if b.loc_overrides.len() == 0 { return .None }
+    let old_ids: [i32; 2] = [id, -1]
+    for old_id in old_ids {
+        let plain = LocOverrideKey { x, y, level, old_id, match_type_value: -1 }
+        let typed = LocOverrideKey { x, y, level, old_id, match_type_value: type_.value() }
+        let candidates: [LocOverrideKey; 2] = [typed, plain]
+        for key in candidates {
+            match b.loc_overrides.get_cloned(key) {
+                .Some(override_) => {
+                    let type_ok = match override_.match_type {
+                        .Some(mt) => mt == type_,
+                        .None => true,
+                    }
+                    let rotation_ok = match override_.match_rotation {
+                        .Some(mr) => mr & 3 == rotation & 3,
+                        .None => true,
+                    }
+                    if type_ok && rotation_ok { return .Some(override_) }
+                },
+                .None => {},
+            }
+        }
+    }
+    .None
+}
+
+pub fn SceneBuilder.build_scene(mut b: SceneBuilder, base_x: i32, base_y: i32, size_x: i32, size_y: i32, smooth_underlays: bool, loc_load_type: LocLoadType, palette: rs.util.Palette) -> Scene needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    let scene = Scene.new(MAX_LEVELS, size_x, size_y)
+
+    let map_start_x = floor_div(base_x, MAP_SQUARE_SIZE)
+    let map_start_y = floor_div(base_y, MAP_SQUARE_SIZE)
+    let map_end_x = ceil_div(base_x + size_x, MAP_SQUARE_SIZE)
+    let map_end_y = ceil_div(base_y + size_y, MAP_SQUARE_SIZE)
+
+    let empty_terrain_ids: std.Set<i32> = std.Set.new()
+
+    let mx: i32 = map_start_x
+    while mx < map_end_x {
+        let my: i32 = map_start_y
+        while my < map_end_y {
+            match b.get_terrain_data(mx, my)? {
+                .Some(terrain_data) => {
+                    let offset_x = mx * MAP_SQUARE_SIZE - base_x
+                    let offset_y = my * MAP_SQUARE_SIZE - base_y
+                    b.decode_terrain(mut scene, move terrain_data, offset_x, offset_y, base_x, base_y, mx, my)?
+                },
+                .None => {
+                    empty_terrain_ids.insert(rs.map.get_map_square_id(mx, my))
+                },
+            }
+            my += 1
+        }
+        mx += 1
+    }
+
+    let mx2: i32 = map_start_x
+    while mx2 < map_end_x {
+        let my2: i32 = map_start_y
+        while my2 < map_end_y {
+            if empty_terrain_ids.contains(rs.map.get_map_square_id(mx2, my2)) {
+                let end_x = (mx2 + 1) * MAP_SQUARE_SIZE
+                let end_y = (my2 + 1) * MAP_SQUARE_SIZE
+                let offset_x = mx2 * MAP_SQUARE_SIZE - base_x
+                let offset_y = my2 * MAP_SQUARE_SIZE - base_y
+                let tile_x = if offset_x < 0 { 0 } else { offset_x }
+                let tile_y = if offset_y < 0 { 0 } else { offset_y }
+                let empty_size_x = end_x - base_x - tile_x
+                let empty_size_y = end_y - base_y - tile_y
+                let level: i32 = 0
+                while level < scene.levels {
+                    b.load_empty_terrain(mut scene, level, tile_x, tile_y, empty_size_x, empty_size_y)
+                    level += 1
+                }
+            }
+            my2 += 1
+        }
+        mx2 += 1
+    }
+
+    let mx3: i32 = map_start_x
+    while mx3 < map_end_x {
+        let my3: i32 = map_start_y
+        while my3 < map_end_y {
+            match b.get_loc_data(mx3, my3)? {
+                .Some(loc_data) => {
+                    let offset_x = mx3 * MAP_SQUARE_SIZE - base_x
+                    let offset_y = my3 * MAP_SQUARE_SIZE - base_y
+                    b.decode_locs(mut scene, move loc_data, offset_x, offset_y, loc_load_type)?
+                },
+                .None => {},
+            }
+            my3 += 1
+        }
+        mx3 += 1
+    }
+
+    b.apply_terrain_overrides(mut scene)
+    b.add_tile_models(mut scene, smooth_underlays, palette)?
+    scene.set_tile_min_levels()
+
+    // Set floor collision BEFORE bridge demotion (matches OSRS client order).
+    b.set_floor_collision(mut scene)
+
+    // Merge neighbouring scenery on its original planes before bridge columns move.
+    if loc_load_type == .Models {
+        scene.light(b.loc_model_loader.texture_loader, -50, -10, -50)?
+    }
+
+    // Retain the original base tile below the demoted bridge for roof/bridge culling.
+    scene.apply_bridge_links()
+    scene.set_tile_min_levels()
+
+    scene
+}
+
+priv fn floor_div(a: i32, b: i32) -> i32 {
+    let q = a / b
+    if a % b != 0 && a < 0 { q - 1 } else { q }
+}
+
+priv fn ceil_div(a: i32, b: i32) -> i32 {
+    let q = a / b
+    if a % b != 0 && a > 0 { q + 1 } else { q }
+}
+
+pub fn SceneBuilder.apply_terrain_overrides(mut b: SceneBuilder, mut scene: Scene) {
+    if b.terrain_overrides.len() == 0 { return }
+    for (key, override_) in b.terrain_overrides.entries() {
+        let x = key.x
+        let y = key.y
+        let level = key.level
+        if !scene.is_within_bounds(level, x, y) { continue }
+        match override_.underlay {
+            .Some(v) => scene.tile_underlays[level.to_u64()][x.to_u64()][y.to_u64()] = if v < 0 { 0u16 } else { v.to_u16() },
+            .None => {},
+        }
+        match override_.overlay {
+            .Some(v) => scene.tile_overlays[level.to_u64()][x.to_u64()][y.to_u64()] = v.to_i16(),
+            .None => {},
+        }
+        match override_.shape {
+            .Some(v) => scene.tile_shapes[level.to_u64()][x.to_u64()][y.to_u64()] = (if v < 0 { 0 } else { v }).to_u8(),
+            .None => {},
+        }
+        match override_.rotation {
+            .Some(v) => scene.tile_rotations[level.to_u64()][x.to_u64()][y.to_u64()] = (v & 3).to_u8(),
+            .None => {},
+        }
+        match override_.render_flags {
+            .Some(v) => scene.tile_render_flags[level.to_u64()][x.to_u64()][y.to_u64()] = (v & 0xff).to_u8(),
+            .None => {},
+        }
+    }
+}
+
+pub fn SceneBuilder.load_empty_terrain(mut b: SceneBuilder, mut scene: Scene, level: i32, tile_x: i32, tile_y: i32, size_x: i32, size_y: i32) {
+    let fill_empty = SceneBuilder.fill_empty_terrain(b.cache_info)
+    let ty: i32 = tile_y
+    while ty < tile_y + size_y {
+        let tx: i32 = tile_x
+        while tx < tile_x + size_x {
+            if tx >= 0 && tx < scene.size_x && ty >= 0 && ty < scene.size_y {
+                if level == 0 {
+                    scene.tile_heights[level.to_u64()][tx.to_u64()][ty.to_u64()] = 0
+                    if fill_empty {
+                        scene.tile_overlays[level.to_u64()][tx.to_u64()][ty.to_u64()] = (WATER_OVERLAY_ID + 1).to_i16()
+                    }
+                } else {
+                    scene.tile_heights[level.to_u64()][tx.to_u64()][ty.to_u64()] = scene.tile_heights[(level - 1).to_u64()][tx.to_u64()][ty.to_u64()] - UNITS_LEVEL_HEIGHT
+                }
+            }
+            tx += 1
+        }
+        ty += 1
+    }
+    if tile_x > 0 && scene.size_x > tile_x {
+        let ty2: i32 = tile_y + 1
+        while ty2 < tile_y + size_y {
+            if ty2 >= 0 && ty2 < scene.size_y {
+                scene.tile_heights[level.to_u64()][tile_x.to_u64()][ty2.to_u64()] = scene.tile_heights[level.to_u64()][(tile_x - 1).to_u64()][ty2.to_u64()]
+            }
+            ty2 += 1
+        }
+    }
+    if tile_y > 0 && scene.size_y > tile_y {
+        let tx2: i32 = tile_x + 1
+        while tx2 < tile_x + size_x {
+            if tx2 >= 0 && tx2 < scene.size_x {
+                scene.tile_heights[level.to_u64()][tx2.to_u64()][tile_y.to_u64()] = scene.tile_heights[level.to_u64()][tx2.to_u64()][(tile_y - 1).to_u64()]
+            }
+            tx2 += 1
+        }
+    }
+    if tile_x >= 0 && tile_y >= 0 && tile_x < scene.size_x && tile_y < scene.size_y {
+        if level != 0 {
+            if tile_x > 0 && scene.tile_heights[level.to_u64()][(tile_x - 1).to_u64()][tile_y.to_u64()] != scene.tile_heights[(level - 1).to_u64()][(tile_x - 1).to_u64()][tile_y.to_u64()] {
+                scene.tile_heights[level.to_u64()][tile_x.to_u64()][tile_y.to_u64()] = scene.tile_heights[level.to_u64()][(tile_x - 1).to_u64()][tile_y.to_u64()]
+            } else if tile_y <= 0 || scene.tile_heights[level.to_u64()][tile_x.to_u64()][(tile_y - 1).to_u64()] == scene.tile_heights[(level - 1).to_u64()][tile_x.to_u64()][(tile_y - 1).to_u64()] {
+                if tile_x > 0 && tile_y > 0 && scene.tile_heights[level.to_u64()][(tile_x - 1).to_u64()][(tile_y - 1).to_u64()] != scene.tile_heights[(level - 1).to_u64()][(tile_x - 1).to_u64()][(tile_y - 1).to_u64()] {
+                    scene.tile_heights[level.to_u64()][tile_x.to_u64()][tile_y.to_u64()] = scene.tile_heights[level.to_u64()][(tile_x - 1).to_u64()][(tile_y - 1).to_u64()]
+                }
+            } else {
+                scene.tile_heights[level.to_u64()][tile_x.to_u64()][tile_y.to_u64()] = scene.tile_heights[level.to_u64()][tile_x.to_u64()][(tile_y - 1).to_u64()]
+            }
+        } else if tile_x > 0 && scene.tile_heights[level.to_u64()][(tile_x - 1).to_u64()][tile_y.to_u64()] != 0 {
+            scene.tile_heights[level.to_u64()][tile_x.to_u64()][tile_y.to_u64()] = scene.tile_heights[level.to_u64()][(tile_x - 1).to_u64()][tile_y.to_u64()]
+        } else if tile_y > 0 && scene.tile_heights[level.to_u64()][tile_x.to_u64()][(tile_y - 1).to_u64()] != 0 {
+            scene.tile_heights[level.to_u64()][tile_x.to_u64()][tile_y.to_u64()] = scene.tile_heights[level.to_u64()][tile_x.to_u64()][(tile_y - 1).to_u64()]
+        } else if tile_x > 0 && tile_y > 0 && scene.tile_heights[level.to_u64()][(tile_x - 1).to_u64()][(tile_y - 1).to_u64()] != 0 {
+            scene.tile_heights[level.to_u64()][tile_x.to_u64()][tile_y.to_u64()] = scene.tile_heights[level.to_u64()][(tile_x - 1).to_u64()][(tile_y - 1).to_u64()]
+        }
+    }
+}

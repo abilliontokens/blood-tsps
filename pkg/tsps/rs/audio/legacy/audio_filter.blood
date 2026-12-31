@@ -1,0 +1,183 @@
+namespace rs.audio.legacy
+
+/// Legacy biquad audio filter for synthesized sound effects. The original's
+/// static scratch/coefficient arrays are instance fields here (one filter is
+/// in use at a time when coefficients are read, as in the original). Flat
+/// storage: pole/zero coeffs are `[dir][which][pair]` at `(dir*2+which)*4+pair`,
+/// temp/coeffs are `[dir][i]` at `dir*8+i`.
+pub struct AudioFilter {
+    pub pairs: Vec<i32> = [0, 0],
+    priv pole_coeffs: Vec<i32> = [],
+    priv zero_coeffs: Vec<i32> = [],
+    priv gain_db: Vec<i32> = [0, 0],
+    priv temp: Vec<f32> = [],
+    priv coeffs: Vec<i32> = [],
+    priv forward_multiplier: i32 = 0,
+    priv forward_scale: f64 = 0.0
+}
+
+/// A filter with zeroed coefficient storage (2 directions x 2 ends x 4 pairs).
+pub fn AudioFilter.new() -> AudioFilter {
+    AudioFilter {
+        pole_coeffs: Vec.filled(16, 0),
+        zero_coeffs: Vec.filled(16, 0),
+        temp: Vec.filled(16, 0.0),
+        coeffs: Vec.filled(16, 0),
+    }
+}
+
+priv fn coeff_at(coeffs: [i32], idx: i32) -> i32 {
+    if idx < 0 || idx.to_u64() >= coeffs.len() { 0 } else { coeffs[idx.to_u64()] }
+}
+
+priv fn set_coeff(mut coeffs: [i32], idx: i32, value: i32) {
+    if idx >= 0 && idx.to_u64() < coeffs.len() {
+        coeffs[idx.to_u64()] = value
+    }
+}
+
+priv fn temp_at(f: AudioFilter, idx: i32) -> f64 {
+    if idx < 0 || idx.to_u64() >= f.temp.len() { 0.0 } else { f.temp[idx.to_u64()].to_f64() }
+}
+
+priv fn set_temp(mut f: AudioFilter, idx: i32, value: f64) {
+    if idx >= 0 && idx.to_u64() < f.temp.len() {
+        f.temp[idx.to_u64()] = value.to_f32()
+    }
+}
+
+/// Computes fixed-point coefficients for `direction` at envelope `blend`
+/// (0..1 as a JS number). Returns the coefficient count (pairs*2), 0 when
+/// the direction has no pairs. The temp scratch is Float32Array storage:
+/// every store rounds to f32, as the original.
+pub fn AudioFilter.compute(mut f: AudioFilter, direction: i32, blend: f64) -> i32 {
+    if direction == 0 {
+        let value = (f.gain_db[0].to_f64() + (f.gain_db[1].to_f64() - f.gain_db[0].to_f64()) * blend) * 0.0030517578
+        let tenth: f64 = 0.1
+        f.forward_scale = tenth.pow(value / 20.0)
+        f.forward_multiplier = js.to_int32(f.forward_scale * 65536.0)
+    }
+    if direction < 0 || direction > 1 { return 0 }
+    if f.pairs[direction.to_u64()] == 0 { return 0 }
+    let base = direction * 8
+    let var3 = f.get_zero_magnitude(direction, 0, blend) * 1.0
+    let pole_cos = f.get_pole_frequency(direction, 0, blend).cos()
+    set_temp(mut f, base, -2.0 * var3 * pole_cos)
+    set_temp(mut f, base + 1, var3 * var3)
+    let pair: i32 = 1
+    while pair < f.pairs[direction.to_u64()] {
+        var3 = f.get_zero_magnitude(direction, pair, blend)
+        let var5 = -2.0 * var3 * f.get_pole_frequency(direction, pair, blend).cos()
+        let var6 = var3 * var3
+        let idx = pair * 2
+        let temp_next = temp_at(f, base + idx - 1) * var6
+        set_temp(mut f, base + idx + 1, temp_next)
+        let temp_cur = temp_at(f, base + idx - 1) * var5 + temp_at(f, base + idx - 2) * var6
+        set_temp(mut f, base + idx, temp_cur)
+        let i = idx - 1
+        while i >= 2 {
+            let temp_sum = temp_at(f, base + i) + temp_at(f, base + i - 1) * var5 + temp_at(f, base + i - 2) * var6
+            set_temp(mut f, base + i, temp_sum)
+            i -= 1
+        }
+        let temp_first = temp_at(f, base + 1) + temp_at(f, base) * var5 + var6
+        set_temp(mut f, base + 1, temp_first)
+        let temp_base = temp_at(f, base) + var5
+        set_temp(mut f, base, temp_base)
+        pair += 1
+    }
+    if direction == 0 {
+        let i: i32 = 0
+        while i < f.pairs[0] * 2 {
+            let temp_scaled = temp_at(f, i) * f.forward_scale
+            set_temp(mut f, i, temp_scaled)
+            i += 1
+        }
+    }
+    let ci: i32 = 0
+    while ci < f.pairs[direction.to_u64()] * 2 {
+        let coeff_value = js.to_int32(temp_at(f, base + ci) * 65536.0)
+        set_coeff(mut f.coeffs, base + ci, coeff_value)
+        ci += 1
+    }
+    f.pairs[direction.to_u64()] * 2
+}
+
+/// Decodes the filter from the effect stream; when the ends differ it also
+/// decodes the blending envelope's segments.
+pub fn AudioFilter.decode(mut f: AudioFilter, mut buffer: rs.io.ByteBuffer, mut envelope: SoundEnvelope) -> () fails { rs.io.DataError } {
+    let combined = buffer.read_unsigned_byte()?
+    f.pairs[0] = combined >> 4
+    f.pairs[1] = combined & 15
+    if combined == 0 {
+        f.gain_db[0] = 0
+        f.gain_db[1] = 0
+        return
+    }
+    f.gain_db[0] = buffer.read_unsigned_short()?
+    f.gain_db[1] = buffer.read_unsigned_short()?
+    let flags = buffer.read_unsigned_byte()?
+    let dir: i32 = 0
+    while dir < 2 {
+        let pair: i32 = 0
+        while pair < f.pairs[dir.to_u64()] {
+            set_coeff(mut f.pole_coeffs, (dir * 2) * 4 + pair, buffer.read_unsigned_short()?)
+            set_coeff(mut f.zero_coeffs, (dir * 2) * 4 + pair, buffer.read_unsigned_short()?)
+            pair += 1
+        }
+        dir += 1
+    }
+    let dir2: i32 = 0
+    while dir2 < 2 {
+        let pair: i32 = 0
+        while pair < f.pairs[dir2.to_u64()] {
+            if (flags & (1 << (dir2 * 4 + pair))) != 0 {
+                set_coeff(mut f.pole_coeffs, (dir2 * 2 + 1) * 4 + pair, buffer.read_unsigned_short()?)
+                set_coeff(mut f.zero_coeffs, (dir2 * 2 + 1) * 4 + pair, buffer.read_unsigned_short()?)
+            } else {
+                let pole_copy = coeff_at(f.pole_coeffs.view_of(), (dir2 * 2) * 4 + pair)
+                set_coeff(mut f.pole_coeffs, (dir2 * 2 + 1) * 4 + pair, pole_copy)
+                let zero_copy = coeff_at(f.zero_coeffs.view_of(), (dir2 * 2) * 4 + pair)
+                set_coeff(mut f.zero_coeffs, (dir2 * 2 + 1) * 4 + pair, zero_copy)
+            }
+            pair += 1
+        }
+        dir2 += 1
+    }
+    if flags != 0 || f.gain_db[0] != f.gain_db[1] {
+        envelope.decode_segments(mut buffer)?
+    }
+}
+
+/// The original's static `normalize`: midi-ish note value to radians.
+pub fn AudioFilter.normalize(value: f64) -> f64 {
+    let two: f64 = 2.0
+    let hz = 32.703197 * two.pow(value)
+    hz * 3.141592653589793 / 11025.0
+}
+
+priv fn AudioFilter.get_zero_magnitude(f: AudioFilter, dir: i32, pair: i32, blend: f64) -> f64 {
+    let p0 = coeff_at(f.zero_coeffs.view_of(), (dir * 2) * 4 + pair).to_f64()
+    let p1 = coeff_at(f.zero_coeffs.view_of(), (dir * 2 + 1) * 4 + pair).to_f64()
+    let value = (p0 + (p1 - p0) * blend) * 0.0015258789
+    let ten: f64 = 10.0
+    1.0 - ten.pow(-value / 20.0)
+}
+
+priv fn AudioFilter.get_pole_frequency(f: AudioFilter, dir: i32, pair: i32, blend: f64) -> f64 {
+    let p0 = coeff_at(f.pole_coeffs.view_of(), (dir * 2) * 4 + pair).to_f64()
+    let p1 = coeff_at(f.pole_coeffs.view_of(), (dir * 2 + 1) * 4 + pair).to_f64()
+    let value = (p0 + (p1 - p0) * blend) * 1.2207031e-4
+    AudioFilter.normalize(value)
+}
+
+/// The computed coefficients for a direction (the TS static accessor).
+pub fn AudioFilter.get_coefficients(f: AudioFilter, direction: i32) -> [i32] from { f } {
+    let base: i32 = if direction == 1 { 8 } else { 0 }
+    f.coeffs[base.to_u64()..(base + 8).to_u64()]
+}
+
+/// The forward gain multiplier from the last direction-0 compute.
+pub fn AudioFilter.get_forward_multiplier(f: AudioFilter) -> i32 {
+    f.forward_multiplier
+}

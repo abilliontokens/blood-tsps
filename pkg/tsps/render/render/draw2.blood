@@ -1,0 +1,477 @@
+// Port of render/render/draw2.ts: the pooled actor-data texture upload, the
+// draw-call helpers with roof-plane and scenery culling, and the per-frame
+// render-distance / overlay-entry resolvers. Methods on
+// render.WebGLOsrsRenderer (TS `host.`); `host.osrsClient.*` becomes `app.*`.
+// HD branches (HD scenery pass matching, HD terrain-gap fill) are dropped
+// with HD; the gear-visual update for custom items is kept.
+namespace render
+
+/// Wrapping checksum step (`checksum * 31 + v | 0` in TS).
+@overflow(wrap)
+priv fn checksum_step(checksum: i32, v: i32) -> i32 {
+    checksum * 31 + v
+}
+
+/// TS updateActorDataTexture. Returns 0 as in the original.
+pub fn WebGLOsrsRenderer.update_actor_data_texture(mut r: render.WebGLOsrsRenderer) -> i32 needs { gl.Gl } {
+    let tex_width: i32 = 16
+    // 2 texels per actor (position + HSL override data).
+    let texel_count: i32 = r.actor_render_count * 2
+    let tex_height: i32 = if texel_count > 0 { (texel_count + tex_width - 1) / tex_width } else { 1 }
+    let tex_height: i32 = if tex_height > 1 { tex_height } else { 1 }
+    // PicoGL allocates immutable storage via texStorage2D, so the upload buffer must be large enough
+    // for the full texture (including padding to the 16-wide grid), not just actorRenderCount entries.
+    let required_u16: i32 = tex_width * tex_height * 4
+    if r.actor_render_data.len().to_i32() < required_u16 {
+        let new_data: Vec<u16> = Vec.filled(required_u16.to_u64(), 0u16)
+        let i: u64 = 0
+        while i < r.actor_render_data.len() {
+            new_data[i] = r.actor_render_data[i]
+            i += 1
+        }
+        r.actor_render_data = move new_data
+    }
+    // Ensure padding texels (up to the next 16-wide row) don't leak stale values.
+    let written_u16: i32 = r.actor_render_count * 8
+    let fill_i: i32 = written_u16
+    while fill_i < required_u16 {
+        r.actor_render_data[fill_i.to_u64()] = 0u16
+        fill_i += 1
+    }
+    // Compute checksum over actual actor data to detect changes.
+    let checksum: i32 = r.actor_render_count
+    let len: i32 = written_u16
+    let i: i32 = 0
+    while i < len {
+        checksum = checksum_step(checksum, r.actor_render_data[i.to_u64()].to_i32())
+        i += 1
+    }
+    // If data hasn't changed and texture size matches, reuse current texture.
+    let current_idx: u64 = r.actor_data_current_index.to_u64()
+    let current_tex = r.actor_data_textures[current_idx].clone()
+    if checksum == r.actor_data_checksum && tex_height == r.actor_data_last_tex_height && current_tex.is_some() {
+        // Keep legacy buffer in sync for any code that references it.
+        if r.actor_data_texture_buffer.is_empty() {
+            r.actor_data_texture_buffer.push(current_tex)
+        } else {
+            r.actor_data_texture_buffer[0] = current_tex
+        }
+        return 0
+    }
+    // Data changed - write to the OTHER texture, then swap.
+    r.actor_data_checksum = checksum
+    r.actor_data_last_tex_height = tex_height
+    let write_index: i32 = 1 - r.actor_data_current_index
+    let write_idx: u64 = write_index.to_u64()
+    // The upload is the first `required_u16` u16s little-endian (RGBA16UI /
+    // UNSIGNED_SHORT, byte-identical through the U8 texSubImage2D path).
+    let upload_bytes: Vec<u8> = []
+    let upload_bytes = upload_bytes
+    let bi: i32 = 0
+    while bi < required_u16 {
+        let v: u16 = r.actor_render_data[bi.to_u64()]
+        upload_bytes.push((v & 255u16).to_u8())
+        upload_bytes.push(((v >> 8) & 255u16).to_u8())
+        bi += 1
+    }
+    let write_tex: picogl.Texture = match move r.actor_data_textures[write_idx].clone() {
+        .Some(tex) => {
+            let tex = tex
+            tex.resize(mut r.app.state, tex_width, tex_height, 0)
+            tex.data_one(mut r.app.state, .U8(upload_bytes))
+            tex
+        }
+        .None => {
+            r.app.create_texture_2d(.U8(upload_bytes), tex_width, tex_height, picogl.TextureOptions {
+                internal_format: .Some(gl.RGBA16UI),
+                type_: .Some(gl.UNSIGNED_SHORT),
+                min_filter: .Some(gl.NEAREST),
+                mag_filter: .Some(gl.NEAREST),
+                wrap_s: .Some(gl.CLAMP_TO_EDGE),
+                wrap_t: .Some(gl.CLAMP_TO_EDGE),
+            })
+        }
+    }
+    r.actor_data_textures[write_idx] = .Some(write_tex.clone())
+    // Swap: the texture we just wrote becomes the current one.
+    r.actor_data_current_index = write_index
+    // Keep legacy buffer in sync for any code that references it.
+    let current_write = write_tex
+    if r.actor_data_texture_buffer.is_empty() {
+        r.actor_data_texture_buffer.push(.Some(current_write))
+    } else {
+        r.actor_data_texture_buffer[0] = .Some(current_write)
+    }
+    0
+}
+
+/// TS _accumulate.
+pub fn WebGLOsrsRenderer._accumulate(mut r: render.WebGLOsrsRenderer, draw_ranges: Vec<DrawRange>, length: i32) {
+    let len: i32 = if length >= 0 { length } else { draw_ranges.len().to_i32() }
+    r.frame_batches += len
+    let i: i32 = 0
+    while i < len {
+        if i.to_u64() < draw_ranges.len() {
+            let range = draw_ranges[i.to_u64()].clone()
+            r.frame_indices += range.elements * range.instances
+        }
+        i += 1
+    }
+}
+
+/// TS configureDrawCall. The scene plugin hook is dropped with plugins.
+pub fn WebGLOsrsRenderer.configure_draw_call(mut r: render.WebGLOsrsRenderer, mut draw_call: picogl.DrawCall, program: picogl.Program) {
+    match move r.draw_backend.clone() {
+        .Some(backend) => {
+            let backend = backend
+            backend.configure_draw_call(mut draw_call, program)
+            r.draw_backend = .Some(move backend)
+        }
+        .None => {}
+    }
+}
+
+/// TS draw.
+pub fn WebGLOsrsRenderer.draw(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut draw_call: picogl.DrawCall, mut program: picogl.Program, va: picogl.VertexArray, has_va: bool, draw_ranges: Vec<DrawRange>, draw_indices: Option<Vec<i32>>) needs { gl.Gl } {
+    // Accumulate stats regardless of draw path (plugin hook dropped).
+    match draw_indices.clone() {
+        .Some(indices) => {
+            if !indices.is_empty() {
+                // Reuse the scratch subset buffer to avoid per-frame allocation.
+                let len: i32 = indices.len().to_i32()
+                while r.draw_subset_buffer.len().to_i32() < len {
+                    r.draw_subset_buffer.push(move render.NULL_DRAW_RANGE)
+                }
+                let i: i32 = 0
+                while i < len {
+                    let src: i32 = indices[i.to_u64()]
+                    if src >= 0 && src.to_u64() < draw_ranges.len() {
+                        r.draw_subset_buffer[i.to_u64()] = draw_ranges[src.to_u64()].clone()
+                    }
+                    i += 1
+                }
+                r.frame_batches += len
+                let j: i32 = 0
+                while j < len {
+                    let range = r.draw_subset_buffer[j.to_u64()].clone()
+                    r.frame_indices += range.elements * range.instances
+                    j += 1
+                }
+            } else {
+                r._accumulate(draw_ranges.clone(), -1)
+            }
+        }
+        .None => {
+            r._accumulate(draw_ranges.clone(), -1)
+        }
+    }
+    match move r.draw_backend.clone() {
+        .Some(backend) => {
+            let backend = backend
+            backend.draw(mut draw_call, mut r.app.state, mut program, va, has_va, draw_ranges.view_of(), draw_indices.clone())
+            r.draw_backend = .Some(move backend)
+        }
+        .None => {
+            draw_call.draw(mut r.app.state, mut program, va, has_va)
+        }
+    }
+}
+
+/// TS drawWithRoofPlaneFilter. `alpha` and the HD scenery-pass matching are
+/// dropped with HD (the opaque pass is what remains).
+pub fn WebGLOsrsRenderer.draw_with_roof_plane_filter(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut draw_call: picogl.DrawCall, mut program: picogl.Program, va: picogl.VertexArray, has_va: bool, draw_ranges: Vec<DrawRange>, draw_range_planes: Option<Vec<u8>>, roof_plane_limit: i32, map: Option<render.WebGLMapSquare>, lod: bool, alpha: bool, gear_textures_by_offset: Option<std.Map<i32, Vec<i32>>>, roof_mask: Option<render.RoofPlaneMask>) needs { gl.Gl, host.Cache, host.Storage, host.Log, host.Dom, host.Clock } {
+    let total_ranges: i32 = draw_ranges.len().to_i32()
+    r.frame_roof_total_range_count += total_ranges
+    if total_ranges <= 0 {
+        return
+    }
+    let cull_planes: bool = match draw_range_planes.clone() {
+        .Some(_) => roof_plane_limit < 3 || roof_mask.is_some(),
+        .None => false,
+    }
+    let cull_limit: i32 = roof_plane_limit
+    r.roof_filtered_draw_indices.clear()
+    let moving: bool = match map.clone() {
+        .Some(m) => r.map_manager.world_entity_map_ids.contains(m.id),
+        .None => false,
+    }
+    let point = r.get_render_cull_tile()
+    let render_distance: i32 = match map.clone() {
+        .Some(_) => r.get_frame_render_distance_tiles(mut app),
+        .None => 0,
+    }
+    let distance: f64 = render.resolve_terrain_cutoff(render_distance.to_f64(), r.frame_fog_end, r.frame_fog_height)
+    let lod_distance: i32 = match map.clone() {
+        .Some(_) => r.get_frame_lod_threshold_tiles(mut app),
+        .None => 0,
+    }
+    let base_x: i32 = match map.clone() {
+        .Some(m) => m.get_render_base_tile_x(),
+        .None => 0,
+    }
+    let base_z: i32 = match map.clone() {
+        .Some(m) => m.get_render_base_tile_y(),
+        .None => 0,
+    }
+    let area: Option<i32> = match map.clone() {
+        .Some(_) => {
+            if moving {
+                .None
+            } else {
+                render.visible_map_area(app.map_areas, r.instance_active, r.player_pos_uni.v[0].to_f64(), r.player_pos_uni.v[1].to_f64())
+            }
+        }
+        .None => .None,
+    }
+    let area_value0: i32 = match area {
+        .Some(a) => a,
+        .None => 0,
+    }
+    let square_in_area: i32 = if area.is_some() { render.map_square_in_area(app.map_areas, area_value0, base_x, base_z) } else { 1 }
+    if square_in_area < 0 {
+        r.frame_roof_filtered_range_count += total_ranges
+        return
+    }
+    let view_frustum: game.Frustum = app.camera.frustum.clone()
+    let batch_visibility: i32 = match map.clone() {
+        .Some(_) => {
+            if moving {
+                0
+            } else {
+                render.scenery_batch_visibility(draw_ranges.view_of(), base_x.to_f64(), base_z.to_f64(), point.x.to_f64(), point.y.to_f64(), distance, lod_distance.to_f64(), lod, view_frustum.clone(), .None)
+            }
+        }
+        .None => 0,
+    }
+    if batch_visibility < 0 {
+        r.frame_roof_filtered_range_count += total_ranges
+        return
+    }
+    let contained: bool = batch_visibility == 1
+    let area_value: i32 = area_value0
+    let i: i32 = 0
+    while i < total_ranges {
+        let range = draw_ranges[i.to_u64()].clone()
+        // An empty range is still a draw call where multi-draw is emulated (ANGLE on D3D11).
+        if range.elements != 0 {
+            if !(square_in_area == 0 && !render.scenery_range_in_area(range.clone(), base_x.to_f64(), base_z.to_f64(), area_value, app.map_areas)) {
+                // Missing plane metadata should never happen, but default to visible to avoid
+                // accidentally dropping geometry.
+                let planes_len: u64 = match draw_range_planes.clone() {
+                    .Some(p) => p.len(),
+                    .None => 0,
+                }
+                let plane: i32 = if cull_planes && i.to_u64() < planes_len {
+                    match draw_range_planes.clone() {
+                        .Some(p) => p[i.to_u64()].to_i32(),
+                        .None => 0,
+                    }
+                } else {
+                    0
+                }
+                let scenery_visible: bool = match map.clone() {
+                    .Some(_) => {
+                        if moving {
+                            true
+                        } else {
+                            render.scenery_range_visible(range.clone(), base_x.to_f64(), base_z.to_f64(), point.x.to_f64(), point.y.to_f64(), distance, lod_distance.to_f64(), lod, view_frustum.clone(), .None, contained)
+                        }
+                    }
+                    .None => true,
+                }
+                if render.roof_range_visible(range.clone(), plane, cull_limit, roof_mask.clone()) && scenery_visible {
+                    r.roof_filtered_draw_indices.push(i)
+                }
+            }
+        }
+        i += 1
+    }
+    let visible_ranges: i32 = r.roof_filtered_draw_indices.len().to_i32()
+    r.frame_roof_filtered_range_count += if total_ranges - visible_ranges > 0 { total_ranges - visible_ranges } else { 0 }
+    if visible_ranges <= 0 {
+        return
+    }
+    match gear_textures_by_offset.clone() {
+        .Some(textures_by_offset) => {
+            for idx in r.roof_filtered_draw_indices.clone().view_of() {
+                if idx >= 0 && idx.to_u64() < draw_ranges.len() {
+                    let range = draw_ranges[idx.to_u64()].clone()
+                    match textures_by_offset.get_cloned(range.offset) {
+                        .Some(textures) => {
+                            match app.texture_loader {
+                                .Gear(g) => {
+                                    let state: custom.items.GearVisualUploadState = r.gear_visual_upload_state.clone()
+                                    let changed: Vec<(i32, Vec<i32>)> = custom.items.update_gear_visuals(state.clone(), app.gear_visuals, g.view(), textures.view_of())
+                                    custom.items.note_gear_visuals_uploaded(mut state, changed.clone())
+                                    r.gear_visual_upload_state = state
+                                    if !changed.is_empty() {
+                                        r.update_texture_array(changed)
+                                    }
+                                },
+                                .Sprite(_) => {},
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    if visible_ranges >= total_ranges {
+        r.draw(mut app, mut draw_call, mut program, va, has_va, draw_ranges.clone(), .None)
+        return
+    }
+    let filtered = r.roof_filtered_draw_indices.clone()
+    r.draw(mut app, mut draw_call, mut program, va, has_va, draw_ranges.clone(), .Some(filtered))
+}
+
+/// TS getMapTileDistanceFromPoint.
+pub fn WebGLOsrsRenderer.get_map_tile_distance_from_point(mut r: render.WebGLOsrsRenderer, map: render.WebGLMapSquare, tile_x: i32, tile_y: i32) -> i32 {
+    // Boat decks are built in their own deck coordinates and drawn through a movement
+    // transform, so their render base says nothing about where they appear. They are
+    // always around the player, so treat them as at distance 0.
+    if r.map_manager.world_entity_map_ids.contains(map.id) {
+        return 0
+    }
+    let map_min_tile_x: i32 = map.get_render_base_tile_x()
+    let map_min_tile_y: i32 = map.get_render_base_tile_y()
+    let map_tile_span: i32 = map.get_local_tile_span()
+    let map_max_tile_x: i32 = map_min_tile_x + map_tile_span - 1
+    let map_max_tile_y: i32 = map_min_tile_y + map_tile_span - 1
+    let dx: i32 = if tile_x < map_min_tile_x { map_min_tile_x - tile_x } else if tile_x > map_max_tile_x { tile_x - map_max_tile_x } else { 0 }
+    let dy: i32 = if tile_y < map_min_tile_y { map_min_tile_y - tile_y } else if tile_y > map_max_tile_y { tile_y - map_max_tile_y } else { 0 }
+    if dx > dy { dx } else { dy }
+}
+
+/// TS getMapZoneDistanceFromPoint.
+pub fn WebGLOsrsRenderer.get_map_zone_distance_from_point(mut r: render.WebGLOsrsRenderer, map: render.WebGLMapSquare, tile_x: i32, tile_y: i32) -> i32 {
+    // OSRS scene visibility is zone-based (8x8 tiles), not map-square based.
+    let zone_x: i32 = js.sar(tile_x, 3)
+    let zone_y: i32 = js.sar(tile_y, 3)
+    // TS baseWorldX/baseWorldY are set at load only for placed scenes
+    // (renderPos != null): (renderPos - borderSize / MAP_SQUARE_SIZE) *
+    // MAP_SQUARE_SIZE tiles; `placed_scene` is that same condition here.
+    let map_min_zone_x: i32 = if map.placed_scene {
+        js.sar(js.to_int32(map.get_render_base_world_x()) - map.border_size, 3)
+    } else {
+        map.map_x << 3
+    }
+    let map_min_zone_y: i32 = if map.placed_scene {
+        js.sar(js.to_int32(map.get_render_base_world_y()) - map.border_size, 3)
+    } else {
+        map.map_y << 3
+    }
+    let map_max_zone_x: i32 = map_min_zone_x + 7
+    let map_max_zone_y: i32 = map_min_zone_y + 7
+    let dx: i32 = if zone_x < map_min_zone_x { map_min_zone_x - zone_x } else if zone_x > map_max_zone_x { zone_x - map_max_zone_x } else { 0 }
+    let dy: i32 = if zone_y < map_min_zone_y { map_min_zone_y - zone_y } else if zone_y > map_max_zone_y { zone_y - map_max_zone_y } else { 0 }
+    if dx > dy { dx } else { dy }
+}
+
+/// TS isMapWithinRenderDistance.
+pub fn WebGLOsrsRenderer.is_map_within_render_distance(mut r: render.WebGLOsrsRenderer, map: render.WebGLMapSquare, tile_x: i32, tile_y: i32, render_distance_tiles: i32, render_distance_pad_tiles: i32) -> bool {
+    // See getMapTileDistanceFromPoint: boat decks are always in range.
+    if r.map_manager.world_entity_map_ids.contains(map.id) {
+        return true
+    }
+    let zone_distance: i32 = r.get_map_zone_distance_from_point(map, tile_x, tile_y)
+    let sum: i32 = render_distance_tiles + render_distance_pad_tiles
+    let render_distance_zones: i32 = if sum > 0 { (sum + 7) / 8 } else { 0 }
+    zone_distance <= render_distance_zones
+}
+
+/// TS resolveUsualRenderDistanceTiles with the editor, scenery-plugin, GPU and
+/// HD branches dropped (they are dropped features; the profile cap remains).
+priv fn resolve_usual_render_distance_tiles(mut r: render.WebGLOsrsRenderer, mut app: game.App, frame_id: i32) -> i32 needs { host.Storage, host.Dom } {
+    let base: i32 = common.utils.clamp(app.render_distance.to_f64(), 25.0, 90.0).to_i32()
+    if r.effective_render_distance_frame == frame_id {
+        return r.effective_render_distance_tiles
+    }
+    r.sync_browser_quality_profile(mut app)
+    let policy = game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, app.device_info.clone())
+    match policy.explicit_draw_distance {
+        .Some(explicit) => {
+            let target: i32 = common.utils.clamp(explicit.to_f64(), 25.0, 90.0).to_i32()
+            r.effective_render_distance_tiles = if target > 0 { target } else { 0 }
+            r.effective_render_distance_frame = frame_id
+            return r.effective_render_distance_tiles
+        }
+        .None => {}
+    }
+    let cap: i32 = policy.draw_distance_cap
+    let target: i32 = if base < cap { base } else { cap }
+    r.effective_render_distance_tiles = if target > 0 { target } else { 0 }
+    r.effective_render_distance_frame = frame_id
+    r.effective_render_distance_tiles
+}
+
+/// TS resolveEffectiveRenderDistanceTiles.
+pub fn WebGLOsrsRenderer.resolve_effective_render_distance_tiles(mut r: render.WebGLOsrsRenderer, mut app: game.App, frame_id: i32) -> i32 needs { host.Storage, host.Dom } {
+    let usual: i32 = resolve_usual_render_distance_tiles(mut r, mut app, frame_id)
+    content.view_range(app.remote_view.clone(), usual)
+}
+
+/// TS getFrameRenderDistanceTiles.
+pub fn WebGLOsrsRenderer.get_frame_render_distance_tiles(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { host.Storage, host.Dom } {
+    r.resolve_effective_render_distance_tiles(mut app, r.stats.frame_count)
+}
+
+/// TS getFrameLodThresholdTiles.
+pub fn WebGLOsrsRenderer.get_frame_lod_threshold_tiles(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { host.Storage, host.Log, host.Cache, host.Dom, host.Clock } {
+    r.resolve_effective_lod_threshold_tiles(mut app, r.stats.frame_count)
+}
+
+/// TS resolveEffectiveGroundItemOverlayMaxEntries.
+pub fn WebGLOsrsRenderer.resolve_effective_ground_item_overlay_max_entries(mut r: render.WebGLOsrsRenderer, mut app: game.App, frame_id: i32) -> i32 needs { host.Storage, host.Dom } {
+    if r.effective_ground_item_overlay_frame == frame_id {
+        return r.effective_ground_item_overlay_max_entries
+    }
+    let profile = r.sync_browser_quality_profile(mut app)
+    let target: i32 = profile.ground_item_overlay_max_entries
+    r.effective_ground_item_overlay_max_entries = target
+    r.effective_ground_item_overlay_frame = frame_id
+    target
+}
+
+/// TS getFrameGroundItemOverlayMaxEntries.
+pub fn WebGLOsrsRenderer.get_frame_ground_item_overlay_max_entries(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { host.Storage, host.Dom } {
+    r.resolve_effective_ground_item_overlay_max_entries(mut app, r.stats.frame_count)
+}
+
+/// TS resolveEffectiveGroundItemOverlayRadius.
+pub fn WebGLOsrsRenderer.resolve_effective_ground_item_overlay_radius(mut r: render.WebGLOsrsRenderer, mut app: game.App, frame_id: i32) -> i32 needs { host.Storage, host.Dom } {
+    if r.effective_ground_item_overlay_radius_frame == frame_id {
+        return r.effective_ground_item_overlay_radius
+    }
+    let profile = r.sync_browser_quality_profile(mut app)
+    let target: i32 = profile.ground_item_overlay_radius
+    r.effective_ground_item_overlay_radius = target
+    r.effective_ground_item_overlay_radius_frame = frame_id
+    target
+}
+
+/// TS getFrameGroundItemOverlayRadius.
+pub fn WebGLOsrsRenderer.get_frame_ground_item_overlay_radius(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { host.Storage, host.Dom } {
+    r.resolve_effective_ground_item_overlay_radius(mut app, r.stats.frame_count)
+}
+
+/// TS getFrameHitsplatMaxEntries.
+pub fn WebGLOsrsRenderer.get_frame_hitsplat_max_entries(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { host.Storage, host.Dom } {
+    r.sync_browser_quality_profile(mut app).hitsplat_max_entries
+}
+
+/// TS getFrameHealthBarMaxEntries.
+pub fn WebGLOsrsRenderer.get_frame_health_bar_max_entries(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { host.Storage, host.Dom } {
+    r.sync_browser_quality_profile(mut app).health_bar_max_entries
+}
+
+/// TS getFrameOverheadTextMaxEntries.
+pub fn WebGLOsrsRenderer.get_frame_overhead_text_max_entries(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { host.Storage, host.Dom } {
+    r.sync_browser_quality_profile(mut app).overhead_text_max_entries
+}
+
+/// TS getFrameOverheadPrayerMaxEntries.
+pub fn WebGLOsrsRenderer.get_frame_overhead_prayer_max_entries(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { host.Storage, host.Dom } {
+    r.sync_browser_quality_profile(mut app).overhead_prayer_max_entries
+}

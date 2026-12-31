@@ -1,0 +1,258 @@
+namespace rs.scene
+
+// OSRS bridge handling: for any tile where tileRenderFlags[1][x][y] has bit 0x2 set,
+// the column of tiles (levels 1..3) is shifted down by 1 so that the bridge sits on
+// the base plane. In addition, we retain non-rendering replicas at the original levels
+// so metadata such as locs/walls still resolve to their OSRS plane when queried.
+
+priv struct BridgeTileSnapshot {
+    pub level: i32 = 0,
+    pub original_level: i32 = 0,
+    pub min_level: i32 = 0,
+    pub tile_model: Option<SceneTileModel> = .None,
+    pub floor_decoration: Option<FloorDecoration> = .None,
+    pub wall: Option<Wall> = .None,
+    pub wall_decoration: Option<WallDecoration> = .None,
+    pub locs: Vec<u64> = [],
+}
+
+priv fn clone_loc_for_bridge(mut s: Scene, loc_id: u64) -> u64 {
+    let id = s.locs.len()
+    let loc = s.locs[loc_id].clone()
+    s.locs.push(loc)
+    id
+}
+
+priv fn clone_tile_snapshot(mut s: Scene, tile: SceneTile) -> BridgeTileSnapshot {
+    let locs: Vec<u64> = []
+    for loc_id in tile.locs.view_of() {
+        locs.push(clone_loc_for_bridge(mut s, loc_id))
+    }
+    BridgeTileSnapshot {
+        level: tile.level,
+        original_level: tile.original_level,
+        min_level: tile.min_level,
+        tile_model: tile.tile_model.clone(),
+        floor_decoration: tile.floor_decoration.clone(),
+        wall: tile.wall.clone(),
+        wall_decoration: tile.wall_decoration.clone(),
+        locs,
+    }
+}
+
+priv fn set_bridge_replica_tile(mut s: Scene, level: i32, tile_x: i32, tile_y: i32, move tile: Option<SceneTile>) {
+    if !s.is_within_bounds(level, tile_x, tile_y) { return }
+    s.bridge_replicas[level.to_u64()][tile_x.to_u64()][tile_y.to_u64()] = move tile
+}
+
+priv fn adjust_loc_levels_at_origin(mut s: Scene, loc_ids: Vec<u64>, tile_x: i32, tile_y: i32, new_level: i32) {
+    for loc_id in loc_ids.view_of() {
+        let loc = s.locs[loc_id].clone()
+        if rs.scene.entity.get_entity_type_from_tag(loc.tag) == .Loc && loc.start_x == tile_x && loc.start_y == tile_y {
+            let level = if new_level < 0 { 0 } else { new_level }
+            s.locs[loc_id] = Loc { level, ..loc }
+        }
+    }
+}
+
+priv fn set_link_below(mut s: Scene, tile_x: i32, tile_y: i32) {
+    // Clone tiles that will be demoted before we shift them.
+    let original_level1: Option<BridgeTileSnapshot> = match s.tiles[1u64][tile_x.to_u64()][tile_y.to_u64()].clone() {
+        .Some(t) => .Some(clone_tile_snapshot(mut s, t)),
+        .None => .None,
+    }
+    let original_level2: Option<BridgeTileSnapshot> = match s.tiles[2u64][tile_x.to_u64()][tile_y.to_u64()].clone() {
+        .Some(t) => .Some(clone_tile_snapshot(mut s, t)),
+        .None => .None,
+    }
+    let original_level3: Option<BridgeTileSnapshot> = match s.tiles[3u64][tile_x.to_u64()][tile_y.to_u64()].clone() {
+        .Some(t) => .Some(clone_tile_snapshot(mut s, t)),
+        .None => .None,
+    }
+
+    // Save original base tile (may be undefined); an already-linked bridge keeps it.
+    let original_base: Option<SceneTile> = s.tiles[0u64][tile_x.to_u64()][tile_y.to_u64()].take()
+    let already_linked = match original_base.clone() {
+        .Some(t) => t.is_bridge_surface && t.linked_below.is_some(),
+        .None => false,
+    }
+    if already_linked {
+        s.tiles[0u64][tile_x.to_u64()][tile_y.to_u64()] = original_base
+        return
+    }
+    let had_level1_tile = match s.tiles[1u64][tile_x.to_u64()][tile_y.to_u64()] {
+        .Some(_) => true,
+        .None => false,
+    }
+
+    // Shift levels 1..3 down to 0..2.
+    let l: i32 = 0
+    while l < 3 {
+        let moved: Option<SceneTile> = s.tiles[(l + 1).to_u64()][tile_x.to_u64()][tile_y.to_u64()].take()
+        match moved {
+            .Some(tile) => {
+                let new_level = if tile.level - 1 < 0 { 0 } else { tile.level - 1 }
+                let loc_ids = tile.locs.clone()
+                adjust_loc_levels_at_origin(mut s, loc_ids, tile_x, tile_y, new_level)
+                let tile = SceneTile { level: new_level, ..tile }
+                s.tiles[l.to_u64()][tile_x.to_u64()][tile_y.to_u64()] = .Some(tile)
+            },
+            .None => {
+                s.tiles[l.to_u64()][tile_x.to_u64()][tile_y.to_u64()] = .None
+            },
+        }
+        l += 1
+    }
+
+    // Ensure base tile exists.
+    let base_exists = match s.tiles[0u64][tile_x.to_u64()][tile_y.to_u64()] {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !base_exists {
+        s.tiles[0u64][tile_x.to_u64()][tile_y.to_u64()] = .Some(SceneTile.new(0, tile_x, tile_y))
+    }
+
+    // Link the original base tile below the new base tile (may be undefined), and mark
+    // the shifted bridge surface so consumers agree with the demotion.
+    let base: Option<SceneTile> = s.tiles[0u64][tile_x.to_u64()][tile_y.to_u64()].take()
+    let .Some(tile) = base else { return }
+    let tile = tile
+    let linked: Option<Box<SceneTile>> = match original_base {
+        .Some(t) => .Some(Box.new(t)),
+        .None => .None,
+    }
+    s.tiles[0u64][tile_x.to_u64()][tile_y.to_u64()] = .Some(SceneTile {
+        linked_below: move linked,
+        is_bridge_surface: had_level1_tile,
+        ..tile
+    })
+
+    // Clear topmost level.
+    s.tiles[3u64][tile_x.to_u64()][tile_y.to_u64()] = .None
+
+    // Reset replica slots for this column before rebuilding them.
+    let level: i32 = 1
+    while level < s.levels {
+        set_bridge_replica_tile(mut s, level, tile_x, tile_y, .None)
+        level += 1
+    }
+
+    // Create replicas for demoted tiles so objects remain queryable at original planes.
+    let originals: Vec<Option<BridgeTileSnapshot>> = [original_level1, original_level2, original_level3]
+    let replica_level: i32 = 1
+    while replica_level <= 3 {
+        let original: Option<BridgeTileSnapshot> = originals[(replica_level - 1).to_u64()].clone()
+        match original {
+            .Some(snap) => {
+                let loc_ids = snap.locs.clone()
+                adjust_loc_levels_at_origin(mut s, loc_ids.clone(), tile_x, tile_y, replica_level)
+                let replica = SceneTile {
+                    original_level: snap.original_level,
+                    level: replica_level,
+                    x: tile_x,
+                    y: tile_y,
+                    min_level: snap.min_level,
+                    tile_model: snap.tile_model.clone(),
+                    floor_decoration: snap.floor_decoration.clone(),
+                    wall: snap.wall.clone(),
+                    wall_decoration: snap.wall_decoration.clone(),
+                    locs: snap.locs.clone(),
+                    skip_render: true,
+                }
+                set_bridge_replica_tile(mut s, replica_level, tile_x, tile_y, .Some(replica))
+            },
+            .None => {},
+        }
+        replica_level += 1
+    }
+}
+
+// Apply bridge relinking across the entire scene to match OSRS.
+pub fn Scene.apply_bridge_links(mut s: Scene) {
+    if s.levels >= 4 {
+        let floor_mask: i32 = 0x200000
+
+        // Wall flag masks for each direction (movement + projectile + route blockers)
+        let wall_west_all: i32 = 0x80 | 0x10000 | 0x20000000
+        let wall_east_all: i32 = 0x8 | 0x1000 | 0x2000000
+        let wall_south_all: i32 = 0x20 | 0x4000 | 0x8000000
+        let wall_north_all: i32 = 0x2 | 0x400 | 0x800000
+
+        // First pass: demote bridge tile collision.
+        let x: i32 = 0
+        while x < s.size_x {
+            let y: i32 = 0
+            while y < s.size_y {
+                if s.tile_render_flags[1u64][x.to_u64()][y.to_u64()] & 2 == 2 {
+                    set_link_below(mut s, x, y)
+
+                    // When tiles are demoted, collision must also be shifted down.
+                    // Save collision from upper planes before shifting.
+                    let collision1 = s.collision_maps[1u64].get_flag(x, y)
+                    let collision2 = s.collision_maps[2u64].get_flag(x, y)
+                    let collision3 = s.collision_maps[3u64].get_flag(x, y)
+
+                    // Shift collision down one plane (matching tile demotion),
+                    // preserving floor collision at each destination level.
+                    {
+                        let floor0 = s.collision_maps[0u64].get_flag(x, y) & floor_mask
+                        s.collision_maps[0u64].set_flag(x, y, (collision1 & ~floor_mask) | floor0)
+                    }
+                    {
+                        let floor1 = collision1 & floor_mask
+                        s.collision_maps[1u64].set_flag(x, y, (collision2 & ~floor_mask) | floor1)
+                    }
+                    {
+                        let floor2 = collision2 & floor_mask
+                        s.collision_maps[2u64].set_flag(x, y, (collision3 & ~floor_mask) | floor2)
+                    }
+                    {
+                        let floor3 = collision3 & floor_mask
+                        s.collision_maps[3u64].set_flag(x, y, floor3)
+                    }
+                }
+                y += 1
+            }
+            x += 1
+        }
+
+        // Second pass: copy wall flags from adjacent non-bridge tiles to plane 0.
+        // This fixes pathfinding from bridge (plane 0) to non-bridge (plane 1) tiles.
+        let x2: i32 = 0
+        while x2 < s.size_x {
+            let y2: i32 = 0
+            while y2 < s.size_y {
+                if s.tile_render_flags[1u64][x2.to_u64()][y2.to_u64()] & 2 == 2 {
+                    if x2 > 0 && s.tile_render_flags[1u64][(x2 - 1).to_u64()][y2.to_u64()] & 2 != 2 {
+                        let wall_flags = s.collision_maps[1u64].get_flag(x2 - 1, y2) & wall_east_all
+                        if wall_flags != 0 {
+                            s.collision_maps[0u64].flag(x2 - 1, y2, wall_flags)
+                        }
+                    }
+                    if x2 < s.size_x - 1 && s.tile_render_flags[1u64][(x2 + 1).to_u64()][y2.to_u64()] & 2 != 2 {
+                        let wall_flags = s.collision_maps[1u64].get_flag(x2 + 1, y2) & wall_west_all
+                        if wall_flags != 0 {
+                            s.collision_maps[0u64].flag(x2 + 1, y2, wall_flags)
+                        }
+                    }
+                    if y2 > 0 && s.tile_render_flags[1u64][x2.to_u64()][(y2 - 1).to_u64()] & 2 != 2 {
+                        let wall_flags = s.collision_maps[1u64].get_flag(x2, y2 - 1) & wall_north_all
+                        if wall_flags != 0 {
+                            s.collision_maps[0u64].flag(x2, y2 - 1, wall_flags)
+                        }
+                    }
+                    if y2 < s.size_y - 1 && s.tile_render_flags[1u64][x2.to_u64()][(y2 + 1).to_u64()] & 2 != 2 {
+                        let wall_flags = s.collision_maps[1u64].get_flag(x2, y2 + 1) & wall_south_all
+                        if wall_flags != 0 {
+                            s.collision_maps[0u64].flag(x2, y2 + 1, wall_flags)
+                        }
+                    }
+                }
+                y2 += 1
+            }
+            x2 += 1
+        }
+    }
+    s.bridge_links_applied = true
+}

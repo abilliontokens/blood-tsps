@@ -1,0 +1,491 @@
+// game/ForumAvatar.ts — best-effort avatar capture after World 1 approves
+// logout, without delaying logout: fetch the rsps.app session, build the
+// player's chathead with a random expression, crop the visible head, and
+// upload it as chat-head.png.
+//
+// The TS async/await + setTimeout polls become a state machine on
+// ForumAvatarUpload, driven by the client tick (`tick`) and HTTP completions
+// (`on_http_done`): game.App.forum_avatar holds it and game.App.http_done routes
+// matching request ids here. `fetch` timeouts/credentials ride on host.Http.
+// Logged failures mirror the TS catch (console.warn "[avatar] ...").
+//
+// The avatar POST carries the session's X-CSRF-Token header (ForumAvatar.ts:81).
+namespace game
+
+/// Existing dialogue expressions: happy, evil, annoyed, laughing, sad, angry.
+pub const FORUM_AVATAR_EXPRESSIONS: [i32; 6] = [588, 592, 595, 605, 610, 614]
+
+const AVATAR_STAGE_IDLE: i32 = 0
+const AVATAR_STAGE_SESSION: i32 = 1
+const AVATAR_STAGE_MODEL_POLL: i32 = 2
+const AVATAR_STAGE_FRAMES_POLL: i32 = 3
+const AVATAR_STAGE_UPLOAD: i32 = 4
+const AVATAR_STAGE_DONE: i32 = 5
+const AVATAR_STAGE_FAILED: i32 = -1
+
+const AVATAR_HTTP_TIMEOUT_MS: i32 = 5000
+const AVATAR_POLL_MS: f64 = 100.0
+const AVATAR_MAX_POLLS: i32 = 30
+
+/// One forum-avatar upload attempt (game.App.forum_avatar).
+/// Consumes the upload state: releases the chathead factory (if built);
+/// the appearance and request fields drop.
+pub fn ForumAvatarUpload.release(move u: ForumAvatarUpload) {
+    match move u.factory {
+        .Some(factory) => {
+            render.PlayerChatheadFactory.release(move factory)
+        }
+        .None => {}
+    }
+}
+
+pub struct ForumAvatarUpload {
+    pub stage: i32 = AVATAR_STAGE_IDLE
+    pub appearance: Option<rs.config.player.PlayerAppearance> = .None
+    pub csrf_token: str = ""
+    pub next_req: i32 = 7000000
+    pub session_req: i32 = -1
+    pub upload_req: i32 = -1
+    pub attempts: i32 = 0
+    pub next_poll_ms: f64 = 0.0
+    pub sequence_id: i32 = -1
+    pub sequence_frame: i32 = 0
+    pub factory: Option<render.PlayerChatheadFactory> = .None
+    pub model: Option<rs.model.Model> = .None
+}
+
+pub fn ForumAvatarUpload.new() -> ForumAvatarUpload {
+    ForumAvatarUpload {}
+}
+
+/// The plain obj loader under the App's custom obj loader base, for callers
+/// that take an `ObjTypeLoader` (the post-processing/custom-definition layers
+/// are not carried across).
+fn avatar_obj_type_loader(app: game.App) -> rs.config.objtype.ObjTypeLoader {
+    match app.obj_type_loader.base {
+        .PostProcessed(pp) => pp.base.clone(),
+        .CustomDefinition(loader) => loader.base.base.clone(),
+    }
+}
+
+fn avatar_fail(mut u: ForumAvatarUpload) {
+    u.stage = AVATAR_STAGE_FAILED
+}
+
+/// Start an upload, as the OsrsClient logout path does (fire and forget).
+/// `server_url` is the game socket URL the client connected with.
+pub fn upload_forum_avatar(mut app: game.App, server_url: str) needs { host.Dom, host.Http, host.Log } {
+    if std.text.from_utf8_lossy(host.Dom.origin()) != "https://rsps.app" { return }
+    if server_url != "wss://worlds.rsps.app/game" { return }
+    let index_opt = app.player_ecs.get_index_for_server_id(app.controlled_player_server_id)
+    let index = match index_opt {
+        .Some(i) => i,
+        .None => return,
+    }
+    // Logout clears the ECS immediately; the appearance is cloned as worn now.
+    let appearance = match app.player_ecs.get_appearance(index) {
+        .Some(a) => a,
+        .None => return,
+    }
+    app.forum_avatar.appearance = .Some(appearance)
+    let model_loader = app.model_loader.clone()
+    let texture_loader = custom.items.clone_texture_loader(app.texture_loader)
+    let idk_loader = rs.config.idktype.IdkTypeLoader { loader: app.idk_type_loader.loader.clone() }
+    let obj_type_loader = avatar_obj_type_loader(app)
+    match move app.forum_avatar.factory {
+        .Some(old) => render.PlayerChatheadFactory.release(move old),
+        .None => {}
+    }
+    app.forum_avatar.factory = .Some(render.PlayerChatheadFactory.new(
+        model_loader,
+        texture_loader,
+        idk_loader,
+        .Some(obj_type_loader),
+    ))
+    app.forum_avatar.attempts = 0
+    let req = app.forum_avatar.next_req
+    app.forum_avatar.next_req = req + 1
+    app.forum_avatar.session_req = req
+    app.forum_avatar.stage = AVATAR_STAGE_SESSION
+    host.Http.get(req, "/api/rsps/session", AVATAR_HTTP_TIMEOUT_MS)
+}
+
+/// Route an HTTP completion into the upload state machine. Returns true when
+/// the request belonged to this upload.
+pub fn ForumAvatarUpload.on_http_done(mut u: ForumAvatarUpload, mut app: game.App, req: i32, status: i32, body: [u8]) -> bool needs { host.Http, host.Log, host.Clock, host.Random, host.Cache, host.Canvas2d } {
+    if u.stage == AVATAR_STAGE_SESSION && req == u.session_req {
+        if status != 200 { avatar_fail(mut u); return true }
+        let value = match try std.json.Value.parse_bytes(body) {
+            .Ok(v) => v,
+            .Err(_) => { avatar_fail(mut u); return true }
+        }
+        let authenticated = match value.get_view("authenticated") {
+            .Some(x) => x.as_bool() ?? false,
+            .None => false,
+        }
+        let has_avatar = match value.get_view("hasAvatar") {
+            .Some(x) => x.as_bool() ?? false,
+            .None => false,
+        }
+        if !authenticated || has_avatar { avatar_fail(mut u); return true }
+        u.csrf_token = match value.get_view("csrfToken") {
+            .Some(x) => x.as_str() ?? "",
+            .None => "",
+        }
+        u.stage = AVATAR_STAGE_MODEL_POLL
+        u.attempts = 0
+        u.next_poll_ms = 0.0
+        poll_avatar_model(mut u, mut app)
+        return true
+    }
+    if u.stage == AVATAR_STAGE_UPLOAD && req == u.upload_req {
+        if status < 200 || status >= 300 {
+            host.Log.line("[avatar] Forum avatar upload failed ($status)")
+            u.stage = AVATAR_STAGE_FAILED
+        } else {
+            u.stage = AVATAR_STAGE_DONE
+        }
+        return true
+    }
+    false
+}
+
+fn poll_avatar_model(mut u: ForumAvatarUpload, mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Random, host.Canvas2d, host.Http } {
+    // Chat-head models stream separately from wearable models; never upload
+    // a partial head. The first try is immediate, then every 100ms.
+    let factory = match move u.factory {
+        .Some(f) => f,
+        .None => {
+            u.factory = .None
+            avatar_fail(mut u)
+            return
+        }
+    }
+    let appearance = u.appearance.clone()
+    let model = factory.get(app.gear_visuals, appearance)
+    u.factory = .Some(factory)
+    match model {
+        .Some(m) => {
+            u.model = .Some(m)
+            pick_avatar_expression(mut u, mut app)
+        }
+        .None => {
+            if u.attempts >= AVATAR_MAX_POLLS {
+                avatar_fail(mut u)
+                return
+            }
+            u.attempts += 1
+            u.next_poll_ms = host.Clock.now_ms() + AVATAR_POLL_MS
+        }
+    }
+}
+
+fn pick_avatar_expression(mut u: ForumAvatarUpload, mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Random, host.Canvas2d, host.Http } {
+    let pick = (host.Random.next_f64() * FORUM_AVATAR_EXPRESSIONS.len().to_f64()).floor().to_i32()
+    let sequence_id = FORUM_AVATAR_EXPRESSIONS[pick.to_u64()]
+    let anims = app.custom_animations.share()
+    let sampled = app.sampled_animations.share()
+    let sequence = match try app.seq_type_loader.load_cloned(anims, sampled, sequence_id) {
+        .Ok(s) => s,
+        .Err(_) => {
+            custom.animations.CustomAnimationRegistry.release(move anims)
+            custom.animations.SampledAnimationRegistry.release(move sampled)
+            avatar_fail(mut u)
+            return
+        }
+    }
+    custom.animations.CustomAnimationRegistry.release(move anims)
+    custom.animations.SampledAnimationRegistry.release(move sampled)
+    let frames = if sequence.is_skeletal_seq() {
+        sequence.get_skeletal_duration()
+    } else {
+        sequence.frame_ids.len().to_i32()
+    }
+    if frames <= 0 { avatar_fail(mut u); return }
+    u.sequence_id = sequence_id
+    u.sequence_frame = ((frames.to_f64() * (0.2 + host.Random.next_f64() * 0.6)).floor()).to_i32()
+    u.stage = AVATAR_STAGE_FRAMES_POLL
+    u.attempts = 0
+    u.next_poll_ms = 0.0
+    poll_avatar_frames(mut u, mut app, sequence)
+}
+
+fn avatar_frames_ready(app: game.App, sequence: rs.config.seqtype.SeqType, sequence_frame: i32) -> bool needs { host.Cache } {
+    if sequence.is_skeletal_seq() {
+        return match rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(app.skeletal_seq_loader) {
+            .Some(loader) => {
+                let ready: bool = match try loader.load(sequence.skeletal_id) {
+                    .Ok(v) => v.is_some(),
+                    .Err(_) => false,
+                }
+                rs.model.skeletal.SkeletalSeqLoader.release(move loader)
+                ready
+            },
+            .None => false,
+        }
+    }
+    let frame_id = if sequence_frame >= 0 && sequence_frame.to_u64() < sequence.frame_ids.len() {
+        sequence.frame_ids[sequence_frame.to_u64()]
+    } else {
+        return false
+    }
+    let frame_loader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
+        .Some(l) => l,
+        .None => return false,
+    }
+    let frame_ready = match try frame_loader.load(frame_id) {
+        .Ok(v) => v.is_some(),
+        .Err(_) => false,
+    }
+    if !frame_ready {
+        rs.model.seq.SeqFrameLoader.release(move frame_loader)
+        return false
+    }
+    let overlay: Option<i32> = match sequence.chat_frame_ids.clone() {
+        .Some(ids) => {
+            if sequence_frame >= 0 && sequence_frame.to_u64() < ids.len() {
+                .Some(ids[sequence_frame.to_u64()])
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    let result: bool = match overlay {
+        .None => true,
+        .Some(o) => {
+            if (o & 65535) == 65535 {
+                true
+            } else {
+                match try frame_loader.load(o) {
+                    .Ok(v) => v.is_some(),
+                    .Err(_) => false,
+                }
+            }
+        }
+    }
+    rs.model.seq.SeqFrameLoader.release(move frame_loader)
+    result
+}
+
+fn poll_avatar_frames(mut u: ForumAvatarUpload, mut app: game.App, sequence: rs.config.seqtype.SeqType) needs { host.Cache, host.Log, host.Clock, host.Canvas2d, host.Http } {
+    // A static capture must wait for the expression's streamed animation frames.
+    if !avatar_frames_ready(app, sequence, u.sequence_frame) {
+        if u.attempts >= AVATAR_MAX_POLLS {
+            avatar_fail(mut u)
+            return
+        }
+        u.attempts += 1
+        u.next_poll_ms = host.Clock.now_ms() + AVATAR_POLL_MS
+        return
+    }
+    render_and_upload_avatar(mut u, mut app)
+}
+
+/// Called each client tick: advances the 100ms polls.
+pub fn ForumAvatarUpload.tick(mut u: ForumAvatarUpload, mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Random, host.Canvas2d, host.Http } {
+    if u.stage == AVATAR_STAGE_MODEL_POLL {
+        if host.Clock.now_ms() >= u.next_poll_ms { poll_avatar_model(mut u, mut app) }
+    } else if u.stage == AVATAR_STAGE_FRAMES_POLL {
+        if host.Clock.now_ms() >= u.next_poll_ms {
+            let anims = app.custom_animations.share()
+            let sampled = app.sampled_animations.share()
+            let sequence = match try app.seq_type_loader.load_cloned(anims, sampled, u.sequence_id) {
+                .Ok(s) => s,
+                .Err(_) => {
+                    custom.animations.CustomAnimationRegistry.release(move anims)
+                    custom.animations.SampledAnimationRegistry.release(move sampled)
+                    avatar_fail(mut u)
+                    return
+                }
+            }
+            custom.animations.CustomAnimationRegistry.release(move anims)
+            custom.animations.SampledAnimationRegistry.release(move sampled)
+            poll_avatar_frames(mut u, mut app, sequence)
+        }
+    }
+}
+
+fn render_and_upload_avatar(mut u: ForumAvatarUpload, mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Canvas2d, host.Http } {
+    let model = match u.model.clone() {
+        .Some(m) => m,
+        .None => { avatar_fail(mut u); return }
+    }
+    let seq_loader: Option<rs.config.ArchiveTypeLoader<rs.config.seqtype.SeqType>> = match app.seq_type_loader.base.base.clone() {
+        .Archive(a) => .Some(a.loader.clone()),
+        .Index(_) => .None,
+        .Archived(_) => .None,
+    }
+    let renderer = ui.model.Model2DRenderer.new(
+        rs.MathTables.new(),
+        app.palette.clone(),
+        avatar_obj_type_loader(app),
+        app.model_loader.clone(),
+        custom.items.clone_texture_loader(app.texture_loader),
+        seq_loader,
+        rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader),
+        rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(app.skeletal_seq_loader),
+        app.custom_items,
+        app.custom_models,
+        app.gear_visuals,
+        custom.items.ColorDebugState {},
+        app.clan_motif,
+    )
+    let params = ui.model.Model2DParams {
+        xan2d: .Some(128),
+        yan2d: .Some(128),
+        zoom2d: .Some(600),
+        orthographic: true,
+        sequence_id: .Some(u.sequence_id),
+        sequence_frame: .Some(u.sequence_frame),
+    }
+    let portrait = match renderer.render_model_instance_to_canvas_extents(move model, params) {
+        .Some(p) => p,
+        .None => {
+            ui.model.Model2DRenderer.release(move renderer)
+            avatar_fail(mut u)
+            return
+        }
+    }
+    let canvas = portrait.canvas
+    let width = host.Canvas2d.width(canvas)
+    let height = host.Canvas2d.height(canvas)
+    if width < 2 || height < 2 {
+        ui.model.Model2DRenderer.release(move renderer)
+        avatar_fail(mut u)
+        return
+    }
+
+    // Fit the visible head, not the model's invisible/back-facing vertex bounds.
+    let pixels: Vec<u8> = []
+    let i: u64 = 0
+    while i < (width * height * 4).to_u64() {
+        pixels.push(0u8)
+        i += 1
+    }
+    host.Canvas2d.get_image_data(canvas, 0, 0, width, height, mut pixels)
+    let bounds = alpha_bounds(pixels, width, height)
+    let left = match bounds {
+        .Some(b) => b,
+        .None => {
+            ui.model.Model2DRenderer.release(move renderer)
+            avatar_fail(mut u)
+            return
+        }
+    }
+    let crop_width = left.2 - left.0 + 1
+    let crop_height = left.3 - left.1 + 1
+    let out_canvas = host.Canvas2d.create(128, 128)
+    if out_canvas == 0u32 {
+        ui.model.Model2DRenderer.release(move renderer)
+        avatar_fail(mut u)
+        return
+    }
+    let scale = 120.0 / std.num.max(crop_width, crop_height).to_f64()
+    let scaled_w = crop_width.to_f64() * scale
+    let scaled_h = crop_height.to_f64() * scale
+    host.Canvas2d.draw_image(out_canvas, canvas, left.0.to_f64(), left.1.to_f64(), crop_width.to_f64(), crop_height.to_f64(), (128.0 - scaled_w) / 2.0, (128.0 - scaled_h) / 2.0, scaled_w, scaled_h)
+    let out_pixels: Vec<u8> = []
+    let j: u64 = 0
+    while j < 128u64 * 128u64 * 4u64 {
+        out_pixels.push(0u8)
+        j += 1
+    }
+    host.Canvas2d.get_image_data(out_canvas, 0, 0, 128, 128, mut out_pixels)
+    let png = encode_png_rgba(128, 128, out_pixels)
+    let body = multipart_avatar_body(png)
+    let req = u.next_req
+    u.next_req = req + 1
+    u.upload_req = req
+    u.stage = AVATAR_STAGE_UPLOAD
+    ui.model.Model2DRenderer.release(move renderer)
+    host.Http.post_headers(req, "/api/rsps/avatar", body, "X-CSRF-Token: ${u.csrf_token}", AVATAR_HTTP_TIMEOUT_MS)
+}
+
+/// (left, top, right, bottom) of the non-transparent pixels, or None.
+fn alpha_bounds(pixels: [u8], width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
+    let left = width
+    let top = height
+    let right = -1
+    let bottom = -1
+    let y: i32 = 0
+    while y < height {
+        let x: i32 = 0
+        while x < width {
+            let index = ((y * width + x) * 4 + 3).to_u64()
+            if index < pixels.len() && pixels[index] != 0u8 {
+                if x < left { left = x }
+                if x > right { right = x }
+                if y < top { top = y }
+                if y > bottom { bottom = y }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if right < left || bottom < top { return .None }
+    .Some((left, top, right, bottom))
+}
+
+fn push_bytes(move out: Vec<u8>, data: [u8]) -> Vec<u8> {
+    let i: u64 = 0
+    while i < data.len() {
+        out.push(data[i])
+        i += 1
+    }
+    out
+}
+
+fn multipart_avatar_body(png: Vec<u8>) -> Vec<u8> {
+    let boundary = "----tsps-forum-avatar-7d3a9c1e"
+    let body: Vec<u8> = []
+    body = push_bytes(move body, "--${boundary}\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"chat-head.png\"\r\nContent-Type: image/png\r\n\r\n")
+    body = push_bytes(move body, png)
+    body = push_bytes(move body, "\r\n--${boundary}--\r\n")
+    body
+}
+
+/// PNG-encode raw RGBA (the canvas toBlob("image/png") of the original).
+fn encode_png_rgba(width: i32, height: i32, rgba: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let ihdr: Vec<u8> = []
+    let ihdr = push_u32_be(move ihdr, width.to_u32())
+    let ihdr = push_u32_be(move ihdr, height.to_u32())
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    let out = push_png_chunk(move out, "IHDR", ihdr)
+    let raw: Vec<u8> = []
+    let y: i32 = 0
+    while y < height {
+        raw.push(0u8)
+        let x: u64 = 0
+        while x < width.to_u64() * 4u64 {
+            let index = (y.to_u64() * width.to_u64() * 4u64) + x
+            raw.push(if index < rgba.len() { rgba[index] } else { 0u8 })
+            x += 1
+        }
+        y += 1
+    }
+    let idat = std.compress.deflate.deflate_zlib_level(raw, 6u8)
+    let out = push_png_chunk(move out, "IDAT", idat)
+    let out = push_png_chunk(move out, "IEND", [])
+    out
+}
+
+fn push_u32_be(move out: Vec<u8>, v: u32) -> Vec<u8> {
+    let out = push_bytes(move out, [((v >> 24u32) & 255u32).to_u8(), ((v >> 16u32) & 255u32).to_u8(), ((v >> 8u32) & 255u32).to_u8(), (v & 255u32).to_u8()])
+    out
+}
+
+fn push_png_chunk(move out: Vec<u8>, kind: str, data: Vec<u8>) -> Vec<u8> {
+    let out = push_u32_be(move out, data.len().to_u32())
+    let crc_data: Vec<u8> = []
+    crc_data = push_bytes(move crc_data, kind)
+    crc_data = push_bytes(move crc_data, data.clone())
+    out = push_bytes(move out, kind)
+    out = push_bytes(move out, data)
+    push_u32_be(move out, rs.util.crc32(crc_data).to_u32())
+}

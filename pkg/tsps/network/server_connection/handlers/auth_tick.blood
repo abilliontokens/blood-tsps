@@ -1,0 +1,181 @@
+// network/serverConnection/handlers/authTick.ts — welcome, login and
+// logout responses, server tick, destination, hint arrow. The
+// protocol greeting gate runs first; the login-extension hook is
+// folded into direct calls (character slots via the plugin-message
+// route, the character list/result handled below). The attack-timer
+// branch is consumed without effect: its display state belonged to
+// the removed plugin system.
+
+namespace network.server_connection.handlers.auth_tick
+
+/// Handle one decoded message if it is an auth/tick message.
+pub fn handle_auth_tick_message(mut app: game.App, msg: network.packet.DecodedServerMessage) -> bool needs { host.Log, host.Clock, host.Net, host.Cache, host.Http, host.Storage, host.Jobs, host.Audio, host.Images, host.Dom, host.Random, host.Timer, gl.Gl } {
+    if !network.server_connection.protocol_compatibility.receive_protocol_greeting(mut app, msg.clone()) {
+        return true
+    }
+    match msg.clone() {
+        .Welcome(p) => {
+            host.Log.line("[ws] welcome tickMs=${p.tick_ms} serverTime=${p.server_time}")
+            app.server_conn.last_welcome = .Some(network.server_connection.state.WelcomeInfo {
+                tick_ms: p.tick_ms,
+                server_time: p.server_time
+            })
+            app.server_conn.server_tick_ms = std.num.max(1, p.tick_ms)
+            let now: f64 = host.Clock.now_ms()
+            if p.server_time > 0 {
+                app.server_conn.server_clock_offset_ms = now.to_i64() - p.server_time.to_i64()
+            }
+            match app.server_conn.pending_login.take() {
+                .Some(login_msg) => {
+                    if app.server_conn.pending_login_conn == app.server_conn.conn_id {
+                        network.server_connection.connection.send(mut app, login_msg)
+                    }
+                },
+                .None => {}
+            }
+            app.on_welcome(p.tick_ms)
+            true
+        },
+        .LoginResponse(p) => {
+            host.Log.line("[ws] login_response success=${p.success}")
+            match p.login_token.clone() {
+                .Some(token) => {
+                    if p.success && !token.is_empty() {
+                        // The token just used (or the password) is spent; a
+                        // resumed session logs in with this one.
+                        app.server_conn.session_password = .Some(token.clone())
+                        app.server_conn.session_login_flags =
+                            network.server_connection.constants.LOGIN_FLAG_TOKEN
+                            | (app.server_conn.session_login_flags
+                                & ~(network.server_connection.constants.LOGIN_FLAG_REMEMBER | network.server_connection.constants.LOGIN_FLAG_TOKEN))
+                    }
+                },
+                .None => {}
+            }
+            // A refused login is back on the login screen, so its next
+            // dropped connection must not log the player in by itself.
+            app.server_conn.has_logged_in = p.success
+            if p.success {
+                game.clear_hint_arrow(mut app.hint_arrow)
+                network.server_connection.domain.load_item_prices(mut app)
+                app.clan_vars.clear()
+            } else {
+                app.server_conn.session_username = .None
+                app.server_conn.session_password = .None
+            }
+            // The app-level handler (OsrsClientApp.tsx:422-448): an accepted
+            // login is remembered, then answered with the handshake — held
+            // for the character list while character select is on (the TS
+            // plugin's beforeLoginHandshake, polled in the client tick) —
+            // while a refusal shows its error on the login screen.
+            if p.success {
+                host.Log.line("[OsrsClientApp] Login successful")
+                let flags: i32 = network.server_connection.get_session_login_flags(app)
+                app.on_login_accepted(p.login_token.clone(), p.display_name.clone(), flags)
+                let username: str = if !app.login_state.username.is_empty() {
+                    app.login_state.username.clone()
+                } else {
+                    match p.display_name.clone() {
+                        .Some(name) => if name.is_empty() { "Player".clone() } else { name },
+                        .None => "Player".clone()
+                    }
+                }
+                let now_ms: f64 = host.Clock.now_ms()
+                if game.plugins.characters.CharactersPlugin.before_login_handshake(mut app.login_state, flags, now_ms) {
+                    app.server_conn.pending_handshake_name = .None
+                    network.server_connection.send_handshake(mut app, .Some(username))
+                } else {
+                    app.server_conn.pending_handshake_name = .Some(username)
+                }
+            } else {
+                match p.error_code.clone() {
+                    .Some(code) => {
+                        host.Log.line("[OsrsClientApp] Login failed: ${code} ${p.error.clone() ?? ""}")
+                        app.handle_login_error(code)
+                    },
+                    .None => {
+                        let reason: str = match p.error.clone() {
+                            .Some(e) => if e.is_empty() { "Login failed".clone() } else { e },
+                            .None => "Login failed".clone()
+                        }
+                        host.Log.line("[OsrsClientApp] Login failed: ${reason}")
+                        app.on_login_failed(reason)
+                    }
+                }
+            }
+            true
+        },
+        .LogoutResponse(p) => {
+            host.Log.line("[ws] logout_response success=${p.success}")
+            app.on_logout_response(p.success, p.reason.clone())
+            true
+        },
+        .Tick(p) => {
+            app.server_conn.current_tick = p.tick
+            if p.time != 0 {
+                let now: f64 = host.Clock.now_ms()
+                let offset: f64 = now - p.time.to_f64()
+                let blended: f64 = app.server_conn.server_clock_offset_ms.to_f64() * 0.9 + offset * 0.1
+                app.server_conn.server_clock_offset_ms = blended.to_i64()
+                app.server_conn.last_tick_server_time_ms = p.time.to_i64()
+                app.server_conn.last_tick_local_recv_ms = now.to_i64()
+            }
+            app.on_server_tick(p.tick)
+            true
+        },
+        .Destination(p) => {
+            if p.world_x == 0 && p.world_y == 0 {
+                app.client_state.destination_x = 0
+                app.client_state.destination_y = 0
+                app.client_state.destination_world_x = 0
+                app.client_state.destination_world_y = 0
+                return true
+            }
+            let local_x: i32 = p.world_x - app.client_state.base_x
+            let local_y: i32 = p.world_y - app.client_state.base_y
+            app.client_state.set_destination(local_x, local_y)
+            app.client_state.destination_world_x = p.world_x
+            app.client_state.destination_world_y = p.world_y
+            true
+        },
+        .CharacterList(p) => {
+            let game_state = app.current_game_state()
+            let cmd = game.plugins.characters.CharactersPlugin.on_character_list(mut app.login_state, game_state, p)
+            app.server_conn.pending_handshake_name = .None
+            match cmd {
+                .Some(command) => network.server_connection.execute_character_command(mut app, move command),
+                .None => {}
+            }
+            true
+        },
+        .CharacterResult(p) => {
+            let game_state = app.current_game_state()
+            let cmd = game.plugins.characters.CharactersPlugin.on_character_result(mut app.login_state, game_state, p.ok, p.message.clone())
+            match cmd {
+                .Some(command) => network.server_connection.execute_character_command(mut app, move command),
+                .None => {}
+            }
+            true
+        },
+        .AttackTimer(_) => {
+            // Plugin-owned display state (removed): consumed silently.
+            true
+        },
+        .HintArrow(p) => {
+            if p.arrow_type == 1 {
+                game.set_hint_arrow_npc(mut app.hint_arrow, p.a)
+            } else if p.arrow_type == 2 {
+                game.set_hint_arrow_tile(mut app.hint_arrow, p.a, p.b, p.c, p.d)
+            } else if p.arrow_type == 3 {
+                game.set_hint_arrow_player(mut app.hint_arrow, p.a)
+            } else if p.arrow_type == 4 {
+                game.set_hint_arrow_world_entity(mut app.hint_arrow, p.a, p.c)
+            } else {
+                game.clear_hint_arrow(mut app.hint_arrow)
+            }
+            true
+        },
+        _ => false
+    }
+}
+

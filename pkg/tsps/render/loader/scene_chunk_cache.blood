@@ -1,0 +1,178 @@
+namespace render.loader
+
+/// Cache limits before the performance preset sets its own.
+pub const DEFAULT_SCENE_CHUNK_MAX_SQUARES: i32 = 4
+pub const DEFAULT_SCENE_CHUNK_MAX_BYTES: i32 = 134217728
+
+/// One cached chunk: every input its packing read, and the packed output.
+pub struct CachedChunk {
+    pub signature: Vec<i32>,
+    pub fragment: render.buffer.SceneFragment,
+    pub vertex_byte_offset: i32,
+    pub vertex_offset: i32,
+    pub index_offset: i32,
+}
+
+/// A stored chunk without its geometry, which lies in the square's loc
+/// vertex and index sections: what a persisted square keeps of the cache.
+@derive(bind.Pack)
+pub struct SceneChunkSnapshot {
+    pub key: i32,
+    pub signature: Vec<i32>,
+    pub vertex_byte_offset: i32,
+    pub vertex_offset: i32,
+    pub index_offset: i32,
+    pub vertex_count: i32,
+    pub vertex_byte_count: i32,
+    pub index_count: i32,
+    pub used_texture_ids: Vec<i32>,
+    pub commands: Vec<Vec<render.buffer.DrawCommand>>,
+}
+
+/// What a worker keeps of the scenery it packed for a map square, per 8x8-tile
+/// chunk. A loc-only rebuild (one tree felled) changes one chunk and would
+/// otherwise pack every model in the square again; a chunk whose models and
+/// positions are unchanged reuses its packed fragment instead.
+///
+/// An entry is the chunk's signature (every input the packing reads) and its
+/// output, so a reuse is the same geometry that packing would give. The newest
+/// squares are kept, within a byte limit.
+pub struct SceneChunkCache {
+    priv squares: std.OrderedMap<i32, std.OrderedMap<i32, CachedChunk>>,
+    priv bytes: i64,
+    priv max_squares: i32,
+    priv max_bytes: i64,
+}
+
+pub fn SceneChunkCache.new() -> SceneChunkCache {
+    SceneChunkCache.with_limits(DEFAULT_SCENE_CHUNK_MAX_SQUARES, DEFAULT_SCENE_CHUNK_MAX_BYTES)
+}
+
+pub fn SceneChunkCache.with_limits(max_squares: i32, max_bytes: i32) -> SceneChunkCache {
+    let c = SceneChunkCache { squares: std.OrderedMap.new(), bytes: 0, max_squares: 1, max_bytes: 0 }
+    c.set_limits(max_squares, max_bytes)
+    c
+}
+
+/// The Performance preset sets these before workers build scenery.
+pub fn SceneChunkCache.set_limits(mut c: SceneChunkCache, max_squares: i32, max_bytes: i32) {
+    c.max_squares = if max_squares > 1 { max_squares } else { 1 }
+    c.max_bytes = if max_bytes > 0 { max_bytes.to_i64() } else { 0 }
+}
+
+/// The square's chunks as stored by the last build of it.
+pub fn SceneChunkCache.chunks_of(c: SceneChunkCache, square_id: i32) -> Option<view std.OrderedMap<i32, CachedChunk>> from { c } {
+    c.squares.get_view(square_id)
+}
+
+/// Replaces a square's chunks with the ones its latest build used (older ones
+/// are gone).
+pub fn SceneChunkCache.store(mut c: SceneChunkCache, square_id: i32, move chunks: std.OrderedMap<i32, CachedChunk>) {
+    c.forget(square_id)
+    let size = chunks_size(chunks)
+    if size > c.max_bytes { return }
+    c.squares.insert(square_id, move chunks)
+    c.bytes += size
+    for id in c.squares.keys() {
+        if c.squares.len() <= c.max_squares.to_u64() && c.bytes <= c.max_bytes { break }
+        if id == square_id { continue }
+        c.forget(id)
+    }
+}
+
+/// Whether a square of this many bytes could be stored at all.
+pub fn SceneChunkCache.fits(c: SceneChunkCache, bytes: i64) -> bool {
+    bytes <= c.max_bytes
+}
+
+/// Drops a square's chunks, as storing chunks too big to keep does.
+pub fn SceneChunkCache.forget(mut c: SceneChunkCache, square_id: i32) {
+    if c.squares.remove(square_id) is .Some(previous) {
+        c.bytes -= chunks_size(previous)
+    }
+}
+
+pub fn SceneChunkCache.clear(mut c: SceneChunkCache) {
+    c.squares.clear()
+    c.bytes = 0
+}
+
+priv fn chunks_size(chunks: std.OrderedMap<i32, CachedChunk>) -> i64 {
+    let size: i64 = 0
+    for key in chunks.keys() {
+        if chunks.get_view(key) is .Some(chunk) {
+            size += chunk.fragment.byte_length.to_i64() + chunk.signature.len().to_i64() * 4
+        }
+    }
+    size
+}
+
+/// The square's chunks as snapshots against the loc geometry of `packed`, or
+/// `.None` when nothing is cached or a chunk lies outside that geometry.
+pub fn SceneChunkCache.geometry_view(c: SceneChunkCache, square_id: i32, packed: PackedSdMapData) -> Option<Vec<SceneChunkSnapshot>> {
+    let .Some(chunks) = c.squares.get_view(square_id) else { return .None }
+    let vertex_length = packed.data.loc.vertices.len
+    let index_length = packed.data.loc.indices.len / 4
+    let out: Vec<SceneChunkSnapshot> = []
+    for key in chunks.keys() {
+        let .Some(chunk) = chunks.get_view(key) else { continue }
+        let vertex_bytes = chunk.fragment.vertices.len().to_i32()
+        let index_count = chunk.fragment.indices.len().to_i32()
+        if chunk.vertex_byte_offset + vertex_bytes > vertex_length || chunk.index_offset + index_count > index_length {
+            return .None
+        }
+        out.push(SceneChunkSnapshot {
+            key,
+            signature: chunk.signature.clone(),
+            vertex_byte_offset: chunk.vertex_byte_offset,
+            vertex_offset: chunk.vertex_offset,
+            index_offset: chunk.index_offset,
+            vertex_count: chunk.fragment.vertex_count,
+            vertex_byte_count: vertex_bytes,
+            index_count,
+            used_texture_ids: chunk.fragment.used_texture_ids.clone(),
+            commands: chunk.fragment.commands.clone(),
+        })
+    }
+    .Some(out)
+}
+
+/// Stores a persisted square's chunks again, their geometry copied out of
+/// `packed`'s loc sections. Returns false (storing nothing) when a snapshot
+/// does not fit that geometry: stored squares are input, not trusted.
+pub fn SceneChunkCache.restore_geometry(mut c: SceneChunkCache, square_id: i32, snapshots: [SceneChunkSnapshot], packed: PackedSdMapData) -> bool {
+    let vertices = packed.data.loc.vertices
+    let indices = packed.data.loc.indices
+    if !vertices.valid(packed.sections.len().to_i32()) || !indices.valid(packed.sections.len().to_i32()) { return false }
+    let chunks: std.OrderedMap<i32, CachedChunk> = std.OrderedMap.new()
+    for snapshot in snapshots {
+        if snapshot.vertex_byte_offset < 0 || snapshot.vertex_byte_count < 0 ||
+            snapshot.vertex_byte_offset > vertices.len - snapshot.vertex_byte_count ||
+            snapshot.index_offset < 0 || snapshot.index_count < 0 ||
+            snapshot.index_offset > indices.len / 4 - snapshot.index_count {
+            return false
+        }
+        let vertex_start = (vertices.offset + snapshot.vertex_byte_offset).to_u64()
+        let fragment_vertices: Vec<u8> = packed.sections[vertex_start..vertex_start + snapshot.vertex_byte_count.to_u64()].to_vec()
+        let index_start = (indices.offset + snapshot.index_offset * 4).to_u64()
+        let bytes = packed.sections[index_start..index_start + snapshot.index_count.to_u64() * 4]
+        let fragment_indices: Vec<i32> = Vec.from_fn(snapshot.index_count.to_u64()) { i => std.bytes.load_u32_le(bytes, i * 4).to_i32() }
+        chunks.insert(snapshot.key, CachedChunk {
+            signature: snapshot.signature.clone(),
+            fragment: render.buffer.SceneFragment {
+                byte_length: snapshot.vertex_byte_count + snapshot.index_count * 4,
+                vertices: fragment_vertices,
+                vertex_count: snapshot.vertex_count,
+                indices: fragment_indices,
+                index_base: .Some(snapshot.vertex_offset),
+                used_texture_ids: snapshot.used_texture_ids.clone(),
+                commands: snapshot.commands.clone(),
+            },
+            vertex_byte_offset: snapshot.vertex_byte_offset,
+            vertex_offset: snapshot.vertex_offset,
+            index_offset: snapshot.index_offset,
+        })
+    }
+    c.store(square_id, move chunks)
+    true
+}

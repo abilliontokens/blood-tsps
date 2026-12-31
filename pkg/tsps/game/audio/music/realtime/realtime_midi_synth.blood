@@ -1,0 +1,1205 @@
+namespace game.audio.music.realtime
+
+// Main-thread half of the realtime music synth (`RealtimeMidiSynth.ts`):
+// track/jingle loading from the cache, MIDI parsing, tempo mapping, the
+// lookahead scheduler, and patch/sample preloading into the worklet. The
+// page's 20 ms tick drives `tick`; the old `setTimeout` loop is gone.
+//
+// Cache groups that have not landed yet fail `GroupMissing`: the load is
+// parked in `pending_load`, the group is requested, and `on_cache_ready`
+// retries the whole load (the original's `retryOnMissingGroup`, bounded by
+// the same 40 attempts). `load_track`/`load_jingle` return true for a parked
+// load; a `play` during the wait plays as soon as the retry lands.
+
+/// Scheduler lookahead in seconds (the original buffers 3 s ahead so timer
+/// throttling in background tabs does not run the music dry).
+pub const LOOKAHEAD_SEC: f64 = 3.0
+
+/// The original scheduler interval in ms; the client tick supersedes it.
+pub const SCHEDULER_INTERVAL_MS: i32 = 100
+
+/// Attempts at one parked cache load before giving up (`retryOnMissingGroup`).
+pub const MAX_LOAD_ATTEMPTS: i32 = 40
+
+/// Oldest patch-cache entries evicted past this size.
+pub const MAX_PATCH_CACHE_SIZE: u64 = 50
+
+/// One parsed MIDI event.
+pub struct MidiEvent {
+    pub tick: i32,
+    pub seq: i32,
+    pub kind: MidiEventKind
+}
+
+/// The event payloads the synth acts on.
+@derive(Copy, Eq)
+pub enum MidiEventKind {
+    NoteOn { channel: i32, key: i32, velocity: i32 },
+    NoteOff { channel: i32, key: i32, velocity: i32 },
+    ControlChange { channel: i32, controller: i32, value: i32 },
+    ProgramChange { channel: i32, program: i32 },
+    PitchBend { channel: i32, value: i32 },
+    Tempo { micros_per_quarter: i32 },
+    EndOfTrack
+}
+
+struct TempoEntry {
+    tick: i32,
+    tempo: i32,
+    time_ms: f64
+}
+
+struct NoteStats {
+    played: i32,
+    no_patch: i32,
+    no_sample_id: i32,
+    not_loaded: i32
+}
+
+enum PendingLoad {
+    Track(i32),
+    Jingle(i32),
+    Patch { channel: i32, program: i32 }
+}
+
+enum LoadOutcome {
+    Done(bool),
+    Retry { index: i32, archive: i32 }
+}
+
+/// The realtime MIDI synth, main-thread side. The worklet half lives in
+/// `synth_wasm` (`SynthEngine`); this struct encodes `WorkletMessage`s and
+/// posts them through `host.Audio.synth_send`.
+pub struct RealtimeMidiSynth {
+    priv sound_cache: game.audio.music.patch.SoundCache,
+    priv worklet_ready: bool,
+    priv warned_unsupported: bool,
+    priv output_gain: f64,
+    priv patch_cache: std.OrderedMap<i32, game.audio.music.patch.MusicPatch>,
+    priv loaded_samples: std.Set<i32>,
+    priv events: Vec<MidiEvent>,
+    priv event_index: u64,
+    priv division: i32,
+    priv current_tempo: i32,
+    priv start_time: f64,
+    priv paused_tick: i32,
+    priv is_playing: bool,
+    priv is_paused: bool,
+    priv looping: bool,
+    priv track_duration_ticks: i32,
+    priv tempo_map: Vec<TempoEntry>,
+    priv track_duration_ms: f64,
+    priv channel_patches: Vec<Option<game.audio.music.patch.MusicPatch>>,
+    priv channel_programs: Vec<i32>,
+    priv channel_banks: Vec<i32>,
+    priv note_stats_played: i32,
+    priv note_stats_no_patch: i32,
+    priv note_stats_no_sample_id: i32,
+    priv note_stats_not_loaded: i32,
+    priv channel_note_stats: std.Map<i32, NoteStats>,
+    priv note_on_calls_by_channel: std.Map<i32, i32>,
+    priv processed_note_on_channels: std.Set<i32>,
+    priv pending_load: Option<PendingLoad>,
+    priv pending_attempts: i32,
+    priv pending_play: bool
+}
+
+fn filled16_i32() -> Vec<i32> {
+    let v: Vec<i32> = []
+    let i: i32 = 0
+    while i < 16 {
+        v.push(0)
+        i += 1
+    }
+    v
+}
+
+fn filled16_patches() -> Vec<Option<game.audio.music.patch.MusicPatch>> {
+    let v: Vec<Option<game.audio.music.patch.MusicPatch>> = []
+    let i: i32 = 0
+    while i < 16 {
+        v.push(.None)
+        i += 1
+    }
+    v
+}
+
+/// A fresh synth. Channel 10 (index 9) defaults to bank 128 (drums).
+pub fn RealtimeMidiSynth.new() -> RealtimeMidiSynth {
+    let banks = filled16_i32()
+    banks[9u64] = 128
+    RealtimeMidiSynth {
+        sound_cache: game.audio.music.patch.SoundCache.new(),
+        worklet_ready: false,
+        warned_unsupported: false,
+        output_gain: 1.0,
+        patch_cache: std.OrderedMap.new(),
+        loaded_samples: std.Set.new(),
+        events: [],
+        event_index: 0u64,
+        division: 480,
+        current_tempo: 500000,
+        start_time: 0.0,
+        paused_tick: 0,
+        is_playing: false,
+        is_paused: false,
+        looping: true,
+        track_duration_ticks: 0,
+        tempo_map: [],
+        track_duration_ms: 0.0,
+        channel_patches: filled16_patches(),
+        channel_programs: filled16_i32(),
+        channel_banks: banks,
+        note_stats_played: 0,
+        note_stats_no_patch: 0,
+        note_stats_no_sample_id: 0,
+        note_stats_not_loaded: 0,
+        channel_note_stats: std.Map.new(),
+        note_on_calls_by_channel: std.Map.new(),
+        processed_note_on_channels: std.Set.new(),
+        pending_load: .None,
+        pending_attempts: 0,
+        pending_play: false
+    }
+}
+
+pub fn RealtimeMidiSynth.send(mut s: RealtimeMidiSynth, msg: WorkletMessage) needs { host.Audio } {
+    if s.worklet_ready {
+        host.Audio.synth_send(msg.encode())
+    }
+}
+
+/// Brings up the shared audio graph and the synth node (messages queue in
+/// the page until the worklet module has loaded). False when Web Audio or
+/// AudioWorklet is unavailable here.
+pub fn RealtimeMidiSynth.initialize(mut s: RealtimeMidiSynth) -> bool needs { host.Audio, host.Log } {
+    if s.worklet_ready { return true }
+    if host.Audio.synth_supported() == 0 {
+        if !s.warned_unsupported {
+            s.warned_unsupported = true
+            host.Log.line("[RealtimeMidiSynth] Music disabled: Web Audio / AudioWorklet not supported")
+        }
+        return false
+    }
+    host.Audio.unlock()
+    s.worklet_ready = true
+    true
+}
+
+fn read_group_file(cache: view rs.cache.CacheSystem, index_id: i32, archive_id: i32) -> Result<Option<Vec<u8>>, rs.cache.CacheError> needs { host.Cache } {
+    let .Some(ci) = cache.get_index(index_id) else { return .Ok(.None) }
+    let no_key: Vec<i32> = []
+    match try ci.get_file_smart(archive_id, no_key.view_of()) {
+        .Ok(file_opt) => match file_opt {
+            .Some(file) => .Ok(.Some(file.data)),
+            .None => .Ok(.None)
+        } ,
+        .Err(e) => .Err(e)
+    }
+}
+
+fn outcome_of(err: rs.cache.CacheError) -> LoadOutcome {
+    match err {
+        .GroupMissing { index, archive } => .Retry { index, archive },
+        _ => .Done(false)
+    }
+}
+
+pub fn RealtimeMidiSynth.register_pending(mut s: RealtimeMidiSynth, move pending: PendingLoad, index: i32, archive: i32) needs { host.Cache } {
+    if s.pending_load.is_none() {
+        s.pending_load = .Some(pending)
+        s.pending_attempts = 1
+    }
+    host.Cache.request(index, archive)
+}
+
+fn compare_midi_events(a: MidiEvent, b: MidiEvent) -> std.Ordering fails { rs.io.DataError } {
+    if a.tick < b.tick { return .Less }
+    if a.tick > b.tick { return .Greater }
+    if a.seq < b.seq { return .Less }
+    if a.seq > b.seq { return .Greater }
+    .Equal
+}
+
+fn sort_events(move ev: Vec<MidiEvent>) -> Vec<MidiEvent> fails { rs.io.DataError } {
+    ev.sort_by(compare_midi_events)?
+    ev
+}
+
+fn scan_programs(events: Vec<MidiEvent>) -> Vec<i32> {
+    let scan_banks: Vec<i32> = []
+    let scan_full: Vec<i32> = []
+    let bi: i32 = 0
+    while bi < 16 {
+        scan_banks.push(if bi == 9 { 128 } else { 0 })
+        scan_full.push(if bi == 9 { 128 } else { 0 })
+        bi += 1
+    }
+    let used: Vec<i32> = []
+    for e in events.view_of() {
+        match e.kind {
+            .ControlChange { channel, controller, value } => {
+                let ci = channel.to_u64()
+                if controller == 0 {
+                    scan_banks[ci] = js.shl(value, 14) + (scan_banks[ci] & -2080769)
+                }
+                if controller == 32 {
+                    scan_banks[ci] = (scan_banks[ci] & -16257) + js.shl(value, 7)
+                }
+            } ,
+            .ProgramChange { channel, program } => {
+                let full = program + scan_banks[channel.to_u64()]
+                scan_full[channel.to_u64()] = full
+                if !used.contains(full) {
+                    used.push(full)
+                }
+            } ,
+            .NoteOn { channel, key: _, velocity: _ } => {
+                let full = scan_full[channel.to_u64()]
+                if !used.contains(full) {
+                    used.push(full)
+                }
+            } ,
+            _ => {}
+        }
+    }
+    used
+}
+
+fn patch_map_get(map: Vec<(i32, Option<game.audio.music.patch.MusicPatch>)>, program: i32) -> Option<game.audio.music.patch.MusicPatch> {
+    for entry in map.view_of() {
+        if entry.0 == program { return entry.1.clone() }
+    }
+    .None
+}
+
+pub fn RealtimeMidiSynth.load_patch(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, patch_id: i32) -> Result<Option<game.audio.music.patch.MusicPatch>, rs.cache.CacheError> needs { host.Cache, host.Log } {
+    match s.patch_cache.get_cloned(patch_id) {
+        .Some(p) => return .Ok(.Some(p)),
+        .None => {}
+    }
+    match try game.audio.music.patch.MusicPatch.try_load(cache, patch_id) {
+        .Ok(opt) => {
+            match opt.clone() {
+                .Some(p) => {
+                    s.patch_cache.insert(patch_id, p)
+                    while s.patch_cache.len() > MAX_PATCH_CACHE_SIZE {
+                        match try s.patch_cache.key_at(0u64) {
+                            .Ok(oldest) => {
+                                let _ = s.patch_cache.remove(oldest)
+                            } ,
+                            .Err(_) => break
+                        }
+                    }
+                } ,
+                .None => {}
+            }
+            .Ok(opt)
+        } ,
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn RealtimeMidiSynth.preload_samples_for_patch(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, patch: view game.audio.music.patch.MusicPatch, patch_id: i32) -> Result<(), rs.cache.CacheError> needs { host.Cache, host.Audio, host.Log } {
+    let _ = patch_id
+    let key: i32 = 0
+    while key < 128 {
+        if key.to_u64() >= patch.sample_ids.len() { break }
+        let sample_id = patch.sample_ids[key.to_u64()]
+        if sample_id == 0 {
+            key += 1
+            continue
+        }
+        let decremented = sample_id - 1
+        let sid = js.sar(decremented, 2)
+        if s.loaded_samples.contains(sid) {
+            key += 1
+            continue
+        }
+        let is_music = (decremented & 1) == 1
+        let raw_opt: Option<game.audio.music.patch.RawSoundData> = if is_music {
+            match try s.sound_cache.method883(cache, sid) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            match try s.sound_cache.method881(cache, sid) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e)
+            }
+        }
+        match raw_opt {
+            .Some(raw) => {
+                let floats: Vec<f32> = []
+                for v in raw.samples.view_of() {
+                    floats.push((v.to_i32().to_f64() / 128.0).to_f32())
+                }
+                s.send(.LoadSample {
+                    index: sid,
+                    samples: floats,
+                    sample_rate: raw.sample_rate,
+                    looped: raw.looped,
+                    loop_start: raw.start,
+                    loop_end: raw.end
+                })
+                s.loaded_samples.insert(sid)
+            } ,
+            .None => {}
+        }
+        key += 1
+    }
+    .Ok(())
+}
+
+pub fn RealtimeMidiSynth.load_patch_for_channel_now(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, channel: i32, program: i32) -> LoadOutcome needs { host.Cache, host.Audio, host.Log } {
+    match s.load_patch(cache, program) {
+        .Ok(patch_opt) => match patch_opt {
+            .Some(patch) => {
+                s.channel_patches[channel.to_u64()] = .Some(patch.clone())
+                match s.preload_samples_for_patch(cache, patch, program) {
+                    .Ok(()) => .Done(true),
+                    .Err(e) => outcome_of(e)
+                }
+            } ,
+            .None => .Done(false)
+        } ,
+        .Err(e) => outcome_of(e)
+    }
+}
+
+pub fn RealtimeMidiSynth.attempt_load(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, is_jingle: bool, track_id: i32) -> LoadOutcome needs { host.Cache, host.Audio, host.Log } {
+    s.stop()
+    let index_id: i32 = if is_jingle { rs.cache.IDX_DAT2_MUSIC_JINGLES } else { rs.cache.IDX_DAT2_MUSIC_TRACKS }
+    let bytes_opt: Option<Vec<u8>> = match read_group_file(cache, index_id, track_id) {
+        .Ok(b) => b,
+        .Err(e) => return outcome_of(e)
+    }
+    let kind_name: str = if is_jingle { "jingle" } else { "track" }
+    let bytes: Vec<u8> = match bytes_opt {
+        .Some(b) => b,
+        .None => {
+            host.Log.line("[RealtimeMidiSynth] $kind_name $track_id not found")
+            return .Done(false)
+        }
+    }
+    let midi_bytes: Vec<u8> = match game.audio.music.patch.MusicTrack.to_midi(bytes.view_of()) {
+        .Some(m) => m,
+        .None => {
+            host.Log.line("[RealtimeMidiSynth] Failed to convert $kind_name $track_id to MIDI")
+            return .Done(false)
+        }
+    }
+    s.events.clear()
+    s.parse_midi(midi_bytes)
+    if s.events.len() == 0u64 {
+        host.Log.line("[RealtimeMidiSynth] No events in $kind_name $track_id")
+        return .Done(false)
+    }
+    let sorted: Vec<MidiEvent> = match try sort_events(move s.events.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return .Done(false)
+    }
+    s.events = sorted
+    let max_tick: i32 = 0
+    for e in s.events.view_of() {
+        if e.tick > max_tick { max_tick = e.tick }
+    }
+    s.track_duration_ticks = max_tick
+    s.build_tempo_map()
+    let programs_used = scan_programs(s.events.clone())
+    let patch_map: Vec<(i32, Option<game.audio.music.patch.MusicPatch>)> = []
+    for program in programs_used.view_of() {
+        let patch_opt: Option<game.audio.music.patch.MusicPatch> = if is_jingle {
+            match try game.audio.music.patch.MusicPatch.try_load(cache, program) {
+                .Ok(p) => p,
+                .Err(e) => return outcome_of(e)
+            }
+        } else {
+            match s.load_patch(cache, program) {
+                .Ok(p) => p,
+                .Err(e) => return outcome_of(e)
+            }
+        }
+        patch_map.push((program, patch_opt))
+    }
+    let ci16: i32 = 0
+    while ci16 < 16 {
+        let default_program: i32 = if ci16 == 9 { 128 } else { 0 }
+        if is_jingle {
+            s.channel_banks[ci16.to_u64()] = default_program
+        }
+        s.channel_patches[ci16.to_u64()] = patch_map_get(patch_map, default_program)
+        s.channel_programs[ci16.to_u64()] = default_program
+        ci16 += 1
+    }
+    for entry in patch_map.view_of() {
+        let entry_patch = entry.1.clone()
+        match entry_patch {
+            .Some(patch) => {
+                match s.preload_samples_for_patch(cache, patch, entry.0) {
+                    .Ok(()) => {}
+                    .Err(e) => return outcome_of(e)
+                }
+            } ,
+            .None => {}
+        }
+    }
+    .Done(true)
+}
+
+/// Loads a music track and prepares it for playback. Returns false only on
+/// definitive failure; a still-downloading group parks the load (retried by
+/// `on_cache_ready`) and returns true.
+pub fn RealtimeMidiSynth.load_track(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, track_id: i32) -> bool needs { host.Cache, host.Audio, host.Log } {
+    if !s.worklet_ready {
+        if !s.initialize() { return false }
+    }
+    match s.attempt_load(cache, false, track_id) {
+        .Done(ok) => ok,
+        .Retry { index, archive } => {
+            s.register_pending(.Track(track_id), index, archive)
+            true
+        }
+    }
+}
+
+/// Loads a jingle (musicJingles index) like `load_track`.
+pub fn RealtimeMidiSynth.load_jingle(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, jingle_id: i32) -> bool needs { host.Cache, host.Audio, host.Log } {
+    if !s.worklet_ready {
+        if !s.initialize() { return false }
+    }
+    match s.attempt_load(cache, true, jingle_id) {
+        .Done(ok) => ok,
+        .Retry { index, archive } => {
+            s.register_pending(.Jingle(jingle_id), index, archive)
+            true
+        }
+    }
+}
+
+/// A cache group arrived: retry a parked load or patch preload.
+pub fn RealtimeMidiSynth.on_cache_ready(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, index: i32, archive: i32) needs { host.Cache, host.Audio, host.Log } {
+    let _ = index
+    let _ = archive
+    let pending: PendingLoad = match s.pending_load.clone() {
+        .Some(p) => p,
+        .None => return
+    }
+    if s.pending_attempts >= MAX_LOAD_ATTEMPTS {
+        s.pending_load = .None
+        s.pending_attempts = 0
+        s.pending_play = false
+        host.Log.line("[RealtimeMidiSynth] cache load gave up after $MAX_LOAD_ATTEMPTS attempts")
+        return
+    }
+    s.pending_attempts += 1
+    match pending {
+        .Track(id) => match s.attempt_load(cache, false, id) {
+            .Done(ok) => {
+                s.pending_load = .None
+                s.pending_attempts = 0
+                if ok && s.pending_play {
+                    s.pending_play = false
+                    s.play()
+                }
+            } ,
+            .Retry { index: ri, archive: ra } => host.Cache.request(ri, ra)
+        } ,
+        .Jingle(id) => match s.attempt_load(cache, true, id) {
+            .Done(ok) => {
+                s.pending_load = .None
+                s.pending_attempts = 0
+                if ok && s.pending_play {
+                    s.pending_play = false
+                    s.play()
+                }
+            } ,
+            .Retry { index: ri, archive: ra } => host.Cache.request(ri, ra)
+        } ,
+        .Patch { channel, program } => match s.load_patch_for_channel_now(cache, channel, program) {
+            .Done(_) => {
+                s.pending_load = .None
+                s.pending_attempts = 0
+            } ,
+            .Retry { index: ri, archive: ra } => host.Cache.request(ri, ra)
+        }
+    }
+}
+
+pub fn RealtimeMidiSynth.reset_note_stats(mut s: RealtimeMidiSynth) {
+    s.note_stats_played = 0
+    s.note_stats_no_patch = 0
+    s.note_stats_no_sample_id = 0
+    s.note_stats_not_loaded = 0
+    s.channel_note_stats.clear()
+    s.note_on_calls_by_channel.clear()
+    s.processed_note_on_channels.clear()
+}
+
+pub fn RealtimeMidiSynth.reset_channel_banks(mut s: RealtimeMidiSynth) {
+    let i: i32 = 0
+    while i < 16 {
+        s.channel_banks[i.to_u64()] = if i == 9 { 128 } else { 0 }
+        i += 1
+    }
+}
+
+/// Starts playback (or resumes a paused one). Scheduling proper happens in
+/// `tick`; with a load still parked, playback starts on its completion.
+pub fn RealtimeMidiSynth.play(mut s: RealtimeMidiSynth) needs { host.Audio } {
+    if !s.worklet_ready { return }
+    match s.pending_load {
+        .Some(.Track(_)) => {
+            s.pending_play = true
+            return
+        } ,
+        .Some(.Jingle(_)) => {
+            s.pending_play = true
+            return
+        } ,
+        _ => {}
+    }
+    if s.events.len() == 0u64 { return }
+    host.Audio.unlock()
+    if s.is_paused {
+        let elapsed_sec = s.tick_to_ms(s.paused_tick) / 1000.0
+        s.start_time = host.Audio.time() - elapsed_sec
+        s.is_paused = false
+    } else {
+        s.event_index = 0u64
+        s.current_tempo = 500000
+        s.start_time = host.Audio.time() + 0.1
+        s.reset_note_stats()
+        s.reset_channel_banks()
+        s.send(.StopAll)
+    }
+    s.is_playing = true
+}
+
+/// Pauses at the current tick; `play` resumes from there.
+pub fn RealtimeMidiSynth.pause(mut s: RealtimeMidiSynth) needs { host.Audio } {
+    if !s.is_playing || s.is_paused { return }
+    s.paused_tick = s.get_current_tick()
+    s.is_paused = true
+    s.send(.StopAll)
+}
+
+/// Stops playback and silences the worklet.
+pub fn RealtimeMidiSynth.stop(mut s: RealtimeMidiSynth) needs { host.Audio } {
+    s.is_playing = false
+    s.is_paused = false
+    s.event_index = 0u64
+    s.send(.StopAll)
+}
+
+/// Stops and drops loaded samples/patches (the shared page graph stays up).
+pub fn RealtimeMidiSynth.dispose(mut s: RealtimeMidiSynth) needs { host.Audio } {
+    s.stop()
+    s.worklet_ready = false
+    s.loaded_samples.clear()
+    s.patch_cache.clear()
+    s.pending_load = .None
+    s.pending_attempts = 0
+    s.pending_play = false
+}
+
+/// Master volume 0.0–1.0, sent to the worklet in its 0–256 scale.
+pub fn RealtimeMidiSynth.set_volume(mut s: RealtimeMidiSynth, volume: f64) needs { host.Audio } {
+    let clamped = common.utils.clamp(volume, 0.0, 1.0)
+    let scaled: i32 = (clamped * 256.0).round().to_i32()
+    let v: i32 = if scaled < 0 { 0 } else if scaled > 256 { 256 } else { scaled }
+    s.send(.SetVolume { volume: v })
+}
+
+/// Sets whether playback loops at the track end.
+pub fn RealtimeMidiSynth.set_looping(mut s: RealtimeMidiSynth, loop_on: bool) {
+    s.looping = loop_on
+}
+
+/// Fades the post-synth output gain to 0 over `duration_sec`.
+pub fn RealtimeMidiSynth.fade_out(mut s: RealtimeMidiSynth, duration_sec: f64) needs { host.Audio } {
+    if !s.worklet_ready { return }
+    s.send(.GainRamp { from: s.output_gain, to: 0.0, duration_sec })
+    s.output_gain = 0.0
+}
+
+/// Fades the post-synth output gain from 0 to 1 over `duration_sec`.
+pub fn RealtimeMidiSynth.fade_in(mut s: RealtimeMidiSynth, duration_sec: f64) needs { host.Audio } {
+    if !s.worklet_ready { return }
+    s.send(.GainRamp { from: 0.0, to: 1.0, duration_sec })
+    s.output_gain = 1.0
+}
+
+/// Sets the post-synth output gain (0.0–1.0) immediately.
+pub fn RealtimeMidiSynth.set_output_gain(mut s: RealtimeMidiSynth, gain: f64) needs { host.Audio } {
+    if !s.worklet_ready { return }
+    let clamped = common.utils.clamp(gain, 0.0, 1.0)
+    s.send(.SetOutputGain { gain: clamped })
+    s.output_gain = clamped
+}
+
+pub fn RealtimeMidiSynth.get_output_gain(s: RealtimeMidiSynth) -> f64 {
+    s.output_gain
+}
+
+/// Whether the synth graph is up (the original also treats a suspended
+/// context as ready so fade logic matches the client).
+pub fn RealtimeMidiSynth.is_ready(s: RealtimeMidiSynth) -> bool {
+    s.worklet_ready
+}
+
+pub fn RealtimeMidiSynth.playing(s: RealtimeMidiSynth) -> bool {
+    s.is_playing && !s.is_paused
+}
+
+pub fn RealtimeMidiSynth.paused(s: RealtimeMidiSynth) -> bool {
+    s.is_paused
+}
+
+/// Playback position in seconds.
+pub fn RealtimeMidiSynth.current_time(s: RealtimeMidiSynth) -> f64 needs { host.Audio } {
+    s.tick_to_ms(s.get_current_tick()) / 1000.0
+}
+
+/// Total duration in seconds.
+pub fn RealtimeMidiSynth.duration(s: RealtimeMidiSynth) -> f64 {
+    s.track_duration_ms / 1000.0
+}
+
+/// The client-tick scheduler: posts every event due within the lookahead.
+pub fn RealtimeMidiSynth.tick(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem) needs { host.Cache, host.Audio, host.Log } {
+    if !s.is_playing || s.is_paused || !s.worklet_ready { return }
+    s.schedule_events(cache)
+}
+
+/// Tab became visible again: reschedule at once to catch up after throttling.
+pub fn RealtimeMidiSynth.on_visibility_shown(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem) needs { host.Cache, host.Audio, host.Log } {
+    if !s.is_playing || s.is_paused || !s.worklet_ready { return }
+    s.schedule_events(cache)
+}
+
+pub fn RealtimeMidiSynth.safe_division(s: RealtimeMidiSynth) -> i32 {
+    if s.division == 0 { 480 } else { s.division }
+}
+
+pub fn RealtimeMidiSynth.build_tempo_map(mut s: RealtimeMidiSynth) {
+    s.tempo_map.clear()
+    let div = s.safe_division().to_f64()
+    let current_tempo: i32 = 500000
+    let current_ms: f64 = 0.0
+    let last_tick: i32 = 0
+    s.tempo_map.push(TempoEntry { tick: 0, tempo: current_tempo, time_ms: 0.0 })
+    for e in s.events.view_of() {
+        match e.kind {
+            .Tempo { micros_per_quarter } => {
+                let delta = (e.tick - last_tick).to_f64()
+                current_ms += delta * current_tempo.to_f64() / (div * 1000.0)
+                current_tempo = micros_per_quarter
+                last_tick = e.tick
+                s.tempo_map.push(TempoEntry { tick: e.tick, tempo: current_tempo, time_ms: current_ms })
+            } ,
+            _ => {}
+        }
+    }
+    let final_delta = (s.track_duration_ticks - last_tick).to_f64()
+    s.track_duration_ms = current_ms + final_delta * current_tempo.to_f64() / (div * 1000.0)
+}
+
+pub fn RealtimeMidiSynth.tick_to_ms(s: RealtimeMidiSynth, tick: i32) -> f64 {
+    let div = s.safe_division().to_f64()
+    if s.tempo_map.len() == 0u64 {
+        return tick.to_f64() * s.current_tempo.to_f64() / (div * 1000.0)
+    }
+    let entry = s.tempo_map[0u64].clone()
+    let i: u64 = 1u64
+    while i < s.tempo_map.len() {
+        if s.tempo_map[i].tick > tick { break }
+        entry = s.tempo_map[i].clone()
+        i += 1u64
+    }
+    let delta = (tick - entry.tick).to_f64()
+    entry.time_ms + delta * entry.tempo.to_f64() / (div * 1000.0)
+}
+
+pub fn RealtimeMidiSynth.ms_to_tick(s: RealtimeMidiSynth, time_ms: f64) -> i32 {
+    let div = s.safe_division().to_f64()
+    if s.tempo_map.len() == 0u64 {
+        let tempo: f64 = if s.current_tempo <= 0 { 500000.0 } else { s.current_tempo.to_f64() }
+        return js.to_int32((time_ms * div * 1000.0 / tempo).floor())
+    }
+    let entry = s.tempo_map[0u64].clone()
+    let i: u64 = 1u64
+    while i < s.tempo_map.len() {
+        if s.tempo_map[i].time_ms > time_ms { break }
+        entry = s.tempo_map[i].clone()
+        i += 1u64
+    }
+    let tempo: f64 = if entry.tempo <= 0 { 500000.0 } else { entry.tempo.to_f64() }
+    let delta = time_ms - entry.time_ms
+    entry.tick + js.to_int32((delta * div * 1000.0 / tempo).floor())
+}
+
+pub fn RealtimeMidiSynth.get_current_tick(s: RealtimeMidiSynth) -> i32 needs { host.Audio } {
+    if !s.is_playing || s.is_paused { return 0 }
+    let elapsed_ms = (host.Audio.time() - s.start_time) * 1000.0
+    let t = s.ms_to_tick(elapsed_ms)
+    if t < 0 { 0 } else { t }
+}
+
+pub fn RealtimeMidiSynth.schedule_events(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem) needs { host.Cache, host.Audio, host.Log } {
+    if !s.is_playing || s.is_paused { return }
+    let now = host.Audio.time()
+    let until_ms = (now + LOOKAHEAD_SEC - s.start_time) * 1000.0
+    let until_tick = s.ms_to_tick(until_ms)
+    while s.event_index < s.events.len() {
+        let ev = s.events[s.event_index].clone()
+        if ev.tick > until_tick { break }
+        let abs_time = s.start_time + s.tick_to_ms(ev.tick) / 1000.0
+        s.process_event(cache, ev, abs_time)
+        s.event_index += 1u64
+    }
+    if s.event_index >= s.events.len() {
+        let duration_sec = s.track_duration_ms / 1000.0
+        if now >= s.start_time + duration_sec {
+            if s.looping {
+                // Loop with perfect timing continuity, fresh channel state,
+                // as a fresh play() would set up (no stopAll gap in TS: the
+                // worklet is stopped here exactly as the original does).
+                s.event_index = 0u64
+                s.start_time = s.start_time + duration_sec
+                s.reset_channel_banks()
+                let i: i32 = 0
+                while i < 16 {
+                    let default_program: i32 = if i == 9 { 128 } else { 0 }
+                    s.channel_programs[i.to_u64()] = default_program
+                    s.channel_patches[i.to_u64()] = s.patch_cache.get_cloned(default_program)
+                    i += 1
+                }
+                s.note_stats_played = 0
+                s.note_stats_no_patch = 0
+                s.note_stats_no_sample_id = 0
+                s.note_stats_not_loaded = 0
+                s.channel_note_stats.clear()
+                s.send(.StopAll)
+            } else {
+                s.stop()
+                return
+            }
+        }
+    }
+}
+
+pub fn RealtimeMidiSynth.process_event(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, ev: MidiEvent, abs_time: f64) needs { host.Cache, host.Audio, host.Log } {
+    match ev.kind {
+        .NoteOn { channel, key, velocity } => s.handle_note_on(channel, key, velocity, abs_time),
+        .NoteOff { channel, key, velocity: _ } => {
+            s.send(.NoteOff { time: .Some(abs_time), channel, key })
+        } ,
+        .ControlChange { channel, controller, value } => {
+            let ci = channel.to_u64()
+            if channel >= 0 && channel < 16 {
+                if controller == 0 {
+                    s.channel_banks[ci] = js.shl(value, 14) + (s.channel_banks[ci] & -2080769)
+                }
+                if controller == 32 {
+                    s.channel_banks[ci] = (s.channel_banks[ci] & -16257) + js.shl(value, 7)
+                }
+            }
+            s.send(.ControlChange { time: .Some(abs_time), channel, controller, value })
+        } ,
+        .ProgramChange { channel, program } => {
+            let full_id: i32 = if channel >= 0 && channel < 16 { program + s.channel_banks[channel.to_u64()] } else { program }
+            if channel >= 0 && channel < 16 {
+                s.channel_programs[channel.to_u64()] = full_id
+                match s.patch_cache.get_cloned(full_id) {
+                    .Some(p) => s.channel_patches[channel.to_u64()] = .Some(p),
+                    .None => {}
+                }
+                match s.load_patch_for_channel_now(cache, channel, full_id) {
+                    .Done(_) => {}
+                    .Retry { index, archive } => {
+                        s.register_pending(.Patch { channel, program: full_id }, index, archive)
+                    }
+                }
+            }
+            s.send(.ProgramChange { time: .Some(abs_time), channel, program: full_id })
+        } ,
+        .PitchBend { channel, value } => {
+            s.send(.PitchBend { time: .Some(abs_time), channel, value })
+        } ,
+        .Tempo { micros_per_quarter } => {
+            s.current_tempo = micros_per_quarter
+        } ,
+        .EndOfTrack => {}
+    }
+}
+
+fn bump_stat(mut stats: std.Map<i32, NoteStats>, channel: i32, which: i32) {
+    let cur: NoteStats = match stats.get_cloned(channel) {
+        .Some(st) => st,
+        .None => NoteStats { played: 0, no_patch: 0, no_sample_id: 0, not_loaded: 0 }
+    }
+    if which == 0 { cur.played += 1 }
+    if which == 1 { cur.no_patch += 1 }
+    if which == 2 { cur.no_sample_id += 1 }
+    if which == 3 { cur.not_loaded += 1 }
+    stats.insert(channel, cur)
+}
+
+@overflow(wrap)
+pub fn RealtimeMidiSynth.handle_note_on(mut s: RealtimeMidiSynth, channel: i32, key: i32, velocity: i32, abs_time: f64) needs { host.Audio } {
+    if channel < 0 || channel >= 16 || key < 0 || key >= 128 { return }
+    let ci = channel.to_u64()
+    let ki = key.to_u64()
+    let patch_opt = s.channel_patches[ci].clone()
+    let patch: game.audio.music.patch.MusicPatch = match patch_opt {
+        .Some(p) => p,
+        .None => {
+            s.note_stats_no_patch += 1
+            bump_stat(mut s.channel_note_stats, channel, 1)
+            return
+        }
+    }
+    let sample_id = patch.sample_ids[ki]
+    if sample_id == 0 {
+        s.note_stats_no_sample_id += 1
+        bump_stat(mut s.channel_note_stats, channel, 2)
+        return
+    }
+    let decremented = sample_id - 1
+    let sid = js.sar(decremented, 2)
+    if !s.loaded_samples.contains(sid) {
+        s.note_stats_not_loaded += 1
+        bump_stat(mut s.channel_note_stats, channel, 3)
+        return
+    }
+    s.note_stats_played += 1
+    bump_stat(mut s.channel_note_stats, channel, 0)
+
+    let pitch_offset = patch.pitch_offsets[ki]
+    let volume = patch.volumes[ki].to_i64()
+    let pan = patch.pans[ki]
+    let exclusive_class = patch.exclusive_classes[ki]
+    let looped = pitch_offset < 0
+    let base_pitch = (key << 8) - (pitch_offset & 32767)
+    let patch_volume = ((velocity.to_i64() * velocity.to_i64() * volume * patch.global_volume.to_i64() + 1024i64) >> 11).to_i32()
+
+    let volume_envelope: Option<Vec<u8>> = .None
+    let release_envelope: Option<Vec<u8>> = .None
+    let decay_rate: i32 = 0
+    let volume_env_rate: i32 = 0
+    let release_env_rate: i32 = 0
+    let decay_modifier: i32 = 0
+    let vibrato_depth: i32 = 0
+    let vibrato_rate: i32 = 0
+    let vibrato_delay: i32 = 0
+    match patch.envelopes[ki].clone() {
+        .Some(node2) => {
+            volume_envelope = node2.volume_envelope
+            release_envelope = node2.release_envelope
+            decay_rate = node2.decay_rate
+            volume_env_rate = node2.volume_envelope_rate
+            release_env_rate = node2.release_envelope_rate
+            decay_modifier = node2.decay_modifier
+            vibrato_depth = node2.vibrato_depth
+            vibrato_rate = node2.vibrato_rate
+            vibrato_delay = node2.vibrato_delay
+        } ,
+        .None => {}
+    }
+
+    s.send(.NoteOn {
+        time: .Some(abs_time),
+        note_id: 0,
+        channel,
+        key,
+        velocity,
+        sample_index: sid,
+        base_pitch,
+        patch_volume,
+        pan: pan & 255,
+        exclusive_class,
+        looped,
+        loop_start: 0,
+        loop_end: 0,
+        sample_rate: 22050,
+        volume_envelope,
+        release_envelope,
+        decay_rate,
+        volume_env_rate,
+        release_env_rate,
+        decay_modifier,
+        vibrato_depth,
+        vibrato_rate,
+        vibrato_delay
+    })
+}
+
+// --- MIDI parsing (raw cursor over the converted bytes) ---
+
+fn rd_midi_u8(data: [u8], mut pos: u64) -> Option<i32> {
+    if pos >= data.len() { return .None }
+    let v = data[pos].to_i32()
+    pos += 1u64
+    .Some(v)
+}
+
+fn rd_u32be(data: [u8], mut pos: u64) -> Option<i32> {
+    let a = rd_midi_u8(data, mut pos)?
+    let b = rd_midi_u8(data, mut pos)?
+    let c = rd_midi_u8(data, mut pos)?
+    let d = rd_midi_u8(data, mut pos)?
+    .Some((a << 24) | (b << 16) | (c << 8) | d)
+}
+
+fn rd_u16be(data: [u8], mut pos: u64) -> Option<i32> {
+    let a = rd_midi_u8(data, mut pos)?
+    let b = rd_midi_u8(data, mut pos)?
+    .Some((a << 8) | b)
+}
+
+fn rd_varlen(data: [u8], mut pos: u64) -> Option<i64> {
+    let delta: i64 = 0
+    let n: i32 = 0
+    loop () {
+        let b = rd_midi_u8(data, mut pos)?
+        n += 1
+        delta = (delta << 7) | (b & 127).to_i64()
+        if b & 128 == 0 { break }
+        if n >= 5 { break }
+    }
+    .Some(delta)
+}
+
+fn clamp_tick(tick: i64) -> i32 {
+    if tick > 2147483647i64 { 2147483647 } else if tick < -2147483648i64 { -2147483648 } else { tick.to_i32() }
+}
+
+/// Parses MIDI bytes into `events` (the caller clears the list first).
+/// Malformed tails stop the parse with the events read so far.
+pub fn RealtimeMidiSynth.parse_midi(mut s: RealtimeMidiSynth, data: Vec<u8>) needs { host.Log } {
+    let pos: u64 = 0
+    let header = match rd_u32be(data.view_of(), mut pos) {
+        .Some(h) => h,
+        .None => return
+    }
+    if header != 1297377380 {
+        host.Log.line("[RealtimeMidiSynth] Invalid MIDI header")
+        return
+    }
+    let header_length = match rd_u32be(data.view_of(), mut pos) {
+        .Some(h) => h,
+        .None => return
+    }
+    if rd_u16be(data.view_of(), mut pos).is_none() { return }
+    let track_count = match rd_u16be(data.view_of(), mut pos) {
+        .Some(t) => t,
+        .None => return
+    }
+    let division = match rd_u16be(data.view_of(), mut pos) {
+        .Some(d) => d,
+        .None => return
+    }
+    s.division = division
+    if header_length < 0 { return }
+    pos = (8u64 + header_length.to_u64())
+    let seq: i32 = 0
+    let t: i32 = 0
+    while t < track_count {
+        if pos >= data.len() {
+            host.Log.line("[RealtimeMidiSynth] Track $t: offset $pos past end")
+            break
+        }
+        let chunk = match rd_u32be(data.view_of(), mut pos) {
+            .Some(c) => c,
+            .None => break
+        }
+        if chunk != 1297379947 {
+            host.Log.line("[RealtimeMidiSynth] Track $t: unexpected chunk at offset $pos")
+            let len = match rd_u32be(data.view_of(), mut pos) {
+                .Some(l) => l,
+                .None => break
+            }
+            if len < 0 { break }
+            pos += len.to_u64()
+            continue
+        }
+        let track_length = match rd_u32be(data.view_of(), mut pos) {
+            .Some(l) => l,
+            .None => break
+        }
+        let end_i: i64 = pos.to_i64() + track_length.to_i64()
+        let track_end: u64 = if end_i < pos.to_i64() { pos } else if end_i > data.len().to_i64() { data.len() } else { end_i.to_u64() }
+        let tick: i64 = 0
+        let running_status: i32 = 0
+        while pos < track_end {
+            let delta = match rd_varlen(data.view_of(), mut pos) {
+                .Some(d) => d,
+                .None => {
+                    pos = data.len()
+                    break
+                }
+            }
+            tick += delta
+            if pos >= data.len() { break }
+            let status = data[pos].to_i32()
+            if status < 128 {
+                status = running_status
+            } else {
+                pos += 1u64
+                if status < 240 {
+                    running_status = status
+                }
+            }
+            let etype = status & 240
+            let channel = status & 15
+            let tick_i = clamp_tick(tick)
+            if etype == 128 {
+                let k = match rd_midi_u8(data.view_of(), mut pos) {
+                    .Some(v) => v,
+                    .None => {
+                        pos = data.len()
+                        break
+                    }
+                }
+                let v = match rd_midi_u8(data.view_of(), mut pos) {
+                    .Some(x) => x,
+                    .None => {
+                        pos = data.len()
+                        break
+                    }
+                }
+                s.events.push(MidiEvent { tick: tick_i, seq, kind: .NoteOff { channel, key: k, velocity: v } })
+                seq += 1
+            } else if etype == 144 {
+                let k = match rd_midi_u8(data.view_of(), mut pos) {
+                    .Some(v) => v,
+                    .None => {
+                        pos = data.len()
+                        break
+                    }
+                }
+                let v = match rd_midi_u8(data.view_of(), mut pos) {
+                    .Some(x) => x,
+                    .None => {
+                        pos = data.len()
+                        break
+                    }
+                }
+                if v == 0 {
+                    s.events.push(MidiEvent { tick: tick_i, seq, kind: .NoteOff { channel, key: k, velocity: v } })
+                } else {
+                    s.events.push(MidiEvent { tick: tick_i, seq, kind: .NoteOn { channel, key: k, velocity: v } })
+                }
+                seq += 1
+            } else if etype == 160 {
+                if rd_midi_u8(data.view_of(), mut pos).is_none() { break }
+                if rd_midi_u8(data.view_of(), mut pos).is_none() { break }
+            } else if etype == 176 {
+                let controller = match rd_midi_u8(data.view_of(), mut pos) {
+                    .Some(v) => v,
+                    .None => {
+                        pos = data.len()
+                        break
+                    }
+                }
+                let v = match rd_midi_u8(data.view_of(), mut pos) {
+                    .Some(x) => x,
+                    .None => {
+                        pos = data.len()
+                        break
+                    }
+                }
+                s.events.push(MidiEvent { tick: tick_i, seq, kind: .ControlChange { channel, controller, value: v } })
+                seq += 1
+            } else if etype == 192 {
+                let program = match rd_midi_u8(data.view_of(), mut pos) {
+                    .Some(v) => v,
+                    .None => {
+                        pos = data.len()
+                        break
+                    }
+                }
+                s.events.push(MidiEvent { tick: tick_i, seq, kind: .ProgramChange { channel, program } })
+                seq += 1
+            } else if etype == 208 {
+                if rd_midi_u8(data.view_of(), mut pos).is_none() { break }
+            } else if etype == 224 {
+                let lsb = match rd_midi_u8(data.view_of(), mut pos) {
+                    .Some(v) => v,
+                    .None => {
+                        pos = data.len()
+                        break
+                    }
+                }
+                let msb = match rd_midi_u8(data.view_of(), mut pos) {
+                    .Some(x) => x,
+                    .None => {
+                        pos = data.len()
+                        break
+                    }
+                }
+                s.events.push(MidiEvent { tick: tick_i, seq, kind: .PitchBend { channel, value: (msb << 7) | lsb } })
+                seq += 1
+            } else if etype == 240 {
+                if status == 255 {
+                    let meta_type = match rd_midi_u8(data.view_of(), mut pos) {
+                        .Some(v) => v,
+                        .None => {
+                            pos = data.len()
+                            break
+                        }
+                    }
+                    let mlen = match rd_varlen(data.view_of(), mut pos) {
+                        .Some(v) => v,
+                        .None => {
+                            pos = data.len()
+                            break
+                        }
+                    }
+                    if meta_type == 81 && mlen == 3i64 {
+                        let b0 = match rd_midi_u8(data.view_of(), mut pos) {
+                            .Some(v) => v,
+                            .None => {
+                                pos = data.len()
+                                break
+                            }
+                        }
+                        let b1 = match rd_midi_u8(data.view_of(), mut pos) {
+                            .Some(v) => v,
+                            .None => {
+                                pos = data.len()
+                                break
+                            }
+                        }
+                        let b2 = match rd_midi_u8(data.view_of(), mut pos) {
+                            .Some(v) => v,
+                            .None => {
+                                pos = data.len()
+                                break
+                            }
+                        }
+                        s.events.push(MidiEvent { tick: tick_i, seq, kind: .Tempo { micros_per_quarter: (b0 << 16) | (b1 << 8) | b2 } })
+                        seq += 1
+                    } else if meta_type == 47 {
+                        s.events.push(MidiEvent { tick: tick_i, seq, kind: .EndOfTrack })
+                        seq += 1
+                        pos += mlen.to_u64()
+                    } else {
+                        pos += mlen.to_u64()
+                    }
+                } else if status == 240 || status == 247 {
+                    let slen = match rd_varlen(data.view_of(), mut pos) {
+                        .Some(v) => v,
+                        .None => {
+                            pos = data.len()
+                            break
+                        }
+                    }
+                    pos += slen.to_u64()
+                }
+            }
+        }
+        t += 1
+    }
+}

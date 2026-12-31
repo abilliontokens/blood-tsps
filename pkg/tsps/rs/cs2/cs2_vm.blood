@@ -1,0 +1,1932 @@
+namespace rs.cs2
+
+/// One value on the object stack (the original's `stringStack`, an `any[]`):
+/// a string, null, an int (array elements only, never pushed by scripts), or
+/// a CS2 array handle. Longs live on the long stack, ints on the int stack.
+///
+/// Arrays are numeric handles into the game.App-owned arena (`app.cs2_arrays`),
+/// not boxed bodies and not `Shared<Mutex<…>>`: the installed stdlib
+/// declares `pub linear struct Shared<T>` (std/sync/shared.blood:132) —
+/// linear, never `Copy`, duplicable only via explicit `.share()` — so a
+/// `Shared` payload would make `Cs2Value` linear and break the plain
+/// `Vec<Cs2Value>` stacks/locals and every clone site (frames, invoke
+/// transfers, handler args). Handles preserve the original's reference
+/// semantics exactly: oload/ostore copy the id, the array_* ops mutate
+/// the arena slot in place and push nothing, a later oload reads the
+/// mutation back. The arena lives on game.App (not on a pooled VM) because
+/// handles escape VM scope: widget-stored handler arguments, queued
+/// script events, and nested arrays inside arrays all outlive any single
+/// run or pooled VM. Slots are append-only within a session (free-list
+/// reuse only via explicit `free_id`); reclaim happens at session end
+/// (`clear`), never at run reset.
+@derive(Eq, Show)
+pub enum Cs2Value {
+    Null,
+    Int(i32),
+    Str(str),
+    Array(i32)
+}
+
+/// The CS2 array arena: every array object a script can reach, by id.
+pub struct Cs2ArrayArena {
+    pub slots: Vec<Option<Cs2ArrayObject>> = [],
+    free: Vec<u64> = []
+}
+
+pub fn Cs2ArrayArena.new() -> Cs2ArrayArena {
+    Cs2ArrayArena {}
+}
+
+/// Store `array` and return its handle. Allocates a free slot when one is
+/// available, otherwise appends (ids are stable for the session).
+pub fn Cs2ArrayArena.alloc(mut arena: Cs2ArrayArena, move array: Cs2ArrayObject) -> Cs2Value {
+    match try arena.free.pop() {
+        .Ok(idx) => {
+            arena.slots[idx] = .Some(move array)
+            .Array(idx.to_i32())
+        },
+        .Err(_) => {
+            arena.slots.push(.Some(move array))
+            .Array((arena.slots.len() - 1).to_i32())
+        },
+    }
+}
+
+/// Release a slot for reuse (session-end reclaim paths only; handlers
+/// must not free ids that any stack, local, event or widget can hold).
+pub fn Cs2ArrayArena.free_id(mut arena: Cs2ArrayArena, id: i32) {
+    if id < 0 { return }
+    let idx: u64 = id.to_u64()
+    if idx >= arena.slots.len() { return }
+    arena.slots[idx] = .None
+    arena.free.push(idx)
+}
+
+/// Forget every array (logout / session reset, when no widget handler
+/// arguments or queued events can still reference a handle).
+pub fn Cs2ArrayArena.clear(mut arena: Cs2ArrayArena) {
+    arena.slots.clear()
+    arena.free.clear()
+}
+
+/// The slot index for a handle, when it is live.
+pub fn Cs2ArrayArena.slot_index(arena: Cs2ArrayArena, id: i32) -> Option<u64> {
+    if id < 0 { return .None }
+    let idx: u64 = id.to_u64()
+    if idx >= arena.slots.len() { return .None }
+    match arena.slots[idx].clone() {
+        .Some(_) => .Some(idx),
+        .None => .None,
+    }
+}
+
+/// An owned copy of the array behind a handle, for read-only access.
+pub fn Cs2ArrayArena.get_cloned(arena: Cs2ArrayArena, id: i32) -> Option<Cs2ArrayObject> {
+    match arena.slot_index(id) {
+        .Some(idx) => match arena.slots[idx].clone() {
+            .Some(a) => .Some(a),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// The value as script text reads it: `null` reads as "" here (join/append
+/// use `operand_text`, which reads null as the text "null", as Java does).
+pub fn Cs2Value.as_text(v: Cs2Value) -> str {
+    match v {
+        .Null => "",
+        .Int(i) => js.int_to_string_radix(i, 10),
+        .Str(s) => s.clone(),
+        .Array(_) => "[object Object]",
+    }
+}
+
+pub fn Cs2Value.is_null(v: Cs2Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+/// One frame of the call stack in an error report.
+pub struct CallStackEntry {
+    pub script_id: i32,
+    pub script_name: Option<str> = .None,
+    pub pc: i32
+}
+
+/// A script error with stack trace information (`Cs2Error` in the original).
+/// Array and VM operations fail with this; a plain runtime failure is
+/// `.Runtime` (the original's `new Error("RuntimeException")`).
+pub enum Cs2Error {
+    Runtime,
+    Msg(str),
+    Detailed { message: str, script_id: i32, pc: i32, opcode: i32, frames: Vec<CallStackEntry> }
+}
+
+pub fn Cs2Error.runtime() -> Cs2Error {
+    .Runtime
+}
+
+pub fn Cs2Error.msg(text: str) -> Cs2Error {
+    .Msg(text.clone())
+}
+
+pub fn Cs2Error.message(e: Cs2Error) -> str {
+    match e {
+        .Runtime => "RuntimeException",
+        .Msg(m) => m.clone(),
+        .Detailed { message, script_id: _, pc: _, opcode: _, frames: _ } => message.clone(),
+    }
+}
+
+/// `Cs2Error: <message>` followed by one `  <n>: [<id>] <name> @ pc=<pc>`
+/// line per frame (the original's `getStackTrace`).
+pub fn Cs2Error.get_stack_trace(e: Cs2Error) -> str {
+    let plain_message: str = e.message()
+    match e {
+        .Detailed { message, script_id: _, pc: _, opcode: _, frames } => {
+            let out: str = "Cs2Error: ${message}"
+            let i: u64 = 0
+            while i < frames.len() {
+                let frame = frames[i].clone()
+                let name: str = match frame.script_name {
+                    .Some(n) => n,
+                    .None => "script_${frame.script_id}",
+                }
+                let next: str = "${out}\n  ${i.to_i32()}: [${frame.script_id}] ${name} @ pc=${frame.pc}"
+                out = next
+                i += 1
+            }
+            out
+        },
+        _ => "Cs2Error: ${plain_message}",
+    }
+}
+
+/// Execution state of the VM.
+@derive(Copy, Eq, Show)
+pub enum ExecutionState {
+    Running,
+    Finished,
+    Suspended,
+    Pausebutton,
+    Countdialog,
+    Stringdialog,
+    Aborted
+}
+
+pub fn ExecutionState.value(state: ExecutionState) -> i32 {
+    match state {
+        .Running => 0,
+        .Finished => 1,
+        .Suspended => 2,
+        .Pausebutton => 3,
+        .Countdialog => 4,
+        .Stringdialog => 5,
+        .Aborted => 6,
+    }
+}
+
+pub fn ExecutionState.from_value(v: i32) -> Option<ExecutionState> {
+    match v {
+        0 => .Some(.Running),
+        1 => .Some(.Finished),
+        2 => .Some(.Suspended),
+        3 => .Some(.Pausebutton),
+        4 => .Some(.Countdialog),
+        5 => .Some(.Stringdialog),
+        6 => .Some(.Aborted),
+        _ => .None,
+    }
+}
+
+/// Result from a handler: controls VM execution flow. `jump` is a pc offset
+/// (the loop then advances one more, as the original does), `is_return`
+/// signals RETURN, `state` replaces the execution state.
+pub struct HandlerResult {
+    pub jump: Option<i32> = .None,
+    pub is_return: bool = false,
+    pub state: Option<ExecutionState> = .None
+}
+
+pub fn HandlerResult.new() -> rs.cs2.HandlerResult {
+    rs.cs2.HandlerResult {}
+}
+
+pub fn HandlerResult.jump_to(offset: i32) -> rs.cs2.HandlerResult {
+    rs.cs2.HandlerResult { jump: .Some(offset) }
+}
+
+pub fn HandlerResult.ret() -> rs.cs2.HandlerResult {
+    rs.cs2.HandlerResult { is_return: true, state: .Some(.Finished) }
+}
+
+/// Magic argument values substituted with event data at execution time
+/// (Integer.MIN_VALUE + offset, all below -2147483630).
+pub const SCRIPT_ARG_MAGIC_MOUSE_X: i32 = -2147483647
+pub const SCRIPT_ARG_MAGIC_MOUSE_Y: i32 = -2147483646
+pub const SCRIPT_ARG_MAGIC_WIDGET_ID: i32 = -2147483645
+pub const SCRIPT_ARG_MAGIC_OP_INDEX: i32 = -2147483644
+pub const SCRIPT_ARG_MAGIC_WIDGET_CHILD_INDEX: i32 = -2147483643
+pub const SCRIPT_ARG_MAGIC_DRAG_TARGET_ID: i32 = -2147483642
+pub const SCRIPT_ARG_MAGIC_DRAG_TARGET_CHILD_INDEX: i32 = -2147483641
+pub const SCRIPT_ARG_MAGIC_KEY_TYPED: i32 = -2147483640
+pub const SCRIPT_ARG_MAGIC_KEY_PRESSED: i32 = -2147483639
+pub const SCRIPT_ARG_MAGIC_OP_SUBINDEX: i32 = -2147483638
+
+/// The magic string for target name substitution.
+pub const EVENT_OPBASE: str = "event_opbase"
+
+/// Configuration constants (the original's `rs.cs2.Cs2Vm` statics).
+pub const MAX_OPCOUNT: i32 = 500000
+pub const ONLOAD_MAX_OPCOUNT: i32 = 5000000
+pub const WARN_OPCOUNT: i32 = 475000
+pub const MAX_STACK_SIZE: i32 = 1000
+pub const INITIAL_STACK_SIZE: i32 = 1000
+pub const MAX_CALL_DEPTH: i32 = 50
+
+/// Event context: values for magic argument substitution. Widgets are uids
+/// (-1 = none); the widget manager resolves them.
+pub struct EventContext {
+    pub mouse_x: i32 = 0,
+    pub mouse_y: i32 = 0,
+    pub op_index: i32 = 0,
+    pub op_sub_index: i32 = 0,
+    pub drag_target_uid: i32 = -1,
+    pub key_typed: i32 = 0,
+    pub key_pressed: i32 = 0,
+    pub target_name: str = "",
+    pub component_id: i32 = -1,
+    pub component_index: i32 = -1
+}
+
+/// All context for a widget event, used for queueing and executing script
+/// handlers. Widgets are uids (-1 = none); the static component ids are
+/// carried so magic-argument substitution can report a dynamic child's
+/// parent as its component.
+pub struct ScriptEvent {
+    pub args: Vec<Cs2Value> = [],
+    pub widget_uid: i32 = -1,
+    pub widget_static_id: i32 = -1,
+    pub widget_parent_uid: i32 = -1,
+    pub widget_file_id: i32 = -1,
+    pub widget_child_index: i32 = -1,
+    pub mouse_x: i32 = 0,
+    pub mouse_y: i32 = 0,
+    pub op_index: i32 = 0,
+    pub drag_target_uid: i32 = -1,
+    pub drag_target_static_id: i32 = -1,
+    pub drag_target_parent_uid: i32 = -1,
+    pub drag_target_file_id: i32 = -1,
+    pub drag_target_child_index: i32 = -1,
+    pub key_typed: i32 = 0,
+    pub key_pressed: i32 = 0,
+    pub target_name: str = "",
+    pub event_type: i32 = 76,
+    pub op_sub_index: i32 = 0,
+    pub is_interactive: bool = false,
+    /// Snapshot of the listener arguments at queue time (onTimer queues):
+    /// the drainer compares it against the widget's current listener to
+    /// skip stale timer events whose listener was replaced meanwhile.
+    pub timer_args_snapshot: Option<Vec<Cs2Value>> = .None
+}
+
+pub fn ScriptEvent.new() -> ScriptEvent {
+    ScriptEvent {}
+}
+
+pub fn ScriptEvent.for_widget(widget_uid: i32) -> ScriptEvent {
+    ScriptEvent { widget_uid: widget_uid }
+}
+
+/// The component a script-created child reports as event_com: its static
+/// component, also when the child sits inside a script-created layer.
+fn dynamic_component_id(static_id: i32, parent_uid: i32) -> i32 {
+    if static_id > 0 { static_id } else { parent_uid }
+}
+
+/// Stack frame for nested script invocations: the caller's script (owned
+/// clone), its pc, and its locals.
+pub struct ScriptFrame {
+    pub script: Script,
+    pub pc: i32,
+    pub local_ints: Vec<i32>,
+    pub local_strings: Vec<Cs2Value>,
+    pub local_longs: Vec<i64>
+}
+
+/// A queued onResize invocation, flushed on top-level return.
+pub struct PendingResize {
+    pub widget_uid: i32,
+    pub depth: i32
+}
+
+/// A queued triggered op, flushed on top-level return.
+pub struct PendingTriggerOp {
+    pub widget_uid: i32,
+    pub op_index: i32
+}
+
+/// A parsed trigger handler (scriptId plus its arguments in signature
+/// order). Stored on widgets by the widget port; kept here so trigger
+/// parsing and event invocation share one shape.
+pub struct TriggerHandler {
+    pub script_id: i32,
+    pub int_args: Vec<i32>,
+    pub object_args: Vec<Cs2Value>
+}
+
+/// The result of parsing trigger arguments off the stacks.
+pub struct ParsedTrigger {
+    pub handler: Option<TriggerHandler> = .None,
+    pub args_array: Vec<Cs2Value> = [],
+    pub transmit_triggers: Option<Vec<i32>> = .None,
+    pub is_clear: bool = false
+}
+
+/// The slice of the original's `Cs2Context` that lives on the VM itself:
+/// the frame loop writes the effective viewport zoom here every frame
+/// (`render.ts` set it on `cs2Vm.context` in the original), defaulting to
+/// the 256 the original context was created with. It survives `reset()`
+/// (the original never clears it) and pooled-VM reuse.
+pub struct Cs2Context {
+    pub viewport_zoom: f64 = 256.0
+}
+
+/// The CS2 interpreter. Pooled beside `game.App` (the pat spike pattern): a run
+/// pops a VM from `app.cs2_vms`, executes with `mut app` + `mut vm`, and
+/// pushes it back, so handlers may re-enter through the pool. The current
+/// frame's locals live on the VM and swap with call-stack frames on
+/// invoke/return. Handler caches from the original's HandlerContext do not
+/// exist here: handlers receive the game.App directly.
+pub struct Cs2Vm {
+    pub int_stack: Vec<i32> = [],
+    pub string_stack: Vec<Cs2Value> = [],
+    pub long_stack: Vec<i64> = [],
+    pub call_stack: Vec<ScriptFrame> = [],
+    pub call_stack_depth: i32 = 0,
+    pub local_ints: Vec<i32> = [],
+    pub local_strings: Vec<Cs2Value> = [],
+    pub local_longs: Vec<i64> = [],
+    pub execution_state: ExecutionState = .Finished,
+    pub opcount: i32 = 0,
+    pub current_script_id: i32 = -1,
+    pub current_pc: i32 = 0,
+    pub active_widget: i32 = -1,
+    pub dot_widget: i32 = -1,
+    pub event_context: EventContext = EventContext {},
+    pub last_error: Option<Cs2Error> = .None,
+    pub script_ended: bool = false,
+    pub runtime_error: bool = false,
+    pub runtime_error_message: str = "",
+    pub is_executing: bool = false,
+    pub current_max_opcount: i32 = MAX_OPCOUNT,
+    pub current_warn_opcount: i32 = WARN_OPCOUNT,
+    pub db_row_query: Vec<i32> = [],
+    pub db_row_index: i32 = -1,
+    pub db_table_id: i32 = -1,
+    pub item_search_count: i32 = 0,
+    pub item_search_query: str = "",
+    pub item_search_tradable_only: bool = false,
+    pub item_search_results: Vec<i32> = [],
+    pub item_search_index: i32 = 0,
+    pub public_chat_mode: i32 = 0,
+    pub private_chat_mode: i32 = 0,
+    pub trade_chat_mode: i32 = 0,
+    pub message_filter: str = "",
+    pub chat_timestamp_mode: i32 = 0,
+    pub input_dialog_type: i32 = 0,
+    pub widget_key_input_mode: i32 = 0,
+    pub widget_key_input_target: i32 = -1,
+    pub input_dialog_widget_id: i32 = -1,
+    pub input_dialog_string: str = "",
+    pub pending_varc_changes: Vec<i32> = [],
+    pub pending_varp_changes: Vec<i32> = [],
+    pub pending_resize_queue: Vec<PendingResize> = [],
+    pub pending_trigger_op_queue: Vec<PendingTriggerOp> = [],
+    pub pending_if_close: bool = false,
+    pub event_depth: i32 = 0,
+    pub console_lines: Vec<str> = [],
+    pub widget_query_widgets: Vec<i32> = [],
+    pub widget_query_cursor: i32 = 0,
+    pub item_name_index: Option<rs.cs2.handlers.ItemNameIndex> = .None,
+    pub drag_source_widget: i32 = -1,
+    pub context: Cs2Context = Cs2Context {}
+}
+
+pub fn Cs2Vm.new() -> rs.cs2.Cs2Vm {
+    rs.cs2.Cs2Vm {}
+}
+
+/// Signal a runtime failure (the original's thrown `RuntimeException`):
+/// the loop converts it to an aborted script with `last_error` set.
+pub fn Cs2Vm.fail_runtime(mut vm: rs.cs2.Cs2Vm) {
+    vm.runtime_error = true
+    vm.runtime_error_message = "RuntimeException"
+}
+
+pub fn Cs2Vm.fail_runtime_with(mut vm: rs.cs2.Cs2Vm, message: str) {
+    vm.runtime_error = true
+    vm.runtime_error_message = message.clone()
+}
+
+/// End the running script and every script that called it, without an
+/// error (see `script_end.blood`).
+pub fn Cs2Vm.end_script(mut vm: rs.cs2.Cs2Vm) {
+    vm.script_ended = true
+}
+
+pub fn Cs2Vm.set_active_widget(mut vm: rs.cs2.Cs2Vm, widget_uid: i32) {
+    vm.active_widget = widget_uid
+}
+
+pub fn Cs2Vm.set_dot_widget(mut vm: rs.cs2.Cs2Vm, widget_uid: i32) {
+    vm.dot_widget = widget_uid
+}
+
+pub fn Cs2Vm.set_db_row_query(mut vm: rs.cs2.Cs2Vm, rows: Vec<i32>) {
+    vm.db_row_query = rows.clone()
+}
+
+pub fn Cs2Vm.set_db_row_index(mut vm: rs.cs2.Cs2Vm, index: i32) {
+    vm.db_row_index = index
+}
+
+pub fn Cs2Vm.set_db_table_id(mut vm: rs.cs2.Cs2Vm, table_id: i32) {
+    vm.db_table_id = table_id
+}
+
+/// Set the drag source widget (uid, -1 = none).
+pub fn Cs2Vm.set_drag_source(mut vm: rs.cs2.Cs2Vm, widget_uid: i32) {
+    vm.drag_source_widget = widget_uid
+}
+
+/// The running scripts' ids, outermost first.
+pub fn Cs2Vm.running_script_ids(vm: rs.cs2.Cs2Vm) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let i: u64 = 0
+    while i < vm.call_stack.len() {
+        out.push(vm.call_stack[i].script.id)
+        i += 1
+    }
+    out.push(vm.current_script_id)
+    out
+}
+
+/// Reset VM state for a new top-level execution.
+pub fn Cs2Vm.reset(mut vm: rs.cs2.Cs2Vm) {
+    vm.int_stack.clear()
+    vm.string_stack.clear()
+    vm.long_stack.clear()
+    vm.call_stack.clear()
+    vm.call_stack_depth = 0
+    vm.opcount = 0
+    vm.current_max_opcount = MAX_OPCOUNT
+    vm.current_warn_opcount = WARN_OPCOUNT
+    vm.execution_state = .Running
+    vm.last_error = .None
+    vm.script_ended = false
+    vm.runtime_error = false
+    vm.runtime_error_message = ""
+    vm.pending_resize_queue.clear()
+    vm.pending_trigger_op_queue.clear()
+    vm.pending_if_close = false
+    vm.event_depth = 0
+}
+
+/// Clear handler caches (the original cleared the set-object-qty-mode cache
+/// attached to its HandlerContext). That cache lived on the context object,
+/// which the port drops; the qty-mode state is the WidgetOps handler's own
+/// (on game.App), so there is nothing cached on the VM to clear.
+pub fn Cs2Vm.clear_handler_caches(vm: rs.cs2.Cs2Vm) {
+    let _current: i32 = vm.current_script_id
+}
+
+// ============== Stack operations ==============
+//
+// Checked primitives fail with `Cs2Error` BEFORE any side effect (the
+// original's throws at rs.cs2.Cs2Vm.ts:747/765/773/789), and handlers abort on
+// the failure (per-handler try/catch → Aborted result; see the handler
+// units). No sentinel operands: a failed pop never runs the rest of the
+// opcode. All three stacks are bounded at MAX_STACK_SIZE, long included.
+// The `*_raw` paths are only where the original itself decrements stack
+// indices directly (`intStack[--intStackSize]` in core ops, invoke
+// transfers, istore/ostore/lstore, switch, long compares, operand pops
+// in string ops): there an empty slot reads as 0/null, exactly as the
+// original's undefined slot does after its `??` defaults.
+
+/// Push an integer; fails on overflow before touching the stack.
+pub fn Cs2Vm.push_int(mut vm: rs.cs2.Cs2Vm, value: i32) fails { Cs2Error } {
+    if vm.int_stack.len() >= MAX_STACK_SIZE.to_u64() {
+        fail .Msg("Int stack overflow (max ${MAX_STACK_SIZE})")
+    }
+    vm.int_stack.push(value)
+}
+
+/// Pop an integer; fails on underflow before touching the stack.
+pub fn Cs2Vm.pop_int(mut vm: rs.cs2.Cs2Vm) -> i32 fails { Cs2Error } {
+    match try vm.int_stack.pop() {
+        .Ok(v) => v,
+        .Err(_) => fail .Runtime,
+    }
+}
+
+/// Pop without failing (direct-decrement sites only, see section header).
+pub fn Cs2Vm.pop_int_raw(mut vm: rs.cs2.Cs2Vm) -> i32 {
+    match try vm.int_stack.pop() {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+}
+
+pub fn Cs2Vm.drop_int_raw(mut vm: rs.cs2.Cs2Vm) {
+    match try vm.int_stack.pop() {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Peek at the top integer without popping; fails on empty.
+pub fn Cs2Vm.peek_int(vm: rs.cs2.Cs2Vm) -> i32 fails { Cs2Error } {
+    match vm.int_stack.get_cloned(vm.int_stack.len().saturating_sub(1)) {
+        .Some(v) => {
+            if vm.int_stack.is_empty() {
+                fail .Runtime
+            } else {
+                v
+            }
+        },
+        .None => fail .Runtime,
+    }
+}
+
+/// Push an object-stack value; fails on overflow before touching the stack.
+pub fn Cs2Vm.push_value(mut vm: rs.cs2.Cs2Vm, value: Cs2Value) fails { Cs2Error } {
+    if vm.string_stack.len() >= MAX_STACK_SIZE.to_u64() {
+        fail .Msg("String stack overflow (max ${MAX_STACK_SIZE})")
+    }
+    vm.string_stack.push(value.clone())
+}
+
+pub fn Cs2Vm.push_string(mut vm: rs.cs2.Cs2Vm, value: str) fails { Cs2Error } {
+    vm.push_value(.Str(value.clone()))?
+}
+
+/// Pop an object-stack value; fails on underflow.
+pub fn Cs2Vm.pop_value(mut vm: rs.cs2.Cs2Vm) -> Cs2Value fails { Cs2Error } {
+    match try vm.string_stack.pop() {
+        .Ok(v) => v,
+        .Err(_) => fail .Runtime,
+    }
+}
+
+/// `popString` in the original: the checked object-stack pop.
+pub fn Cs2Vm.pop_string(mut vm: rs.cs2.Cs2Vm) -> Cs2Value fails { Cs2Error } {
+    vm.pop_value()?
+}
+
+/// Pop an object-stack value without failing (direct-decrement sites).
+pub fn Cs2Vm.pop_value_raw(mut vm: rs.cs2.Cs2Vm) -> Cs2Value {
+    match try vm.string_stack.pop() {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+}
+
+pub fn Cs2Vm.drop_string_raw(mut vm: rs.cs2.Cs2Vm) {
+    match try vm.string_stack.pop() {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Pop an object-stack value as text: a string's text, null as "", an int
+/// as its decimal text. Fails on underflow and on an array (the original
+/// reads a string property of the object and throws).
+pub fn Cs2Vm.pop_string_text(mut vm: rs.cs2.Cs2Vm) -> str fails { Cs2Error } {
+    match vm.pop_value()? {
+        .Str(s) => s,
+        .Null => "",
+        .Int(i) => js.int_to_string_radix(i, 10),
+        .Array(_) => fail .Runtime,
+    }
+}
+
+/// Push a long; fails on overflow (bounded like the other stacks).
+pub fn Cs2Vm.push_long(mut vm: rs.cs2.Cs2Vm, value: i64) fails { Cs2Error } {
+    if vm.long_stack.len() >= MAX_STACK_SIZE.to_u64() {
+        fail .Msg("Long stack overflow (max ${MAX_STACK_SIZE})")
+    }
+    vm.long_stack.push(value)
+}
+
+/// Pop a long; fails on underflow.
+pub fn Cs2Vm.pop_long(mut vm: rs.cs2.Cs2Vm) -> i64 fails { Cs2Error } {
+    match try vm.long_stack.pop() {
+        .Ok(v) => v,
+        .Err(_) => fail .Runtime,
+    }
+}
+
+pub fn Cs2Vm.pop_long_raw(mut vm: rs.cs2.Cs2Vm) -> i64 {
+    match try vm.long_stack.pop() {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+}
+
+pub fn Cs2Vm.drop_long_raw(mut vm: rs.cs2.Cs2Vm) {
+    match try vm.long_stack.pop() {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+// ============== Current-frame locals ==============
+//
+// The current frame's locals live on the VM; invoke/return swap them with
+// the call-stack frames. Out-of-range access fails the script through the
+// checked accessors; the raw accessors (iloop loads/stores) read 0/null
+// and ignore writes, matching typed-array behaviour in the original.
+
+pub fn Cs2Vm.get_local_string(vm: rs.cs2.Cs2Vm, index: i32) -> Cs2Value {
+    if index < 0 { return .Null }
+    match vm.local_strings.get_cloned(index.to_u64()) {
+        .Some(v) => v,
+        .None => .Null,
+    }
+}
+
+pub fn Cs2Vm.set_local_string(mut vm: rs.cs2.Cs2Vm, index: i32, value: Cs2Value) {
+    if index < 0 || index.to_u64() >= vm.local_strings.len() {
+        vm.fail_runtime()
+        return
+    }
+    vm.local_strings[index.to_u64()] = value.clone()
+}
+
+pub fn Cs2Vm.get_local_int(vm: rs.cs2.Cs2Vm, index: i32) -> i32 {
+    if index < 0 { return 0 }
+    match vm.local_ints.get_cloned(index.to_u64()) {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+pub fn Cs2Vm.set_local_int(mut vm: rs.cs2.Cs2Vm, index: i32, value: i32) {
+    if index < 0 || index.to_u64() >= vm.local_ints.len() {
+        vm.fail_runtime()
+        return
+    }
+    vm.local_ints[index.to_u64()] = value
+}
+
+pub fn Cs2Vm.get_local_long(vm: rs.cs2.Cs2Vm, index: i32) -> i64 {
+    if index < 0 { return 0 }
+    match vm.local_longs.get_cloned(index.to_u64()) {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+pub fn Cs2Vm.set_local_long(mut vm: rs.cs2.Cs2Vm, index: i32, value: i64) {
+    if index < 0 || index.to_u64() >= vm.local_longs.len() {
+        vm.fail_runtime()
+        return
+    }
+    vm.local_longs[index.to_u64()] = value
+}
+
+// ============== Errors ==============
+
+fn build_call_stack(vm: rs.cs2.Cs2Vm, script_id: i32, script_name: Option<str>, pc: i32) -> Vec<CallStackEntry> {
+    let stack: Vec<CallStackEntry> = []
+    let i: u64 = 0
+    while i < vm.call_stack.len() {
+        let frame = vm.call_stack[i].clone()
+        stack.push(CallStackEntry { script_id: frame.script.id, script_name: frame.script.name.clone(), pc: frame.pc })
+        i += 1
+    }
+    stack.push(CallStackEntry { script_id: script_id, script_name: script_name.clone(), pc: pc })
+    stack
+}
+
+fn create_error(vm: rs.cs2.Cs2Vm, message: str, script_id: i32, script_name: Option<str>, pc: i32, opcode: i32) -> Cs2Error {
+    .Detailed { message: message.clone(), script_id: script_id, pc: pc, opcode: opcode, frames: build_call_stack(vm, script_id, script_name, pc) }
+}
+
+/// Record a script error; the game.App wrapper logs `last_error` after a
+/// run, and runelite `debug` callbacks collect in `console_lines` for the
+/// game.App to drain.
+fn log_error(mut vm: rs.cs2.Cs2Vm, error: Cs2Error) {
+    vm.last_error = .Some(error.clone())
+}
+
+/// Record a checked-primitive failure from the loop's own special opcodes:
+/// the post-match runtime check aborts with this error, exactly as the
+/// original's per-instruction catch does.
+fn abort_with(mut vm: rs.cs2.Cs2Vm, error: Cs2Error) {
+    vm.last_error = .Some(error.clone())
+    vm.runtime_error = true
+    vm.runtime_error_message = error.message()
+}
+
+// ============== Var-change queues ==============
+
+fn vec_contains_i32(v: Vec<i32>, x: i32) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == x { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn Cs2Vm.queue_varc_change(mut vm: rs.cs2.Cs2Vm, varc_id: i32) {
+    if !vec_contains_i32(vm.pending_varc_changes.clone(), varc_id) {
+        vm.pending_varc_changes.push(varc_id)
+    }
+}
+
+pub fn Cs2Vm.queue_varp_change(mut vm: rs.cs2.Cs2Vm, varp_id: i32) {
+    if !vec_contains_i32(vm.pending_varp_changes.clone(), varp_id) {
+        vm.pending_varp_changes.push(varp_id)
+    }
+}
+
+fn process_pending_var_changes(mut app: game.App, mut vm: rs.cs2.Cs2Vm) needs { host.Cache, host.Clock, host.Log, host.Net, host.Audio, host.Storage, host.Http, host.Jobs, host.Dom, host.Random, gl.Gl, host.Timer } {
+    if !vm.pending_varp_changes.is_empty() {
+        let pending: Vec<i32> = vm.pending_varp_changes.clone()
+        vm.pending_varp_changes.clear()
+        let i: u64 = 0
+        while i < pending.len() {
+            app.on_varp_change(pending[i])
+            i += 1
+        }
+    }
+    if !vm.pending_varc_changes.is_empty() {
+        let pending: Vec<i32> = vm.pending_varc_changes.clone()
+        vm.pending_varc_changes.clear()
+        let i: u64 = 0
+        while i < pending.len() {
+            app.on_varc_change(pending[i])
+            i += 1
+        }
+    }
+    // Script-driven sets also queued loaded-var changes in the VarManager
+    // (the original's callbacks fire inside the set); replay their
+    // secondary effects at this same drain point.
+    app.drain_loaded_var_changes()
+}
+
+// ============== Deferred widget actions ==============
+
+/// Queue a component's onResize listener. A component without one ends the
+/// calling script there and then (quietly, callers included), so a loop
+/// over children stops at the first child that has no listener. Widget
+/// field reads go through the widget manager (assumed surface: cloned
+/// `widget_by_uid`).
+pub fn Cs2Vm.queue_resize(mut vm: rs.cs2.Cs2Vm, mut app: game.App, widget_uid: i32) {
+    let widget = match app.widget_manager.widget_by_uid(widget_uid) {
+        .Some(w) => w.clone(),
+        .None => {
+            vm.fail_runtime()
+            return
+        },
+    }
+    let has_handler = match widget.event_handlers.get_cloned_str("onResize") {
+        .Some(h) => h.script_id > 0,
+        .None => false,
+    }
+    let has_raw = match widget.raw_listeners.get_cloned_str("onResize") {
+        .Some(raw) => !raw.is_empty(),
+        .None => false,
+    }
+    if !has_handler && !has_raw {
+        vm.end_script()
+        return
+    }
+    if vm.event_depth >= 10 {
+        vm.fail_runtime()
+        return
+    }
+    vm.pending_resize_queue.push(PendingResize { widget_uid: widget_uid, depth: vm.event_depth + 1 })
+}
+
+pub fn Cs2Vm.queue_trigger_op(mut vm: rs.cs2.Cs2Vm, widget_uid: i32, op_index: i32) {
+    if op_index < 1 || op_index > 10 {
+        vm.fail_runtime()
+        return
+    }
+    vm.pending_trigger_op_queue.push(PendingTriggerOp { widget_uid: widget_uid, op_index: op_index })
+}
+
+pub fn Cs2Vm.defer_if_close(mut vm: rs.cs2.Cs2Vm) {
+    vm.pending_if_close = true
+}
+
+/// Close sub-interfaces as IF_CLOSE does, after the packet is sent.
+fn perform_if_close_now(mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    app.send_if_close()
+    let uids: Vec<i32> = []
+    for (uid, parent) in app.widget_manager.interface_parents.entries() {
+        if parent.type_ == 0 || parent.type_ == 3 {
+            uids.push(uid.clone())
+        }
+    }
+    for uid in uids.view_of() {
+        widgets.WidgetManager.close_sub_interface(mut app, uid, true)
+    }
+    if app.widget_manager.meslayer_continue_widget_uid != -1 {
+        let w = app.widget_manager.meslayer_continue_widget_uid
+        app.widget_manager.invalidate_widget_render(w, "")
+        app.widget_manager.meslayer_continue_widget_uid = -1
+    }
+}
+
+fn flush_deferred_actions_if_top_level(mut app: game.App, mut vm: rs.cs2.Cs2Vm) needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    if vm.call_stack_depth != 0 { return }
+    let prev_state = vm.execution_state
+    if prev_state != .Aborted {
+        vm.execution_state = .Running
+    }
+    while !vm.pending_resize_queue.is_empty() {
+        let entry = vm.pending_resize_queue.remove(0) catch { _ => return }
+        let prev_depth = vm.event_depth
+        vm.event_depth = entry.depth
+        vm.invoke_event_handler(mut app, entry.widget_uid, "onResize", ScriptEvent.for_widget(entry.widget_uid))
+        vm.event_depth = prev_depth
+        if vm.execution_state == .Aborted { return }
+    }
+    while !vm.pending_trigger_op_queue.is_empty() {
+        let entry = vm.pending_trigger_op_queue.remove(0) catch { _ => return }
+        let event = ScriptEvent { widget_uid: entry.widget_uid, op_index: entry.op_index }
+        vm.invoke_event_handler(mut app, entry.widget_uid, "onOp", event)
+        if vm.execution_state == .Aborted { return }
+    }
+    if vm.pending_if_close {
+        vm.pending_if_close = false
+        perform_if_close_now(mut app)
+    }
+    if vm.execution_state != .Aborted {
+        vm.execution_state = prev_state
+    }
+}
+
+/// A script that stops on an error still has its deferred work done.
+fn flush_deferred_actions_after_error(mut app: game.App, mut vm: rs.cs2.Cs2Vm) needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    if vm.pending_resize_queue.is_empty() && vm.pending_trigger_op_queue.is_empty() && !vm.pending_if_close {
+        return
+    }
+    vm.execution_state = .Running
+    flush_deferred_actions_if_top_level(mut app, mut vm)
+    vm.execution_state = .Aborted
+}
+
+fn reset_event_context(mut vm: rs.cs2.Cs2Vm) {
+    vm.event_context = EventContext {}
+}
+
+fn apply_event_context_from_script_event(mut vm: rs.cs2.Cs2Vm, event: ScriptEvent) {
+    vm.event_context.mouse_x = event.mouse_x
+    vm.event_context.mouse_y = event.mouse_y
+    vm.event_context.op_index = event.op_index
+    vm.event_context.drag_target_uid = event.drag_target_uid
+    vm.event_context.key_typed = event.key_typed
+    vm.event_context.key_pressed = event.key_pressed
+    vm.event_context.target_name = event.target_name.clone()
+    vm.event_context.op_sub_index = event.op_sub_index
+    if event.widget_file_id == -1 && event.widget_parent_uid != -1 {
+        vm.event_context.component_id = dynamic_component_id(event.widget_static_id, event.widget_parent_uid)
+    } else {
+        vm.event_context.component_id = event.widget_uid
+    }
+    vm.event_context.component_index = event.widget_child_index
+}
+
+/// The top object-stack value as text, without popping ("" when empty).
+pub fn Cs2Vm.peek_string_text(vm: rs.cs2.Cs2Vm) -> str {
+    if vm.string_stack.is_empty() { return "" }
+    match vm.string_stack[vm.string_stack.len() - 1].clone() {
+        .Str(s) => s,
+        .Int(i) => js.int_to_string_radix(i, 10),
+        _ => "",
+    }
+}
+
+fn clamp_count(count: i32) -> u64 {
+    if count > 0 { count.to_u64() } else { 0 }
+}
+
+fn reverse_i32s(mut v: Vec<i32>) {
+    let n: u64 = v.len()
+    let lo: u64 = 0
+    while lo * 2 < n {
+        let hi: u64 = n - 1 - lo
+        let a: i32 = v[lo]
+        v[lo] = v[hi]
+        v[hi] = a
+        lo += 1
+    }
+}
+
+fn reverse_values(mut v: Vec<Cs2Value>) {
+    let n: u64 = v.len()
+    let lo: u64 = 0
+    while lo * 2 < n {
+        let hi: u64 = n - 1 - lo
+        let a: Cs2Value = v[lo].clone()
+        v[lo] = v[hi].clone()
+        v[hi] = a
+        lo += 1
+    }
+}
+
+/// Run a script (top level): pop a VM from the game.App pool, run it, push it
+/// back. Nested invocations from handlers re-enter through the pool.
+pub fn run_cs2(mut app: game.App, move script: Script, int_args: [i32], obj_args: [Cs2Value], long_args: [i64]) -> ExecutionState needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let vm: rs.cs2.Cs2Vm = match try app.cs2_vms.pop() {
+        .Ok(v) => v,
+        .Err(_) => rs.cs2.Cs2Vm.new(),
+    }
+    if vm.active_widget == -1 {
+        reset_event_context(mut vm)
+    }
+    vm.reset()
+    vm.current_max_opcount = MAX_OPCOUNT
+    vm.current_warn_opcount = WARN_OPCOUNT
+    vm.is_executing = true
+    app.widget_manager.begin_batch()
+    vm.execute_internal(mut app, move script, int_args, obj_args, long_args)
+    vm.is_executing = false
+    app.widget_manager.end_batch()
+    process_pending_var_changes(mut app, mut vm)
+    let state: ExecutionState = vm.execution_state
+    app.cs2_vms.push(move vm)
+    state
+}
+
+/// Public execute (the original's `execute`): nested calls run inside the
+/// current execution without resetting (and without the caller's opcount
+/// limit, as in the original); top-level calls reset and run.
+pub fn Cs2Vm.execute(mut vm: rs.cs2.Cs2Vm, mut app: game.App, move script: Script, int_args: [i32], obj_args: [Cs2Value], long_args: [i64], max_opcount: i32) needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    if vm.execution_state == .Running {
+        vm.execute_internal(mut app, move script, int_args, obj_args, long_args)
+        return
+    }
+    if vm.active_widget == -1 {
+        reset_event_context(mut vm)
+    }
+    vm.reset()
+    vm.current_max_opcount = max_opcount
+    vm.current_warn_opcount = if max_opcount == MAX_OPCOUNT { WARN_OPCOUNT } else { 0 }
+    vm.is_executing = true
+    app.widget_manager.begin_batch()
+    vm.execute_internal(mut app, move script, int_args, obj_args, long_args)
+    vm.is_executing = false
+    app.widget_manager.end_batch()
+    process_pending_var_changes(mut app, mut vm)
+}
+
+/// Check if the VM is currently executing a script.
+pub fn Cs2Vm.is_running(vm: rs.cs2.Cs2Vm) -> bool {
+    vm.is_executing
+}
+
+/// Execute a script with nested invocations in one instruction loop (the
+/// original's `executeInternal`). Locals live on the VM and are saved and
+/// restored around nested executions (event handlers), whose frames share
+/// the call stack. Special opcodes that need locals/switches/call stack
+/// are handled inline; everything else dispatches through the handler map.
+pub fn Cs2Vm.execute_internal(mut vm: rs.cs2.Cs2Vm, mut app: game.App, move root_script: Script, int_args: [i32], obj_args: [Cs2Value], long_args: [i64]) needs { host.Log, host.Net, host.Cache, host.Random, host.Clock, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let root_id: i32 = root_script.id
+    let root_name: Option<str> = root_script.name.clone()
+    app.on_script_pre(root_id)
+    let prev_ints: Vec<i32> = vm.local_ints.clone()
+    let prev_strings: Vec<Cs2Value> = vm.local_strings.clone()
+    let prev_longs: Vec<i64> = vm.local_longs.clone()
+    let prev_script_id: i32 = vm.current_script_id
+    let prev_stack_len: u64 = vm.call_stack.len()
+    let current_script: Script = root_script
+    vm.local_ints = Vec.filled(clamp_count(current_script.local_int_count), 0i32)
+    vm.local_strings = Vec.filled(clamp_count(current_script.local_obj_count), Cs2Value.Null)
+    vm.local_longs = Vec.filled(clamp_count(current_script.local_long_count), 0i64)
+    let arg_error: bool = false
+    if int_args.len() > vm.local_ints.len() {
+        arg_error = true
+    } else {
+        let ai: u64 = 0
+        while ai < int_args.len() {
+            vm.local_ints[ai] = int_args[ai]
+            ai += 1
+        }
+    }
+    if obj_args.len() > vm.local_strings.len() {
+        arg_error = true
+    } else {
+        let ai: u64 = 0
+        while ai < obj_args.len() {
+            vm.local_strings[ai] = obj_args[ai].clone()
+            ai += 1
+        }
+    }
+    if long_args.len() > vm.local_longs.len() {
+        arg_error = true
+    } else {
+        let ai: u64 = 0
+        while ai < long_args.len() {
+            vm.local_longs[ai] = long_args[ai]
+            ai += 1
+        }
+    }
+    if arg_error {
+        let err: Cs2Error = create_error(vm, "RuntimeException", root_id, root_name, 0, -1)
+        log_error(mut vm, err)
+        vm.execution_state = .Aborted
+        vm.local_ints = prev_ints
+        vm.local_strings = prev_strings
+        vm.local_longs = prev_longs
+        vm.current_script_id = prev_script_id
+        return
+    }
+    vm.current_script_id = current_script.id
+    let pc: i32 = 0
+    loop () {
+        if vm.execution_state != .Running {
+            if vm.execution_state == .Finished && !vm.call_stack.is_empty() {
+                app.on_script_finished(current_script.id)
+                let frame: ScriptFrame = vm.call_stack[vm.call_stack.len() - 1].clone()
+                vm.call_stack.truncate(vm.call_stack.len() - 1)
+                vm.call_stack_depth = vm.call_stack.len().to_i32()
+                current_script = frame.script
+                vm.local_ints = frame.local_ints
+                vm.local_strings = frame.local_strings
+                vm.local_longs = frame.local_longs
+                pc = frame.pc + 1
+                vm.current_script_id = current_script.id
+                vm.execution_state = .Running
+                continue()
+            }
+            break
+        }
+        if pc < 0 || pc.to_u64() >= current_script.instructions.len() {
+            let err: Cs2Error = create_error(vm, "Program counter out of bounds (${pc})", current_script.id, current_script.name.clone(), pc, -1)
+            log_error(mut vm, err)
+            vm.execution_state = .Aborted
+            break
+        }
+        vm.current_pc = pc
+        let opcode: i32 = current_script.instructions[pc.to_u64()]
+        vm.opcount += 1
+        if vm.opcount > vm.current_max_opcount {
+            let err: Cs2Error = create_error(vm, "Script exceeded maximum opcount (${vm.current_max_opcount})", current_script.id, current_script.name.clone(), pc, opcode)
+            log_error(mut vm, err)
+            vm.execution_state = .Aborted
+            break
+        }
+        let int_op: i32 = current_script.int_operands[pc.to_u64()]
+        let string_op: Option<str> = current_script.string_operands[pc.to_u64()].clone()
+        vm.runtime_error = false
+        vm.runtime_error_message = ""
+        match opcode {
+            33 => {
+                match try vm.push_int(vm.get_local_int(int_op)) {
+                    .Ok(_) => {},
+                    .Err(e) => abort_with(mut vm, e),
+                }
+            },
+            34 => {
+                let v: i32 = vm.pop_int_raw()
+                if int_op >= 0 && int_op.to_u64() < vm.local_ints.len() {
+                    vm.local_ints[int_op.to_u64()] = v
+                }
+            },
+            35 => {
+                match try vm.push_value(vm.get_local_string(int_op)) {
+                    .Ok(_) => {},
+                    .Err(e) => abort_with(mut vm, e),
+                }
+            },
+            36 => {
+                let v: Cs2Value = vm.pop_value_raw()
+                if int_op >= 0 && int_op.to_u64() < vm.local_strings.len() {
+                    vm.local_strings[int_op.to_u64()] = v
+                }
+            },
+            61 => {
+                let v: i64 = if pc.to_u64() < current_script.long_operands.len() { current_script.long_operands[pc.to_u64()] } else { 0 }
+                match try vm.push_long(v) {
+                    .Ok(_) => {},
+                    .Err(e) => abort_with(mut vm, e),
+                }
+            },
+            62 => vm.drop_long_raw(),
+            66 => {
+                match try vm.push_long(vm.get_local_long(int_op)) {
+                    .Ok(_) => {},
+                    .Err(e) => abort_with(mut vm, e),
+                }
+            },
+            67 => {
+                let v: i64 = vm.pop_long_raw()
+                if int_op >= 0 && int_op.to_u64() < vm.local_longs.len() {
+                    vm.local_longs[int_op.to_u64()] = v
+                }
+            },
+            68 => {
+                let b: i64 = vm.pop_long_raw()
+                let a: i64 = vm.pop_long_raw()
+                if a != b { pc += int_op }
+            },
+            69 => {
+                let b: i64 = vm.pop_long_raw()
+                let a: i64 = vm.pop_long_raw()
+                if a == b { pc += int_op }
+            },
+            70 => {
+                let b: i64 = vm.pop_long_raw()
+                let a: i64 = vm.pop_long_raw()
+                if a < b { pc += int_op }
+            },
+            71 => {
+                let b: i64 = vm.pop_long_raw()
+                let a: i64 = vm.pop_long_raw()
+                if a > b { pc += int_op }
+            },
+            72 => {
+                let b: i64 = vm.pop_long_raw()
+                let a: i64 = vm.pop_long_raw()
+                if a <= b { pc += int_op }
+            },
+            73 => {
+                let b: i64 = vm.pop_long_raw()
+                let a: i64 = vm.pop_long_raw()
+                if a >= b { pc += int_op }
+            },
+            60 => {
+                let key: i32 = vm.pop_int_raw()
+                if int_op >= 0 && int_op.to_u64() < current_script.switches.len() {
+                    let table: std.Map<i32, i32> = current_script.switches[int_op.to_u64()].clone()
+                    match table.get_cloned(key) {
+                        .Some(off) => { pc += off },
+                        .None => {},
+                    }
+                }
+            },
+            21 => {
+                vm.execution_state = .Finished
+            },
+            40 => {
+                let script_id: i32 = int_op
+                let handled: bool = false
+                if script_id == common.ui.SETTINGS_GET_SELECTED_SCRIPT && !vm.int_stack.is_empty() && vm.int_stack[vm.int_stack.len() - 1] == common.ui.GAMEFRAME_LAYOUT_SETTING && app.var_manager.get_varp(common.ui.VARP_GAMEFRAME_317) == 1 {
+                    let top: u64 = vm.int_stack.len() - 1
+                    vm.int_stack[top] = if app.widget_manager.root_interface == 548 { common.ui.GAMEFRAME_317_FIXED_OPTION } else { common.ui.GAMEFRAME_317_OPTION }
+                    handled = true
+                }
+                if !handled {
+                    let cs_loader = std.mem.replace(mut app.client_scripts, game.cs2.ClientScriptLoader.new())
+                    match cs_loader.load_cached(mut app, script_id) {
+                        .Some(sub) => {
+                            if vm.call_stack.len() >= MAX_CALL_DEPTH.to_u64() {
+                                vm.fail_runtime()
+                            } else if script_id == rs.cs2.EMOTE_SHORTCUT_SCRIPT_ID && sub.obj_arg_count == 1 && !rs.cs2.is_emote_shortcut(vm.peek_string_text()) {
+                                let n: i32 = 0
+                                while n < sub.int_arg_count {
+                                    vm.drop_int_raw()
+                                    n += 1
+                                }
+                                n = 0
+                                while n < sub.obj_arg_count {
+                                    vm.drop_string_raw()
+                                    n += 1
+                                }
+                                n = 0
+                                while n < sub.long_arg_count {
+                                    vm.drop_long_raw()
+                                    n += 1
+                                }
+                                match try vm.push_int(0) {
+                                    .Ok(_) => {},
+                                    .Err(e) => abort_with(mut vm, e),
+                                }
+                            } else {
+                                app.on_script_pre(sub.id)
+                                let sub_ints: Vec<i32> = Vec.filled(clamp_count(sub.local_int_count), 0i32)
+                                let sub_strings: Vec<Cs2Value> = Vec.filled(clamp_count(sub.local_obj_count), Cs2Value.Null)
+                                let sub_longs: Vec<i64> = Vec.filled(clamp_count(sub.local_long_count), 0i64)
+                                let i: i32 = sub.int_arg_count - 1
+                                while i >= 0 {
+                                    let v: i32 = vm.pop_int_raw()
+                                    if i.to_u64() < sub_ints.len() {
+                                        sub_ints[i.to_u64()] = v
+                                    }
+                                    i -= 1
+                                }
+                                i = sub.obj_arg_count - 1
+                                while i >= 0 {
+                                    let v: Cs2Value = vm.pop_value_raw()
+                                    if i.to_u64() < sub_strings.len() {
+                                        sub_strings[i.to_u64()] = v
+                                    }
+                                    i -= 1
+                                }
+                                i = sub.long_arg_count - 1
+                                while i >= 0 {
+                                    let v: i64 = vm.pop_long_raw()
+                                    if i.to_u64() < sub_longs.len() {
+                                        sub_longs[i.to_u64()] = v
+                                    }
+                                    i -= 1
+                                }
+                                let frame: ScriptFrame = ScriptFrame { script: current_script.clone(), pc: pc, local_ints: vm.local_ints.clone(), local_strings: vm.local_strings.clone(), local_longs: vm.local_longs.clone() }
+                                vm.call_stack.push(frame)
+                                vm.call_stack_depth = vm.call_stack.len().to_i32()
+                                vm.local_ints = sub_ints
+                                vm.local_strings = sub_strings
+                                vm.local_longs = sub_longs
+                                current_script = sub
+                                pc = 0
+                                vm.current_script_id = current_script.id
+                                let cs_fresh = std.mem.replace(mut app.client_scripts, cs_loader)
+                                game.cs2.ClientScriptLoader.release(move cs_fresh)
+                                continue()
+                            }
+                        },
+                        .None => {
+                            vm.fail_runtime()
+                        },
+                    }
+                    let cs_fresh = std.mem.replace(mut app.client_scripts, cs_loader)
+                    game.cs2.ClientScriptLoader.release(move cs_fresh)
+                }
+            },
+            6599 => {
+                match try vm.pop_string() {
+                    .Ok(.Str(name)) => {
+                        if name == "debug" {
+                            match try vm.pop_string_text() {
+                                .Ok(msg) => vm.console_lines.push(msg),
+                                .Err(e) => abort_with(mut vm, e),
+                            }
+                        } else if name == rs.cs2.SCROLL_WHEEL_ZOOM_INCREMENT_EVENT && app.pinch_zoom_scaling && !vm.int_stack.is_empty() {
+                            // The pinch scaler widgetScrollWheelInput registers for one
+                            // dispatch: it runs after any other listeners (plugins are
+                            // gone) and scales the step on top of the stack from the
+                            // gesture's continuous travel, carrying the fraction over.
+                            let top: u64 = vm.int_stack.len() - 1
+                            vm.int_stack[top] = app.input_manager.consume_pinch_zoom_increment(vm.int_stack[top].to_f64())
+                        }
+                    },
+                    .Ok(_) => {
+                        vm.fail_runtime_with("RuneLite callback name must be a string")
+                    },
+                    .Err(e) => abort_with(mut vm, e),
+                }
+            },
+            _ => {
+                match try rs.cs2.handlers.dispatch(mut app, mut vm, opcode, int_op, string_op.clone()) {
+                    .Err(e) => abort_with(mut vm, e),
+                    .Ok(.Some(result)) => {
+                        match result.jump {
+                            .Some(off) => { pc += off },
+                            .None => {},
+                        }
+                        if result.is_return {
+                            vm.execution_state = .Finished
+                        } else {
+                            match result.state {
+                                .Some(s) => { vm.execution_state = s },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .Ok(.None) => {
+                        let err: Cs2Error = create_error(vm, "Unknown opcode ${opcode}", current_script.id, current_script.name.clone(), pc, opcode)
+                        log_error(mut vm, err)
+                        vm.execution_state = .Aborted
+                    },
+                }
+            },
+        }
+        if vm.script_ended {
+            vm.script_ended = false
+            app.on_script_finished(current_script.id)
+            while !vm.call_stack.is_empty() {
+                let frame: ScriptFrame = vm.call_stack[vm.call_stack.len() - 1].clone()
+                vm.call_stack.truncate(vm.call_stack.len() - 1)
+                vm.call_stack_depth = vm.call_stack.len().to_i32()
+                current_script = frame.script
+                vm.local_ints = frame.local_ints
+                vm.local_strings = frame.local_strings
+                vm.local_longs = frame.local_longs
+                vm.current_script_id = current_script.id
+                if !vm.call_stack.is_empty() {
+                    app.on_script_finished(current_script.id)
+                }
+            }
+            vm.execution_state = .Finished
+            break
+        }
+        if vm.runtime_error {
+            let err: Cs2Error = match vm.last_error.clone() {
+                .Some(e) => e,
+                .None => create_error(vm, vm.runtime_error_message.clone(), current_script.id, current_script.name.clone(), pc, opcode),
+            }
+            log_error(mut vm, err)
+            vm.execution_state = .Aborted
+            vm.runtime_error = false
+            break
+        }
+        if vm.execution_state == .Aborted && vm.last_error.is_none() {
+            // A handler aborted itself (its catch boundary) without
+            // recording an error: synthesize the runtime error here.
+            let err: Cs2Error = create_error(vm, "RuntimeException", current_script.id, current_script.name.clone(), pc, opcode)
+            log_error(mut vm, err)
+        }
+        pc += 1
+    }
+    if vm.execution_state == .Finished {
+        app.on_script_finished(root_id)
+        flush_deferred_actions_if_top_level(mut app, mut vm)
+        if vm.call_stack_depth == 0 && vm.execution_state != .Aborted && vm.current_warn_opcount > 0 && vm.opcount >= vm.current_warn_opcount {
+            let script_name: str = match root_name {
+                .Some(n) => n,
+                .None => "script_${root_id}",
+            }
+            vm.console_lines.push("[rs.cs2.Cs2Vm] Warning: Script ${script_name} finished at opcount ${vm.opcount} (max ${vm.current_max_opcount})")
+        }
+    }
+    let aborted: bool = vm.execution_state == .Aborted
+    if aborted {
+        app.on_script_finished(vm.current_script_id)
+        let fi: i64 = vm.call_stack.len().to_i64() - 1
+        while fi >= 0 {
+            app.on_script_finished(vm.call_stack[fi.to_u64()].script.id)
+            fi -= 1
+        }
+    }
+    vm.local_ints = prev_ints
+    vm.local_strings = prev_strings
+    vm.local_longs = prev_longs
+    while vm.call_stack.len() > prev_stack_len {
+        vm.call_stack.truncate(vm.call_stack.len() - 1)
+        vm.call_stack_depth = vm.call_stack.len().to_i32()
+    }
+    vm.current_script_id = prev_script_id
+    if aborted {
+        flush_deferred_actions_after_error(mut app, mut vm)
+    }
+}
+
+/// Parse trigger arguments from the stacks (the original's
+/// `parseTriggerArgs`). Layout, bottom to top: int stack
+/// `[scriptId, intArg1, ...]`, string stack `[stringArg1, ..., signature]`.
+/// A signature ending in `Y` carries transmit triggers after it on the int
+/// stack. Arguments pop in reverse; scriptId pops last; -1 clears.
+pub fn Cs2Vm.parse_trigger_args(mut vm: rs.cs2.Cs2Vm) -> ParsedTrigger {
+    if vm.string_stack.is_empty() {
+        vm.fail_runtime()
+        return ParsedTrigger {}
+    }
+    let raw_signature: Cs2Value = vm.pop_value_raw()
+    let signature: str = match raw_signature {
+        .Str(s) => s,
+        _ => {
+            vm.fail_runtime()
+            return ParsedTrigger {}
+        },
+    }
+    let transmit_triggers: Option<Vec<i32>> = .None
+    if !signature.is_empty() && signature.byte(signature.len() - 1) == 89 {
+        let trigger_count: i32 = vm.pop_int_raw()
+        if trigger_count > 0 {
+            let triggers: Vec<i32> = []
+            let ti: i32 = trigger_count - 1
+            while ti >= 0 {
+                triggers.push(vm.pop_int_raw())
+                ti -= 1
+            }
+            reverse_i32s(mut triggers)
+            transmit_triggers = .Some(triggers)
+        }
+        signature = signature[0..signature.len() - 1].clone()
+    }
+    let sig_chars: Vec<u32> = []
+    for ch: u32 in signature.chars() {
+        sig_chars.push(ch)
+    }
+    let int_args: Vec<i32> = []
+    let object_args: Vec<Cs2Value> = []
+    let ordered_args: Vec<Cs2Value> = []
+    let ci: i64 = sig_chars.len().to_i64() - 1
+    while ci >= 0 {
+        let c: u32 = sig_chars[ci.to_u64()]
+        if c == 115 || c == 87 || c == 88 {
+            let v: Cs2Value = vm.pop_value_raw()
+            object_args.push(v.clone())
+            ordered_args.push(v)
+        } else {
+            let v: i32 = vm.pop_int_raw()
+            int_args.push(v)
+            ordered_args.push(.Int(v))
+        }
+        ci -= 1
+    }
+    reverse_i32s(mut int_args)
+    reverse_values(mut object_args)
+    reverse_values(mut ordered_args)
+    let script_id: i32 = vm.pop_int_raw()
+    if script_id == -1 {
+        return ParsedTrigger { transmit_triggers: transmit_triggers, is_clear: true }
+    }
+    let args_array: Vec<Cs2Value> = []
+    args_array.push(.Int(script_id))
+    for v in ordered_args.view_of() {
+        args_array.push(v.clone())
+    }
+    ParsedTrigger { handler: .Some(TriggerHandler { script_id: script_id, int_args: int_args, object_args: object_args }), args_array: args_array, transmit_triggers: transmit_triggers, is_clear: false }
+}
+
+/// Parse Object[] trigger args for IF_TRIGGEROPLOCAL: signature-driven
+/// args only, no scriptId and no `Y` suffix handling.
+pub fn Cs2Vm.parse_trigger_op_local_args(mut vm: rs.cs2.Cs2Vm) -> Vec<Cs2Value> {
+    if vm.string_stack.is_empty() {
+        vm.fail_runtime()
+        return []
+    }
+    let raw_signature: Cs2Value = vm.pop_value_raw()
+    let signature: str = match raw_signature {
+        .Str(s) => s,
+        _ => {
+            vm.fail_runtime()
+            return []
+        },
+    }
+    let sig_chars: Vec<u32> = []
+    for ch: u32 in signature.chars() {
+        sig_chars.push(ch)
+    }
+    let int_count: u64 = 0
+    let object_count: u64 = 0
+    for ch in sig_chars.view_of() {
+        if ch.clone() == 105 {
+            int_count += 1
+        } else {
+            object_count += 1
+        }
+    }
+    if vm.int_stack.len() < int_count || vm.string_stack.len() < object_count {
+        vm.fail_runtime()
+        return []
+    }
+    let args: Vec<Cs2Value> = Vec.filled(sig_chars.len(), Cs2Value.Null)
+    let ci: i64 = sig_chars.len().to_i64() - 1
+    while ci >= 0 {
+        if sig_chars[ci.to_u64()] == 105 {
+            args[ci.to_u64()] = .Int(vm.pop_int_raw())
+        } else {
+            args[ci.to_u64()] = vm.pop_value_raw()
+        }
+        ci -= 1
+    }
+    args
+}
+
+/// Substitute magic argument placeholders with event values.
+pub fn substitute_magic_args(int_args: [i32], object_args: [Cs2Value], event: ScriptEvent) -> (Vec<i32>, Vec<Cs2Value>) {
+    let needs_int: bool = false
+    let ii: u64 = 0
+    while ii < int_args.len() {
+        if int_args[ii] < -2147483630 {
+            needs_int = true
+            break
+        }
+        ii += 1
+    }
+    let needs_string: bool = false
+    let oi: u64 = 0
+    while oi < object_args.len() {
+        match object_args[oi].clone() {
+            .Str(s) => {
+                if s == EVENT_OPBASE {
+                    needs_string = true
+                    break
+                }
+            },
+            _ => {},
+        }
+        oi += 1
+    }
+    let ints: Vec<i32> = []
+    let i: u64 = 0
+    while i < int_args.len() {
+        ints.push(int_args[i])
+        i += 1
+    }
+    let objs: Vec<Cs2Value> = []
+    let j: u64 = 0
+    while j < object_args.len() {
+        objs.push(object_args[j].clone())
+        j += 1
+    }
+    if needs_int {
+        let k: u64 = 0
+        while k < ints.len() {
+            let value: i32 = ints[k]
+            if value == SCRIPT_ARG_MAGIC_MOUSE_X {
+                ints[k] = event.mouse_x
+            } else if value == SCRIPT_ARG_MAGIC_MOUSE_Y {
+                ints[k] = event.mouse_y
+            } else if value == SCRIPT_ARG_MAGIC_WIDGET_ID {
+                if event.widget_file_id == -1 && event.widget_parent_uid != -1 {
+                    ints[k] = dynamic_component_id(event.widget_static_id, event.widget_parent_uid)
+                } else {
+                    ints[k] = event.widget_uid
+                }
+            } else if value == SCRIPT_ARG_MAGIC_OP_INDEX {
+                ints[k] = event.op_index
+            } else if value == SCRIPT_ARG_MAGIC_WIDGET_CHILD_INDEX {
+                ints[k] = event.widget_child_index
+            } else if value == SCRIPT_ARG_MAGIC_DRAG_TARGET_ID {
+                if event.drag_target_file_id == -1 && event.drag_target_parent_uid != -1 {
+                    ints[k] = dynamic_component_id(event.drag_target_static_id, event.drag_target_parent_uid)
+                } else {
+                    ints[k] = event.drag_target_uid
+                }
+            } else if value == SCRIPT_ARG_MAGIC_DRAG_TARGET_CHILD_INDEX {
+                ints[k] = event.drag_target_child_index
+            } else if value == SCRIPT_ARG_MAGIC_KEY_TYPED {
+                ints[k] = event.key_typed
+            } else if value == SCRIPT_ARG_MAGIC_KEY_PRESSED {
+                ints[k] = event.key_pressed
+            } else if value == SCRIPT_ARG_MAGIC_OP_SUBINDEX {
+                ints[k] = event.op_sub_index
+            }
+            k += 1
+        }
+    }
+    if needs_string {
+        let k: u64 = 0
+        while k < objs.len() {
+            match objs[k].clone() {
+                .Str(s) => {
+                    if s == EVENT_OPBASE {
+                        objs[k] = .Str(event.target_name.clone())
+                    }
+                },
+                _ => {},
+            }
+            k += 1
+        }
+    }
+    (ints, objs)
+}
+
+/// Object-stack values as stored widget script arguments: ints and strings
+/// keep their kind, anything else (null, array handles) has no stored form.
+fn script_args_of_values(values: [Cs2Value]) -> Vec<widgets.ScriptArg> {
+    let out: Vec<widgets.ScriptArg> = []
+    for value in values {
+        match value.clone() {
+            .Int(i) => out.push(widgets.ScriptArg.Int(i)),
+            .Str(s) => out.push(widgets.ScriptArg.Str(s)),
+            _ => out.push(widgets.ScriptArg.Undefined),
+        }
+    }
+    out
+}
+
+/// Stored widget script arguments back as object-stack values.
+fn values_of_script_args(args: [widgets.ScriptArg]) -> Vec<Cs2Value> {
+    let out: Vec<Cs2Value> = []
+    for arg in args {
+        match arg.clone() {
+            widgets.ScriptArg.Int(v) => out.push(Cs2Value.Int(v)),
+            widgets.ScriptArg.Str(s) => out.push(Cs2Value.Str(s)),
+            widgets.ScriptArg.Undefined => out.push(Cs2Value.Null),
+        }
+    }
+    out
+}
+
+fn store_trigger_on_widget(mut app: game.App, parsed: ParsedTrigger, widget_uid: i32, event_type: str) -> bool {
+    let .Some(w) = app.widget_manager.widget_mut(widget_uid) else { return false }
+    w.has_listener = true
+    match parsed.handler.clone() {
+        .Some(h) => {
+            w.event_handlers.insert(event_type.clone(), widgets.WidgetEventHandler { script_id: h.script_id, int_args: h.int_args.clone(), object_args: script_args_of_values(h.object_args.clone().view_of()) })
+            w.raw_listeners.insert(event_type.clone(), parsed.args_array.clone())
+        },
+        .None => {
+            if parsed.is_clear {
+                match w.event_handlers.remove(event_type.clone()) {
+                    _ => {},
+                }
+                match w.raw_listeners.remove(event_type.clone()) {
+                    _ => {},
+                }
+            }
+        },
+    }
+    if event_type == "onInvTransmit" {
+        w.inv_transmit_triggers = parsed.transmit_triggers.clone() ?? Vec<i32>.new()
+    } else if event_type == "onStatTransmit" {
+        w.stat_transmit_triggers = parsed.transmit_triggers.clone() ?? Vec<i32>.new()
+    } else if event_type == "onVarTransmit" {
+        w.var_transmit_triggers = parsed.transmit_triggers.clone() ?? Vec<i32>.new()
+    }
+    widgets.mark_widget_interaction_dirty(mut w)
+    if event_type == "onTimer" {
+        app.widget_manager.update_timer_widget(widget_uid)
+    }
+    true
+}
+
+/// Set an event handler on a widget (CC_SETON* opcodes).
+pub fn Cs2Vm.set_event_handler(mut vm: rs.cs2.Cs2Vm, mut app: game.App, widget_uid: i32, event_type: str) {
+    if widget_uid == -1 {
+        vm.fail_runtime()
+        return
+    }
+    let parsed: ParsedTrigger = vm.parse_trigger_args()
+    if vm.runtime_error { return }
+    if !store_trigger_on_widget(mut app, parsed, widget_uid, event_type) {
+        vm.fail_runtime()
+    }
+}
+
+/// Set an event handler by widget UID (IF_SETON* opcodes): the UID is on
+/// top of the int stack, pushed last; signature, args and scriptId follow.
+pub fn Cs2Vm.set_event_handler_by_uid(mut vm: rs.cs2.Cs2Vm, mut app: game.App, event_type: str) needs { host.Log, host.Cache } {
+    let uid: i32 = vm.pop_int_raw()
+    let parsed: ParsedTrigger = vm.parse_trigger_args()
+    if vm.runtime_error { return }
+    let group_id: i32 = js.ushr(uid, 16) & 65535
+    widgets.load_group_for_cs2_lookup(mut app.widget_manager, group_id)
+    if !store_trigger_on_widget(mut app, parsed, uid, event_type) {
+        vm.fail_runtime()
+    }
+}
+
+/// Forward IF_TRIGGEROPLOCAL (2929).
+pub fn Cs2Vm.forward_if_trigger_op_local(mut vm: rs.cs2.Cs2Vm, mut app: game.App) needs { host.Log, host.Cache } {
+    let args: Vec<Cs2Value> = vm.parse_trigger_op_local_args()
+    if vm.runtime_error { return }
+    if vm.int_stack.len() < 3 {
+        vm.fail_runtime()
+        return
+    }
+    let len: u64 = vm.int_stack.len()
+    let opcode_param: i32 = vm.int_stack[len - 3]
+    let widget_uid: i32 = vm.int_stack[len - 2]
+    let child_index: i32 = vm.int_stack[len - 1]
+    vm.int_stack.truncate(len - 3)
+    let group_id: i32 = js.ushr(widget_uid, 16) & 65535
+    widgets.load_group_for_cs2_lookup(mut app.widget_manager, group_id)
+    let resolved_uid: i32 = -1
+    match app.widget_manager.widget_by_uid(widget_uid) {
+        .Some(parent) => {
+            if child_index == -1 {
+                resolved_uid = widget_uid
+            } else if child_index >= 0 && child_index.to_u64() < parent.children.len() {
+                resolved_uid = parent.children[child_index.to_u64()]
+            }
+        },
+        .None => {},
+    }
+    if resolved_uid == -1 {
+        vm.fail_runtime()
+        return
+    }
+    let item_id: i32 = match app.widget_manager.widget_by_uid(resolved_uid) {
+        .Some(w) => w.item_id,
+        .None => -1,
+    }
+    app.on_if_trigger_op_local(widget_uid, child_index, item_id, opcode_param, args.view_of())
+}
+
+/// Invoke a script by id (the original's HandlerContext `invokeScript`
+/// stub, implemented as a nested execution): the VM's INVOKE opcode is the
+/// in-script path; this serves handlers that run a script directly.
+pub fn Cs2Vm.invoke_script(mut vm: rs.cs2.Cs2Vm, mut app: game.App, script_id: i32) needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let cs_loader = std.mem.replace(mut app.client_scripts, game.cs2.ClientScriptLoader.new())
+    match cs_loader.load_cached(mut app, script_id) {
+        .Some(script) => {
+            vm.execute(mut app, move script, Vec<i32>.new().view_of(), Vec<Cs2Value>.new().view_of(), Vec<i64>.new().view_of(), MAX_OPCOUNT)
+        },
+        .None => {
+            vm.fail_runtime()
+        },
+    }
+    let cs_fresh = std.mem.replace(mut app.client_scripts, cs_loader)
+    game.cs2.ClientScriptLoader.release(move cs_fresh)
+}
+
+fn fill_event_widget_fields(mut event: ScriptEvent, widget_uid: i32, static_id: i32, parent_uid: i32, file_id: i32, child_index: i32) {
+    event.widget_uid = widget_uid
+    event.widget_static_id = static_id
+    event.widget_parent_uid = parent_uid
+    event.widget_file_id = file_id
+    event.widget_child_index = child_index
+}
+
+pub fn Cs2Vm.run_event_script(mut vm: rs.cs2.Cs2Vm, mut app: game.App, move script: Script, int_args: Vec<i32>, object_args: Vec<Cs2Value>, event_type: str, event: ScriptEvent) -> bool needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let prev_active: i32 = vm.active_widget
+    let prev_dot: i32 = vm.dot_widget
+    let prev_context: EventContext = vm.event_context.clone()
+    vm.active_widget = event.widget_uid
+    vm.dot_widget = event.widget_uid
+    apply_event_context_from_script_event(mut vm, event.clone())
+    let was_running: bool = vm.execution_state == .Running
+    let max_opcount: i32 = if event_type == "onLoad" { ONLOAD_MAX_OPCOUNT } else { MAX_OPCOUNT }
+    vm.execute(mut app, move script, int_args.view_of(), object_args.view_of(), Vec<i64>.new().view_of(), max_opcount)
+    vm.active_widget = prev_active
+    vm.dot_widget = prev_dot
+    vm.event_context = prev_context
+    if was_running && vm.execution_state == .Finished {
+        vm.execution_state = .Running
+    }
+    true
+}
+
+/// Invoke an event handler on a widget: the runtime handler if one is
+/// stored with a positive script id, else the cache-loaded raw listener
+/// array `[scriptId, ...args]`. Returns false when neither runs.
+pub fn Cs2Vm.invoke_event_handler(mut vm: rs.cs2.Cs2Vm, mut app: game.App, widget_uid: i32, event_type: str, event: ScriptEvent) -> bool needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let widget = match app.widget_manager.widget_by_uid(widget_uid) {
+        .Some(w) => w.clone(),
+        .None => return false,
+    }
+    let full: ScriptEvent = event.clone()
+    fill_event_widget_fields(mut full, widget.uid, widget.component_id, widget.parent_uid, widget.file_id, widget.child_index)
+    let handler: Option<widgets.WidgetEventHandler> = widget.event_handlers.get_cloned_str(event_type.clone())
+    let use_handler: bool = match handler.clone() {
+        .Some(h) => h.script_id > 0,
+        .None => false,
+    }
+    if use_handler {
+        let h: widgets.WidgetEventHandler = match handler {
+            .Some(hh) => hh,
+            .None => return false,
+        }
+        let cs_loader = std.mem.replace(mut app.client_scripts, game.cs2.ClientScriptLoader.new())
+        let script: Script = match cs_loader.load_cached(mut app, h.script_id) {
+            .Some(s) => s,
+            .None => {
+                let cs_fresh = std.mem.replace(mut app.client_scripts, cs_loader)
+                game.cs2.ClientScriptLoader.release(move cs_fresh)
+                return false
+            },
+        }
+        let object_args: Vec<Cs2Value> = values_of_script_args(h.object_args.clone().view_of())
+        let (ints, objs): (Vec<i32>, Vec<Cs2Value>) = substitute_magic_args(h.int_args.view_of(), object_args.view_of(), full.clone())
+        let cs_fresh = std.mem.replace(mut app.client_scripts, cs_loader)
+        game.cs2.ClientScriptLoader.release(move cs_fresh)
+        return vm.run_event_script(mut app, move script, ints, objs, event_type.clone(), full.clone())
+    }
+    let raw: Vec<Cs2Value> = match widget.raw_listeners.get_cloned_str(event_type.clone()) {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if raw.is_empty() { return false }
+    let raw_script_id: i32 = match raw[0].clone() {
+        .Int(i) => i,
+        _ => return false,
+    }
+    if raw_script_id <= 0 { return false }
+    let cs_loader = std.mem.replace(mut app.client_scripts, game.cs2.ClientScriptLoader.new())
+    let script: Script = match cs_loader.load_cached(mut app, raw_script_id) {
+        .Some(s) => s,
+        .None => {
+            let cs_fresh = std.mem.replace(mut app.client_scripts, cs_loader)
+            game.cs2.ClientScriptLoader.release(move cs_fresh)
+            return false
+        },
+    }
+    let cs_fresh = std.mem.replace(mut app.client_scripts, cs_loader)
+    game.cs2.ClientScriptLoader.release(move cs_fresh)
+    let int_args: Vec<i32> = []
+    let object_args: Vec<Cs2Value> = []
+    let ri: u64 = 1
+    while ri < raw.len() {
+        match raw[ri].clone() {
+            .Int(i) => int_args.push(i),
+            other => object_args.push(other),
+        }
+        ri += 1
+    }
+    let (ints, objs): (Vec<i32>, Vec<Cs2Value>) = substitute_magic_args(int_args.view_of(), object_args.view_of(), full.clone())
+    vm.run_event_script(mut app, move script, ints, objs, event_type.clone(), full.clone())
+}
+
+/// Execute an explicit raw listener array `[scriptId, ...args]` (the
+/// queue-snapshot path: the caller validated the snapshot against the
+/// widget's current listener, e.g. onTimer via `timer_args_snapshot`).
+/// `invoke_event_handler` is the widget-storage path; this executes the
+/// listener it is given, with the event's widget context applied.
+pub fn Cs2Vm.execute_script_listener(mut vm: rs.cs2.Cs2Vm, mut app: game.App, widget_uid: i32, listener: [Cs2Value], event: ScriptEvent, event_type: str) -> bool needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    if listener.is_empty() { return false }
+    let raw_script_id: i32 = match listener[0].clone() {
+        .Int(i) => i,
+        _ => return false,
+    }
+    if raw_script_id <= 0 { return false }
+    let cs_loader = std.mem.replace(mut app.client_scripts, game.cs2.ClientScriptLoader.new())
+    let script: Script = match cs_loader.load_cached(mut app, raw_script_id) {
+        .Some(s) => s,
+        .None => {
+            let cs_fresh = std.mem.replace(mut app.client_scripts, cs_loader)
+            game.cs2.ClientScriptLoader.release(move cs_fresh)
+            return false
+        },
+    }
+    let cs_fresh = std.mem.replace(mut app.client_scripts, cs_loader)
+    game.cs2.ClientScriptLoader.release(move cs_fresh)
+    let full: ScriptEvent = event.clone()
+    match app.widget_manager.widget_by_uid(widget_uid) {
+        .Some(w) => fill_event_widget_fields(mut full, w.uid, w.component_id, w.parent_uid, w.file_id, w.child_index),
+        .None => {
+            if full.widget_uid == -1 {
+                full.widget_uid = widget_uid
+            }
+        },
+    }
+    let int_args: Vec<i32> = []
+    let object_args: Vec<Cs2Value> = []
+    let li: u64 = 1
+    while li < listener.len() {
+        match listener[li].clone() {
+            .Int(i) => int_args.push(i),
+            other => object_args.push(other),
+        }
+        li += 1
+    }
+    let (ints, objs): (Vec<i32>, Vec<Cs2Value>) = substitute_magic_args(int_args.view_of(), object_args.view_of(), full.clone())
+    vm.run_event_script(mut app, move script, ints, objs, event_type.clone(), full.clone())
+}
+
+/// Run a script event from an array-style handler (legacy cache format):
+/// args[0] is the script id, the rest are int/object args. Top-level run.
+pub fn Cs2Vm.run_script_event(mut vm: rs.cs2.Cs2Vm, mut app: game.App, event: ScriptEvent) -> bool needs { host.Clock, host.Log, host.Net, host.Cache, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    if event.args.is_empty() { return false }
+    let script_id: i32 = match event.args[0].clone() {
+        .Int(i) => i,
+        _ => return false,
+    }
+    if script_id <= 0 { return false }
+    let cs_loader = std.mem.replace(mut app.client_scripts, game.cs2.ClientScriptLoader.new())
+    let script: Script = match cs_loader.load_cached(mut app, script_id) {
+        .Some(s) => s,
+        .None => {
+            let cs_fresh = std.mem.replace(mut app.client_scripts, cs_loader)
+            game.cs2.ClientScriptLoader.release(move cs_fresh)
+            return false
+        },
+    }
+    let cs_fresh = std.mem.replace(mut app.client_scripts, cs_loader)
+    game.cs2.ClientScriptLoader.release(move cs_fresh)
+    let int_args: Vec<i32> = []
+    let object_args: Vec<Cs2Value> = []
+    let ai: u64 = 1
+    while ai < event.args.len() {
+        match event.args[ai].clone() {
+            .Int(i) => int_args.push(i),
+            other => object_args.push(other),
+        }
+        ai += 1
+    }
+    let (ints, objs): (Vec<i32>, Vec<Cs2Value>) = substitute_magic_args(int_args.view_of(), object_args.view_of(), event.clone())
+    let prev_active: i32 = vm.active_widget
+    let prev_dot: i32 = vm.dot_widget
+    let prev_context: EventContext = vm.event_context.clone()
+    vm.active_widget = event.widget_uid
+    vm.dot_widget = event.widget_uid
+    apply_event_context_from_script_event(mut vm, event.clone())
+    vm.reset()
+    vm.current_max_opcount = MAX_OPCOUNT
+    vm.current_warn_opcount = WARN_OPCOUNT
+    vm.is_executing = true
+    app.widget_manager.begin_batch()
+    vm.execute_internal(mut app, move script, ints.view_of(), objs.view_of(), Vec<i64>.new().view_of())
+    vm.is_executing = false
+    app.widget_manager.end_batch()
+    process_pending_var_changes(mut app, mut vm)
+    vm.active_widget = prev_active
+    vm.dot_widget = prev_dot
+    vm.event_context = prev_context
+    true
+}
+
+/// Check if a widget has a specific event handler.
+pub fn Cs2Vm.has_event_handler(vm: rs.cs2.Cs2Vm, app: game.App, widget_uid: i32, event_type: str) -> bool {
+    match app.widget_manager.widget_by_uid(widget_uid) {
+        .Some(w) => match w.event_handlers.get_cloned_str(event_type.clone()) {
+            .Some(h) => h.script_id > 0,
+            .None => false,
+        },
+        .None => false,
+    }
+}

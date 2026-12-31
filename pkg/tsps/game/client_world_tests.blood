@@ -1,0 +1,236 @@
+// Behavior assertions ported from tsps/client/tests: loc op flags cleared
+// per tile on add/del, inventory move prediction acknowledgement (the
+// spell-selection-tap/inventory harness behavior), shop container rebinding
+// after a looting-bag shadowed 516 (inventory-stop-transmit), trade container
+// fills, world reset (puzzle-solver-session-reset), and the minimap key pack.
+namespace game.tests
+
+fn inv_message(slot: i32, item_id: i32, quantity: i32) -> network.server_connection.types.InventorySlotMessage {
+    network.server_connection.types.InventorySlotMessage { slot, item_id, quantity }
+}
+
+test "loc add records op flags and overrides, loc del clears that tile only" {
+    provide { host.Cache.Record, host.Clock.Record, host.Log.Record, host.Jobs.Record, host.Timer.Record, host.Dom.Record, gl.Gl.Record } {
+        let app: game.App = game.App.new()
+        defer game.App.release(move app)
+        let ops: std.Map<i32, str> = std.Map.new()
+        ops.insert(0, "Take")
+        app.on_loc_add_change(1234, game.movement.TileCoord { x: 3169, y: 3487 }, 0, 10, 1, .Some(31), .Some(ops))
+        app.on_loc_add_change(2000, game.movement.TileCoord { x: 3170, y: 3487 }, 0, 10, 1, .Some(7), .None)
+        assert app.loc_op_flags_at(3169, 3487, 1234) == .Some(31)
+        assert app.loc_op_override_at(3169, 3487, 1234, 0) == .Some("Take")
+        assert app.loc_op_flags_at(3169, 3487, 1234) == .Some(31)
+        app.on_loc_del(game.movement.TileCoord { x: 3169, y: 3487 }, 0, 10, 1)
+        assert app.loc_op_flags_at(3169, 3487, 1234).is_none()
+        assert app.loc_op_override_at(3169, 3487, 1234, 0).is_none()
+        // The neighbouring tile's server-sent ops survive.
+        assert app.loc_op_flags_at(3170, 3487, 2000) == .Some(7)
+    }
+}
+
+test "inventory snapshot matching a queued move prediction is acknowledged, not applied" {
+    provide { host.Cache.Record, host.Log.Record, host.Net.Record, host.Storage.Record, host.Http.Record, host.Jobs.Record, host.Audio.Record, host.Dom.Record, host.Random.Record, host.Clock.Record, gl.Gl.Record, host.Timer.Record } {
+        let app: game.App = game.App.new()
+        defer game.App.release(move app)
+        match try app.inventory.set_slot(0, 4151, 1) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match try app.inventory.set_slot(1, 995, 100) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        app.inventory.set_selected_slot(.Some(0))
+        let before = app.inventory.snapshot_signature()
+        match try app.inventory.swap_slots(0, 1) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        let after = app.inventory.snapshot_signature()
+        app.pending_inventory_move_predictions.push(game.InventoryMovePrediction { before: before.clone(), after: after.clone() })
+        // The server's echo of the predicted state: acknowledged, local
+        // prediction kept, prediction history drained.
+        app.handle_inventory_server_update(.Snapshot { slots: [inv_message(0, 995, 100), inv_message(1, 4151, 1)] })
+        assert app.pending_inventory_move_predictions.is_empty()
+        assert app.inventory.get_slot(0) == .Some(rs.inventory.InventorySlot { slot: 0, item_id: 995, quantity: 100 })
+        // A late pre-move snapshot (queued before the move packet) is also
+        // recognized: the prediction stays visible and queued.
+        app.pending_inventory_move_predictions.push(game.InventoryMovePrediction { before, after })
+        app.handle_inventory_server_update(.Snapshot { slots: [inv_message(0, 4151, 1), inv_message(1, 995, 100)] })
+        assert app.pending_inventory_move_predictions.len() == 1
+        assert app.inventory.get_slot(0) == .Some(rs.inventory.InventorySlot { slot: 0, item_id: 995, quantity: 100 })
+        // A contradicting snapshot is authoritative: history drops, state applies.
+        app.handle_inventory_server_update(.Snapshot { slots: [inv_message(0, 11941, 1), inv_message(1, 995, 100)] })
+        assert app.pending_inventory_move_predictions.is_empty()
+        assert app.inventory.get_slot(0) == .Some(rs.inventory.InventorySlot { slot: 0, item_id: 11941, quantity: 1 })
+    }
+}
+
+test "shop update drops the looting-bag override at 516 and records the live shop id" {
+    provide { host.Cache.Record, host.Log.Record } {
+        let app: game.App = game.App.new()
+        defer game.App.release(move app)
+        let bag = rs.inventory.Inventory.new()
+        match try bag.set_slot(0, 554, 7) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        app.inventories.insert(516, bag.clone())
+        app.inventories.insert(894, bag)
+        let entry = network.server_connection.types.ShopStockEntryMessage {
+            slot: 0,
+            item_id: 1931,
+            quantity: 5,
+            default_quantity: .None,
+            price_each: .None,
+            sell_price: .None,
+        }
+        let state = network.server_connection.types.ShopWindowState {
+            open: true,
+            shop_id: .None,
+            name: .None,
+            currency_item_id: .None,
+            general_store: false,
+            buy_mode: 0,
+            sell_mode: 0,
+            stock: [entry],
+            inventory_id: .Some(894),
+        }
+        app.handle_shop_server_update(state)
+        assert app.inventories.lookup(516).is_none()
+        assert app.inventories.lookup(894).is_none()
+        assert app.shop_inventory_ids.contains(894)
+        assert app.shop_inventory.get_slot(0) == .Some(rs.inventory.InventorySlot { slot: 0, item_id: 1931, quantity: 5 })
+        // Closing clears the retained stock container.
+        let closed = network.server_connection.types.ShopWindowState {
+            open: false,
+            shop_id: .None,
+            name: .None,
+            currency_item_id: .None,
+            general_store: false,
+            buy_mode: 0,
+            sell_mode: 0,
+            stock: [],
+            inventory_id: .None,
+        }
+        app.handle_shop_server_update(closed)
+        assert app.shop_inventory.get_slot(0).map({ move s => s.item_id }) == .Some(-1)
+    }
+}
+
+test "trade update fills both offer containers and clears them on close" {
+    provide { host.Cache.Record, host.Log.Record, host.Net.Record, host.Storage.Record, host.Http.Record, host.Jobs.Record, host.Audio.Record, host.Dom.Record, host.Random.Record, host.Clock.Record, gl.Gl.Record, host.Timer.Record } {
+        let app: game.App = game.App.new()
+        defer game.App.release(move app)
+        let self_party = network.server_connection.types.TradePartyViewState {
+            player_id: .None,
+            name: .None,
+            offers: [network.server_connection.types.TradeOfferEntryMessage { slot: 0, item_id: 4151, quantity: 1 }],
+            accepted: false,
+            confirm_accepted: false,
+        }
+        let other_party = network.server_connection.types.TradePartyViewState {
+            player_id: .None,
+            name: .None,
+            offers: [network.server_connection.types.TradeOfferEntryMessage { slot: 0, item_id: 995, quantity: 500 }],
+            accepted: false,
+            confirm_accepted: false,
+        }
+        let state = network.server_connection.types.TradeWindowState {
+            open: true,
+            session_id: .None,
+            stage: "offer",
+            own_party: .Some(self_party),
+            other: .Some(other_party),
+            info_message: .None,
+            request_from: .None,
+        }
+        app.handle_trade_server_update(move state)
+        assert app.trade_offer_inventory.get_slot(0) == .Some(rs.inventory.InventorySlot { slot: 0, item_id: 4151, quantity: 1 })
+        assert app.trade_other_offer_inventory.get_slot(0) == .Some(rs.inventory.InventorySlot { slot: 0, item_id: 995, quantity: 500 })
+        if app.trade_state is .Some(trade) {
+            assert trade.open
+            assert trade.stage == "offer"
+        } else {
+            assert false
+        }
+        let closed = network.server_connection.types.TradeWindowState {
+            open: false,
+            session_id: .None,
+            stage: "offer",
+            own_party: .None,
+            other: .None,
+            info_message: .None,
+            request_from: .None,
+        }
+        app.handle_trade_server_update(move closed)
+        assert app.trade_offer_inventory.get_slot(0).map({ move s => s.item_id }) == .Some(-1)
+        assert app.trade_other_offer_inventory.get_slot(0).map({ move s => s.item_id }) == .Some(-1)
+    }
+}
+
+test "reset_world forgets sent inventories and identity, full reset clears chat and vars" {
+    provide { host.Audio.Record, host.Cache.Record, host.Log.Record, host.Dom.Record, host.Clock.Record, host.Timer.Record, host.Net.Record, host.Storage.Record, host.Http.Record, host.Jobs.Record, host.Random.Record, gl.Gl.Record } {
+        let app: game.App = game.App.new()
+        defer game.App.release(move app)
+        app.controlled_player_server_id = 7
+        app.last_player_sync_local_index = 3
+        app.local_player_is_admin = true
+        app.last_npc_decode_base = .Some(game.NpcDecodeBase { tile_x: 3200, tile_y: 3200, level: 0 })
+        app.active_world_entity_ids = [1, 2]
+        app.settings_tap_to_drop = true
+        let kept = rs.inventory.Inventory.new()
+        match try kept.set_slot(0, 11941, 1) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        app.inventories.insert(93, kept)
+        app.inventories.insert(999, rs.inventory.Inventory.new())
+        app.shop_inventory_ids.insert(894)
+        match try app.shop_inventory.set_slot(0, 1931, 5) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match try app.trade_offer_inventory.set_slot(0, 4151, 1) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match try app.collection_inventory.set_slot(0, 25712, 1) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        app.chat_history.add_message(0, "hello", "", "", false, false, 0.0, 0)
+        let _ = app.var_manager.set_varp(173, 1)
+
+        app.reset_world(false)
+        assert app.controlled_player_server_id == -1
+        assert app.last_player_sync_local_index == -1
+        assert app.local_player_is_admin == false
+        assert app.last_npc_decode_base.is_none()
+        assert app.active_world_entity_ids.is_empty()
+        // Server-only containers are forgotten; INV (93) keeps its entry.
+        assert app.inventories.lookup(999).is_none()
+        assert app.inventories.lookup(93).is_some()
+        assert app.shop_inventory_ids.contains(894) == false
+        assert app.shop_inventory.get_slot(0).map({ move s => s.item_id }) == .Some(-1)
+        assert app.trade_offer_inventory.get_slot(0).map({ move s => s.item_id }) == .Some(-1)
+        assert app.collection_inventory.get_slot(0).map({ move s => s.item_id }) == .Some(-1)
+        // A partial reset keeps chat history and vars (reconnect path).
+        assert app.chat_history.get_length(0) == 1
+        assert app.var_manager.get_varp(173) == 1
+
+        app.reset_world(true)
+        assert app.chat_history.get_length(0) == 0
+        assert app.var_manager.get_varp(173) == 0
+        assert app.settings_tap_to_drop == false
+    }
+}
+
+test "minimap image key packs the clamped plane above the square id" {
+    let app: game.App = game.App.new()
+    defer game.App.release(move app)
+    // (2 << 16) + (49 << 8) + 50, and the plane clamps to 3.
+    assert app.get_minimap_image_key(49, 50, 2) == 143666
+    assert app.get_minimap_image_key(49, 50, 9) == 209202
+    assert app.get_minimap_image_key(49, 50) == 12594
+}

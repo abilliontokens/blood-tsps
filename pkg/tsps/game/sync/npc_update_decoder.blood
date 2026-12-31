@@ -1,0 +1,673 @@
+// NPC update packet decoder (`game/sync/NpcUpdateDecoder.ts`). Maintains
+// the local NPC id list and decodes the update-block subset the server
+// emits. Malformed packets fail with a data error, never a trap.
+namespace game.sync
+
+/// TYPE_CUSTOMISATION (0x40000)'s leading flags: which fields follow.
+priv const TYPE_MODELS: i32 = 0x1
+priv const TYPE_RECOLOURS: i32 = 0x2
+priv const TYPE_NAME: i32 = 0x4
+priv const TYPE_COMBAT_LEVEL: i32 = 0x8
+priv const TYPE_NO_OPS: i32 = 0x10
+priv const TYPE_SIZE: i32 = 0x20
+priv const TYPE_LIKE: i32 = 0x40
+
+/// One spot animation in the SPOT_ANIM2 list.
+@derive(Copy, Eq, Show)
+pub struct NpcSpotAnimUpdate {
+    pub slot: i32,
+    pub id: i32,
+    pub height: i32,
+    pub delay_cycles: i32,
+}
+
+/// A newly appeared NPC.
+@derive(Copy, Eq, Show)
+pub struct NpcSpawn {
+    pub npc_id: i32,
+    pub type_id: i32,
+    pub tile_x: i32,
+    pub tile_y: i32,
+    pub level: i32,
+    pub rot: i32,
+    pub teleport: bool,
+    pub world_view_id: i32,
+}
+
+/// One NPC's movement this frame.
+@derive(Eq, Show)
+pub struct NpcMovement {
+    pub npc_id: i32,
+    pub directions: Vec<i32>,
+    pub traversals: Vec<i32>,
+}
+
+/// A one-shot sequence update.
+@derive(Copy, Eq, Show)
+pub struct NpcSeqUpdate {
+    pub id: i32,
+    pub delay: i32,
+}
+
+/// A world tile to face once (0x800).
+@derive(Copy, Eq, Show)
+pub struct NpcFaceTile {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// A held facing (0x80000); instant snaps to it.
+@derive(Copy, Eq, Show)
+pub struct NpcFaceAngle {
+    pub angle: i32,
+    pub instant: bool,
+}
+
+/// One body-model slot replacement (0x1000).
+@derive(Copy, Eq, Show)
+pub struct NpcModelSlotOverride {
+    pub slot: i32,
+    pub model_id: i32,
+}
+
+/// One stand/walk/turn sequence override (0x2000).
+@derive(Copy, Eq, Show)
+pub struct NpcBaseAnimEntry {
+    pub slot: i32,
+    pub seq_id: i32,
+}
+
+/// A model fade (0x8000): transparency `from` (-1: current) to `to`.
+@derive(Copy, Eq, Show)
+pub struct NpcTransparency {
+    pub start_cycle: i32,
+    pub end_cycle: i32,
+    pub from: i32,
+    pub to: i32,
+}
+
+/// All update-block fields decoded for one NPC this frame.
+@derive(Show)
+pub struct NpcUpdateBlock {
+    pub face_entity: Option<i32> = .None,
+    pub hitsplats: Option<Vec<HitsplatUpdate>> = .None,
+    pub health_bars: Option<Vec<HealthBarUpdate>> = .None,
+    pub spot_anims: Option<Vec<NpcSpotAnimUpdate>> = .None,
+    pub seq: Option<NpcSeqUpdate> = .None,
+    /// Overhead icons set by the server (empty clears them).
+    pub head_icons: Option<Vec<game.NpcHeadIcon>> = .None,
+    /// A glide between two tiles relative to the NPC (exact_move).
+    pub exact_move: Option<ForcedMovementUpdate> = .None,
+    pub face_tile: Option<NpcFaceTile> = .None,
+    pub face_angle: Option<NpcFaceAngle> = .None,
+    /// Body-model slot overrides; an empty list resets them.
+    pub model_customisation: Option<Vec<NpcModelSlotOverride>> = .None,
+    /// Type change sent by the server; no fields resets it.
+    pub type_customisation: Option<custom.npcs.NpcTypeCustomisation> = .None,
+    /// Which of the type's five options this NPC offers (bit i = option i+1).
+    pub enabled_ops: Option<i32> = .None,
+    /// Stand / walk / turn sequence overrides; empty resets them.
+    pub base_animations: Option<Vec<NpcBaseAnimEntry>> = .None,
+    pub transparency: Option<NpcTransparency> = .None,
+    pub say: Option<str> = .None,
+    pub color_override: Option<ColorOverrideUpdate> = .None,
+}
+
+/// One decoded NPC-info packet.
+@derive(Show)
+pub struct NpcInfoFrame {
+    pub spawns: Vec<NpcSpawn>,
+    pub removals: Vec<i32>,
+    pub movements: Vec<NpcMovement>,
+    pub update_blocks: std.OrderedMap<i32, NpcUpdateBlock>,
+    pub local_npc_ids: Vec<i32>,
+}
+
+/// Decode options (`NpcUpdateDecoder.decode` opts).
+pub struct NpcDecodeOptions {
+    pub large: bool,
+    pub cross_floor: bool = false,
+    pub loop_cycle: i32,
+    pub client_cycle: i32,
+    pub local_tile_x: i32,
+    pub local_tile_y: i32,
+    /// Reference for main-world NPCs; the local tile unless on a boat.
+    pub root_tile_x: Option<i32> = .None,
+    pub root_tile_y: Option<i32> = .None,
+    /// Deck-scene base per world view (the TS `worldViewBase` callback,
+    /// resolved by the caller into a map).
+    pub world_view_bases: std.Map<i32, NpcFaceTile> = std.Map.new(),
+    pub level: i32,
+}
+
+/// Stateful NPC-sync decoder: the local id list between packets.
+pub struct NpcUpdateDecoder {
+    pub npc_indices: Vec<i32> = [],
+    /// Each local NPC's type, to tell a teleport (removed and re-added as
+    /// itself) from a removal.
+    pub type_ids: std.Map<i32, i32> = std.Map.new(),
+}
+
+pub fn NpcUpdateDecoder.new() -> NpcUpdateDecoder {
+    NpcUpdateDecoder {}
+}
+
+pub fn NpcUpdateDecoder.reset(mut d: NpcUpdateDecoder) {
+    d.npc_indices.clear()
+    d.type_ids.clear()
+}
+
+@overflow(wrap)
+pub fn NpcUpdateDecoder.decode(mut d: NpcUpdateDecoder, buffer: [u8], opts: NpcDecodeOptions) -> NpcInfoFrame fails { rs.io.DataError } {
+    let stream = BitStream.new(buffer)
+    let removals: Vec<i32> = []
+    let spawns: Vec<NpcSpawn> = []
+    let movements: Vec<NpcMovement> = []
+    let update_blocks: std.OrderedMap<i32, NpcUpdateBlock> = std.OrderedMap.new()
+
+    stream.init_bit_access()
+    let count = stream.read_bits(8)?
+    if count < d.npc_indices.len().to_i32() {
+        let i = count
+        while i < d.npc_indices.len().to_i32() {
+            removals.push(d.npc_indices[i.to_u64()])
+            i += 1
+        }
+    }
+    if count != d.npc_indices.len().to_i32() {
+        // Desync detected: reset the local list and let the server re-add.
+        for id in d.npc_indices.view_of() {
+            removals.push(id)
+        }
+        d.npc_indices.clear()
+        d.type_ids.clear()
+        return NpcInfoFrame {
+            spawns: [],
+            removals: move removals,
+            movements: [],
+            update_blocks: std.OrderedMap.new(),
+            local_npc_ids: [],
+        }
+    }
+
+    let next_indices: Vec<i32> = []
+    let needs_update_ids: Vec<i32> = []
+
+    let ci: i32 = 0
+    while ci < count {
+        let npc_id = d.npc_indices[ci.to_u64()]
+        let flag = stream.read_bits(1)?
+        if flag == 0 {
+            next_indices.push(npc_id)
+            ci += 1
+            continue
+        }
+        let move_type = stream.read_bits(2)?
+        if move_type == 0 {
+            next_indices.push(npc_id)
+            needs_update_ids.push(npc_id)
+            ci += 1
+            continue
+        }
+        if move_type == 1 {
+            next_indices.push(npc_id)
+            let net_dir = stream.read_bits(3)?
+            let dir = net_dir & 7
+            let needs = stream.read_bits(1)? == 1
+            movements.push(NpcMovement { npc_id, directions: [dir], traversals: [1] })
+            if needs {
+                needs_update_ids.push(npc_id)
+            }
+            ci += 1
+            continue
+        }
+        if move_type == 2 {
+            next_indices.push(npc_id)
+            let run_flag = stream.read_bits(1)? == 1
+            if run_flag {
+                let net0 = stream.read_bits(3)?
+                let net1 = stream.read_bits(3)?
+                movements.push(NpcMovement {
+                    npc_id,
+                    directions: [net0 & 7, net1 & 7],
+                    traversals: [2, 2],
+                })
+            } else {
+                let net0 = stream.read_bits(3)?
+                movements.push(NpcMovement {
+                    npc_id,
+                    directions: [net0 & 7],
+                    traversals: [0],
+                })
+            }
+            let needs = stream.read_bits(1)? == 1
+            if needs {
+                needs_update_ids.push(npc_id)
+            }
+            ci += 1
+            continue
+        }
+        // moveType === 3: removal.
+        removals.push(npc_id)
+        ci += 1
+    }
+
+    // Add new NPCs.
+    loop () {
+        // Server guarantees a 16-bit sentinel (65535).
+        let npc_id = stream.read_bits(16)?
+        if npc_id == 0xffff {
+            break
+        }
+        let needs_update = stream.read_bits(1)? == 1
+        let has_extra32 = stream.read_bits(1)? == 1
+        let world_view_id: i32 = -1
+        if has_extra32 {
+            world_view_id = stream.read_bits(32)? & 0xffff
+            if world_view_id == 0 {
+                world_view_id = -1
+            }
+        }
+        let teleport = stream.read_bits(1)? == 1
+
+        let dy: i32 = if opts.large {
+            js.sar(js.shl(stream.read_bits(8)?, 24), 24)
+        } else {
+            let v = stream.read_bits(5)?
+            if v > 15 {
+                v -= 32
+            }
+            v
+        }
+        let dx: i32 = if opts.large {
+            js.sar(js.shl(stream.read_bits(8)?, 24), 24)
+        } else {
+            let v = stream.read_bits(5)?
+            if v > 15 {
+                v -= 32
+            }
+            v
+        }
+
+        let rot_idx = stream.read_bits(3)?
+        let rot_dir = match common.MovementDirection.from_value(rot_idx & 7) {
+            .Some(dir) => dir,
+            .None => common.MovementDirection.SouthWest,
+        }
+        let rot = common.direction_to_orientation(rot_dir) & 2047
+        let type_id = stream.read_bits(16)?
+        let level: i32 = if opts.cross_floor { stream.read_bits(2)? } else { opts.level }
+
+        // Main-world NPCs are relative to the viewer's root tile; deck NPCs
+        // to their own world view's deck base.
+        let in_main_world = world_view_id < 0
+        let base_x: i32 = if in_main_world {
+            match opts.root_tile_x {
+                .Some(x) => x,
+                .None => opts.local_tile_x,
+            }
+        } else {
+            match opts.world_view_bases.get_cloned(world_view_id) {
+                .Some(base) => base.x,
+                .None => opts.local_tile_x,
+            }
+        }
+        let base_y: i32 = if in_main_world {
+            match opts.root_tile_y {
+                .Some(y) => y,
+                .None => opts.local_tile_y,
+            }
+        } else {
+            match opts.world_view_bases.get_cloned(world_view_id) {
+                .Some(base) => base.y,
+                .None => opts.local_tile_y,
+            }
+        }
+        let tile_x = base_x + dx
+        let tile_y = base_y + dy
+
+        spawns.push(NpcSpawn {
+            npc_id,
+            type_id,
+            tile_x,
+            tile_y,
+            level,
+            rot,
+            teleport,
+            world_view_id,
+        })
+        next_indices.push(npc_id)
+        if needs_update {
+            needs_update_ids.push(npc_id)
+        }
+    }
+
+    stream.finish_bit_access()
+
+    // Update blocks (subset, in mask order for the bits we emit).
+    for npc_id in needs_update_ids.view_of() {
+        let mask: i32 = stream.read_unsigned_byte()?
+        if (mask & 0x80) != 0 {
+            mask |= js.shl(stream.read_unsigned_byte()?, 8)
+        }
+        if (mask & 0x4000) != 0 {
+            mask |= js.shl(stream.read_unsigned_byte()?, 16)
+        }
+
+        let block = NpcUpdateBlock {}
+
+        // ENABLED_OPS (0x2): one byte, written straight after the mask.
+        if (mask & 0x2) != 0 {
+            block.enabled_ops = .Some(stream.read_unsigned_byte_a()?)
+        }
+
+        // FACE_ENTITY (0x8)
+        if (mask & 0x8) != 0 {
+            let target_index = stream.read_unsigned_short_add_le()? & 0xffff
+            target_index |= js.shl(stream.read_unsigned_byte_add()? & 0xff, 16)
+            if target_index == 0xffffff {
+                target_index = -1
+            }
+            block.face_entity = .Some(target_index)
+        }
+
+        // HIT_MASK (0x20) (semantics differ from player HIT_MASK).
+        if (mask & 0x20) != 0 {
+            let hits: Vec<HitsplatUpdate> = []
+            let hit_count = stream.read_unsigned_byte_sub()?
+            let hi: i32 = 0
+            while hi < hit_count {
+                let hit_type = stream.read_u_short_smart()?
+                let damage: i32 = -1
+                let type2: i32 = -1
+                let damage2: i32 = -1
+                let raw = hit_type
+                if raw == 32767 {
+                    hit_type = stream.read_u_short_smart()?
+                    damage = stream.read_u_short_smart()?
+                    type2 = stream.read_u_short_smart()?
+                    damage2 = stream.read_u_short_smart()?
+                } else if raw != 32766 {
+                    damage = stream.read_u_short_smart()?
+                } else {
+                    hit_type = -1
+                }
+                let delay_cycles = stream.read_u_short_smart()?
+                hits.push(HitsplatUpdate {
+                    type_: hit_type,
+                    damage,
+                    type2,
+                    damage2,
+                    delay_cycles,
+                })
+                hi += 1
+            }
+
+            let bars: Vec<HealthBarUpdate> = []
+            let bar_count = stream.read_unsigned_byte_add()?
+            let bi: i32 = 0
+            while bi < bar_count {
+                let id = stream.read_u_short_smart()?
+                let cycle_offset = stream.read_u_short_smart()?
+                if cycle_offset != 32767 {
+                    // This delay is already in client cycles.
+                    let delay_cycles = stream.read_u_short_smart()?
+                    let health = stream.read_unsigned_byte_neg()?
+                    let health2: i32 = if cycle_offset > 0 { stream.read_unsigned_byte_sub()? } else { health }
+                    bars.push(HealthBarUpdate {
+                        id,
+                        cycle: opts.client_cycle + delay_cycles,
+                        health,
+                        health2,
+                        cycle_offset,
+                    })
+                } else {
+                    bars.push(HealthBarUpdate {
+                        id,
+                        cycle: opts.client_cycle,
+                        health: 0,
+                        health2: 0,
+                        cycle_offset: 0,
+                        removed: true,
+                    })
+                }
+                bi += 1
+            }
+
+            if !hits.is_empty() {
+                block.hitsplats = .Some(hits)
+            }
+            if !bars.is_empty() {
+                block.health_bars = .Some(bars)
+            }
+        }
+
+        // SAY (0x40) - NPC forced overhead chat
+        if (mask & 0x40) != 0 {
+            block.say = .Some(stream.read_string_cp1252_null_terminated())
+        }
+
+        // COLOR_OVERRIDE (0x100)
+        if (mask & 0x100) != 0 {
+            let start_cycle = opts.client_cycle + stream.read_unsigned_short_add()?
+            let end_cycle = opts.client_cycle + stream.read_unsigned_short_add()?
+            let hue = stream.read_byte_neg()?
+            let sat = stream.read_byte_sub()?
+            let lum = stream.read_byte_neg()?
+            let amount = stream.read_unsigned_byte_sub()?
+            block.color_override = .Some(ColorOverrideUpdate {
+                start_cycle,
+                end_cycle,
+                hue,
+                sat,
+                lum,
+                amount,
+            })
+        }
+
+        // SPOT_ANIM2 list (0x20000)
+        if (mask & 0x20000) != 0 {
+            let list: Vec<NpcSpotAnimUpdate> = []
+            let count2 = stream.read_unsigned_byte()?
+            let si: i32 = 0
+            while si < count2 {
+                let slot = stream.read_unsigned_byte_add()?
+                let spot_id_raw = stream.read_unsigned_short_le()?
+                let packed = stream.read_unsigned_int_me()?
+                let height = js.ushr(packed, 16) & 0xffff
+                let delay_cycles = packed & 0xffff
+                let spot_id: i32 = if spot_id_raw == 65535 { -1 } else { spot_id_raw }
+                list.push(NpcSpotAnimUpdate {
+                    slot: slot & 0xff,
+                    id: spot_id,
+                    height,
+                    delay_cycles,
+                })
+                si += 1
+            }
+            if !list.is_empty() {
+                block.spot_anims = .Some(list)
+            }
+        }
+
+        // SEQUENCE (0x10)
+        if (mask & 0x10) != 0 {
+            let seq_id = stream.read_unsigned_short_be()?
+            if seq_id == 65535 {
+                seq_id = -1
+            }
+            let delay = stream.read_unsigned_byte()?
+            block.seq = .Some(NpcSeqUpdate { id: seq_id, delay: delay & 0xff })
+        }
+
+        // HEAD_ICONS (0x200)
+        if (mask & 0x200) != 0 {
+            let icon_count = stream.read_unsigned_byte()?
+            let icons: Vec<game.NpcHeadIcon> = []
+            let ii: i32 = 0
+            while ii < icon_count {
+                let archive_id = stream.read_unsigned_short_be()?
+                let sprite_id = stream.read_unsigned_byte()?
+                icons.push(game.NpcHeadIcon { archive_id, sprite_id })
+                ii += 1
+            }
+            block.head_icons = .Some(icons)
+        }
+
+        // EXACT_MOVE (0x400)
+        if (mask & 0x400) != 0 {
+            block.exact_move = .Some(read_forced_movement(mut stream, opts.client_cycle)?)
+        }
+
+        // FACE_TILE (0x800)
+        if (mask & 0x800) != 0 {
+            let x = stream.read_unsigned_short_be()?
+            let y = stream.read_unsigned_short_be()?
+            block.face_tile = .Some(NpcFaceTile { x, y })
+        }
+
+        // MODEL_CUSTOMISATION (0x1000)
+        if (mask & 0x1000) != 0 {
+            let entry_count = stream.read_unsigned_byte()?
+            let entries: Vec<NpcModelSlotOverride> = []
+            let mi: i32 = 0
+            while mi < entry_count {
+                let slot = stream.read_unsigned_byte()?
+                let model_id = stream.read_unsigned_short_le()?
+                entries.push(NpcModelSlotOverride { slot, model_id })
+                mi += 1
+            }
+            block.model_customisation = .Some(entries)
+        }
+
+        // BASE_ANIMATIONS (0x2000)
+        if (mask & 0x2000) != 0 {
+            let entry_count = stream.read_unsigned_byte()?
+            let entries: Vec<NpcBaseAnimEntry> = []
+            let ai: i32 = 0
+            while ai < entry_count {
+                let slot = stream.read_unsigned_byte()?
+                let seq_raw = stream.read_unsigned_short_be()?
+                entries.push(NpcBaseAnimEntry {
+                    slot,
+                    seq_id: if seq_raw == 0xffff { -1 } else { seq_raw },
+                })
+                ai += 1
+            }
+            block.base_animations = .Some(entries)
+        }
+
+        // TRANSPARENCY (0x8000)
+        if (mask & 0x8000) != 0 {
+            let start = stream.read_unsigned_short_be()?
+            let end = stream.read_unsigned_short_be()?
+            let from_raw = stream.read_unsigned_short_be()?
+            let to = stream.read_unsigned_byte()?
+            block.transparency = .Some(NpcTransparency {
+                start_cycle: opts.client_cycle + start,
+                end_cycle: opts.client_cycle + end,
+                from: if from_raw == 0xffff { -1 } else { from_raw & 0xff },
+                to,
+            })
+        }
+
+        // TYPE_CUSTOMISATION (0x40000)
+        if (mask & 0x40000) != 0 {
+            let flags = stream.read_unsigned_byte()?
+            let custom = custom.npcs.NpcTypeCustomisation {}
+            if (flags & TYPE_MODELS) != 0 {
+                let model_count = stream.read_unsigned_byte()?
+                let models: Vec<i32> = []
+                let ki: i32 = 0
+                while ki < model_count {
+                    // 0xffff is -1: no model.
+                    let model = stream.read_unsigned_short_be()?
+                    models.push(if model == 0xffff { -1 } else { model })
+                    ki += 1
+                }
+                custom.models = .Some(models)
+            }
+            if (flags & TYPE_RECOLOURS) != 0 {
+                let recolour_count = stream.read_unsigned_byte()?
+                let recolours: Vec<custom.npcs.NpcRecolour> = []
+                let ri: i32 = 0
+                while ri < recolour_count {
+                    let from = stream.read_unsigned_short_be()?
+                    let to = stream.read_unsigned_short_be()?
+                    recolours.push(custom.npcs.NpcRecolour { from, to })
+                    ri += 1
+                }
+                custom.recolours = .Some(recolours)
+            }
+            if (flags & TYPE_NAME) != 0 {
+                custom.name = .Some(stream.read_string_cp1252_null_terminated())
+            }
+            if (flags & TYPE_COMBAT_LEVEL) != 0 {
+                custom.combat_level = .Some(stream.read_unsigned_short_be()?)
+            }
+            if (flags & TYPE_NO_OPS) != 0 {
+                custom.no_ops = .Some(true)
+            }
+            if (flags & TYPE_SIZE) != 0 {
+                custom.size = .Some(stream.read_unsigned_short_be()?.to_f64() / 1000.0)
+            }
+            if (flags & TYPE_LIKE) != 0 {
+                custom.like = .Some(stream.read_unsigned_short_be()?)
+            }
+            block.type_customisation = .Some(custom)
+        }
+
+        // FACE_ANGLE (0x80000)
+        if (mask & 0x80000) != 0 {
+            let angle = stream.read_unsigned_short_be()? & 2047
+            block.face_angle = .Some(NpcFaceAngle {
+                angle,
+                instant: stream.read_unsigned_byte()? != 0,
+            })
+        }
+
+        if block_has_fields(block) {
+            update_blocks.insert(npc_id, move block)
+        }
+    }
+
+    let keep: u64 = if next_indices.len() > 255 { 255 } else { next_indices.len() }
+    d.npc_indices = next_indices[0u64..keep].to_vec()
+    // A teleport is sent as a removal and an add of the same NPC; keep the
+    // NPC (model, animation, exact move) rather than destroying it.
+    let readded: std.Set<i32> = std.Set.new()
+    for spawn in spawns {
+        match d.type_ids.get_cloned(spawn.npc_id) {
+            .Some(existing) => {
+                if existing == spawn.type_id {
+                    readded.insert(spawn.npc_id)
+                }
+            }
+            .None => {}
+        }
+    }
+    let kept: Vec<i32> = []
+    for npc_id in removals.view_of() {
+        if !readded.contains(npc_id) {
+            kept.push(npc_id)
+        }
+    }
+    for npc_id in kept.view_of() {
+        let _ = d.type_ids.remove(npc_id)
+    }
+    for spawn in spawns {
+        d.type_ids.insert(spawn.npc_id, spawn.type_id)
+    }
+    NpcInfoFrame {
+        spawns: move spawns,
+        removals: move kept,
+        movements: move movements,
+        update_blocks: move update_blocks,
+        local_npc_ids: d.npc_indices.clone(),
+    }
+}
+
+/// Whether any update-block field is present (the TS `Object.keys` check).
+fn block_has_fields(block: NpcUpdateBlock) -> bool {
+    block.face_entity.is_some() || block.hitsplats.is_some() || block.health_bars.is_some() || block.spot_anims.is_some() || block.seq.is_some() || block.head_icons.is_some() || block.exact_move.is_some() || block.face_tile.is_some() || block.face_angle.is_some() || block.model_customisation.is_some() || block.type_customisation.is_some() || block.enabled_ops.is_some() || block.base_animations.is_some() || block.transparency.is_some() || block.say.is_some() || block.color_override.is_some()
+}

@@ -1,0 +1,186 @@
+namespace ui
+
+/// The Settings "Screen brightness" slider: OSRS keeps it as device option 6, on the client (no
+/// varp, and no cache script reads the old `option_brightness` varp 166 any more).
+///
+/// Cache script 3966 writes it as `clamp(0, 100, slider * 5)` and 3961 reads it back as `/ 5`, so
+/// it is 0..100 in steps of 5. The renderer's brightness is OSRS's gamma exponent (colours are
+/// `pow(rgb, gamma)`; the native continuous slider runs from 1.0 darkest to 0.5 brightest), so the
+/// slider maps 0..100 as 0.5 + (100 - value) / 200 (native DefaultsGroup.setBrightness). Kept in
+/// localStorage, like the interface scaling.
+pub const DEVICE_OPTION_SCREEN_BRIGHTNESS: i32 = 6
+pub const SCREEN_BRIGHTNESS_MAX: i32 = 100
+
+/// The native client starts at gamma 0.8 (its preferences default), which this slider reads as 40.
+pub const DEFAULT_SCREEN_BRIGHTNESS: i32 = 40
+
+const DARKEST_GAMMA: f64 = 1.0
+const BRIGHTEST_GAMMA: f64 = 0.5
+const STORAGE_KEY: str = "osrs.screenBrightness"
+
+pub fn normalize_screen_brightness(value: f64) -> i32 {
+    if !value.is_finite() { return DEFAULT_SCREEN_BRIGHTNESS }
+    let rounded = value.round()
+    let clamped = if rounded < 0.0 { 0.0 } else if rounded > SCREEN_BRIGHTNESS_MAX.to_f64() { SCREEN_BRIGHTNESS_MAX.to_f64() } else { rounded }
+    clamped.to_i32()
+}
+
+/// The renderer's gamma for a device option 6 value: 0 is the darkest, 100 the brightest.
+pub fn gamma_from_screen_brightness(value: i32) -> f64 {
+    let fraction = normalize_screen_brightness(value.to_f64()).to_f64() / SCREEN_BRIGHTNESS_MAX.to_f64()
+    DARKEST_GAMMA + (BRIGHTEST_GAMMA - DARKEST_GAMMA) * fraction
+}
+
+/// JS `Number(raw)` for the strings storage can hold: blank is 0, anything unparseable is NaN
+/// (which `normalize_screen_brightness` maps to the default, as the original's bad-value path).
+priv fn number_from_string(raw: str) -> f64 {
+    let s = std.text.trim(raw)
+    if s.len() == 0 { return 0.0 }
+    let bytes: [u8] = s
+    let value: f64 = 0.0
+    let neg = false
+    let frac_div: f64 = 0.0
+    let seen_dot = false
+    let seen_digit = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if i == 0 && (b == 45 || b == 43) {
+            neg = b == 45
+            i += 1
+            continue
+        }
+        if b == 46 && !seen_dot {
+            seen_dot = true
+            frac_div = 1.0
+        } else if b >= 48 && b <= 57 {
+            seen_digit = true
+            let digit = (b - 48).to_f64()
+            if seen_dot {
+                frac_div *= 10.0
+                value += digit / frac_div
+            } else {
+                value = value * 10.0 + digit
+            }
+        } else if (b == 101 || b == 69) && seen_digit {
+            // Exponent part: scale the parsed mantissa by the integer exponent.
+            let exp_neg = false
+            let exp: i32 = 0
+            let exp_digit = false
+            let exp_started = false
+            i += 1
+            while i < bytes.len() {
+                let eb = bytes[i]
+                if (eb == 45 || eb == 43) && !exp_started && !exp_digit {
+                    exp_neg = eb == 45
+                    exp_started = true
+                } else if eb >= 48 && eb <= 57 {
+                    exp_digit = true
+                    exp = exp * 10 + (eb - 48).to_i32()
+                } else {
+                    return std.f64.NAN
+                }
+                i += 1
+            }
+            if !exp_digit { return std.f64.NAN }
+            let scaled = value
+            let k: i32 = 0
+            while k < exp {
+                scaled = if exp_neg { scaled / 10.0 } else { scaled * 10.0 }
+                k += 1
+            }
+            return if neg { -scaled } else { scaled }
+        } else {
+            return std.f64.NAN
+        }
+        i += 1
+    }
+    if !seen_digit { return std.f64.NAN }
+    if neg { -value } else { value }
+}
+
+pub fn load_screen_brightness() -> i32 needs { host.Storage } {
+    if !host.Storage.has(STORAGE_KEY) { return DEFAULT_SCREEN_BRIGHTNESS }
+    let raw = std.text.from_utf8_lossy(host.Storage.get(STORAGE_KEY).view_of())
+    normalize_screen_brightness(number_from_string(raw))
+}
+
+pub fn save_screen_brightness(value: i32) needs { host.Storage } {
+    host.Storage.set(STORAGE_KEY, "${normalize_screen_brightness(value.to_f64())}")
+}
+
+/// Native updateBrightness rebuilds the palette and clears what was drawn from it. Item icons and
+/// interface models are drawn from the palette here as well, so it follows the setting and the
+/// renderer drops those once per change. Returns whether the palette changed, so the caller can
+/// drop what was drawn from it (the original's renderer callback).
+pub fn apply_palette_brightness(mut palette: rs.util.Palette, gamma: f64) -> bool {
+    rs.util.set_palette_brightness(mut palette, gamma)
+}
+
+/// The minimap and the world map are drawn in the map workers, each with its own copy of the
+/// palette. Natively both are redrawn from the current palette (the world map cache is cleared on
+/// a brightness change), so the workers get the new brightness and what they drew is dropped.
+/// A slider drag sends many values; only the one it settles on is sent.
+///
+/// The original debounces with `setTimeout` and an async send; here the state is a value the
+/// caller polls each tick with the page clock: `request` arms (or cancels) the settle timer,
+/// `poll` hands back the gamma to send once the delay has passed, and `sent_done` reports whether
+/// the caller should redraw after that send completes.
+pub struct WorkerPaletteSync {
+    pub pending: Option<f64> = .None
+    pub due_ms: f64 = 0.0
+    pub sent: Option<f64> = .None
+    pub delay_ms: f64 = 250.0
+}
+
+pub fn WorkerPaletteSync.new() -> WorkerPaletteSync { WorkerPaletteSync {} }
+
+pub fn WorkerPaletteSync.with_delay(delay_ms: f64) -> WorkerPaletteSync {
+    WorkerPaletteSync { delay_ms }
+}
+
+/// Arm the settle timer for `gamma` (cancelling any pending one); a gamma equal to the one
+/// already sent needs nothing, exactly as the original's early return.
+pub fn WorkerPaletteSync.request(mut sync: WorkerPaletteSync, gamma: f64, now_ms: f64) {
+    sync.pending = .None
+    match sync.sent {
+        .Some(sent) => {
+            if sent == gamma { return }
+        }
+        .None => {}
+    }
+    sync.pending = .Some(gamma)
+    sync.due_ms = now_ms + sync.delay_ms
+}
+
+/// The brightness new workers start with, without redrawing anything.
+pub fn WorkerPaletteSync.seed(mut sync: WorkerPaletteSync, gamma: f64) {
+    sync.sent = .Some(gamma)
+}
+
+/// When the settle delay has passed, returns the gamma to send to the workers (and records it as
+/// sent); otherwise `.None`.
+pub fn WorkerPaletteSync.poll(mut sync: WorkerPaletteSync, now_ms: f64) -> Option<f64> {
+    match sync.pending {
+        .Some(gamma) => {
+            if now_ms < sync.due_ms { return .None }
+            sync.pending = .None
+            sync.sent = .Some(gamma)
+            .Some(gamma)
+        }
+        .None => .None,
+    }
+}
+
+/// After the send of `gamma` completes: true when the caller should redraw, i.e. the sent value
+/// is still `gamma` (a newer request may have superseded it meanwhile), as in the original.
+pub fn WorkerPaletteSync.sent_done(sync: WorkerPaletteSync, gamma: f64) -> bool {
+    match sync.sent {
+        .Some(sent) => sent == gamma,
+        .None => false,
+    }
+}
+
+pub fn WorkerPaletteSync.dispose(mut sync: WorkerPaletteSync) {
+    sync.pending = .None
+}

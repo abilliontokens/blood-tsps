@@ -1,0 +1,362 @@
+namespace widgets.gl.ui_input
+
+/// Click modes, mirroring `InputManager.ClickMode`.
+pub const CLICK_MODE_NONE: i32 = 0
+pub const CLICK_MODE_LEFT: i32 = 1
+pub const CLICK_MODE_RIGHT: i32 = 2
+
+/// One frame of InputManager state, as `UIInputBridge.processInput` reads it.
+@derive(Eq)
+pub struct UiInputSnapshot {
+    pub mouse_x: i32,
+    pub mouse_y: i32,
+    pub click_mode2: i32,
+    pub click_mode3: i32,
+    pub save_click_x: i32,
+    pub save_click_y: i32,
+    pub middle_click_x: i32,
+    pub middle_click_y: i32,
+    pub middle_click_sequence: i32,
+}
+
+/// What processing one input snapshot produced, for the game.App-side dispatcher.
+/// Click actions from the registry and menu opens (the original's menu handler
+/// closure) come back as data instead of running inline.
+pub enum UiInputEvent {
+    Click(widgets.gl.click_registry.PointerEvent),
+    HoverChanged { previous: Option<str>, current: Option<str> },
+    OpenMenu { x: i32, y: i32 },
+}
+
+/// Whether a draw hook is wired: None, or the `game.App` method of that name.
+@derive(Copy, Eq, Show)
+pub enum UiHook { None, AppDefault }
+
+/// One rendered widget model picture, cached by render key.
+pub struct ModelRenderEntry {
+    pub tex: widgets.gl.Texture,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// A dragged widget redrawn after the rest of the tree (see renderWidgetTree).
+pub struct DeferredDraggedEntry {
+    pub uid: i32,
+    pub ox: i32,
+    pub oy: i32,
+    pub parent_visible: bool,
+    pub in_selected: bool,
+    pub clip: widgets.gl.ClipRect,
+}
+
+/// Minimal UI input bridge for GL widgets, between InputManager (OSRS-parity
+/// input) and the ClickRegistry (GL widget hit testing). It registers no event
+/// listeners of its own: all input arrives as snapshots. Hit actions are
+/// returned as events for the caller to dispatch, where the original ran the
+/// targets' handler closures inline.
+pub struct UIInputBridge {
+    pub clicks: widgets.gl.click_registry.ClickRegistry,
+    last_click_mode3: i32,
+    last_click_mode2: i32,
+    menu_handler_set: bool,
+    canvas: u32,
+    scale_x: f64,
+    scale_y: f64,
+    last_processed: Option<UiInputSnapshot>,
+    // Suppress the next pointer-up transition for the current click, when a
+    // handler consumed the click on mousedown (OSRS menu parity).
+    suppress_up_until_release: bool,
+}
+
+pub fn UIInputBridge.new(canvas: u32) -> UIInputBridge {
+    UIInputBridge {
+        clicks: widgets.gl.click_registry.ClickRegistry.new(),
+        last_click_mode3: CLICK_MODE_NONE,
+        last_click_mode2: CLICK_MODE_NONE,
+        menu_handler_set: false,
+        canvas,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        last_processed: .None,
+        suppress_up_until_release: false,
+    }
+}
+
+/// The widget canvas this bridge's input scale was set for.
+pub fn UIInputBridge.canvas_id(b: UIInputBridge) -> u32 { b.canvas }
+
+/// The input scale the widget canvas is drawn at (1 until set).
+pub fn UIInputBridge.set_input_scale(mut b: UIInputBridge, scale_x: f64, scale_y: f64) {
+    b.scale_x = scale_x
+    b.scale_y = scale_y
+}
+
+/// Reset click tracking state: the click was consumed by a handler, so the
+/// matching release must not click anything.
+pub fn UIInputBridge.consume_click(mut b: UIInputBridge) {
+    b.suppress_up_until_release = true
+    widgets.gl.click_registry.ClickRegistry.cancel_active_click(mut b.clicks)
+}
+
+pub fn UIInputBridge.set_menu_handler(mut b: UIInputBridge) {
+    b.menu_handler_set = true
+}
+
+pub fn UIInputBridge.menu_handler_is_set(b: UIInputBridge) -> bool {
+    b.menu_handler_set
+}
+
+fn safe_scale(raw: f64) -> f64 {
+    if raw.is_finite() && raw > 0.0 { raw } else { 1.0 }
+}
+
+fn transform_point(b: UIInputBridge, x: i32, y: i32) -> (i32, i32) {
+    let sx = safe_scale(b.scale_x)
+    let sy = safe_scale(b.scale_y)
+    (js.to_int32((x.to_f64() * sx).round()), js.to_int32((y.to_f64() * sy).round()))
+}
+
+/// Opens the Choose Option menu for what lies at a canvas point, as a right
+/// click there does: returns the transformed point when a menu handler is set.
+pub fn UIInputBridge.open_menu_at(b: UIInputBridge, canvas_x: i32, canvas_y: i32) -> Option<(i32, i32)> {
+    if !b.menu_handler_set { return .None }
+    let (x, y) = transform_point(b, canvas_x, canvas_y)
+    .Some((x, y))
+}
+
+/// Called at start of each frame to reset transient click targets.
+pub fn UIInputBridge.begin_frame(mut b: UIInputBridge) {
+    widgets.gl.click_registry.ClickRegistry.begin_frame(mut b.clicks)
+}
+
+fn same_input_state(last: UiInputSnapshot, input: UiInputSnapshot) -> bool {
+    // The original compares these fields (not the middle-click position).
+    input.mouse_x == last.mouse_x
+        && input.mouse_y == last.mouse_y
+        && input.save_click_x == last.save_click_x
+        && input.save_click_y == last.save_click_y
+        && input.click_mode2 == last.click_mode2
+        && input.click_mode3 == last.click_mode3
+        && input.middle_click_sequence == last.middle_click_sequence
+}
+
+/// Process one InputManager snapshot and feed it to the ClickRegistry. Call
+/// once per frame after beginFrame().
+pub fn UIInputBridge.process_input(mut b: UIInputBridge, move input: UiInputSnapshot) -> Vec<UiInputEvent> {
+    let events: Vec<UiInputEvent> = []
+    let last_hover = widgets.gl.click_registry.ClickRegistry.hover_id(b.clicks)
+    let changed = match b.last_processed {
+        .Some(last) => same_input_state(last, input),
+        .None => false,
+    }
+    if changed {
+        // Targets may have moved under a still pointer: only the hover can change.
+        if input.mouse_x >= 0 && input.mouse_y >= 0 {
+            let (mx, my) = transform_point(b, input.mouse_x, input.mouse_y)
+            if widgets.gl.click_registry.ClickRegistry.on_pointer_move(mut b.clicks, mx, my) {
+                events.push(.HoverChanged { previous: last_hover, current: widgets.gl.click_registry.ClickRegistry.hover_id(b.clicks) })
+            }
+        }
+        return events
+    }
+
+    let (mouse_x, mouse_y) = transform_point(b, input.mouse_x, input.mouse_y)
+    let (click_x, click_y) = transform_point(b, input.save_click_x, input.save_click_y)
+    let (middle_x, middle_y) = transform_point(b, input.middle_click_x, input.middle_click_y)
+
+    if input.mouse_x >= 0 && input.mouse_y >= 0 {
+        if widgets.gl.click_registry.ClickRegistry.on_pointer_move(mut b.clicks, mouse_x, mouse_y) {
+            events.push(.HoverChanged { previous: last_hover, current: widgets.gl.click_registry.ClickRegistry.hover_id(b.clicks) })
+        }
+    }
+
+    // Clicks ride clickMode3 (single-frame pulse); release is tracked by
+    // clickMode2 (held state), as clickMode3 falls back the frame after mousedown.
+    if input.click_mode3 != CLICK_MODE_NONE && b.last_click_mode3 == CLICK_MODE_NONE {
+        if input.click_mode3 == CLICK_MODE_LEFT {
+            match widgets.gl.click_registry.ClickRegistry.on_pointer_down(mut b.clicks, click_x, click_y) {
+                .Some(ev) => events.push(.Click(ev)),
+                .None => {},
+            }
+        } else if input.click_mode3 == CLICK_MODE_RIGHT {
+            if widgets.gl.click_registry.ClickRegistry.on_right_click(b.clicks, click_x, click_y) {
+                match widgets.gl.click_registry.ClickRegistry.pick(b.clicks, click_x, click_y) {
+                    .Some(t) => events.push(.Click(widgets.gl.click_registry.PointerEvent {
+                        action: t.on_right_click.clone(),
+                        target_id: t.id.clone(),
+                        x: click_x,
+                        y: click_y,
+                        middle_click: false,
+                    })),
+                    .None => {},
+                }
+            } else if b.menu_handler_set {
+                events.push(.OpenMenu { x: click_x, y: click_y })
+            }
+        }
+    }
+
+    let last_middle_sequence = match b.last_processed {
+        .Some(last) => last.middle_click_sequence,
+        .None => -1,
+    }
+    if input.middle_click_sequence != last_middle_sequence && input.middle_click_x >= 0 && input.middle_click_y >= 0 {
+        match widgets.gl.click_registry.ClickRegistry.on_middle_click(b.clicks, middle_x, middle_y) {
+            .Some(ev) => events.push(.Click(ev)),
+            .None => {},
+        }
+    }
+
+    if b.last_click_mode2 == CLICK_MODE_LEFT && input.click_mode2 == CLICK_MODE_NONE {
+        if !b.suppress_up_until_release {
+            let (up, click) = widgets.gl.click_registry.ClickRegistry.on_pointer_up(mut b.clicks, mouse_x, mouse_y, click_x, click_y)
+            match up {
+                .Some(ev) => events.push(.Click(ev)),
+                .None => {},
+            }
+            match click {
+                .Some(ev) => events.push(.Click(ev)),
+                .None => {},
+            }
+        } else {
+            // Consume exactly one up-transition, then clear.
+            b.suppress_up_until_release = false
+        }
+    }
+
+    // A consumed click whose button is not held must not latch suppression forever.
+    if b.suppress_up_until_release && input.click_mode2 == CLICK_MODE_NONE {
+        b.suppress_up_until_release = false
+    }
+
+    b.last_click_mode3 = input.click_mode3
+    b.last_click_mode2 = input.click_mode2
+    b.last_processed = .Some(move input)
+    events
+}
+
+/// Current pointer position from an input snapshot, in registry space.
+pub fn UIInputBridge.get_pointer_pos(b: UIInputBridge, mouse_x: i32, mouse_y: i32) -> (i32, i32) {
+    transform_point(b, mouse_x, mouse_y)
+}
+
+/// Get or create a UIInputBridge for a widget canvas. In Blood the bridge lives
+/// in UiState; this is its constructor.
+pub fn ensure_input_bridge(canvas: u32) -> UIInputBridge {
+    UIInputBridge.new(canvas)
+}
+
+/// Opens the Choose Option menu at a game-canvas point. The bridge is on the
+/// canvas the widgets are drawn to, which is not the renderer's own canvas (the
+/// world's). Returns the transformed point when a menu handler is set.
+pub fn open_widget_menu_at(ui: UiState, canvas_x: i32, canvas_y: i32) -> Option<(i32, i32)> {
+    UIInputBridge.open_menu_at(ui.bridge, canvas_x, canvas_y)
+}
+
+/// Legacy compatibility: the bridge for a GL renderer (its canvas).
+pub fn ensure_input(canvas: u32) -> UIInputBridge {
+    ensure_input_bridge(canvas)
+}
+
+/// Per-canvas widget GL state: everything the widget pass keeps between frames
+/// apart from the GLRenderer itself. Created lazily by the overlay host.
+pub struct UiState {
+    pub bridge: UIInputBridge,
+    pub fonts: widgets.gl.SharedFontLoader,
+    /// Bitmap font atlas cache (ui.text), keyed by font id.
+    pub font_atlas_cache: ui.text.FontAtlasCache,
+    pub texture_cache: Option<widgets.gl.TextureCache>,
+    pub scissor: Option<widgets.gl.ScissorStack>,
+    pub full_clip: widgets.gl.ClipRect,
+    pub click_meta: std.Map<i32, widgets.gl.widgets_gl.WidgetClickMeta>,
+    pub click_target_cache: std.Map<i32, widgets.gl.widgets_gl.CachedClickTarget>,
+    pub widget_flags_frame_cache: std.Map<i32, i32>,
+    pub model_render_cache: std.Map<str, ModelRenderEntry>,
+    pub animated_model_memo: std.OrderedMap<i32, widgets.gl.widgets_gl.AnimatedModel>,
+    pub text_overflow_epochs: widgets.components.TextOverflowEpochs,
+    pub minimap_renderer: Option<widgets.gl.MinimapRenderer>,
+    pub if1_tooltip: widgets.gl.widgets_gl.If1TooltipState,
+    pub debug_rects: Vec<widgets.gl.widgets_gl.Rect>,
+    pub deferred_dragged: Vec<DeferredDraggedEntry>,
+    pub keyboard_outlines: Vec<widgets.gl.widgets_gl.Rect>,
+    /// Widget root uids in render order (menu hit-walk resolves via widgets.WidgetManager).
+    pub widget_roots: Vec<i32>,
+    pub player_design_sprite_a: Option<i32>,
+    pub player_design_sprite_b: Option<i32>,
+    pub mouse_x: i32,
+    pub mouse_y: i32,
+    pub draw_above_widgets: UiHook,
+    pub widget_overlay_anchor_drawn: UiHook,
+    pub request_repaint_all: UiHook,
+    pub on_widget_action: UiHook,
+    /// Side-panel widget uids: the host draws its widget overlays right after one.
+    pub widget_overlay_anchors: Vec<i32>,
+    /// Minimap click context stored during draw for the click-to-walk target.
+    pub minimap_click: Option<widgets.gl.widgets_gl.MinimapClickContext>,
+    /// The open right-click menu (choose-option state), when one is open.
+    pub menu: Option<widgets.gl.widgets_gl.UiMenu>,
+    /// Set when a widget input mutated state and a repaint was requested.
+    pub render_requested: bool,
+    /// Resolved world-map elements by element id (negative results cached too).
+    pub world_map_element_cache: std.Map<i32, Option<widgets.gl.widgets_gl.WorldMapElement>>,
+    /// Measured world-map label metrics by cache key.
+    pub world_map_label_metrics_cache: std.Map<str, widgets.gl.widgets_gl.WorldMapLabelMetrics>,
+    pub world_map_tile_cache_key: str,
+    pub world_map_tile_cache_tiles: Vec<widgets.gl.widgets_gl.VisibleTile>,
+    pub world_map_label_quads: widgets.gl.widgets_gl.WorldMapLabelQuads,
+}
+
+pub fn UiState.new(canvas: u32, full_clip: widgets.gl.ClipRect) -> UiState {
+    UiState {
+        bridge: UIInputBridge.new(canvas),
+        fonts: widgets.gl.SharedFontLoader.new(),
+        font_atlas_cache: ui.text.FontAtlasCache { atlases: std.Map.new(), next_font_id: 1 },
+        texture_cache: .None,
+        scissor: .None,
+        full_clip,
+        click_meta: std.Map.new(),
+        click_target_cache: std.Map.new(),
+        widget_flags_frame_cache: std.Map.new(),
+        model_render_cache: std.Map.new(),
+        animated_model_memo: std.OrderedMap.new(),
+        text_overflow_epochs: widgets.components.TextOverflowEpochs.new(),
+        minimap_renderer: .None,
+        if1_tooltip: widgets.gl.widgets_gl.If1TooltipState.new(),
+        debug_rects: [],
+        deferred_dragged: [],
+        keyboard_outlines: [],
+        widget_roots: [],
+        player_design_sprite_a: .None,
+        player_design_sprite_b: .None,
+        mouse_x: 0,
+        mouse_y: 0,
+        draw_above_widgets: .None,
+        widget_overlay_anchor_drawn: .None,
+        request_repaint_all: .None,
+        on_widget_action: .None,
+        widget_overlay_anchors: [],
+        minimap_click: .None,
+        menu: .None,
+        render_requested: false,
+        world_map_element_cache: std.Map.new(),
+        world_map_label_metrics_cache: std.Map.new(),
+        world_map_tile_cache_key: "".clone(),
+        world_map_tile_cache_tiles: [],
+        world_map_label_quads: widgets.gl.widgets_gl.WorldMapLabelQuads.new(),
+    }
+}
+
+pub fn UiState.begin_frame(mut ui: UiState) {
+    UIInputBridge.begin_frame(mut ui.bridge)
+    ui.deferred_dragged = []
+    ui.keyboard_outlines = []
+}
+
+/// Process one input snapshot, mirroring the pointer position onto UiState.
+pub fn UiState.process_input(mut ui: UiState, move input: UiInputSnapshot) -> Vec<UiInputEvent> {
+    ui.mouse_x = input.mouse_x
+    ui.mouse_y = input.mouse_y
+    UIInputBridge.process_input(mut ui.bridge, move input)
+}

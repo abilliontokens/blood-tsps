@@ -1,0 +1,1267 @@
+// Group loading/indexing, root and sub-interface mounting, script triggers and the
+// minimap state. Port of the remaining widgets.WidgetManager.ts (loadGroup..updateMinimap).
+namespace widgets
+
+pub fn WidgetManager.set_group_loaded(mut m: widgets.WidgetManager, group_id: i32, loaded: bool) {
+    let index: u64 = group_id.to_u64()
+    while m.loaded_groups.len() <= index {
+        m.loaded_groups.push(false)
+    }
+    m.loaded_groups[index] = loaded
+}
+
+pub fn WidgetManager.is_group_loaded(m: widgets.WidgetManager, group_id: i32) -> bool {
+    let index: u64 = group_id.to_u64()
+    if index < m.loaded_groups.len() {
+        return m.loaded_groups[index]
+    }
+    false
+}
+
+/// Gets a loaded group instance, loading it if needed.
+pub fn WidgetManager.get_group(mut m: widgets.WidgetManager, group_id: i32) -> Option<WidgetGroupInstance> needs { host.Cache, host.Log } {
+    if m.groups.get_view(group_id) is .Some(existing) {
+        return .Some(existing.to_owned())
+    }
+    m.load_group(group_id)
+}
+
+pub fn WidgetManager.get_group_root(mut m: widgets.WidgetManager, group_id: i32) -> Option<i32> needs { host.Cache, host.Log } {
+    match m.get_group(group_id) {
+        .Some(instance) => {
+            let root: i32 = instance.root_uid
+            if root != -1 { .Some(root) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// A loaded group root without loading: fine while the group is closed.
+pub fn WidgetManager.get_loaded_group_root(m: widgets.WidgetManager, group_id: i32) -> Option<WidgetGroupInstance> {
+    match m.groups.get_view(group_id) {
+        .Some(instance) => .Some(instance.to_owned()),
+        .None => .None,
+    }
+}
+
+/// All root widgets (parentUid === -1) of a group, in file order (uids).
+pub fn WidgetManager.get_all_group_roots(mut m: widgets.WidgetManager, group_id: i32) -> Vec<i32> {
+    if m.roots_by_group.get_view(group_id) is .Some(cached) {
+        return cached.to_owned()
+    }
+    let .Some(instance) = m.get_loaded_group_root(group_id) else {
+        return []
+    }
+    let roots: Vec<i32> = {
+        let out: Vec<i32> = []
+        let i: u64 = 0
+        while i < instance.widget_uids.len() {
+            let uid: i32 = instance.widget_uids[i]
+            if m.widgets.get_cloned(uid) is .Some(w) {
+                if w.parent_uid == -1 {
+                    out.push(uid)
+                }
+            }
+            i += 1
+        }
+        out
+    }
+    let sorted: Vec<i32> = sort_uids_by_file_id(m, roots)
+    m.roots_by_group.insert(group_id, sorted.clone())
+    sorted
+}
+
+fn sort_uids_by_file_id(m: widgets.WidgetManager, uids_in: Vec<i32>) -> Vec<i32> {
+    // Insertion sort by fileId (root/child lists are small).
+    let uids: Vec<i32> = uids_in.clone()
+    let i: u64 = 1
+    while i < uids.len() {
+        let key: i32 = uids[i]
+        let key_file: i32 = file_id_of(m, key)
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && file_id_of(m, uids[j.to_u64()]) > key_file {
+            uids[(j + 1).to_u64()] = uids[j.to_u64()]
+            j -= 1
+        }
+        uids[(j + 1).to_u64()] = key
+        i += 1
+    }
+    uids
+}
+
+fn file_id_of(m: widgets.WidgetManager, uid: i32) -> i32 {
+    match m.widgets.get_cloned(uid) {
+        .Some(w) => w.file_id,
+        .None => 0,
+    }
+}
+
+/// The widget for (group, file) in a loaded group, without loading it.
+pub fn WidgetManager.find_loaded_widget(m: widgets.WidgetManager, group_id: i32, file_id: i32) -> Option<i32> {
+    if m.groups.get_view(group_id) is .Some(instance) {
+        return instance.widget_by_file_id.get_cloned(file_id)
+    }
+    .None
+}
+
+/// The widget for (group, file), loading the group if needed.
+pub fn WidgetManager.find_widget(mut m: widgets.WidgetManager, group_id: i32, file_id: i32) -> Option<i32> needs { host.Cache, host.Log } {
+    if m.find_loaded_widget(group_id, file_id) is .Some(uid) {
+        return .Some(uid)
+    }
+    match m.get_group(group_id) {
+        .Some(instance) => instance.widget_by_file_id.get_cloned(file_id),
+        .None => .None,
+    }
+}
+
+/// All widgets in a group as uids, in loader order.
+pub fn WidgetManager.get_widgets_for_group(m: widgets.WidgetManager, group_id: i32) -> Vec<i32> {
+    match m.groups.get_view(group_id) {
+        .Some(instance) => instance.widget_uids.clone(),
+        .None => [],
+    }
+}
+
+pub fn WidgetManager.get_available_groups(mut m: widgets.WidgetManager) -> Vec<i32> needs { host.Cache, host.Log } {
+    match m.loader.clone() {
+        .Some(loader) => match try loader.get_available_groups() {
+            .Ok(groups) => groups,
+            .Err(_) => [],
+        },
+        .None => [],
+    }
+}
+
+pub fn WidgetManager.build_index(
+    mut m: widgets.WidgetManager,
+    group_id: i32,
+    root_uid: i32,
+    all_widgets: std.OrderedMap<i32, widgets.WidgetNode>,
+) -> WidgetGroupInstance needs { host.Log } {
+    let widget_uids: Vec<i32> = []
+    let by_file: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+    let uids: std.Set<i32> = std.Set.new()
+    let entries: Vec<(i32, widgets.WidgetNode)> = all_widgets.entries()
+    let i: u64 = 0
+    while i < entries.len() {
+        let node: widgets.WidgetNode = entries[i].1.clone()
+        let uid: i32 = node.uid
+        widget_uids.push(uid)
+        m.widgets.insert(uid, node.clone())
+        m.model_widget_uids = .None
+        m.update_timer_widget(uid)
+        m.update_shortcut_widget(uid)
+        uids.insert(uid)
+        if node.group_id == group_id {
+            by_file.insert(node.file_id, uid)
+        }
+        // Track special widgets by contentType; only the active root may own them.
+        let is_root_group: bool = group_id == m.root_interface
+        if is_root_group && node.content_type == CONTENT_TYPE_VIEWPORT {
+            host.Log.line("[tsps] widgets.WidgetManager found viewport widget ${uid} (group ${group_id})")
+            m.viewport_widget_uid = uid
+        } else if is_root_group && node.content_type == CONTENT_TYPE_MINIMAP {
+            m.minimap_widget_uid = uid
+        } else if is_root_group && node.content_type == CONTENT_TYPE_COMPASS {
+            m.compass_widget_uid = uid
+        }
+        if node.parent_uid != -1 {
+            let parent_uid: i32 = node.parent_uid
+            let siblings: Vec<i32> = []
+            if m.static_children_by_parent.get_view(parent_uid) is .Some(existing) {
+                siblings = existing.to_owned()
+            }
+            siblings.push(uid)
+            m.static_children_by_parent.insert(parent_uid, move siblings)
+        }
+        i += 1
+    }
+    // Sort static children by fileId for correct layering (lower draws first).
+    let parents: Vec<i32> = m.static_children_by_parent.keys()
+    let p: u64 = 0
+    while p < parents.len() {
+        if m.static_children_by_parent.get_view(parents[p]) is .Some(siblings) {
+            let sorted: Vec<i32> = sort_uids_by_file_id(m, siblings.clone())
+            m.static_children_by_parent.insert(parents[p], sorted)
+        }
+        p += 1
+    }
+    m.widget_uids_by_group.insert(group_id, uids)
+    m.structure_version += 1
+    WidgetGroupInstance {
+        group_id: group_id,
+        root_uid: root_uid,
+        widget_uids: widget_uids,
+        widget_by_file_id: by_file,
+    }
+}
+
+pub fn WidgetManager.clear_group_index(mut m: widgets.WidgetManager, group_id: i32) {
+    m.timer_widget_paths = .None
+    m.shortcut_widget_paths = .None
+    let timer_uids: Vec<i32> = m.timer_widgets.items()
+    let i: u64 = 0
+    while i < timer_uids.len() {
+        if group_of_uid(timer_uids[i]) == group_id {
+            m.timer_widgets.remove(timer_uids[i])
+        }
+        i += 1
+    }
+    let shortcut_uids: Vec<i32> = m.shortcut_widgets.items()
+    let j: u64 = 0
+    while j < shortcut_uids.len() {
+        if group_of_uid(shortcut_uids[j]) == group_id {
+            m.shortcut_widgets.remove(shortcut_uids[j])
+        }
+        j += 1
+    }
+    // The group's script-created components go with it.
+    let components: Vec<i32> = m.cc_by_component.keys()
+    let c: u64 = 0
+    while c < components.len() {
+        if group_of_uid(components[c]) == group_id {
+            m.cc_by_component.remove(components[c])
+        }
+        c += 1
+    }
+    let .Some(tracked) = match m.widget_uids_by_group.get_view(group_id) {
+        .Some(set) => .Some(set.clone()),
+        .None => .None,
+    } else {
+        return
+    }
+    let uids: Vec<i32> = tracked.items()
+    let k: u64 = 0
+    while k < uids.len() {
+        let uid: i32 = uids[k]
+        if m.widgets.get_cloned(uid) is .Some(widget) {
+            if widget.parent_uid != -1 {
+                let parent_uid: i32 = widget.parent_uid
+                if m.static_children_by_parent.get_view(parent_uid) is .Some(siblings_view) {
+                    let siblings: Vec<i32> = siblings_view.to_owned()
+                    let kept: Vec<i32> = []
+                    let s: u64 = 0
+                    while s < siblings.len() {
+                        if siblings[s] != uid {
+                            kept.push(siblings[s])
+                        }
+                        s += 1
+                    }
+                    if kept.len() == 0 {
+                        m.static_children_by_parent.remove(parent_uid)
+                    } else {
+                        m.static_children_by_parent.insert(parent_uid, kept)
+                    }
+                }
+            }
+        }
+        m.widgets.remove(uid)
+        m.model_widget_uids = .None
+        k += 1
+    }
+    m.widget_uids_by_group.remove(group_id)
+    m.roots_by_group.remove(group_id)
+    m.structure_version += 1
+}
+
+/// Installs a loaded group as root data (from a WidgetLoader or a test fixture).
+pub fn WidgetManager.set_group_root(mut m: widgets.WidgetManager, group_id: i32, data: widgets.WidgetGroupData) -> WidgetGroupInstance needs { host.Log } {
+    m.clear_group_index(group_id)
+    let instance: WidgetGroupInstance = m.build_index(group_id, data.root_uid, data.widgets.clone())
+    m.groups.insert(group_id, instance.clone())
+    instance
+}
+
+/// Loads a group from the cache if not already loaded. Client-side only groups are
+/// kept loaded; a missing cache group queues a retry for when its bytes arrive.
+pub fn WidgetManager.load_group(mut m: widgets.WidgetManager, group_id: i32) -> Option<WidgetGroupInstance> needs { host.Cache, host.Log } {
+    m.load_group_instance(group_id, true)
+}
+
+/// Loads a closed interface for a CS2 lookup: widgets exist, onLoad has not run, and
+/// the open listeners wait for its first real open.
+pub fn WidgetManager.load_group_for_lookup(mut m: widgets.WidgetManager, group_id: i32) -> Option<WidgetGroupInstance> needs { host.Cache, host.Log } {
+    match m.groups.get_view(group_id) {
+        .Some(existing) => .Some(existing.to_owned()),
+        .None => m.load_group_instance(group_id, false),
+    }
+}
+
+pub fn WidgetManager.load_group_instance(
+    mut m: widgets.WidgetManager,
+    group_id: i32,
+    opened: bool,
+) -> Option<WidgetGroupInstance> needs { host.Cache, host.Log } {
+    if m.is_group_loaded(group_id) {
+        return match m.groups.get_view(group_id) {
+            .Some(instance) => .Some(instance.to_owned()),
+            .None => .None,
+        }
+    }
+    let .Some(loader) = m.loader.clone() else {
+        return .None
+    }
+    match try loader.load_widget_group(group_id) {
+        .Ok(.Some(data)) => {
+            let instance: WidgetGroupInstance = m.set_group_root(group_id, data)
+            m.set_group_loaded(group_id, true)
+            m.loaded_events.push(group_id)
+            if !opened {
+                m.groups_loaded_for_lookup.insert(group_id)
+            }
+            .Some(instance)
+        }
+        .Ok(.None) => .None,
+        .Err(rs.cache.CacheError.GroupMissing { index: _, archive: _ }) => {
+            // Bytes not in the page cache yet: retry when the page reports arrival.
+            m.pending_group_retries.insert(group_id)
+            .None
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Group loads queued because their cache bytes were missing, drained by the client
+/// after a cache_ready completion and retried via `load_group`.
+pub fn WidgetManager.take_pending_group_retries(mut m: widgets.WidgetManager) -> Vec<i32> {
+    let out: Vec<i32> = m.pending_group_retries.items()
+    m.pending_group_retries.clear()
+    out
+}
+
+/// A group a CS2 lookup loaded is opened for the first time: that open is its load.
+pub fn WidgetManager.notify_lookup_loaded_group_opened(mut m: widgets.WidgetManager, group_id: i32) {
+    if m.groups_loaded_for_lookup.remove(group_id) {
+        m.loaded_events.push(group_id)
+    }
+}
+
+/// Explicitly unloads a widget group from memory.
+pub fn WidgetManager.unload_group(mut m: widgets.WidgetManager, group_id: i32) needs { host.Cache, host.Log } {
+    if !m.unload_group_widgets(group_id) {
+        return
+    }
+    m.closed_events.push(WidgetClosedEvent { group: group_id, modal_mode: 0, unloaded: true, notify_close: false })
+}
+
+pub fn WidgetManager.unload_group_widgets(mut m: widgets.WidgetManager, group_id: i32) -> bool {
+    if group_id == -1 {
+        return false
+    }
+    if !m.is_group_loaded(group_id) {
+        return false
+    }
+    m.groups_loaded_for_lookup.remove(group_id)
+    m.clear_group_index(group_id)
+    // CC_CREATE children are registered by uid only, outside the group's index.
+    let keys: Vec<i32> = m.widgets.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        if group_of_uid(keys[i]) == group_id {
+            m.widgets.remove(keys[i])
+        }
+        i += 1
+    }
+    let owned: Vec<i32> = m.server_owned_widgets.items()
+    let j: u64 = 0
+    while j < owned.len() {
+        if group_of_uid(owned[j]) == group_id {
+            m.server_owned_widgets.remove(owned[j])
+        }
+        j += 1
+    }
+    m.dynamic_uid_next_by_group.remove(group_id)
+    m.model_widget_uids = .None
+    m.groups.remove(group_id)
+    m.structure_version += 1
+    m.clear_widget_flags_overrides_for_group(group_id)
+    if m.loader.clone() is .Some(loader) {
+        loader.unload_group(group_id)
+        m.loader = .Some(loader)
+    }
+    if m.meslayer_continue_widget_uid != -1 && group_of_uid(m.meslayer_continue_widget_uid) == group_id {
+        m.meslayer_continue_widget_uid = -1
+    }
+    m.set_group_loaded(group_id, false)
+    true
+}
+
+/// Clears ALL widget data (full reset, e.g. logout/reconnect). Every
+/// loaded group is reported closed first (notifyInterfacesClosed),
+/// which runs the client's onInterfaceClose cleanup per group.
+pub fn WidgetManager.clear(mut app: game.App) needs { host.Log, host.Clock, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    widgets.WidgetManager.notify_interfaces_closed(mut app, true, [])
+    app.widget_manager.structure_version += 1
+    app.widget_manager.groups.clear()
+    app.widget_manager.widgets.clear()
+    app.widget_manager.cc_by_component.clear()
+    app.widget_manager.model_widget_uids = .None
+    app.widget_manager.timer_widgets.clear()
+    app.widget_manager.shortcut_widgets.clear()
+    app.widget_manager.timer_widget_paths = .None
+    app.widget_manager.shortcut_widget_paths = .None
+    app.widget_manager.widget_uids_by_group.clear()
+    app.widget_manager.static_children_by_parent.clear()
+    app.widget_manager.roots_by_group.clear()
+    app.widget_manager.loaded_groups = []
+    app.widget_manager.groups_loaded_for_lookup.clear()
+    if app.widget_manager.loader.clone() is .Some(loader) {
+        loader.clear_cache()
+        app.widget_manager.loader = .Some(loader)
+    }
+    app.widget_manager.dynamic_uid_next_by_group.clear()
+    app.widget_manager.widget_flags_overrides.clear()
+    app.widget_manager.widget_op_mask_overrides.clear()
+    app.widget_manager.widget_flags_version += 1
+    app.widget_manager.interface_parents.clear()
+    app.widget_manager.group_to_container_uid.clear()
+    app.widget_manager.server_owned_widgets.clear()
+    app.widget_manager.viewport_widget_uid = -1
+    app.widget_manager.minimap_widget_uid = -1
+    app.widget_manager.compass_widget_uid = -1
+    app.widget_manager.meslayer_continue_widget_uid = -1
+    app.widget_manager.root_interface = -1
+    app.widget_manager.pending_root_on_load = -1
+    app.widget_manager.root_widget_count = 0
+    let i: u64 = 0
+    while i < app.widget_manager.root_widget_xs.len() {
+        app.widget_manager.root_widget_xs[i] = 0
+        app.widget_manager.root_widget_ys[i] = 0
+        app.widget_manager.root_widget_widths[i] = 0
+        app.widget_manager.root_widget_heights[i] = 0
+        app.widget_manager.valid_root_widgets[i] = 0i8
+        app.widget_manager.needs_present[i] = 0i8
+        i += 1
+    }
+    app.widget_manager.global_dirty = true
+    app.widget_manager.dirty_roots.clear()
+    app.widget_manager.precise_dirty_widgets.clear()
+    app.widget_manager.precise_dirty_rects = []
+    app.widget_manager.batch_depth = 0
+    app.widget_manager.pending_invalidations.clear()
+    app.widget_manager.dirty_layout_widgets.clear()
+    app.widget_manager.frame_layouts_validated = false
+    app.widget_manager.invalidate_count = 0
+    app.widget_manager.invalidate_sources.clear()
+    app.widget_manager.dirty_check_dirty = 0
+    app.widget_manager.dirty_check_clean = 0
+    app.widget_manager.dirty_check_last_log_ms = 0.0
+}
+
+/// Clears resource caches (sprites, models, fonts) but NOT widget definitions. The
+/// loader owns those caches; widget definitions stay.
+pub fn WidgetManager.clear_resource_caches(mut m: widgets.WidgetManager) {
+    if m.loader.clone() is .Some(loader) {
+        loader.clear_cache()
+        m.loader = .Some(loader)
+    }
+}
+
+/// Reports every non-retained group closed: the client's
+/// onInterfaceClose cleanup runs per group (its registered callback in
+/// the original), then the closed event is recorded for listeners.
+pub fn WidgetManager.notify_interfaces_closed(mut app: game.App, include_loaded_groups: bool, retained_groups: Vec<i32>) needs { host.Log, host.Clock, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let m: widgets.WidgetManager = move app.widget_manager
+    let group_ids: std.Set<i32> = std.Set.new()
+    if include_loaded_groups {
+        let keys: Vec<i32> = m.groups.keys()
+        let i: u64 = 0
+        while i < keys.len() {
+            group_ids.insert(keys[i])
+            i += 1
+        }
+    }
+    if m.root_interface != -1 {
+        group_ids.insert(m.root_interface)
+    }
+    let parents: Vec<InterfaceParent> = m.interface_parents.values()
+    let p: u64 = 0
+    while p < parents.len() {
+        group_ids.insert(parents[p].group)
+        p += 1
+    }
+    let ids: Vec<i32> = group_ids.items()
+    app.widget_manager = move m
+    let j: u64 = 0
+    while j < ids.len() {
+        let group_id: i32 = ids[j]
+        if !retained_groups.contains(group_id) {
+            app.on_interface_closed(group_id)
+            app.widget_manager.closed_events.push(WidgetClosedEvent {
+                group: group_id,
+                modal_mode: 0,
+                unloaded: include_loaded_groups,
+                notify_close: true,
+            })
+        }
+        j += 1
+    }
+}
+
+// === Root / sub interfaces ===
+
+pub fn WidgetManager.discover_content_type_widgets(mut m: widgets.WidgetManager, instance: WidgetGroupInstance) {
+    let viewport: i32 = -1
+    let minimap: i32 = -1
+    let compass: i32 = -1
+    let i: u64 = 0
+    while i < instance.widget_uids.len() {
+        let uid: i32 = instance.widget_uids[i]
+        if m.widgets.get_cloned(uid) is .Some(node) {
+            if node.content_type == CONTENT_TYPE_VIEWPORT {
+                viewport = uid
+            } else if node.content_type == CONTENT_TYPE_MINIMAP {
+                minimap = uid
+            } else if node.content_type == CONTENT_TYPE_COMPASS {
+                compass = uid
+            }
+        }
+        i += 1
+    }
+    m.viewport_widget_uid = viewport
+    m.minimap_widget_uid = minimap
+    m.compass_widget_uid = compass
+}
+
+/// The current root's scene viewport widget uid, or -1. Revalidated against the
+/// active root on every call so the scene never projects off another gameframe.
+pub fn WidgetManager.get_scene_viewport_widget_uid(mut m: widgets.WidgetManager) -> i32 needs { host.Cache, host.Log } {
+    let root: i32 = m.root_interface
+    if root < 0 {
+        return -1
+    }
+    let current: i32 = m.viewport_widget_uid
+    if current != -1 && group_of_uid(current) == root {
+        return current
+    }
+    let .Some(instance) = m.get_group(root) else {
+        return -1
+    }
+    let viewport: i32 = -1
+    let i: u64 = 0
+    while i < instance.widget_uids.len() {
+        let uid: i32 = instance.widget_uids[i]
+        if m.widgets.get_cloned(uid) is .Some(node) {
+            if node.content_type == CONTENT_TYPE_VIEWPORT {
+                viewport = uid
+                break
+            }
+        }
+        i += 1
+    }
+    m.viewport_widget_uid = viewport
+    viewport
+}
+
+pub fn WidgetManager.initialize_root(mut app: game.App, group_id: i32) needs { host.Log, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    let roots: Vec<i32> = app.widget_manager.get_all_group_roots(group_id)
+    let width: i32 = app.widget_manager.canvas_width
+    let height: i32 = app.widget_manager.canvas_height
+    {
+        let manager: widgets.WidgetManager = app.widget_manager.clone()
+        let i: u64 = 0
+        while i < roots.len() {
+            widgets.layout.layout_widgets(mut manager, mut app, roots[i], width, height)
+            i += 1
+        }
+        app.widget_manager = move manager
+    }
+    let j: u64 = 0
+    while j < roots.len() {
+        widgets.WidgetManager.trigger_on_load(mut app, roots[j])
+        j += 1
+    }
+    {
+        let manager: widgets.WidgetManager = app.widget_manager.clone()
+        let k: u64 = 0
+        while k < roots.len() {
+            widgets.layout.layout_widgets(mut manager, mut app, roots[k], width, height)
+            k += 1
+        }
+        app.widget_manager = move manager
+    }
+}
+
+/// Initializes a root whose onLoad waited for a sized canvas (see `resize`).
+pub fn WidgetManager.initialize_pending_root(mut app: game.App) needs { host.Log, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    let pending: i32 = app.widget_manager.pending_root_on_load
+    if pending == -1 || pending != app.widget_manager.root_interface {
+        return
+    }
+    if app.widget_manager.canvas_width <= 0 || app.widget_manager.canvas_height <= 0 {
+        return
+    }
+    app.widget_manager.pending_root_on_load = -1
+    widgets.WidgetManager.initialize_root(mut app, pending)
+    widgets.WidgetManager.trigger_on_sub_change(mut app)
+}
+
+/// Sets the root/top-level interface (like the IF_OPENTOPLEVEL packet). `transfers`
+/// are (old container uid, new container uid) pairs kept mounted across the switch.
+pub fn WidgetManager.set_root_interface(
+    mut app: game.App,
+    group_id: i32,
+    transfers: Vec<(i32, i32)>,
+) -> Option<WidgetGroupInstance> needs { host.Cache, host.Log, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    // A layout transfer keeps the InterfaceParent and its widgets alive.
+    let retained: Vec<(i32, InterfaceParent)> = {
+        let out: Vec<(i32, InterfaceParent)> = []
+        let entries: Vec<(i32, InterfaceParent)> = app.widget_manager.interface_parents.entries()
+        let i: u64 = 0
+        while i < entries.len() {
+            let target: i32 = entries[i].0
+            let parent: InterfaceParent = entries[i].1.clone()
+            let t: u64 = 0
+            while t < transfers.len() {
+                if transfers[t].0 == target {
+                    out.push((transfers[t].1, parent.clone()))
+                }
+                t += 1
+            }
+            i += 1
+        }
+        out
+    }
+    let retained_groups: Vec<i32> = {
+        let out: Vec<i32> = []
+        let i: u64 = 0
+        while i < retained.len() {
+            out.push(retained[i].1.group)
+            i += 1
+        }
+        out
+    }
+    widgets.WidgetManager.notify_interfaces_closed(mut app, false, retained_groups)
+    app.widget_manager.viewport_widget_uid = -1
+    app.widget_manager.minimap_widget_uid = -1
+    app.widget_manager.compass_widget_uid = -1
+    app.widget_manager.structure_version += 1
+    app.widget_manager.interface_parents.clear()
+    app.widget_manager.group_to_container_uid.clear()
+    let r: u64 = 0
+    while r < retained.len() {
+        let target: i32 = retained[r].0
+        let parent: InterfaceParent = retained[r].1.clone()
+        app.widget_manager.interface_parents.insert(target, parent.clone())
+        app.widget_manager.group_to_container_uid.insert(parent.group, target)
+        r += 1
+    }
+    app.widget_manager.timer_widget_paths = .None
+    app.widget_manager.shortcut_widget_paths = .None
+    // Mounted interfaces keep their server flags when only the gameframe changes.
+    let gameframes: [i32; 5] = [161, 164, 165, 548, 601]
+    let old_root: i32 = app.widget_manager.root_interface
+    let old_is_gameframe: bool = old_root == gameframes[0] || old_root == gameframes[1] || old_root == gameframes[2] || old_root == gameframes[3] || old_root == gameframes[4]
+    let new_is_gameframe: bool = group_id == gameframes[0] || group_id == gameframes[1] || group_id == gameframes[2] || group_id == gameframes[3] || group_id == gameframes[4]
+    let both_gameframes: bool = old_is_gameframe && new_is_gameframe
+    if both_gameframes {
+        app.widget_manager.clear_widget_flags_overrides_for_group(old_root)
+    } else {
+        app.widget_manager.widget_flags_overrides.clear()
+        app.widget_manager.widget_op_mask_overrides.clear()
+    }
+    app.widget_manager.widget_flags_version += 1
+    app.widget_manager.invalidate_all()
+    app.widget_manager.root_interface = group_id
+    app.widget_manager.structure_version += 1
+    app.widget_manager.pending_root_on_load = -1
+    app.widget_manager.canvas_width = app.width
+    app.widget_manager.canvas_height = app.height
+    app.widget_manager.mobile_hud_adjust_active = group_id == 601
+    let .Some(instance) = app.widget_manager.get_group(group_id) else {
+        return .None
+    }
+    app.widget_manager.notify_lookup_loaded_group_opened(group_id)
+    app.widget_manager.discover_content_type_widgets(instance.clone())
+    if app.widget_manager.canvas_width > 0 && app.widget_manager.canvas_height > 0 {
+        widgets.WidgetManager.initialize_root(mut app, group_id)
+    } else {
+        app.widget_manager.pending_root_on_load = group_id
+    }
+    let t: u64 = 0
+    while t < retained.len() {
+        let parent: InterfaceParent = retained[t].1.clone()
+        let roots: Vec<i32> = app.widget_manager.get_all_group_roots(parent.group)
+        let u: u64 = 0
+        while u < roots.len() {
+            let root_uid: i32 = roots[u]
+            let before_w: i32 = match app.widget_manager.widgets.get_cloned(root_uid) {
+                .Some(w) => w.width,
+                .None => 0,
+            }
+            let before_h: i32 = match app.widget_manager.widgets.get_cloned(root_uid) {
+                .Some(w) => w.height,
+                .None => 0,
+            }
+            app.widget_manager.invalidate_widget(root_uid, "interface-transfer")
+            WidgetManager.ensure_layout_app(mut app, root_uid)
+            let after_w: i32 = match app.widget_manager.widgets.get_cloned(root_uid) {
+                .Some(w) => w.width,
+                .None => 0,
+            }
+            let after_h: i32 = match app.widget_manager.widgets.get_cloned(root_uid) {
+                .Some(w) => w.height,
+                .None => 0,
+            }
+            if after_w != before_w || after_h != before_h {
+                widgets.WidgetManager.trigger_on_resize(mut app, root_uid)
+            }
+            u += 1
+        }
+        t += 1
+    }
+    if retained.len() > 0 {
+        widgets.WidgetManager.trigger_on_sub_change(mut app)
+    }
+    .Some(instance)
+}
+
+/// Mounts a sub-interface into a widget (like the IF_OPENSUB packet). Type 0=modal,
+/// 1=overlay, 3=tab/sidemodal replacement.
+pub fn WidgetManager.open_sub_interface(
+    mut app: game.App,
+    target_uid: i32,
+    group_id: i32,
+    type_: i32,
+    close_on_outside_click: bool,
+) needs { host.Cache, host.Log, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    if !app.widget_manager.widgets.contains(target_uid) {
+        host.Log.line("[tsps] widgets.WidgetManager openSubInterface target ${target_uid} not found")
+        return
+    }
+    // Opening an interface clears the meslayer continue marker.
+    let pending: i32 = app.widget_manager.meslayer_continue_widget_uid
+    if pending != -1 {
+        app.widget_manager.invalidate_widget_render(pending, "meslayer-clear")
+        app.widget_manager.meslayer_continue_widget_uid = -1
+    }
+    // Close any existing interface mounted here. Reopening the same group keeps it loaded.
+    let existing_group: i32 = match app.widget_manager.interface_parents.get_view(target_uid) {
+        .Some(parent) => parent.group,
+        .None => -1,
+    }
+    if existing_group != -1 {
+        widgets.WidgetManager.close_sub_interface(mut app, target_uid, existing_group != group_id)
+    }
+    let was_loaded: bool = app.widget_manager.is_group_loaded(group_id) && !app.widget_manager.groups_loaded_for_lookup.contains(group_id)
+    let .Some(instance) = app.widget_manager.get_group(group_id) else {
+        return
+    }
+    let _instance: WidgetGroupInstance = instance
+    app.widget_manager.notify_lookup_loaded_group_opened(group_id)
+    app.widget_manager.interface_parents.insert(
+        target_uid,
+        InterfaceParent {
+            group: group_id,
+            type_: type_,
+            is_modal: type_ == 0,
+            close_on_outside_click: close_on_outside_click,
+        },
+    )
+    app.widget_manager.structure_version += 1
+    app.widget_manager.timer_widget_paths = .None
+    app.widget_manager.shortcut_widget_paths = .None
+    app.widget_manager.group_to_container_uid.insert(group_id, target_uid)
+    app.widget_manager.invalidate_all()
+
+    let all_roots: Vec<i32> = app.widget_manager.get_all_group_roots(group_id)
+    WidgetManager.ensure_layout_app(mut app, target_uid)
+    let (target_host_w, target_host_h): (i32, i32) = match app.widget_manager.widgets.get_cloned(target_uid) {
+        .Some(target) => {
+            let host_w: i32 = if target.scroll_width > 0 { target.scroll_width } else { target.width }
+            let host_h: i32 = if target.scroll_height > 0 { target.scroll_height } else { target.height }
+            (host_w, host_h)
+        }
+        .None => (0, 0),
+    }
+    let layout_width: i32 = if target_host_w > 0 { target_host_w } else { app.widget_manager.canvas_width }
+    let layout_height: i32 = if target_host_h > 0 { target_host_h } else { app.widget_manager.canvas_height }
+
+    {
+        let manager: widgets.WidgetManager = app.widget_manager.clone()
+        let i: u64 = 0
+        while i < all_roots.len() {
+            if layout_width > 0 && layout_height > 0 {
+                widgets.layout.layout_widgets(mut manager, mut app, all_roots[i], layout_width, layout_height)
+            }
+            i += 1
+        }
+        app.widget_manager = move manager
+    }
+    let j: u64 = 0
+    while j < all_roots.len() {
+        widgets.WidgetManager.trigger_on_load(mut app, all_roots[j])
+        j += 1
+    }
+    {
+        let manager: widgets.WidgetManager = app.widget_manager.clone()
+        let k: u64 = 0
+        while k < all_roots.len() {
+            if layout_width > 0 && layout_height > 0 {
+                widgets.layout.layout_widgets(mut manager, mut app, all_roots[k], layout_width, layout_height)
+            }
+            k += 1
+        }
+        app.widget_manager = move manager
+    }
+    // Many modals draw via onResize handlers installed during onLoad: invoke now.
+    let r: u64 = 0
+    while r < all_roots.len() {
+        widgets.WidgetManager.trigger_on_resize(mut app, all_roots[r])
+        r += 1
+    }
+    {
+        let manager: widgets.WidgetManager = app.widget_manager.clone()
+        let s: u64 = 0
+        while s < all_roots.len() {
+            if layout_width > 0 && layout_height > 0 {
+                widgets.layout.layout_widgets(mut manager, mut app, all_roots[s], layout_width, layout_height)
+            }
+            s += 1
+        }
+        app.widget_manager = move manager
+    }
+    // The root interface's onSubChange runs (e.g. tab icon visibility).
+    widgets.WidgetManager.trigger_on_sub_change(mut app)
+    if was_loaded {
+        app.widget_manager.remounted_events.push(group_id)
+    }
+}
+
+/// Close a sub-interface mounted at a widget. With `unload`, the closed group is
+/// unloaded too, unless it is the root or still mounted elsewhere.
+pub fn WidgetManager.close_sub_interface(mut app: game.App, target_uid: i32, unload: bool) needs { host.Cache, host.Log, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    let .Some(parent) = app.widget_manager.interface_parents.get_cloned(target_uid) else {
+        return
+    }
+    // Close anything mounted inside the closing group first.
+    let child_targets: Vec<i32> = {
+        let out: Vec<i32> = []
+        let entries: Vec<(i32, InterfaceParent)> = app.widget_manager.interface_parents.entries()
+        let i: u64 = 0
+        while i < entries.len() {
+            if group_of_uid(entries[i].0) == parent.group {
+                out.push(entries[i].0)
+            }
+            i += 1
+        }
+        out
+    }
+    let c: u64 = 0
+    while c < child_targets.len() {
+        widgets.WidgetManager.close_sub_interface(mut app, child_targets[c], true)
+        c += 1
+    }
+    app.widget_manager.interface_parents.remove(target_uid)
+    app.widget_manager.structure_version += 1
+    app.widget_manager.timer_widget_paths = .None
+    app.widget_manager.shortcut_widget_paths = .None
+    app.widget_manager.group_to_container_uid.remove(parent.group)
+    app.widget_manager.clear_widget_flags_overrides_for_group(parent.group)
+    let still_mounted: bool = {
+        let parents: Vec<InterfaceParent> = app.widget_manager.interface_parents.values()
+        let found: bool = false
+        let i: u64 = 0
+        while i < parents.len() {
+            if parents[i].group == parent.group {
+                found = true
+            }
+            i += 1
+        }
+        found
+    }
+    let unloaded: bool = false
+    if unload && parent.group != app.widget_manager.root_interface && !still_mounted {
+        unloaded = app.widget_manager.unload_group_widgets(parent.group)
+    }
+    app.widget_manager.invalidate_all()
+    if app.widget_manager.meslayer_continue_widget_uid != -1
+        && group_of_uid(app.widget_manager.meslayer_continue_widget_uid) == parent.group {
+        app.widget_manager.meslayer_continue_widget_uid = -1
+    }
+    widgets.WidgetManager.trigger_on_sub_change(mut app)
+    // onInterfaceClose(parent.group) in the original, between the
+    // sub-change trigger and the closed listeners.
+    app.on_interface_closed(parent.group)
+    app.widget_manager.closed_events.push(WidgetClosedEvent {
+        group: parent.group,
+        modal_mode: parent.type_,
+        unloaded: unloaded,
+        notify_close: true,
+    })
+}
+
+/// The interface mounted at a widget, if any.
+pub fn WidgetManager.get_sub_interface(m: widgets.WidgetManager, target_uid: i32) -> Option<InterfaceParent> {
+    m.interface_parents.get_cloned(target_uid)
+}
+
+/// The container widget uid a group is mounted into, if any.
+pub fn WidgetManager.get_interface_parent_container_uid(m: widgets.WidgetManager, group_id: i32) -> Option<i32> {
+    m.group_to_container_uid.get_cloned(group_id)
+}
+
+/// The same root stacking order used by the overlay renderer (uids).
+pub fn WidgetManager.get_input_roots(mut m: widgets.WidgetManager) -> Vec<i32> {
+    let roots: Vec<i32> = m.get_all_group_roots(m.root_interface)
+    let parents: Vec<InterfaceParent> = m.interface_parents.values()
+    let i: u64 = 0
+    while i < parents.len() {
+        let sub_roots: Vec<i32> = m.get_all_group_roots(parents[i].group)
+        let j: u64 = 0
+        while j < sub_roots.len() {
+            let uid: i32 = sub_roots[j]
+            let separate_hidden: bool = match m.widgets.get_cloned(uid) {
+                .Some(w) => w.render_separately && !m.is_effectively_hidden(uid),
+                .None => false,
+            }
+            if separate_hidden {
+                roots.push(uid)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    roots
+}
+
+// === Script triggers ===
+
+pub fn WidgetManager.collect_listener_nodes(mut m: widgets.WidgetManager) -> Vec<(i32, i32)> {
+    // (uid, group) for every valid listener candidate in every loaded group, DFS.
+    let out: Vec<(i32, i32)> = []
+    let groups: Vec<i32> = m.groups.keys()
+    let g: u64 = 0
+    while g < groups.len() {
+        let group_id: i32 = groups[g]
+        let roots: Vec<i32> = m.get_all_group_roots(group_id)
+        let stack: Vec<i32> = roots.clone()
+        while stack.len() > 0 {
+            let uid: i32 = match try stack.pop() {
+                .Ok(value) => value,
+                .Err(_) => break,
+            }
+            if uid == -1 || !m.widgets.contains(uid) {
+                continue
+            }
+            if m.is_valid_sub_change_listener_node(uid) {
+                out.push((uid, group_id))
+            }
+            let dyn_children: Vec<i32> = m.get_dynamic_children_by_parent(uid)
+            let d: i64 = dyn_children.len().to_i64() - 1
+            while d >= 0 {
+                stack.push(dyn_children[d.to_u64()])
+                d -= 1
+            }
+            let static_children: Vec<i32> = m.get_static_children_by_parent_uid(uid)
+            let s: i64 = static_children.len().to_i64() - 1
+            while s >= 0 {
+                stack.push(static_children[s.to_u64()])
+                s -= 1
+            }
+        }
+        g += 1
+    }
+    out
+}
+
+pub fn WidgetManager.is_valid_sub_change_listener_node(m: widgets.WidgetManager, uid: i32) -> bool {
+    let .Some(widget) = m.widgets.get_cloned(uid) else {
+        return false
+    }
+    if widget.child_index < 0 {
+        return true
+    }
+    let parent_uid: i32 = match widget.id {
+        .Some(id) => id,
+        .None => widget.parent_uid,
+    }
+    if parent_uid < 0 {
+        return false
+    }
+    let .Some(parent) = m.widgets.get_cloned(parent_uid) else {
+        return false
+    }
+    let slot: u64 = widget.child_index.to_u64()
+    slot < parent.children.len() && parent.children[slot] == uid
+}
+
+fn first_script_id(args: Option<Vec<widgets.ScriptArg>>) -> i32 {
+    match args {
+        .Some(list) => {
+            if list.len() == 0 {
+                return 0
+            }
+            match list[0] {
+                .Int(v) => v,
+                .Str(_) => 0,
+                .Undefined => 0,
+            }
+        }
+        .None => 0,
+    }
+}
+
+fn has_runtime_handler(m: widgets.WidgetManager, uid: i32, kind: widgets.WidgetEventType) -> bool {
+    if m.widgets.get_cloned(uid) is .Some(w) {
+        return widgets.WidgetNode.has_event_handler(w, kind)
+    }
+    false
+}
+
+/// Trigger onSubChange handlers on all loaded interfaces.
+pub fn WidgetManager.trigger_on_sub_change(mut app: game.App) needs { host.Log, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    if !app.widget_manager.hooks.runtime_on_sub_change && !app.widget_manager.hooks.cache_on_sub_change {
+        return
+    }
+    let nodes: Vec<(i32, i32)> = app.widget_manager.collect_listener_nodes()
+    let i: u64 = 0
+    while i < nodes.len() {
+        let uid: i32 = nodes[i].0
+        if app.widget_manager.hooks.runtime_on_sub_change && has_runtime_handler(app.widget_manager, uid, widgets.WidgetEventType.OnSubChange) {
+            app.invoke_on_sub_change(uid)
+        } else if app.widget_manager.hooks.cache_on_sub_change {
+            if app.widget_manager.widgets.get_cloned(uid) is .Some(w) {
+                let script_id: i32 = first_script_id(w.on_sub_change.clone())
+                if script_id > 0 {
+                    app.run_cache_script(script_id, uid)
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Run onDialogAbort on every loaded interface.
+pub fn WidgetManager.trigger_on_dialog_abort(mut app: game.App) needs { host.Log, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    if !app.widget_manager.hooks.runtime_on_dialog_abort {
+        return
+    }
+    let nodes: Vec<(i32, i32)> = app.widget_manager.collect_listener_nodes()
+    let i: u64 = 0
+    while i < nodes.len() {
+        let uid: i32 = nodes[i].0
+        let has_cache: bool = match app.widget_manager.widgets.get_cloned(uid) {
+            .Some(w) => w.on_dialog_abort.is_some(),
+            .None => false,
+        }
+        if has_runtime_handler(app.widget_manager, uid, widgets.WidgetEventType.OnDialogAbort) || has_cache {
+            app.invoke_on_dialog_abort(uid)
+        }
+        i += 1
+    }
+}
+
+pub fn WidgetManager.collect_tree_nodes(mut m: widgets.WidgetManager, root_uid: i32) -> Vec<i32> {
+    // DFS pre-order snapshot: node, static children, dynamic children.
+    let out: Vec<i32> = []
+    let stack: Vec<i32> = [root_uid].to_vec()
+    while stack.len() > 0 {
+        let uid: i32 = match try stack.pop() {
+            .Ok(value) => value,
+            .Err(_) => break,
+        }
+        if uid == -1 || !m.widgets.contains(uid) {
+            continue
+        }
+        out.push(uid)
+        let dyn_children: Vec<i32> = m.get_dynamic_children_by_parent(uid)
+        let d: i64 = dyn_children.len().to_i64() - 1
+        while d >= 0 {
+            stack.push(dyn_children[d.to_u64()])
+            d -= 1
+        }
+        let static_children: Vec<i32> = m.get_static_children_by_parent_uid(uid)
+        let s: i64 = static_children.len().to_i64() - 1
+        while s >= 0 {
+            stack.push(static_children[s.to_u64()])
+            s -= 1
+        }
+    }
+    out
+}
+
+/// Trigger onLoad scripts for a widget tree.
+pub fn WidgetManager.trigger_on_load(mut app: game.App, root_uid: i32) needs { host.Log, host.Cache, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    if !app.widget_manager.hooks.cache_on_load && !app.widget_manager.hooks.runtime_on_load {
+        return
+    }
+    let nodes: Vec<i32> = app.widget_manager.collect_tree_nodes(root_uid)
+    let i: u64 = 0
+    while i < nodes.len() {
+        let uid: i32 = nodes[i]
+        if app.widget_manager.hooks.runtime_on_load && has_runtime_handler(app.widget_manager, uid, widgets.WidgetEventType.OnLoad) {
+            app.invoke_on_load(uid)
+        } else if app.widget_manager.hooks.cache_on_load {
+            if app.widget_manager.widgets.get_cloned(uid) is .Some(w) {
+                let script_id: i32 = first_script_id(w.on_load.clone())
+                if script_id > 0 {
+                    app.run_cache_script(script_id, uid)
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn WidgetManager.invoke_resize(mut app: game.App, uid: i32) needs { host.Log, host.Cache, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    // Runtime handler (IF_SETONRESIZE) takes precedence over the cache handler.
+    if app.widget_manager.widgets.get_cloned(uid) is .Some(w) {
+        if widgets.WidgetNode.get_event_handler(w.clone(), widgets.WidgetEventType.OnResize) is .Some(handler) {
+            if handler.script_id > 0 {
+                if app.widget_manager.hooks.runtime_on_resize {
+                    app.invoke_on_resize(uid)
+                }
+                return
+            }
+        }
+        let script_id: i32 = first_script_id(w.on_resize.clone())
+        if script_id != 0 && app.widget_manager.hooks.cache_on_resize {
+            app.run_cache_script(script_id, uid)
+        }
+    }
+}
+
+/// Trigger onResize scripts for all loaded widgets (root interface and mounts).
+pub fn WidgetManager.trigger_resize(mut app: game.App) needs { host.Log, host.Cache, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    if !app.widget_manager.hooks.cache_on_resize && !app.widget_manager.hooks.runtime_on_resize {
+        return
+    }
+    if app.widget_manager.root_interface == -1 {
+        return
+    }
+    if !app.widget_manager.groups.contains(app.widget_manager.root_interface) {
+        return
+    }
+    let roots: Vec<i32> = app.widget_manager.get_all_group_roots(app.widget_manager.root_interface)
+    let r: u64 = 0
+    while r < roots.len() {
+        let nodes: Vec<i32> = app.widget_manager.collect_tree_nodes(roots[r])
+        let i: u64 = 0
+        while i < nodes.len() {
+            widgets.WidgetManager.invoke_resize(mut app, nodes[i])
+            i += 1
+        }
+        r += 1
+    }
+    let parents: Vec<InterfaceParent> = app.widget_manager.interface_parents.values()
+    let p: u64 = 0
+    while p < parents.len() {
+        let sub_roots: Vec<i32> = app.widget_manager.get_all_group_roots(parents[p].group)
+        let s: u64 = 0
+        while s < sub_roots.len() {
+            let nodes: Vec<i32> = app.widget_manager.collect_tree_nodes(sub_roots[s])
+            let i: u64 = 0
+            while i < nodes.len() {
+                widgets.WidgetManager.invoke_resize(mut app, nodes[i])
+                i += 1
+            }
+            s += 1
+        }
+        p += 1
+    }
+}
+
+/// Trigger onResize scripts for a widget tree.
+pub fn WidgetManager.trigger_on_resize(mut app: game.App, root_uid: i32) needs { host.Log, host.Cache, host.Clock, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, gl.Gl, host.Timer } {
+    if !app.widget_manager.hooks.cache_on_resize && !app.widget_manager.hooks.runtime_on_resize {
+        return
+    }
+    let nodes: Vec<i32> = app.widget_manager.collect_tree_nodes(root_uid)
+    let i: u64 = 0
+    while i < nodes.len() {
+        widgets.WidgetManager.invoke_resize(mut app, nodes[i])
+        i += 1
+    }
+}
+
+// === Minimap state ===
+
+/// Apply OSRS `minimap_state` (varbit 6719), clamped to 0..7.
+pub fn WidgetManager.set_minimap_state(mut m: widgets.WidgetManager, state: i32) {
+    let next: i32 = {
+        let clamped: i32 = if state < 0 { 0 } else if state > 7 { 7 } else { state }
+        clamped
+    }
+    if next == m.minimap_state {
+        return
+    }
+    m.minimap_state = next
+    // Repaint the whole frame so a hidden map or compass cannot leave pixels behind.
+    m.invalidate_all()
+}
+
+/// The map is drawn for every state except 2 and 5.
+pub fn WidgetManager.is_minimap_map_visible(m: widgets.WidgetManager) -> bool {
+    m.minimap_state != 2 && m.minimap_state != 5
+}
+
+/// The compass is drawn only while the state is below 3.
+pub fn WidgetManager.is_minimap_compass_visible(m: widgets.WidgetManager) -> bool {
+    m.minimap_state < 3
+}
+
+/// Only states 0 and 3 accept click-to-walk on the map.
+pub fn WidgetManager.is_minimap_clickable(m: widgets.WidgetManager) -> bool {
+    m.minimap_state == 0 || m.minimap_state == 3
+}
+
+/// Update the compass widget's spriteAngle from the camera yaw (OSRS units 0-2048).
+pub fn WidgetManager.update_compass_angle(mut m: widgets.WidgetManager, camera_yaw: i32) {
+    let compass_uid: i32 = m.compass_widget_uid
+    if compass_uid == -1 || !m.is_minimap_compass_visible() {
+        return
+    }
+    // Convert yaw (0-2048) to spriteAngle (0-65536): multiply by 32, negate rotation.
+    let sprite_angle: i32 = js.ushr(js.imul(-camera_yaw, 32), 0) & 0xffff
+    let current: i32 = match m.widgets.get_cloned(compass_uid) {
+        .Some(w) => w.sprite_angle ?? 0,
+        .None => 0,
+    }
+    if current != sprite_angle {
+        if m.widgets.get_cloned(compass_uid) is .Some(w) {
+            let updated: widgets.WidgetNode = w
+            updated.sprite_angle = .Some(sprite_angle)
+            m.widgets.replace(compass_uid, move updated)
+        }
+        m.invalidate_widget_rect(compass_uid)
+    }
+}
+
+/// Redraws the minimap's own rectangle while it is on screen. With a signature, an
+/// unchanged minimap is only redrawn every `refresh_ms`; a dots-only change waits
+/// until `dots_ms` after the last redraw.
+pub fn WidgetManager.update_minimap(
+    mut m: widgets.WidgetManager,
+    signature: Option<f64>,
+    now_ms: f64,
+    refresh_ms: i32,
+    dots: f64,
+    dots_ms: i32,
+) {
+    let minimap_uid: i32 = m.minimap_widget_uid
+    if minimap_uid == -1 || !m.is_minimap_mapVisible_pub() || m.is_effectively_hidden(minimap_uid) {
+        m.last_minimap_widget_uid = -1
+        return
+    }
+    if signature is .Some(sig) {
+        if m.last_minimap_signature == .Some(sig) && minimap_uid == m.last_minimap_widget_uid {
+            if m.last_minimap_redraw_ms is .Some(last) {
+                let wait: i32 = if dots == m.last_minimap_dots { refresh_ms } else { dots_ms }
+                if now_ms - last < wait.to_f64() {
+                    return
+                }
+            }
+        }
+    }
+    m.last_minimap_signature = signature.clone()
+    m.last_minimap_dots = dots
+    m.last_minimap_widget_uid = minimap_uid
+    m.last_minimap_redraw_ms = .Some(now_ms)
+    m.invalidate_widget_rect(minimap_uid)
+}
+
+pub fn WidgetManager.is_minimap_mapVisible_pub(m: widgets.WidgetManager) -> bool {
+    m.is_minimap_map_visible()
+}

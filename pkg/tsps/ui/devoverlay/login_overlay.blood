@@ -1,0 +1,559 @@
+namespace ui.devoverlay
+
+/// Login screen overlay: renders the OSRS title/login screen when not logged in, as a cached
+/// UI texture plus a separate fire-animation texture. The original drove everything from
+/// `update` through the client's login renderer/state/input; the overlay trait's `update`
+/// carries no client and no services, so the overlay owns the login renderer and state
+/// (handed in at construction), takes input/UI-metric snapshots through the setters, and does
+/// the layout/redraw/upload work in `draw` (the same frame the original's update ran in). The
+/// map-editor preview branches are dropped with the editor.
+pub struct LoginOverlay {
+    pub login_renderer: game.login.LoginRenderer,
+    pub login_state: game.login.LoginState,
+    pub game_state: game.login.GameState = .Loading,
+    /// Input snapshot from the wiring (the original's input manager mouse/scroll fields).
+    pub mouse_x: f64 = 0.0,
+    pub mouse_y: f64 = 0.0,
+    pub touch_scrolling: bool = false,
+    pub touch_scroll_velocity_y: f64 = 0.0,
+    pub mobile_login_input_active: bool = false,
+    /// CSS size of the host canvas (0 = unknown: fall back to the buffer size), and the
+    /// renderer's UI metrics snapshot, as `getUiRenderMetrics` reported them.
+    pub css_width: f64 = 0.0,
+    pub css_height: f64 = 0.0,
+    pub has_ui_metrics: bool = false,
+    pub metrics_layout_w: f64 = 0.0,
+    pub metrics_layout_h: f64 = 0.0,
+    pub metrics_scale_x: f64 = 1.0,
+    pub metrics_scale_y: f64 = 1.0,
+    priv ui_program: Option<picogl.Program> = .None,
+    priv fire_program: Option<picogl.Program> = .None,
+    priv ui_draw_call: Option<picogl.DrawCall> = .None,
+    priv fire_draw_call: Option<picogl.DrawCall> = .None,
+    priv vertex_array: Option<picogl.VertexArray> = .None,
+    priv positions: Option<picogl.VertexBuffer> = .None,
+    priv uvs: Option<picogl.VertexBuffer> = .None,
+    priv fire_vertex_array: Option<picogl.VertexArray> = .None,
+    priv fire_positions: Option<picogl.VertexBuffer> = .None,
+    priv fire_uvs: Option<picogl.VertexBuffer> = .None,
+    priv ui_texture: Option<picogl.Texture> = .None,
+    priv fire_texture: Option<picogl.Texture> = .None,
+    priv in_game_canvas: u32 = 0,
+    priv in_game_w: i32 = 0,
+    priv in_game_h: i32 = 0,
+    priv uploaded_fire_canvas: u32 = 0,
+    priv uploaded_fire_frame: i32 = -1,
+    priv width: i32 = 765,
+    priv height: i32 = 503,
+    priv ui_texture_width: i32 = 0,
+    priv ui_texture_height: i32 = 0,
+    priv layout_width: f64 = 765.0,
+    priv layout_height: f64 = 503.0,
+    priv device_scale_x: f64 = 1.0,
+    priv device_scale_y: f64 = 1.0,
+    priv uv_max_u: f64 = 1.0,
+    priv uv_max_v: f64 = 1.0,
+    priv last_state_hash: str = "",
+    priv last_hovered_world_index: i32 = -1,
+    priv last_hovered_server_index: i32 = -1,
+    priv ui_needs_redraw: bool = true,
+    priv resolution_w: i32 = 765,
+    priv resolution_h: i32 = 503
+}
+
+pub fn LoginOverlay.new(login_renderer: game.login.LoginRenderer, login_state: game.login.LoginState) -> LoginOverlay {
+    LoginOverlay { login_renderer: login_renderer.clone(), login_state: login_state.clone() }
+}
+
+/// Set the current game state. When not logged in, the overlay renders.
+pub fn LoginOverlay.set_game_state(mut o: LoginOverlay, state: game.login.GameState) {
+    if o.game_state != state {
+        o.game_state = state
+        o.ui_needs_redraw = true
+    }
+}
+
+/// Records the renderer's UI metrics (layout size and DPR-snapped render scales) for the
+/// next draw, as `renderer.getUiRenderMetrics` reported them.
+pub fn LoginOverlay.set_ui_metrics(mut o: LoginOverlay, layout_w: f64, layout_h: f64, scale_x: f64, scale_y: f64) {
+    o.has_ui_metrics = true
+    o.metrics_layout_w = layout_w
+    o.metrics_layout_h = layout_h
+    o.metrics_scale_x = scale_x
+    o.metrics_scale_y = scale_y
+}
+
+pub fn LoginOverlay.sync_uvs(mut o: LoginOverlay, mut app: picogl.App, u1: f64, v1: f64) needs { gl.Gl } {
+    if o.uvs.is_none() { return }
+    let du = u1 - o.uv_max_u
+    let dv = v1 - o.uv_max_v
+    let adu = if du < 0.0 { -du } else { du }
+    let adv = if dv < 0.0 { -dv } else { dv }
+    if adu < 0.000001 && adv < 0.000001 { return }
+    o.uv_max_u = u1
+    o.uv_max_v = v1
+    let data: Vec<f32> = [0.0f32, v1.to_f32(), u1.to_f32(), v1.to_f32(), u1.to_f32(), 0.0f32, 0.0f32, v1.to_f32(), u1.to_f32(), 0.0f32, 0.0f32, 0.0f32]
+    match o.uvs {
+        .Some(vb) => {
+            let vb = vb
+            vb.data(mut app.state, 0, .F32(data))
+        }
+        .None => {}
+    }
+}
+
+fn read_canvas_pixels(canvas: u32, w: i32, h: i32) -> Vec<u8> needs { host.Canvas2d } {
+    let pixels: Vec<u8> = Vec.filled((w.to_u64() * h.to_u64() * 4u64), 0u8)
+    host.Canvas2d.get_image_data(canvas, 0, 0, w, h, mut pixels)
+    pixels
+}
+
+pub fn LoginOverlay.update_ui_texture(mut o: LoginOverlay, mut app: picogl.App, canvas: u32, width: i32, height: i32) needs { gl.Gl, host.Canvas2d } {
+    if o.ui_texture_width != width || o.ui_texture_height != height {
+        match o.ui_texture {
+            .Some(tex) => { let tex = tex; tex.delete(mut app.state) }
+            .None => {}
+        }
+        let pixels = read_canvas_pixels(canvas, width, height)
+        let tex = app.create_texture_2d(.U8(move pixels), width, height, picogl.TextureOptions {
+            flip_y: false,
+            min_filter: .Some(gl.NEAREST),
+            mag_filter: .Some(gl.NEAREST)
+        })
+        o.ui_texture = .Some(tex.clone())
+        o.ui_texture_width = width
+        o.ui_texture_height = height
+        let va = match o.vertex_array.clone() {
+            .Some(v) => v,
+            .None => return
+        }
+        match o.ui_program {
+            .Some(prog) => {
+                let dc = app.create_draw_call(prog, va, true)
+                dc.texture(prog, "uTexture", tex)
+                o.ui_draw_call = .Some(dc)
+            }
+            .None => {}
+        }
+    } else {
+        match o.ui_texture {
+            .Some(tex) => {
+                let tex = tex
+                let pixels = read_canvas_pixels(canvas, width, height)
+                tex.data_one(mut app.state, .U8(move pixels))
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn LoginOverlay.update_fire_texture(mut o: LoginOverlay, mut app: picogl.App, canvas: u32, width: i32, height: i32) needs { gl.Gl, host.Canvas2d } {
+    match o.fire_texture {
+        .Some(tex) => {
+            let tex = tex
+            let pixels = read_canvas_pixels(canvas, width, height)
+            tex.data_one(mut app.state, .U8(move pixels))
+        }
+        .None => {
+            let pixels = read_canvas_pixels(canvas, width, height)
+            let tex = app.create_texture_2d(.U8(move pixels), width, height, picogl.TextureOptions {
+                flip_y: false,
+                min_filter: .Some(gl.NEAREST),
+                mag_filter: .Some(gl.NEAREST)
+            })
+            let va = match o.fire_vertex_array.clone() {
+                .Some(v) => v,
+                .None => return
+            }
+            match o.fire_program {
+                .Some(prog) => {
+                    let dc = app.create_draw_call(prog, va, true)
+                    dc.texture(prog, "uTexture", tex)
+                    o.fire_draw_call = .Some(dc)
+                }
+                .None => {}
+            }
+            o.fire_texture = .Some(tex)
+        }
+    }
+}
+
+pub fn LoginOverlay.hide_in_game_server_list_canvas(mut o: LoginOverlay) needs { host.Canvas2d } {
+    if o.in_game_canvas != 0 {
+        host.Canvas2d.set_visible(o.in_game_canvas, false)
+    }
+}
+
+pub fn LoginOverlay.draw_in_game_server_list(mut o: LoginOverlay, layout_w: i32, layout_h: i32, surface_w: i32, surface_h: i32) needs { host.Canvas2d, host.Cache, host.Dom } {
+    o.login_renderer.update_layout(layout_w, layout_h)
+    if o.in_game_canvas == 0 {
+        o.in_game_canvas = host.Canvas2d.create(surface_w, surface_h)
+        host.Canvas2d.attach(o.in_game_canvas)
+        o.in_game_w = surface_w
+        o.in_game_h = surface_h
+    } else if o.in_game_w != surface_w || o.in_game_h != surface_h {
+        host.Canvas2d.resize(o.in_game_canvas, surface_w, surface_h)
+        o.in_game_w = surface_w
+        o.in_game_h = surface_h
+    }
+    host.Canvas2d.set_visible(o.in_game_canvas, true)
+    host.Canvas2d.clear_rect(o.in_game_canvas, 0.0, 0.0, surface_w.to_f64(), surface_h.to_f64())
+    game.login.renderer.render.draw_server_list_overlay(mut o.login_renderer, o.in_game_canvas, o.login_state)
+}
+
+pub fn LoginOverlay.init(mut o: LoginOverlay, mut app: picogl.App, _scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        let ui_vert_src: str = """
+#version 300 es
+in vec2 aPosition;
+in vec2 aUV;
+out vec2 vUV;
+void main() {
+gl_Position = vec4(aPosition, 0.0, 1.0);
+vUV = aUV;
+}
+"""
+        let ui_frag_src: str = """
+#version 300 es
+precision highp float;
+in vec2 vUV;
+out vec4 fragColor;
+uniform sampler2D uTexture;
+void main() {
+fragColor = texture(uTexture, vUV);
+}
+"""
+        let attribs: Vec<picogl.AttribLocation> = [
+            picogl.AttribLocation { name: "aPosition", index: 0 },
+            picogl.AttribLocation { name: "aUV", index: 1 }
+        ]
+        let ui_program = app.create_program(ui_vert_src, ui_frag_src, attribs.clone())
+        let fire_vert_src: str = """
+#version 300 es
+in vec2 aPosition;
+in vec2 aUV;
+out vec2 vUV;
+uniform vec4 uFireRect;
+void main() {
+vec2 pos = aPosition * 0.5 + 0.5;
+pos = pos * uFireRect.zw + uFireRect.xy;
+pos = pos * 2.0 - 1.0;
+gl_Position = vec4(pos, 0.0, 1.0);
+vUV = aUV;
+}
+"""
+        let fire_frag_src: str = """
+#version 300 es
+precision highp float;
+in vec2 vUV;
+out vec4 fragColor;
+uniform sampler2D uTexture;
+void main() {
+vec4 color = texture(uTexture, vUV);
+fragColor = color;
+}
+"""
+        let fire_program = app.create_program(fire_vert_src, fire_frag_src, attribs)
+        let positions_data: Vec<f32> = [-1.0f32, -1.0f32, 1.0f32, -1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, -1.0f32, 1.0f32]
+        let uvs_data: Vec<f32> = [0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let positions = app.create_vertex_buffer(gl.FLOAT, 2, .F32(positions_data.clone()), gl.STATIC_DRAW)
+        let uvs = app.create_vertex_buffer(gl.FLOAT, 2, .F32(uvs_data.clone()), gl.DYNAMIC_DRAW)
+        let vertex_array = app.create_vertex_array()
+        vertex_array.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+        vertex_array.vertex_attribute_buffer(mut app.state, 1, uvs, picogl.AttribOptions {})
+        let fire_positions = app.create_vertex_buffer(gl.FLOAT, 2, .F32(positions_data), gl.STATIC_DRAW)
+        let fire_uvs = app.create_vertex_buffer(gl.FLOAT, 2, .F32(uvs_data), gl.STATIC_DRAW)
+        let fire_vertex_array = app.create_vertex_array()
+        fire_vertex_array.vertex_attribute_buffer(mut app.state, 0, fire_positions, picogl.AttribOptions {})
+        fire_vertex_array.vertex_attribute_buffer(mut app.state, 1, fire_uvs, picogl.AttribOptions {})
+        o.ui_program = .Some(ui_program)
+        o.fire_program = .Some(fire_program)
+        o.positions = .Some(positions)
+        o.uvs = .Some(uvs)
+        o.vertex_array = .Some(vertex_array)
+        o.fire_positions = .Some(fire_positions)
+        o.fire_uvs = .Some(fire_uvs)
+        o.fire_vertex_array = .Some(fire_vertex_array)
+    }
+
+impl ui.devoverlay.Overlay for LoginOverlay {
+    fn update(mut o: LoginOverlay, args: OverlayUpdateArgs) {
+        o.resolution_w = args.resolution.width
+        o.resolution_h = args.resolution.height
+    }
+
+}
+
+pub fn LoginOverlay.draw(mut o: LoginOverlay, mut app: picogl.App, mut game_app: game.App, mut _renderer: render.WebGLOsrsRenderer, phase: RenderPhase, _clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Random } {
+    o.login_renderer.text_templates = game_app.text_templates.duplicate()
+        match phase {
+            .PostPresent => {}
+            _ => return
+        }
+        let gs = o.game_state.value()
+        let width = o.resolution_w
+        let height = o.resolution_h
+        if o.width != width || o.height != height {
+            o.width = width
+            o.height = height
+            o.ui_needs_redraw = true
+        }
+        let in_game_server_list = gs == 30 && o.login_state.server_list_open
+        if !in_game_server_list {
+            o.hide_in_game_server_list_canvas()
+        }
+        if (gs == 30 && !in_game_server_list) || gs == 25 || gs == 40 || gs == 45 {
+            return
+        }
+        let render_layout_w: f64 = if o.has_ui_metrics {
+            o.metrics_layout_w
+        } else {
+            let raw_css_w: f64 = if o.css_width.is_finite() && o.css_width > 0.0 { o.css_width } else { width.to_f64() }
+            let lw = raw_css_w.round()
+            if lw > 1.0 { lw } else { 1.0 }
+        }
+        let render_layout_h: f64 = if o.has_ui_metrics {
+            o.metrics_layout_h
+        } else {
+            let raw_css_h: f64 = if o.css_height.is_finite() && o.css_height > 0.0 { o.css_height } else { height.to_f64() }
+            let lh = raw_css_h.round()
+            if lh > 1.0 { lh } else { 1.0 }
+        }
+        if o.has_ui_metrics {
+            o.device_scale_x = o.metrics_scale_x
+            o.device_scale_y = o.metrics_scale_y
+        } else {
+            o.device_scale_x = width.to_f64() / render_layout_w
+            o.device_scale_y = height.to_f64() / render_layout_h
+        }
+        o.layout_width = render_layout_w
+        o.layout_height = render_layout_h
+        let u1: f64 = {
+            let v = width.to_f64() / (render_layout_w * o.device_scale_x)
+            if v < 1.0 { v } else { 1.0 }
+        }
+        let v1: f64 = {
+            let v = height.to_f64() / (render_layout_h * o.device_scale_y)
+            if v < 1.0 { v } else { 1.0 }
+        }
+        o.sync_uvs(mut app, u1, v1)
+        let keyboard_focused = o.mobile_login_input_active
+        o.login_renderer.sync_mobile_viewport_state(o.login_state, keyboard_focused)
+        let lw_i = js.to_int32(render_layout_w)
+        let lh_i = js.to_int32(render_layout_h)
+        o.login_renderer.update_layout(lw_i, lh_i)
+        o.login_renderer.set_mouse_position(o.mouse_x, o.mouse_y)
+        if o.login_state.world_select_open && o.login_renderer.layout_config.world_select_list_mode {
+            if o.touch_scrolling {
+                o.login_state.mobile_world_select_scroll_offset -= o.touch_scroll_velocity_y
+                o.login_state.mobile_world_select_scroll_velocity = -o.touch_scroll_velocity_y
+                o.ui_needs_redraw = true
+            } else if abs_f64(o.login_state.mobile_world_select_scroll_velocity) > 0.5 {
+                o.ui_needs_redraw = true
+            }
+        }
+        let pending_ui_canvas: u32 = 0
+        let pending_fire_canvas: u32 = 0
+        if in_game_server_list {
+            o.login_state.hovered_server_index = o.login_renderer.compute_hovered_server_index(o.login_state)
+            o.draw_in_game_server_list(lw_i, lh_i, width, height)
+            return
+        }
+        o.login_renderer.update_layout(lw_i, lh_i)
+        o.login_renderer.update_extension_hover(mut o.login_state)
+        let hovered_world_index: i32 = if o.login_state.world_select_open {
+            o.login_renderer.compute_hovered_world_index(o.login_state, width, height)
+        } else { -1 }
+        let hovered_server_index: i32 = if o.login_state.server_list_open {
+            o.login_renderer.compute_hovered_server_index(o.login_state)
+        } else { -1 }
+        o.login_state.hovered_server_index = hovered_server_index
+        let hover_changed = hovered_world_index != o.last_hovered_world_index || hovered_server_index != o.last_hovered_server_index
+        let state_hash = game.login.renderer.render.compute_title_state_hash(o.login_renderer, o.login_state, o.game_state, width, height, lw_i, lh_i, true)
+        let state_changed = state_hash != o.last_state_hash
+        let hover_only_change = hover_changed && !state_changed && o.login_state.world_select_open
+        if state_changed || hover_changed {
+            o.ui_needs_redraw = true
+        }
+        o.last_state_hash = state_hash
+        o.last_hovered_world_index = hovered_world_index
+        o.last_hovered_server_index = hovered_server_index
+        let is_login_screen_with_fire = gs >= 10
+        if o.ui_needs_redraw || gs == 0 || gs == -1 {
+            if gs == -1 {
+                o.login_renderer.draw_download(mut o.login_state, lw_i, lh_i, .Some(lw_i), .Some(lh_i))
+            } else if gs == 0 {
+                o.login_renderer.draw_initial(mut o.login_state, lw_i, lh_i, .Some(lw_i), .Some(lh_i))
+            } else {
+                o.login_renderer.draw_title(mut o.login_state, o.game_state, lw_i, lh_i, true, hover_only_change, .Some(lw_i), .Some(lh_i))
+            }
+            pending_ui_canvas = o.login_renderer.get_canvas(lw_i, lh_i)
+            o.ui_needs_redraw = false
+        }
+        if is_login_screen_with_fire && o.login_renderer.show_login_flames && !o.login_state.world_select_open {
+        let taken = move o.login_renderer.login_screen_runes_animation
+        match move taken {
+            .Some(anim) => {
+                let a2 = anim.into_inner()
+                let fire_canvas = a2.update_and_get_canvas()
+                let fire_frame = a2.frame_id()
+                o.login_renderer.login_screen_runes_animation = .Some(Box.new(move a2))
+                if fire_canvas != 0u32 && (fire_canvas != o.uploaded_fire_canvas || fire_frame != o.uploaded_fire_frame) {
+                    pending_fire_canvas = fire_canvas
+                    o.uploaded_fire_frame = fire_frame
+                }
+            }
+            .None => {
+                o.login_renderer.login_screen_runes_animation = .None
+            }
+        }
+        }
+        if pending_ui_canvas != 0 {
+            o.update_ui_texture(mut app, pending_ui_canvas, lw_i, lh_i)
+        }
+        gl.Gl.disable(gl.DEPTH_TEST)
+        let ui_ready = o.ui_draw_call.is_some() && o.ui_texture.is_some()
+        if ui_ready {
+            gl.Gl.disable(gl.BLEND)
+            let taken_dc = move o.ui_draw_call
+            match move taken_dc {
+                .Some(dc) => {
+                    match o.ui_program {
+                        .Some(prog) => {
+                            let prog2 = prog.clone()
+                            let va = match o.vertex_array.clone() {
+                                .Some(v) => v,
+                                .None => {
+                                    o.ui_draw_call = .Some(move dc)
+                                    return
+                                }
+                            }
+                            dc.draw(mut app.state, mut prog2, va, true)
+                        }
+                        .None => {}
+                    }
+                    o.ui_draw_call = .Some(move dc)
+                }
+                .None => {
+                    o.ui_draw_call = .None
+                }
+            }
+        }
+        let fire_anim_available = o.login_renderer.login_screen_runes_animation.is_some()
+        let show_fire = gs >= 10 || (gs == 0 && fire_anim_available)
+        if pending_fire_canvas != 0 {
+            let fw = host.Canvas2d.width(pending_fire_canvas)
+            let fh = host.Canvas2d.height(pending_fire_canvas)
+            o.update_fire_texture(mut app, pending_fire_canvas, fw, fh)
+            o.uploaded_fire_canvas = pending_fire_canvas
+        }
+        if show_fire && o.login_renderer.show_login_flames && !o.login_state.world_select_open && o.fire_draw_call.is_some() && o.fire_texture.is_some() {
+            gl.Gl.enable(gl.BLEND)
+            gl.Gl.blend_func(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+            let (fire_left0, fire_right0, fire_y0, fire_scale) = o.login_renderer.get_fire_positions()
+            let layout_scale_x = o.device_scale_x
+            let layout_scale_y = o.device_scale_y
+            let fire_pixel_w = 128.0 * fire_scale * layout_scale_x
+            let fire_pixel_h = 264.0 * fire_scale * layout_scale_y
+            let fire_left_x = fire_left0 * layout_scale_x
+            let fire_right_x = fire_right0 * layout_scale_x
+            let fire_y = fire_y0 * layout_scale_y
+            let fire_w = fire_pixel_w / width.to_f64()
+            let fire_h = fire_pixel_h / height.to_f64()
+            match std.mem.take(mut o.fire_program) {
+                .Some(prog) => {
+                    let prog = prog
+                    let taken_dc = move o.fire_draw_call
+                    match move taken_dc {
+                        .Some(dc) => {
+                            match o.fire_vertex_array.clone() {
+                                .Some(va) => {
+                                    dc.uniform_f32s("uFireRect", [((fire_left_x / width.to_f64())).to_f32(), (1.0 - (fire_y + fire_pixel_h) / height.to_f64()).to_f32(), fire_w.to_f32(), fire_h.to_f32()])
+                                    dc.draw(mut app.state, mut prog, va.clone(), true)
+                                    dc.uniform_f32s("uFireRect", [((fire_right_x / width.to_f64())).to_f32(), (1.0 - (fire_y + fire_pixel_h) / height.to_f64()).to_f32(), fire_w.to_f32(), fire_h.to_f32()])
+                                    dc.draw(mut app.state, mut prog, va, true)
+                                    o.fire_draw_call = .Some(move dc)
+                                    o.fire_program = .Some(prog)
+                                }
+                                .None => {
+                                    o.fire_draw_call = .Some(move dc)
+                                    o.fire_program = .Some(prog)
+                                    return
+                                }
+                            }
+                        }
+                        .None => {
+                            o.fire_draw_call = .None
+                            o.fire_program = .Some(prog)
+                        }
+                    }
+                }
+                .None => {}
+            }
+            gl.Gl.disable(gl.BLEND)
+        }
+        gl.Gl.enable(gl.DEPTH_TEST)
+    }
+
+pub fn LoginOverlay.dispose(mut o: LoginOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        if o.in_game_canvas != 0 {
+            host.Canvas2d.detach(o.in_game_canvas)
+            o.in_game_canvas = 0
+        }
+        match o.ui_texture {
+            .Some(tex) => { let tex = tex; tex.delete(mut app.state) }
+            .None => {}
+        }
+        match o.fire_texture {
+            .Some(tex) => { let tex = tex; tex.delete(mut app.state) }
+            .None => {}
+        }
+        match o.vertex_array {
+            .Some(va) => { let va = va; va.delete(mut app.state) }
+            .None => {}
+        }
+        match o.fire_vertex_array {
+            .Some(va) => { let va = va; va.delete(mut app.state) }
+            .None => {}
+        }
+        match o.positions {
+            .Some(vb) => { let vb = vb; vb.delete() }
+            .None => {}
+        }
+        match o.uvs {
+            .Some(vb) => { let vb = vb; vb.delete() }
+            .None => {}
+        }
+        match o.fire_positions {
+            .Some(vb) => { let vb = vb; vb.delete() }
+            .None => {}
+        }
+        match o.fire_uvs {
+            .Some(vb) => { let vb = vb; vb.delete() }
+            .None => {}
+        }
+        match o.ui_program {
+            .Some(prog) => { let prog2 = prog.clone(); prog2.delete(mut app.state) }
+            .None => {}
+        }
+        match o.fire_program {
+            .Some(prog) => { let prog2 = prog.clone(); prog2.delete(mut app.state) }
+            .None => {}
+        }
+        o.uploaded_fire_canvas = 0
+        o.ui_draw_call = .None
+        o.fire_draw_call = .None
+        o.ui_texture = .None
+        o.fire_texture = .None
+        o.vertex_array = .None
+        o.fire_vertex_array = .None
+        o.positions = .None
+        o.uvs = .None
+        o.fire_positions = .None
+        o.fire_uvs = .None
+        o.ui_program = .None
+        o.fire_program = .None
+    }
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}

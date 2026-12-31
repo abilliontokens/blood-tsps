@@ -1,0 +1,367 @@
+namespace game
+
+// OsrsClient server inventory handlers (player inventory 93, bank 95,
+// collection log 620, shop 516, trade 90/32858), the trade-widget rebuild,
+// item examine, and the inventory slot gestures.
+
+fn inventory_slot_index(slot: i32) -> i32 {
+    std.num.clamp(slot, 0, rs.inventory.INVENTORY_SLOT_COUNT - 1)
+}
+
+@overflow(wrap)
+pub fn App.handle_inventory_server_update(mut app: game.App, update: network.server_connection.types.InventoryServerUpdate) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    app.inventory_seeded_from_server = true
+    match update {
+        .Snapshot { slots } => {
+            let entries: Vec<rs.inventory.InventorySlotInput> = Vec.with_capacity(slots.len())
+            for slot in slots.view_of() {
+                entries.push(rs.inventory.InventorySlotInput {
+                    slot: inventory_slot_index(slot.slot),
+                    item_id: slot.item_id,
+                    quantity: .Some(slot.quantity),
+                })
+            }
+            // Inventory dragging is predicted locally. A server snapshot that
+            // matches any queued prediction is an acknowledgement, not a new
+            // UI state. Keep the newest local prediction on screen when
+            // several moves are in flight, and avoid rerunning inv-transmit
+            // scripts for an identical echo.
+            if !app.pending_inventory_move_predictions.is_empty() {
+                let signature = app.inventory.snapshot_signature_of(entries.view_of())
+                let acknowledged: Option<u64> = .None
+                let stale_pre_move = false
+                let i: u64 = 0
+                for prediction in app.pending_inventory_move_predictions.view_of() {
+                    // A snapshot queued before the move packet can arrive
+                    // after the local prediction. Recognize that pre-move
+                    // state and leave the prediction visible while the
+                    // server processes the already-sent move.
+                    if prediction.after == signature {
+                        acknowledged = .Some(i)
+                        break
+                    }
+                    if prediction.before == signature { stale_pre_move = true }
+                    i += 1
+                }
+                if acknowledged is .Some(at) {
+                    let kept: Vec<game.InventoryMovePrediction> = []
+                    let j: u64 = 0
+                    while j < app.pending_inventory_move_predictions.len() {
+                        if j > at { kept.push(app.pending_inventory_move_predictions[j].clone()) }
+                        j += 1
+                    }
+                    app.pending_inventory_move_predictions = kept
+                    return
+                }
+                if stale_pre_move { return }
+                // The server disagrees with every prediction (or agrees with
+                // the current state): drop the prediction history.
+                let identical = app.inventory.matches_snapshot(entries.view_of())
+                app.pending_inventory_move_predictions.clear()
+                if identical { return }
+            }
+            // Selection is client-only: preserve the current selection iff
+            // the item still exists in the incoming snapshot.
+            let selected: Option<i32> = .None
+            let prev_sel = app.inventory.get_selected_slot()
+            if prev_sel is .Some(sel) {
+                if sel >= 0 && sel.to_u64() < entries.len() && entries[sel.to_u64()].item_id >= 0 {
+                    selected = .Some(sel)
+                }
+            }
+            app.inventory.set_snapshot(entries.view_of(), selected)
+        },
+        .Slot { slot } => {
+            let index = inventory_slot_index(slot.slot)
+            if !app.pending_inventory_move_predictions.is_empty() {
+                if app.inventory.matches_slot(index, slot.item_id, slot.quantity) { return }
+                app.pending_inventory_move_predictions.clear()
+            }
+            match try app.inventory.set_slot(index, slot.item_id, slot.quantity) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        },
+    }
+    // Handlers fire during processWidgetTransmits().
+    game.TransmitCycles.mark_inv_transmit(mut app.transmit_cycles, .Some(93))
+    app.rebuild_trade_inventory_widget()
+}
+
+/// Bank container updates populate bank inventory 95 so CS2
+/// inv_getobj(bank, slot)/inv_getnum(bank, slot) work; bank scripts index
+/// slots 0..1409.
+pub fn App.handle_bank_server_update(mut app: game.App, update: network.server_connection.types.BankServerUpdate) needs { host.Cache, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    match update {
+        .Snapshot { slots } => {
+            let entries: Vec<rs.inventory.InventorySlotInput> = Vec.with_capacity(slots.len())
+            for slot in slots.view_of() {
+                entries.push(rs.inventory.InventorySlotInput {
+                    slot: std.num.clamp(slot.slot, 0, 1409),
+                    item_id: slot.item_id,
+                    quantity: .Some(slot.quantity),
+                })
+            }
+            app.bank_inventory.set_snapshot(entries.view_of(), .None)
+        },
+        .Slot { slot } => {
+            match try app.bank_inventory.set_slot(std.num.clamp(slot.slot, 0, 1409), slot.item_id, slot.quantity) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        },
+    }
+    app.server_sent_inventory_ids.insert(95)
+    game.TransmitCycles.mark_inv_transmit(mut app.transmit_cycles, .Some(95))
+    if app.widget_manager.root_interface == 12 || app.widget_manager.get_interface_parent_container_uid(12).is_some() {
+        app.trigger_inv_transmit_for_group(12)
+    }
+}
+
+/// Collection log updates populate collection_transmit inventory 620.
+pub fn App.handle_collection_log_server_update(mut app: game.App, update: network.server_connection.types.CollectionLogServerPayload) {
+    app.collection_inventory.clear()
+    for slot in update.slots.view_of() {
+        match try app.collection_inventory.set_slot(std.num.clamp(slot.slot, 0, 2047), slot.item_id, slot.quantity) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    game.TransmitCycles.mark_inv_transmit(mut app.transmit_cycles, .Some(620))
+}
+
+/// The legacy shop wire uses 516, also the native looting-bag inventory: a
+/// bag snapshot can shadow 516 with a 28-slot container, so a shop update
+/// first drops any dynamic override at 516 (and at the shop's live id),
+/// then republishes the retained stock container there.
+pub fn App.handle_shop_server_update(mut app: game.App, state: network.server_connection.types.ShopWindowState) {
+    app.shop_inventory.clear()
+    if !state.open { return }
+    let _ = app.inventories.remove(516)
+    let id = state.inventory_id ?? 516
+    let inventory_id = if id > 0 { id } else { 516 }
+    if inventory_id != 516 {
+        let _ = app.inventories.remove(inventory_id)
+        app.shop_inventory_ids.insert(inventory_id)
+    }
+    for entry in state.stock.view_of() {
+        if entry.item_id > 0 {
+            match try app.shop_inventory.set_slot(std.num.clamp(entry.slot, 0, 299), entry.item_id, entry.quantity) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+    }
+    game.TransmitCycles.mark_inv_transmit(mut app.transmit_cycles, .Some(516))
+    if inventory_id != 516 {
+        game.TransmitCycles.mark_inv_transmit(mut app.transmit_cycles, .Some(inventory_id))
+    }
+}
+
+fn set_trade_offer_snapshot(mut inv: rs.inventory.Inventory, party: Option<network.server_connection.types.TradePartyViewState>) {
+    let entries: Vec<rs.inventory.InventorySlotInput> = []
+    if party is .Some(p) {
+        for entry in p.offers.view_of() {
+            entries.push(rs.inventory.InventorySlotInput {
+                slot: inventory_slot_index(entry.slot),
+                item_id: entry.item_id,
+                quantity: .Some(std.num.max(0, entry.quantity)),
+            })
+        }
+    }
+    inv.set_snapshot(entries.view_of(), .None)
+}
+
+/// Populate the cache trade containers (90 and 90+32768) so the native
+/// trade widget's CS2 scripts render the server-authoritative offers.
+pub fn App.handle_trade_server_update(mut app: game.App, move state: network.server_connection.types.TradeWindowState) needs { host.Cache, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    if state.open {
+        set_trade_offer_snapshot(mut app.trade_offer_inventory, state.own_party.clone())
+        set_trade_offer_snapshot(mut app.trade_other_offer_inventory, state.other.clone())
+    } else {
+        app.trade_offer_inventory.clear()
+        app.trade_other_offer_inventory.clear()
+    }
+    app.trade_state = .Some(state.clone())
+    game.TransmitCycles.mark_inv_transmit(mut app.transmit_cycles, .Some(90))
+    game.TransmitCycles.mark_inv_transmit(mut app.transmit_cycles, .Some(90 + 32768))
+    for group in [334i32, 335, 336] {
+        if app.widget_manager.root_interface == group || app.widget_manager.get_interface_parent_container_uid(group).is_some() {
+            app.trigger_inv_transmit_for_group(group)
+        }
+    }
+}
+
+pub fn App.rebuild_trade_inventory_widget(mut app: game.App) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let .Some(trade) = app.trade_state.clone() else { return }
+    if !trade.open || trade.stage != "offer" { return }
+    if app.widget_manager.get_interface_parent_container_uid(336).is_none() { return }
+    let .Some(script) = app.load_script(3619) else { return }
+    // TS nulls the active/dot widget for the rebuild run, then restores them.
+    let vm = match move try app.cs2_vms.pop() {
+        .Ok(v) => v,
+        .Err(_) => rs.cs2.Cs2Vm.new(),
+    }
+    let prev_active = vm.active_widget
+    let prev_dot = vm.dot_widget
+    vm.active_widget = -1
+    vm.dot_widget = -1
+    app.cs2_vms.push(move vm)
+    let _ = rs.cs2.run_cs2(mut app, move script, [336 << 16, app.inventory.capacity], [], [])
+    match move try app.cs2_vms.pop() {
+        .Ok(vm2) => {
+            vm2.active_widget = prev_active
+            vm2.dot_widget = prev_dot
+            app.cs2_vms.push(move vm2)
+        },
+        .Err(_) => {},
+    }
+}
+
+/// Display an item's cache-defined Examine text in game chat. A worn-
+/// equipment slot (387, 84) keeps its ops on a static layer and draws the
+/// item in a CC_CREATE child (script 546), so a static widget without an
+/// item examines its child's.
+pub fn App.examine_widget_item(mut app: game.App, widget_uid: i32) -> bool needs { host.Cache, host.Clock, host.Http, host.Log, host.Net } {
+    let .Some(widget) = app.widget_manager.widget_by_uid(widget_uid) else { return false }
+    if widget.item_id >= 0 {
+        return examine_widget_item(mut app, .Some(widget.item_id), .Some(widget.item_quantity))
+    }
+    if widget.file_id == -1 { return false }
+    for child_uid in app.widget_manager.get_dynamic_children_by_parent(widget_uid).view_of() {
+        if app.widget_manager.widget_by_uid(child_uid) is .Some(child) {
+            if child.item_id >= 0 {
+                return examine_widget_item(mut app, .Some(child.item_id), .Some(child.item_quantity))
+            }
+        }
+    }
+    false
+}
+
+pub fn examine_widget_item(mut app: game.App, item_id: Option<i32>, quantity: Option<i32>) -> bool needs { host.Cache, host.Clock, host.Http, host.Log, host.Net } {
+    let .Some(id) = item_id else { return false }
+    let .Some(examine) = app.item_examine_text(id) else { return false }
+    app.chat_history.add_message(0, examine, "", "", false, false, app.now_ms, app.cycle_cntr())
+    if app.var_manager.get_varbit(EXAMINE_PRICE_GE_VARBIT) == 1 || app.var_manager.get_varbit(EXAMINE_PRICE_ALCH_VARBIT) == 1 {
+        if app.add_examine_price_line(id, quantity ?? 1) is .Some(request) {
+            app.pending_examine_prices.push((request.item_id, quantity ?? 1))
+        }
+    }
+    true
+}
+
+/// Retry queued examine price lines now that the price tables may have
+/// arrived; entries still deferred stay queued for the next retry.
+pub fn App.flush_pending_examine_prices(mut app: game.App) needs { host.Cache, host.Clock, host.Http, host.Log, host.Net } {
+    let queued = std.mem.take(mut app.pending_examine_prices)
+    let still_pending: Vec<(i32, i32)> = []
+    for entry in queued.view_of() {
+        if app.add_examine_price_line(entry.0, entry.1) is .Some(request) {
+            still_pending.push((request.item_id, entry.1))
+        }
+    }
+    app.pending_examine_prices = still_pending
+}
+
+/// Route the native trade widget's actions into the dedicated trade protocol.
+pub fn App.handle_trade_widget_action(mut app: game.App, widget_uid: i32, option: Option<str>, slot: Option<i32>, item_id: Option<i32>, group_id: i32, child_id: i32) -> bool needs { host.Net, host.Log, host.Http, host.Cache, host.Clock } {
+    game.widgets.WidgetActionRouter.handle_trade_widget_action(mut app, widget_uid, option, slot, item_id, group_id, child_id)
+}
+
+pub fn App.handle_inventory_slot_move(mut app: game.App, from_slot: i32, to_slot: i32) needs { host.Cache, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, host.Random, host.Clock, gl.Gl, host.Timer } {
+    let src = inventory_slot_index(from_slot)
+    let dst = inventory_slot_index(to_slot)
+    if src == dst { return }
+    let .Some(entry) = app.inventory.get_slot(src) else { return }
+    if entry.item_id < 0 { return }
+    let before = app.inventory.snapshot_signature()
+    app.inventory.swap_slots(src, dst) catch { _ => return }
+    let after = app.inventory.snapshot_signature()
+    app.pending_inventory_move_predictions.push(game.InventoryMovePrediction { before: move before, after: move after })
+    network.server_connection.outgoing.inventory_chat.send_inventory_move(mut app, src, dst)
+    game.TransmitCycles.mark_inv_transmit(mut app.transmit_cycles, .Some(93))
+    app.trigger_inv_transmit_for_group(149)
+}
+
+pub fn App.handle_inventory_slot_tap(mut app: game.App, slot: i32) needs { host.Cache, host.Log, host.Net, host.Clock } {
+    let selected = app.inventory.get_selected_slot()
+    let data = match app.inventory.get_slot(slot) {
+        .Some(e) => {
+            if e.item_id < 0 {
+                if selected.is_some() { app.inventory.set_selected_slot(.None) }
+                return
+            }
+            e
+        },
+        .None => {
+            if selected.is_some() { app.inventory.set_selected_slot(.None) }
+            return
+        },
+    }
+    let action = std.text.ascii_lower_str(app.get_primary_inventory_action(data.item_id) ?? "")
+    // Only slots 1-2 can hold an item's primary op; "use"/"null"/none select
+    // the item for use instead (a second tap on the selection uses it).
+    if action == "use" || action == "null" || action.is_empty() {
+        match selected {
+            .Some(sel) => {
+                if sel == slot {
+                    app.use_inventory_item(slot, .Some(data), "")
+                } else {
+                    app.inventory.set_selected_slot(.Some(slot))
+                }
+            },
+            .None => app.inventory.set_selected_slot(.Some(slot)),
+        }
+        return
+    }
+    app.use_inventory_item(slot, .Some(data), action)
+}
+
+pub fn App.use_inventory_item(mut app: game.App, slot: i32, entry: Option<rs.inventory.InventorySlot> = .None, action_hint: str = "") needs { host.Net, host.Log } {
+    let data = match entry {
+        .Some(e) => e,
+        .None => match app.inventory.get_slot(slot) {
+            .Some(e) => e,
+            .None => return,
+        },
+    }
+    if data.item_id < 0 { return }
+    let quantity = if data.quantity > 0 { data.quantity } else { 1 }
+    network.server_connection.outgoing.inventory_chat.send_inventory_use(mut app, slot, data.item_id, quantity, action_hint)
+    app.inventory.set_selected_slot(.None)
+}
+
+/// The item's primary inventory action (first nonblank of op slots 1-2):
+/// weapons keep Wield on op2, and with only later ops set (a pot of flour's
+/// Empty is op4) the click selects the item for use instead.
+pub fn App.get_primary_inventory_action(mut app: game.App, item_id: i32) -> Option<str> needs { host.Cache, host.Clock, host.Log } {
+    if item_id < 0 { return .None }
+    let obj = app.obj_type_loader.load_cloned(item_id) catch { _ => return .None }
+    let count = std.num.min(2u64, obj.inventory_actions.len())
+    for i in 0..count {
+        if obj.inventory_actions[i] is .Some(action) {
+            let label = action.trim()
+            if !label.is_empty() { return .Some(label.clone()) }
+        }
+    }
+    .None
+}
+
+/// Forget the extra inventories the last session sent: ids no longer count
+/// as sent, server-only container entries are dropped, and the startup-
+/// seeded trade/shop/collection containers return to their empty seeded
+/// state. INV/WORN/BANK keep their entries; the bank counts as unsent until
+/// the server sends it again.
+pub fn App.forget_sent_inventories(mut app: game.App) {
+    app.server_sent_inventory_ids = std.Set.new()
+    for id in app.inventories.keys() {
+        if id != 93 && id != 94 && id != 95 {
+            let _ = app.inventories.remove(id)
+        }
+    }
+    app.shop_inventory_ids = std.Set.new()
+    app.trade_offer_inventory.clear()
+    app.trade_other_offer_inventory.clear()
+    app.shop_inventory.clear()
+    app.collection_inventory.clear()
+}

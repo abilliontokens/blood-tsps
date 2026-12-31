@@ -1,0 +1,1517 @@
+// game/Camera.ts — the follow/free camera: position/yaw/pitch smoothing
+// toward targets, the OSRS viewport FOV/zoom rules, scripted server shots
+// (cam_moveto/cam_lookat/cam_rotateby and their timed cycle forms), and
+// the projection/view matrices plus frustum. Positions are gl-matrix
+// vec3s (f32 storage, f64 math widened from the stored values, exactly as
+// the JS typed-array stores rounded); pitch/yaw are f64 RS units
+// (2048 per turn, scene pitch 128..512).
+//
+// The TS scripted shots store a capturing heightAt closure; here it is
+// the CameraHeightAt enum (data): Ground samples the bridge-aware camera
+// height through the MapManager the caller passes to the scripted setters
+// and to apply_smoothing (the renderer owns it), less the packet height
+// offset; Constant is for tests/fixed heights. Scripted shots live inline
+// in the Camera (active flag); their tweens are boxed because a tween can
+// pend an earlier shot.
+namespace game
+
+/// Perspective near plane default (tiles).
+pub const DEFAULT_NEAR_CLIP: f64 = 0.1
+/// The native client clips faces 50 units in front of the camera.
+pub const NATIVE_NEAR_CLIP: f64 = 50.0 / 128.0
+
+/// How the projection matrix is built.
+@derive(Copy, Eq, Show)
+pub enum ProjectionType {
+    Perspective,
+    Ortho,
+}
+
+pub fn ProjectionType.value(t: ProjectionType) -> i32 {
+    match t {
+        .Perspective => 0,
+        .Ortho => 1,
+    }
+}
+
+pub fn ProjectionType.from_value(v: i32) -> Option<ProjectionType> {
+    match v {
+        0 => .Some(.Perspective),
+        1 => .Some(.Ortho),
+        _ => .None,
+    }
+}
+
+/// Tween easing names from server camera packets.
+@derive(Copy, Eq, Show)
+pub enum CameraEasing {
+    Linear,
+    EaseInOutSine,
+    EaseOutCubic,
+    EaseOutSine,
+    EaseInSine,
+}
+
+/// The packet easing string ("linear" when unknown, as the fallthrough did).
+pub fn CameraEasing.from_name(name: str) -> CameraEasing {
+    match name {
+        "ease_in_out_sine" => .EaseInOutSine,
+        "ease_out_cubic" => .EaseOutCubic,
+        "ease_out_sine" => .EaseOutSine,
+        "ease_in_sine" => .EaseInSine,
+        _ => .Linear,
+    }
+}
+
+/// Which scripted shot a packet height belongs to.
+@derive(Copy, Eq, Show)
+pub enum ScriptedHeightMode {
+    Move,
+    Look,
+}
+
+/// Where a scripted shot's target height comes from (the stored heightAt).
+@derive(Copy, Eq, Show)
+pub enum CameraHeightAt {
+    /// No height function: the target height stands (TS: ready, unchanged).
+    None,
+    /// Bridge-aware camera height at (x, z) on `plane`, less `offset`
+    /// (the packet height in tiles: packetHeight / 128).
+    Ground { plane: i32, offset: f64 },
+    /// A fixed height (tests, fixed shots).
+    Constant { height: f64 },
+}
+
+/// The height at a world point, None when the ground there is unbuilt.
+pub fn CameraHeightAt.sample(h: CameraHeightAt, map_manager: game.MapManager, x: f64, z: f64) -> Option<f64> {
+    match h {
+        .None => .None,
+        .Ground { plane, offset } => match game.scene.sample_camera_height_for_world_tile(map_manager, x, z, plane) {
+            .Some(ground) => .Some(ground - offset),
+            .None => .None,
+        },
+        .Constant { height } => .Some(height),
+    }
+}
+
+/// Frozen angular endpoints of a look tween.
+@derive(Copy, Eq, Show)
+pub struct CameraAngles {
+    pub pitch: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub target_pitch: f64 = 0.0
+    pub target_yaw: f64 = 0.0,
+}
+
+/// cam_moveto_arc: the tile centre the move swings around.
+@derive(Copy, Eq, Show)
+pub struct CameraArc {
+    pub cx: f64 = 0.0
+    pub cz: f64 = 0.0,
+}
+
+/// A timed scripted move/look (client cycles, 20 ms each).
+pub struct CameraTween {
+    pub cycles: f64
+    pub elapsed: f64
+    pub easing: CameraEasing
+    pub start: js.Vec3
+    pub ignore_terrain: bool = false
+    pub packet_height: f64 = 0.0
+    pub start_height: Option<f64> = .None
+    pub endpoint_height_resolved: bool = false
+    priv pending_start: Option<ScriptedCameraShot> = .None
+    priv pending_look: Option<ScriptedCameraShot> = .None
+    pub track_target: bool = false
+    pub angles: Option<CameraAngles> = .None
+    pub arc: Option<CameraArc> = .None,
+}
+
+/// One scripted shot (a move or a look): target, rates, height source.
+pub struct ScriptedCameraShot {
+    pub active: bool = false
+    pub target: js.Vec3 = js.Vec3.create()
+    pub rate: f64 = 0.0
+    pub rate2: f64 = 0.0
+    pub snap_pending: bool = false
+    pub tween: Option<Box<CameraTween>> = .None
+    pub height_at: CameraHeightAt = .None,
+}
+
+/// The camera.
+pub struct Camera {
+    pub pos: js.Vec3
+    pub focal_point: js.Vec3 = js.Vec3.create()
+    pub pitch: f64
+    pub yaw: f64
+    /// Bumped each time the angle is forced (snapToPitch/snapToYaw): a
+    /// script or the server turned it.
+    pub forced_angle_changes: i32 = 0
+    priv target_pos: js.Vec3
+    priv pitch_relaxed: bool = false
+    priv target_pitch: f64
+    priv target_yaw: f64
+    priv scene_pitch_override: Option<f64> = .None
+    priv view_pitch_override: Option<f64> = .None
+    priv render_pitch_override: Option<f64> = .None
+    priv view_zoom_scale: f64 = 1.0
+    priv scripted_move: ScriptedCameraShot = ScriptedCameraShot {}
+    priv scripted_look: ScriptedCameraShot = ScriptedCameraShot {}
+    priv scripted_cycle_ms: f64 = 0.0
+    priv scripted_pitch_unlocked: bool = false
+    priv scripted_height_move: f64 = 0.0
+    priv scripted_height_look: f64 = 0.0
+    pub projection_type: ProjectionType = .Perspective
+    pub ortho_zoom: f64 = 15.0
+    // OSRS viewport parameters (script op defaults).
+    priv viewport_fov_low: f64 = 256.0
+    priv viewport_fov_high: f64 = 205.0
+    priv viewport_fov_clamp_min: f64 = 1.0
+    priv viewport_fov_clamp_max: f64 = 32767.0
+    priv viewport_zoom_clamp_min: f64 = 1.0
+    priv viewport_zoom_clamp_max: f64 = 32767.0
+    /// Perspective near plane in tiles. The follow camera sets
+    /// NATIVE_NEAR_CLIP while it places the camera itself; plugin,
+    /// scripted and free cameras keep the close default.
+    pub near_clip: f64 = 0.1
+    priv viewport_zoom_height_min: f64 = 256.0
+    priv viewport_zoom_height_max: f64 = 320.0
+    pub viewport_zoom: i32 = 0
+    pub viewport_width: i32 = 0
+    pub viewport_height: i32 = 0
+    pub viewport_x_offset: i32 = 0
+    pub viewport_y_offset: i32 = 0
+    /// Device pixels per OSRS viewport unit (fixed mode's viewport is
+    /// 512x334 units however large it is drawn, so OSRS's viewport-size
+    /// rules see that size and the result scales up; 1 = device pixels).
+    priv viewport_unit_scale_x: f64 = 1.0
+    priv viewport_unit_scale_y: f64 = 1.0
+    priv viewport_aspect: f64 = 1.0
+    pub screen_width: i32 = 0
+    pub screen_height: i32 = 0
+    pub projection_matrix: js.Mat4 = js.Mat4.identity()
+    pub camera_matrix: js.Mat4 = js.Mat4.identity()
+    pub view_matrix: js.Mat4 = js.Mat4.identity()
+    pub view_proj_matrix: js.Mat4 = js.Mat4.identity()
+    priv viewport_transform_matrix: js.Mat4 = js.Mat4.identity()
+    pub frustum: Frustum = Frustum.new()
+    pub updated: bool = false
+    pub updated_position: bool = false
+    pub updated_last_frame: bool = false,
+}
+
+const FOV_SCRIPT_BASE: f64 = 7.0
+const FOV_SCRIPT_SCALE: f64 = 256.0
+
+pub fn Camera.new(x: f64, y: f64, z: f64, pitch: f64, yaw: f64) -> Camera {
+    let pos = js.Vec3.from_values(x.to_f32(), y.to_f32(), z.to_f32())
+    Camera {
+        pos: pos,
+        pitch: pitch,
+        yaw: yaw,
+        target_pos: pos,
+        target_pitch: common.utils.clamp(pitch, 0.0, 512.0),
+        target_yaw: wrap_yaw_internal(yaw),
+    }
+}
+
+pub fn Camera.set_focal_point(mut c: Camera, x: f64, y: f64, z: f64) {
+    c.focal_point = js.Vec3.from_values(x.to_f32(), y.to_f32(), z.to_f32())
+}
+
+pub fn Camera.move_focal_point(mut c: Camera, x: f64, y: f64, z: f64) {
+    let dx = x - c.focal_point.v[0].to_f64()
+    let dy = y - c.focal_point.v[1].to_f64()
+    let dz = z - c.focal_point.v[2].to_f64()
+    c.set_focal_point(x, y, z)
+    c.snap_to_position(
+        .Some(c.pos.v[0].to_f64() + dx),
+        .Some(c.pos.v[1].to_f64() + dy),
+        .Some(c.pos.v[2].to_f64() + dz),
+    )
+}
+
+/// Script FOV units to the scale the engine holds (truncated power of two).
+pub fn Camera.script_fov_to_scale(script_value: f64) -> i32 {
+    std.f64.pow(2.0, script_value / FOV_SCRIPT_SCALE + FOV_SCRIPT_BASE).trunc().to_i32()
+}
+
+pub fn Camera.fov_scale_to_script_value(fov_scale: f64) -> i32 {
+    (((fov_scale.ln() / std.f64.ln(2.0)) - FOV_SCRIPT_BASE) * FOV_SCRIPT_SCALE).trunc().to_i32()
+}
+
+pub fn Camera.raw_pitch_to_scene_pitch_angle(raw_pitch: f64, relaxed: bool) -> f64 {
+    let angle = 128.0 + (raw_pitch * 255.0) / 512.0
+    if relaxed {
+        common.utils.clamp(angle, 0.0, 512.0)
+    } else {
+        common.utils.clamp(angle, 128.0, 383.0)
+    }
+}
+
+pub fn Camera.snap_to_position(mut c: Camera, x: Option<f64>, y: Option<f64>, z: Option<f64>) {
+    match x {
+        .Some(v) => {
+            c.pos.v[0] = v.to_f32()
+            c.target_pos.v[0] = v.to_f32()
+        }
+        .None => {}
+    }
+    match y {
+        .Some(v) => {
+            c.pos.v[1] = v.to_f32()
+            c.target_pos.v[1] = v.to_f32()
+        }
+        .None => {}
+    }
+    match z {
+        .Some(v) => {
+            c.pos.v[2] = v.to_f32()
+            c.target_pos.v[2] = v.to_f32()
+        }
+        .None => {}
+    }
+    c.updated = true
+    c.updated_position = true
+}
+
+pub fn Camera.set_target_position(mut c: Camera, x: f64, y: f64, z: f64) {
+    c.target_pos = js.Vec3.from_values(x.to_f32(), y.to_f32(), z.to_f32())
+    c.updated = true
+}
+
+/// A scripted packet height, accumulated (relative) or set (absolute) per
+/// shot kind; returns the stored value.
+pub fn Camera.resolve_scripted_height(mut c: Camera, mode: ScriptedHeightMode, height: f64, relative: bool) -> f64 {
+    match mode {
+        .Move => {
+            c.scripted_height_move = if relative { c.scripted_height_move + height } else { height }
+            c.scripted_height_move
+        }
+        .Look => {
+            c.scripted_height_look = if relative { c.scripted_height_look + height } else { height }
+            c.scripted_height_look
+        }
+    }
+}
+
+/// Refresh a shot's target height from its height source; false while the
+/// ground under the target is unbuilt (the height stands until ready).
+fn refresh_scripted_height(mut shot: ScriptedCameraShot, map_manager: game.MapManager) -> bool {
+    match shot.height_at {
+        .None => return true,
+        _ => {}
+    }
+    match take_tween(mut shot) {
+        .Some(tween) => {
+            let fixed_angles = match tween.angles {
+                .Some(_) => !tween.track_target,
+                .None => false,
+            }
+            if fixed_angles || (tween.ignore_terrain && tween.endpoint_height_resolved) {
+                put_tween(mut shot, move tween)
+                return true
+            }
+            match shot.height_at.sample(map_manager, shot.target.v[0].to_f64(), shot.target.v[2].to_f64()) {
+                .Some(height) => {
+                    shot.target.v[1] = height.to_f32()
+                    if tween.ignore_terrain {
+                        tween.endpoint_height_resolved = true
+                    }
+                    put_tween(mut shot, move tween)
+                    true
+                }
+                .None => {
+                    put_tween(mut shot, move tween)
+                    false
+                }
+            }
+        }
+        .None => match shot.height_at.sample(map_manager, shot.target.v[0].to_f64(), shot.target.v[2].to_f64()) {
+            .Some(height) => {
+                shot.target.v[1] = height.to_f32()
+                true
+            }
+            .None => false,
+        },
+    }
+}
+
+fn scripted_step(current: f64, target: f64, rate: f64, rate2: f64) -> f64 {
+    let distance = (target - current).abs()
+    let step = std.f64.min(distance, (distance * rate2 / 1000.0).trunc() + rate)
+    current + (target - current).signum() * step
+}
+
+fn wrap_yaw_internal(yaw: f64) -> f64 {
+    std.f64.rem_euclid(yaw, 2048.0)
+}
+
+fn normalize_yaw_delta(delta: f64) -> f64 {
+    let normalized = std.f64.rem_euclid(delta, 2048.0)
+    if normalized > 1024.0 {
+        normalized -= 2048.0
+    } else if normalized < -1024.0 {
+        normalized += 2048.0
+    }
+    normalized
+}
+
+fn tween_progress(tween: CameraTween) -> f64 {
+    let progress = std.f64.min(1.0, tween.elapsed / std.f64.max(1.0, tween.cycles))
+    match tween.easing {
+        .EaseInOutSine => (1.0 - std.f64.cos(std.f64.PI * progress)) / 2.0,
+        .EaseOutCubic => 1.0 - std.f64.pow(1.0 - progress, 3.0),
+        .EaseOutSine => std.f64.sin((std.f64.PI * progress) / 2.0),
+        .EaseInSine => 1.0 - std.f64.cos((std.f64.PI * progress) / 2.0),
+        .Linear => progress,
+    }
+}
+
+fn take_tween(mut shot: ScriptedCameraShot) -> Option<CameraTween> {
+    match shot.tween.take() {
+        .Some(boxed) => .Some(boxed.into_inner()),
+        .None => .None,
+    }
+}
+
+fn put_tween(mut shot: ScriptedCameraShot, move tween: CameraTween) {
+    shot.tween = .Some(Box.new(move tween))
+}
+
+/// cam_moveto (rates): start a scripted move toward (x, y, z).
+pub fn Camera.set_scripted_position(mut c: Camera, x: f64, y: f64, z: f64, rate: f64, rate2: f64, height_at: CameraHeightAt, map_manager: game.MapManager) {
+    if !c.scripted_move.active && !c.scripted_look.active {
+        c.set_view_pitch_override(.None)
+    }
+    c.scripted_move = ScriptedCameraShot {
+        active: true,
+        target: js.Vec3.from_values(x.to_f32(), y.to_f32(), z.to_f32()),
+        rate: rate,
+        rate2: rate2,
+        height_at: height_at,
+        snap_pending: rate2 >= 100.0,
+    }
+    let height_ready = refresh_scripted_height(mut c.scripted_move, map_manager)
+    if c.scripted_move.snap_pending {
+        // Centre streaming on a cold scene without inventing its missing
+        // ground elevation.
+        let snap_y = if height_ready { c.scripted_move.target.v[1].to_f64() } else { c.pos.v[1].to_f64() }
+        c.snap_to_position(.Some(x), .Some(snap_y), .Some(z))
+        c.scripted_move.snap_pending = !height_ready
+    }
+}
+
+/// cam_lookat (rates): start a scripted look toward (x, y, z).
+pub fn Camera.set_scripted_look(mut c: Camera, x: f64, y: f64, z: f64, rate: f64, rate2: f64, height_at: CameraHeightAt, map_manager: game.MapManager) {
+    if !c.scripted_move.active && !c.scripted_look.active {
+        c.set_view_pitch_override(.None)
+    }
+    c.scripted_look = ScriptedCameraShot {
+        active: true,
+        target: js.Vec3.from_values(x.to_f32(), y.to_f32(), z.to_f32()),
+        rate: rate,
+        rate2: rate2,
+        height_at: height_at,
+        snap_pending: rate2 >= 100.0,
+    }
+    let look_ready = refresh_scripted_height(mut c.scripted_look, map_manager)
+    let move_ready = if c.scripted_move.active {
+        refresh_scripted_height(mut c.scripted_move, map_manager)
+    } else {
+        true
+    }
+    if look_ready && move_ready && !c.scripted_move.snap_pending && c.scripted_look.snap_pending {
+        c.advance_scripted_look(map_manager)
+    }
+}
+
+/// cam_moveto (cycles): a timed move; a still-pending earlier snap becomes
+/// the tween's start.
+pub fn Camera.set_scripted_position_cycles(mut c: Camera, x: f64, z: f64, cycles: f64, easing: CameraEasing, ignore_terrain: bool, height_at: CameraHeightAt, packet_height: f64, map_manager: game.MapManager) {
+    let pending_start: Option<ScriptedCameraShot> = .None
+    if c.scripted_move.active && c.scripted_move.snap_pending {
+        pending_start = .Some(ScriptedCameraShot {
+            active: c.scripted_move.active,
+            target: c.scripted_move.target,
+            rate: c.scripted_move.rate,
+            rate2: c.scripted_move.rate2,
+            snap_pending: c.scripted_move.snap_pending,
+            height_at: c.scripted_move.height_at,
+        })
+    } else if c.scripted_move.active {
+        match take_tween(mut c.scripted_move) {
+            .Some(tween) => {
+                pending_start = tween.pending_start.take()
+                put_tween(mut c.scripted_move, move tween)
+            }
+            .None => {}
+        }
+    }
+    c.set_scripted_position(x, c.pos.v[1].to_f64(), z, 0.0, 0.0, height_at, map_manager)
+    put_tween(mut c.scripted_move, CameraTween {
+        cycles: cycles,
+        elapsed: 0.0,
+        easing: easing,
+        start: c.pos,
+        ignore_terrain: ignore_terrain,
+        packet_height: packet_height,
+        pending_start: pending_start,
+    })
+    c.resolve_scripted_move_start(map_manager)
+    let _ = refresh_scripted_height(mut c.scripted_move, map_manager)
+}
+
+/// cam_moveto_arc: a timed move along the circle about (cx, cz), radius
+/// and height eased with it.
+pub fn Camera.set_scripted_position_arc(mut c: Camera, cx: f64, cz: f64, x: f64, z: f64, cycles: f64, easing: CameraEasing, height_at: CameraHeightAt, packet_height: f64, ignore_terrain: bool, map_manager: game.MapManager) {
+    c.set_scripted_position_cycles(x, z, cycles, easing, ignore_terrain, height_at, packet_height, map_manager)
+    match take_tween(mut c.scripted_move) {
+        .Some(tween) => {
+            tween.arc = .Some(CameraArc { cx: cx, cz: cz })
+            put_tween(mut c.scripted_move, move tween)
+        }
+        .None => {}
+    }
+}
+
+/// cam_lookat (cycles): a timed look; a cold scene's pending move snap
+/// resolves before the angular endpoints freeze.
+pub fn Camera.set_scripted_look_cycles(mut c: Camera, x: f64, z: f64, cycles: f64, easing: CameraEasing, track_target: bool, height_at: CameraHeightAt, map_manager: game.MapManager) {
+    let pending_look: Option<ScriptedCameraShot> = .None
+    if c.scripted_look.active && c.scripted_look.snap_pending {
+        pending_look = .Some(ScriptedCameraShot {
+            active: c.scripted_look.active,
+            target: c.scripted_look.target,
+            rate: c.scripted_look.rate,
+            rate2: c.scripted_look.rate2,
+            snap_pending: c.scripted_look.snap_pending,
+            height_at: c.scripted_look.height_at,
+        })
+    } else if c.scripted_look.active {
+        match take_tween(mut c.scripted_look) {
+            .Some(tween) => {
+                pending_look = tween.pending_look.take()
+                put_tween(mut c.scripted_look, move tween)
+            }
+            .None => {}
+        }
+    }
+    c.set_scripted_look(x, c.pos.v[1].to_f64(), z, 0.0, 0.0, height_at, map_manager)
+    put_tween(mut c.scripted_look, CameraTween {
+        cycles: cycles,
+        elapsed: 0.0,
+        easing: easing,
+        start: c.pos,
+        track_target: track_target,
+        pending_look: pending_look,
+    })
+    if c.resolve_scripted_move_start(map_manager) {
+        let look_ready = refresh_scripted_height(mut c.scripted_look, map_manager)
+        let move_ready = if c.scripted_move.active {
+            refresh_scripted_height(mut c.scripted_move, map_manager)
+        } else {
+            true
+        }
+        if look_ready && move_ready && !c.scripted_move.snap_pending && c.scripted_look.snap_pending {
+            c.advance_scripted_look(map_manager)
+        }
+    }
+}
+
+/// Resolve a tween's pending look shot: refresh it and advance it once
+/// (freezing its angular endpoints), then drop it. False while unbuilt.
+pub fn Camera.resolve_scripted_look_start(mut c: Camera, map_manager: game.MapManager) -> bool {
+    let tween = match take_tween(mut c.scripted_look) {
+        .Some(t) => t,
+        .None => return true,
+    }
+    let tween = tween
+    let pending = match tween.pending_look.clone() {
+        .Some(p) => p,
+        .None => {
+            put_tween(mut c.scripted_look, move tween)
+            return true
+        }
+    }
+    let pending = pending
+    if !refresh_scripted_height(mut pending, map_manager) {
+        put_tween(mut c.scripted_look, move tween)
+        return false
+    }
+    advance_scripted_look_shot(mut c, mut pending)
+    tween.pending_look = .None
+    put_tween(mut c.scripted_look, move tween)
+    true
+}
+
+/// Resolve a tween's pending move shot: refresh it, snap the camera to
+/// it, and restart the tween from there. False while unbuilt.
+pub fn Camera.resolve_scripted_move_start(mut c: Camera, map_manager: game.MapManager) -> bool {
+    let tween = match take_tween(mut c.scripted_move) {
+        .Some(t) => t,
+        .None => return true,
+    }
+    let tween = tween
+    let pending = match tween.pending_start.clone() {
+        .Some(p) => p,
+        .None => {
+            put_tween(mut c.scripted_move, move tween)
+            return true
+        }
+    }
+    let pending = pending
+    if !refresh_scripted_height(mut pending, map_manager) {
+        put_tween(mut c.scripted_move, move tween)
+        return false
+    }
+    c.snap_to_position(
+        .Some(pending.target.v[0].to_f64()),
+        .Some(pending.target.v[1].to_f64()),
+        .Some(pending.target.v[2].to_f64()),
+    )
+    tween.start = c.pos
+    tween.pending_start = .None
+    put_tween(mut c.scripted_move, move tween)
+    true
+}
+
+/// Advance one look shot toward its target (the TS advanceScriptedLook):
+/// derives pitch/yaw from the target, freezes tween endpoints on first
+/// use, and steps at the shot rates when untimed.
+fn advance_scripted_look_shot(mut c: Camera, mut shot: ScriptedCameraShot) {
+    let dx = ((shot.target.v[0].to_f64() - c.pos.v[0].to_f64()) * 128.0).trunc()
+    let dy = ((shot.target.v[1].to_f64() - c.pos.v[1].to_f64()) * 128.0).trunc()
+    let dz = ((shot.target.v[2].to_f64() - c.pos.v[2].to_f64()) * 128.0).trunc()
+    let horizontal = std.f64.hypot(dx, dz).trunc()
+    let angle_scale = 325.9490051269531
+    let pitch_wrapped = js.to_int32(std.f64.atan2(dy, horizontal) * angle_scale) & 2047
+    let pitch = if c.scripted_pitch_unlocked {
+        if pitch_wrapped > 1024 { pitch_wrapped - 2048 } else { pitch_wrapped }
+    } else {
+        js.to_int32(common.utils.clamp(pitch_wrapped.to_f64(), 128.0, 383.0))
+    }
+    let yaw = js.to_int32(std.f64.atan2(dx, dz) * angle_scale) & 2047
+    match take_tween(mut shot) {
+        .Some(tween) => {
+            let angles = match tween.angles.clone() {
+                .Some(a) => a,
+                .None => CameraAngles {
+                    pitch: c.get_scene_pitch_angle(),
+                    yaw: c.yaw,
+                    target_pitch: pitch.to_f64(),
+                    target_yaw: yaw.to_f64(),
+                },
+            }
+            let angles = angles
+            if tween.track_target {
+                angles.target_pitch = pitch.to_f64()
+                angles.target_yaw = yaw.to_f64()
+            }
+            tween.angles = .Some(angles)
+            let progress = tween_progress(tween)
+            c.view_pitch_override = .Some((angles.pitch + (angles.target_pitch - angles.pitch) * progress).round())
+            c.snap_to_yaw((angles.yaw + normalize_yaw_delta(angles.target_yaw - angles.yaw) * progress).round())
+            put_tween(mut shot, move tween)
+        }
+        .None => {
+            if shot.snap_pending {
+                c.view_pitch_override = .Some(pitch.to_f64())
+                c.snap_to_yaw(yaw.to_f64())
+            } else {
+                let current_pitch = c.get_scene_pitch_angle().trunc()
+                c.view_pitch_override = .Some(scripted_step(current_pitch, pitch.to_f64(), shot.rate, shot.rate2))
+                let current_yaw = c.yaw.trunc()
+                let delta = normalize_yaw_delta(yaw.to_f64() - current_yaw)
+                c.snap_to_yaw(scripted_step(current_yaw, current_yaw + delta, shot.rate, shot.rate2))
+            }
+        }
+    }
+    shot.snap_pending = false
+    c.updated = true
+}
+
+/// Advance the camera's own look shot (see advance_scripted_look_shot).
+pub fn Camera.advance_scripted_look(mut c: Camera, map_manager: game.MapManager) {
+    let shot: ScriptedCameraShot = c.scripted_look.clone()
+    advance_scripted_look_shot(mut c, mut shot)
+    c.scripted_look = move shot
+}
+
+/// One 20 ms scripted step of the move shot (untimed rates, or the tween
+/// position/height/arc interpolation). Returns false when the step must
+/// abort (terrain height unavailable mid-tween), with the tween elapsed
+/// restored, exactly as the TS returned from the whole advance.
+fn scripted_move_step(mut c: Camera, mut move_shot: ScriptedCameraShot, map_manager: game.MapManager) -> bool {
+    match take_tween(mut move_shot) {
+        .Some(tween) => {
+            if !tween.ignore_terrain && tween.start_height.is_none() {
+                match move_shot.height_at.sample(map_manager, tween.start.v[0].to_f64(), tween.start.v[2].to_f64()) {
+                    .Some(start_y) => {
+                        tween.start_height = .Some((start_y - tween.start.v[1].to_f64()) * 128.0 + tween.packet_height)
+                    }
+                    .None => {
+                        put_tween(mut move_shot, move tween)
+                        return false
+                    }
+                }
+            }
+            let previous_elapsed = tween.elapsed
+            tween.elapsed = std.f64.min(tween.cycles, tween.elapsed + 1.0)
+            let progress = tween_progress(tween)
+            let position = c.pos
+            let axis: u64 = 0
+            while axis < 3 {
+                let start_axis = component_f32(tween.start, axis)
+                let target_axis = component_f32(move_shot.target, axis)
+                set_component_f32(mut position, axis, (((start_axis + (target_axis - start_axis) * progress) * 128.0).round() / 128.0).to_f32())
+                axis += 1
+            }
+            match tween.arc.clone() {
+                .Some(arc) => {
+                    let start_angle = std.f64.atan2(tween.start.v[2].to_f64() - arc.cz, tween.start.v[0].to_f64() - arc.cx)
+                    let turn = std.f64.atan2(move_shot.target.v[2].to_f64() - arc.cz, move_shot.target.v[0].to_f64() - arc.cx) - start_angle
+                    if turn > std.f64.PI {
+                        turn -= 2.0 * std.f64.PI
+                    } else if turn < -std.f64.PI {
+                        turn += 2.0 * std.f64.PI
+                    }
+                    let start_radius = std.f64.hypot(tween.start.v[0].to_f64() - arc.cx, tween.start.v[2].to_f64() - arc.cz)
+                    let radius = start_radius + (std.f64.hypot(move_shot.target.v[0].to_f64() - arc.cx, move_shot.target.v[2].to_f64() - arc.cz) - start_radius) * progress
+                    let angle = start_angle + turn * progress
+                    position.v[0] = (((arc.cx + std.f64.cos(angle) * radius) * 128.0).round() / 128.0).to_f32()
+                    position.v[2] = (((arc.cz + std.f64.sin(angle) * radius) * 128.0).round() / 128.0).to_f32()
+                }
+                .None => {}
+            }
+            if !tween.ignore_terrain {
+                match move_shot.height_at.sample(map_manager, position.v[0].to_f64(), position.v[2].to_f64()) {
+                    .Some(ground) => {
+                        let start_height = match tween.start_height {
+                            .Some(h) => h,
+                            .None => 0.0,
+                        }
+                        let lifted = ground + ((tween.packet_height) - (start_height + ((tween.packet_height) - start_height) * progress)) / 128.0
+                        position.v[1] = lifted.to_f32()
+                    }
+                    .None => {
+                        tween.elapsed = previous_elapsed
+                        put_tween(mut move_shot, move tween)
+                        return false
+                    }
+                }
+            }
+            put_tween(mut move_shot, move tween)
+            c.pos = position
+        }
+        .None => {
+            let axis: u64 = 0
+            while axis < 3 {
+                let current = (component_f32(c.pos, axis) * 128.0).trunc()
+                let target = (component_f32(move_shot.target, axis) * 128.0).trunc()
+                set_component_f32(mut c.pos, axis, (scripted_step(current, target, move_shot.rate, move_shot.rate2) / 128.0).to_f32())
+                axis += 1
+            }
+        }
+    }
+    c.target_pos = c.pos
+    c.updated_position = true
+    c.updated = true
+    true
+}
+
+fn component_f32(v: js.Vec3, axis: u64) -> f64 {
+    v.v[axis].to_f64()
+}
+
+fn set_component_f32(mut v: js.Vec3, axis: u64, value: f32) {
+    v.v[axis] = value
+}
+
+/// Advance scripted shots by delta time, in 20 ms client cycles (the
+/// constant + proportional rates apply in integer fine units every cycle).
+pub fn Camera.advance_scripted_camera(mut c: Camera, delta_ms: f64, map_manager: game.MapManager) {
+    if !c.resolve_scripted_move_start(map_manager) {
+        c.scripted_cycle_ms = 0.0
+        return
+    }
+    let move_ready = if c.scripted_move.active {
+        refresh_scripted_height(mut c.scripted_move, map_manager)
+    } else {
+        true
+    }
+    let look_ready = if c.scripted_look.active {
+        refresh_scripted_height(mut c.scripted_look, map_manager)
+    } else {
+        true
+    }
+    if !move_ready || !look_ready {
+        c.scripted_cycle_ms = 0.0
+        return
+    }
+    if c.scripted_move.active && c.scripted_move.snap_pending {
+        c.snap_to_position(
+            .Some(c.scripted_move.target.v[0].to_f64()),
+            .Some(c.scripted_move.target.v[1].to_f64()),
+            .Some(c.scripted_move.target.v[2].to_f64()),
+        )
+        c.scripted_move.snap_pending = false
+    }
+    if !c.resolve_scripted_look_start(map_manager) {
+        c.scripted_cycle_ms = 0.0
+        return
+    }
+    let look_needs_advance = c.scripted_look.active
+        && (c.scripted_look.snap_pending
+            || match c.scripted_look.tween {
+                .Some(boxed) => boxed.view().angles.is_none(),
+                .None => false,
+            })
+    if look_needs_advance {
+        c.advance_scripted_look(map_manager)
+    }
+    c.scripted_cycle_ms += std.f64.max(0.0, delta_ms)
+    while c.scripted_cycle_ms >= 20.0 {
+        c.scripted_cycle_ms -= 20.0
+        if c.scripted_move.active {
+            let move_shot: ScriptedCameraShot = c.scripted_move.clone()
+            let stepped: bool = scripted_move_step(mut c, mut move_shot, map_manager)
+            c.scripted_move = move move_shot
+            if !stepped {
+                return
+            }
+        }
+        if c.scripted_look.active {
+            match take_tween(mut c.scripted_look) {
+                .Some(tween) => {
+                    tween.elapsed = std.f64.min(tween.cycles, tween.elapsed + 1.0)
+                    put_tween(mut c.scripted_look, move tween)
+                }
+                .None => {}
+            }
+        }
+        if c.scripted_look.active {
+            c.advance_scripted_look(map_manager)
+        }
+    }
+}
+
+/// cam_rotateby: turns the view by pitch/yaw deltas (2048 units a turn)
+/// over client cycles. A scripted look keeps its 3D distance and turns
+/// its target about the camera: yaw moves the azimuth atan2(dx, dz),
+/// pitch moves the elevation atan2(dy, horizontal) -- the angle
+/// advance_scripted_look derives the scene pitch from, in the same units
+/// -- so the scene pitch moves by the pitch delta (then the 128..383
+/// clamp, or the signed range when pitch is unlocked, applies there).
+pub fn Camera.rotate_scripted_by(mut c: Camera, pitch: f64, yaw: f64, cycles: f64, easing: CameraEasing, map_manager: game.MapManager) {
+    if !c.scripted_look.active {
+        if pitch != 0.0 {
+            // No scripted look: turn the control pitch. Its scene angle is
+            // 128 + raw * 255 / 512 (see raw_pitch_to_scene_pitch_angle),
+            // clamped to 128..383 (0..512 relaxed); invert that map.
+            let (min_scene, max_scene): (f64, f64) = if c.pitch_relaxed { (0.0, 512.0) } else { (128.0, 383.0) }
+            let target_scene = common.utils.clamp(c.get_scene_pitch_angle() + pitch, min_scene, max_scene)
+            c.target_pitch = common.utils.clamp(((target_scene - 128.0) * 512.0) / 255.0, c.min_raw_pitch(), c.max_raw_pitch())
+            c.updated = true
+        }
+        c.set_target_yaw(wrap_yaw_internal(c.yaw + yaw))
+        return
+    }
+    let pos_x = c.pos.v[0].to_f64()
+    let pos_y = c.pos.v[1].to_f64()
+    let pos_z = c.pos.v[2].to_f64()
+    if pitch == 0.0 {
+        let dx = c.scripted_look.target.v[0].to_f64() - pos_x
+        let dz = c.scripted_look.target.v[2].to_f64() - pos_z
+        let radius = std.f64.hypot(dx, dz)
+        let angle = std.f64.atan2(dx, dz) + (yaw * std.f64.PI) / 1024.0
+        c.scripted_look.target.v[0] = (((pos_x + radius * std.f64.sin(angle)) * 128.0).round() / 128.0).to_f32()
+        c.scripted_look.target.v[2] = (((pos_z + radius * std.f64.cos(angle)) * 128.0).round() / 128.0).to_f32()
+        c.scripted_look.snap_pending = false
+        c.scripted_look.tween = .Some(Box.new(CameraTween {
+            cycles: std.f64.max(1.0, cycles),
+            elapsed: 0.0,
+            easing: easing,
+            start: c.pos,
+        }))
+        if refresh_scripted_height(mut c.scripted_look, map_manager) {
+            c.advance_scripted_look(map_manager)
+        }
+        return
+    }
+    let dx = c.scripted_look.target.v[0].to_f64() - pos_x
+    let dy = c.scripted_look.target.v[1].to_f64() - pos_y
+    let dz = c.scripted_look.target.v[2].to_f64() - pos_z
+    let horizontal = std.f64.hypot(dx, dz)
+    let distance = std.f64.hypot(horizontal, dy)
+    let azimuth = std.f64.atan2(dx, dz) + (yaw * std.f64.PI) / 1024.0
+    let elevation = std.f64.atan2(dy, horizontal) + (pitch * std.f64.PI) / 1024.0
+    let radius = distance * std.f64.cos(elevation)
+    c.scripted_look.target.v[0] = (((pos_x + radius * std.f64.sin(azimuth)) * 128.0).round() / 128.0).to_f32()
+    c.scripted_look.target.v[1] = (((pos_y + distance * std.f64.sin(elevation)) * 128.0).round() / 128.0).to_f32()
+    c.scripted_look.target.v[2] = (((pos_z + radius * std.f64.cos(azimuth)) * 128.0).round() / 128.0).to_f32()
+    c.scripted_look.snap_pending = false
+    // Seed the tween's angles so the height refresh cannot overwrite the
+    // tilted target before the angles freeze. The pitch target is the
+    // current scene pitch plus the delta, clamped exactly as
+    // advance_scripted_look clamps its derived pitch (128..383, or the
+    // signed range when unlocked); deriving it from the rotated
+    // elevation would wrap a large delta through 2047 to the wrong
+    // clamp. The yaw target is likewise the current heading plus the
+    // requested yaw delta: the rotated target's azimuth from the camera
+    // is not the current heading once a move or arc has carried the
+    // camera away from where that target was set, so a pitch-only tilt
+    // after an arc drifted yaw.
+    let start_pitch = c.get_scene_pitch_angle()
+    let target_pitch = if c.scripted_pitch_unlocked {
+        let wrapped = wrap_yaw_internal(start_pitch + pitch)
+        if wrapped > 1024.0 { wrapped - 2048.0 } else { wrapped }
+    } else {
+        common.utils.clamp(start_pitch + pitch, 128.0, 383.0)
+    }
+    let target_yaw = wrap_yaw_internal(c.yaw + yaw)
+    c.scripted_look.tween = .Some(Box.new(CameraTween {
+        cycles: std.f64.max(1.0, cycles),
+        elapsed: 0.0,
+        easing: easing,
+        start: c.pos,
+        angles: .Some(CameraAngles {
+            pitch: start_pitch,
+            yaw: c.yaw,
+            target_pitch: target_pitch,
+            target_yaw: target_yaw,
+        }),
+    }))
+    if refresh_scripted_height(mut c.scripted_look, map_manager) {
+        c.advance_scripted_look(map_manager)
+    }
+}
+
+pub fn Camera.set_scripted_pitch_unlocked(mut c: Camera, unlock: bool) {
+    c.scripted_pitch_unlocked = unlock
+}
+
+fn translate_shot(mut shot: ScriptedCameraShot, dx: f64, dz: f64) {
+    if !shot.active {
+        return
+    }
+    shot.target.v[0] = (shot.target.v[0].to_f64() + dx).to_f32()
+    shot.target.v[2] = (shot.target.v[2].to_f64() + dz).to_f32()
+    match take_tween(mut shot) {
+        .Some(tween) => {
+            tween.start.v[0] = (tween.start.v[0].to_f64() + dx).to_f32()
+            tween.start.v[2] = (tween.start.v[2].to_f64() + dz).to_f32()
+            match tween.pending_start.take() {
+                .Some(p) => {
+                    p.target.v[0] = (p.target.v[0].to_f64() + dx).to_f32()
+                    p.target.v[2] = (p.target.v[2].to_f64() + dz).to_f32()
+                    tween.pending_start = .Some(p)
+                }
+                .None => {}
+            }
+            match tween.pending_look.take() {
+                .Some(p) => {
+                    p.target.v[0] = (p.target.v[0].to_f64() + dx).to_f32()
+                    p.target.v[2] = (p.target.v[2].to_f64() + dz).to_f32()
+                    tween.pending_look = .Some(p)
+                }
+                .None => {}
+            }
+            put_tween(mut shot, move tween)
+        }
+        .None => {}
+    }
+}
+
+/// Move the camera and both scripted targets by a tile delta (teleport
+/// following without restarting the shot).
+pub fn Camera.translate_scripted_camera(mut c: Camera, dx: f64, dz: f64) {
+    c.snap_to_position(
+        .Some(c.pos.v[0].to_f64() + dx),
+        .Some(c.pos.v[1].to_f64()),
+        .Some(c.pos.v[2].to_f64() + dz),
+    )
+    translate_shot(mut c.scripted_move, dx, dz)
+    translate_shot(mut c.scripted_look, dx, dz)
+}
+
+/// The field of view as the engine holds it, not in script units (low, high).
+pub fn Camera.get_viewport_fov_scale(c: Camera) -> (f64, f64) {
+    (c.viewport_fov_low, c.viewport_fov_high)
+}
+
+pub fn Camera.set_viewport_fov_scale(mut c: Camera, low: f64, high: f64) {
+    c.viewport_fov_low = low
+    c.viewport_fov_high = high
+    c.updated = true
+}
+
+/// Whether a server camera shot (cam_moveto, cam_lookat, ...) holds the
+/// camera until cam_reset.
+pub fn Camera.is_scripted(c: Camera) -> bool {
+    c.scripted_move.active || c.scripted_look.active
+}
+
+pub fn Camera.clear_scripted_camera(mut c: Camera) {
+    let was_scripted = c.scripted_move.active || c.scripted_look.active
+    c.scripted_move = ScriptedCameraShot {}
+    c.scripted_look = ScriptedCameraShot {}
+    c.scripted_cycle_ms = 0.0
+    c.scripted_pitch_unlocked = false
+    c.scripted_height_move = 0.0
+    c.scripted_height_look = 0.0
+    if was_scripted {
+        c.snap_to_position(.Some(c.pos.v[0].to_f64()), .Some(c.pos.v[1].to_f64()), .Some(c.pos.v[2].to_f64()))
+        c.snap_to_yaw(c.yaw)
+    }
+}
+
+pub fn Camera.is_pitch_relaxed(c: Camera) -> bool {
+    c.pitch_relaxed
+}
+
+/// Extend the raw input range so toggling the limit preserves the angle
+/// and turn speed.
+pub fn Camera.min_raw_pitch(c: Camera) -> f64 {
+    if c.pitch_relaxed { -128.0 * 512.0 / 255.0 } else { 0.0 }
+}
+
+pub fn Camera.max_raw_pitch(c: Camera) -> f64 {
+    if c.pitch_relaxed { (512.0 - 128.0) * 512.0 / 255.0 } else { 512.0 }
+}
+
+pub fn Camera.set_pitch_relaxed(mut c: Camera, enabled: bool) {
+    if c.pitch_relaxed == enabled {
+        return
+    }
+    c.pitch_relaxed = enabled
+    c.pitch = common.utils.clamp(c.pitch, c.min_raw_pitch(), c.max_raw_pitch())
+    c.target_pitch = common.utils.clamp(c.target_pitch, c.min_raw_pitch(), c.max_raw_pitch())
+    c.updated = true
+}
+
+pub fn Camera.get_control_pitch_angle(c: Camera) -> f64 {
+    Camera.raw_pitch_to_scene_pitch_angle(c.pitch, c.pitch_relaxed)
+}
+
+pub fn Camera.get_scene_pitch_angle(c: Camera) -> f64 {
+    match c.render_pitch_override {
+        .Some(p) => return p,
+        .None => {}
+    }
+    match c.view_pitch_override {
+        .Some(p) => return p,
+        .None => {}
+    }
+    match c.scene_pitch_override {
+        .Some(p) => return p,
+        .None => {}
+    }
+    c.get_control_pitch_angle()
+}
+
+pub fn Camera.set_render_pitch_override(mut c: Camera, pitch: Option<f64>) {
+    c.render_pitch_override = pitch
+    c.updated = true
+}
+
+pub fn Camera.get_scene_pitch_override(c: Camera) -> Option<f64> {
+    c.scene_pitch_override
+}
+
+pub fn Camera.set_scene_pitch_override(mut c: Camera, pitch: Option<f64>) {
+    c.scene_pitch_override = match pitch {
+        .Some(p) => .Some(common.utils.clamp(p, 0.0, 512.0)),
+        .None => .None,
+    }
+    c.updated = true
+}
+
+pub fn Camera.get_view_pitch_override(c: Camera) -> Option<f64> {
+    c.view_pitch_override
+}
+
+pub fn Camera.set_view_pitch_override(mut c: Camera, pitch: Option<f64>) {
+    c.view_pitch_override = match pitch {
+        .Some(p) => .Some(common.utils.clamp(p, -480.0, 480.0)),
+        .None => .None,
+    }
+    c.updated = true
+}
+
+pub fn Camera.get_view_zoom_scale(c: Camera) -> f64 {
+    c.view_zoom_scale
+}
+
+pub fn Camera.set_viewport_unit_scale(mut c: Camera, scale_x: f64, scale_y: f64) {
+    let x = if scale_x.is_finite() && scale_x > 0.0 { scale_x } else { 1.0 }
+    let y = if scale_y.is_finite() && scale_y > 0.0 { scale_y } else { 1.0 }
+    if x == c.viewport_unit_scale_x && y == c.viewport_unit_scale_y {
+        return
+    }
+    c.viewport_unit_scale_x = x
+    c.viewport_unit_scale_y = y
+    c.updated = true
+}
+
+pub fn Camera.set_view_zoom_scale(mut c: Camera, scale: f64) {
+    c.view_zoom_scale = common.utils.clamp(scale, 0.5, 2.0)
+    c.updated = true
+}
+
+pub fn Camera.get_scene_pitch_radians(c: Camera) -> f64 {
+    -c.get_scene_pitch_angle() * rs.RS_TO_RADIANS
+}
+
+pub fn Camera.set_target_yaw(mut c: Camera, yaw: f64) {
+    c.target_yaw = wrap_yaw_internal(yaw)
+    c.updated = true
+}
+
+pub fn Camera.set_target_pitch(mut c: Camera, pitch: f64) {
+    c.target_pitch = common.utils.clamp(pitch, 0.0, 512.0)
+    c.updated = true
+}
+
+/// `highest`: 512, the game's own limit, or steeper for somebody who
+/// looks from afar (see snap_to_pitch_max).
+pub fn Camera.snap_to_pitch(mut c: Camera, pitch: f64) {
+    c.snap_to_pitch_max(pitch, 512.0)
+}
+
+pub fn Camera.snap_to_pitch_max(mut c: Camera, pitch: f64, highest: f64) {
+    c.forced_angle_changes += 1
+    c.target_pitch = common.utils.clamp(pitch, 0.0, highest)
+    c.pitch = c.target_pitch
+    c.updated = true
+}
+
+pub fn Camera.snap_to_yaw(mut c: Camera, yaw: f64) {
+    c.forced_angle_changes += 1
+    let wrapped = wrap_yaw_internal(yaw)
+    c.target_yaw = wrapped
+    c.yaw = c.target_yaw
+    c.updated = true
+}
+
+pub fn Camera.set_projection_type(mut c: Camera, type_: ProjectionType) {
+    c.projection_type = type_
+    c.updated = true
+}
+
+pub fn Camera.align_to_targets_if_close(mut c: Camera) {
+    let axis: u64 = 0
+    while axis < 3 {
+        if (c.target_pos.v[axis].to_f64() - c.pos.v[axis].to_f64()).abs() <= 0.0001 {
+            c.pos.v[axis] = c.target_pos.v[axis]
+        }
+        axis += 1
+    }
+    if (c.target_pitch - c.pitch).abs() <= 0.001 {
+        c.pitch = c.target_pitch
+    }
+    if normalize_yaw_delta(c.target_yaw - c.yaw).abs() <= 0.001 {
+        c.yaw = wrap_yaw_internal(c.target_yaw)
+    }
+}
+
+/// Smooth position/yaw/pitch toward their targets (or advance scripted
+/// shots). The MapManager resolves scripted Ground heights.
+pub fn Camera.apply_smoothing(mut c: Camera, delta_ms: f64, map_manager: game.MapManager) {
+    if !delta_ms.is_finite() {
+        return
+    }
+    if c.scripted_move.active || c.scripted_look.active {
+        c.advance_scripted_camera(delta_ms, map_manager)
+        return
+    }
+    let dt = std.f64.max(0.0, delta_ms) / 1000.0
+    if dt == 0.0 {
+        c.align_to_targets_if_close()
+        return
+    }
+    let did_update = false
+    let moved_position = false
+    let axis: u64 = 0
+    while axis < 3 {
+        let diff = c.target_pos.v[axis].to_f64() - c.pos.v[axis].to_f64()
+        let abs_diff = diff.abs()
+        if abs_diff <= 0.0001 {
+            c.pos.v[axis] = c.target_pos.v[axis]
+        } else {
+            let spring = abs_diff * 6.0 * dt
+            let speed_cap = 12.0 * dt
+            let min_step = 0.25 * dt
+            let step = spring + min_step
+            if speed_cap > 0.0 && step > speed_cap {
+                step = speed_cap
+            }
+            if step > abs_diff {
+                step = abs_diff
+            }
+            if step <= 0.0001 {
+                c.pos.v[axis] = c.target_pos.v[axis]
+            } else {
+                let delta = diff.signum() * step
+                c.pos.v[axis] = (c.pos.v[axis].to_f64() + delta).to_f32()
+                if (c.target_pos.v[axis].to_f64() - c.pos.v[axis].to_f64()).abs() <= 0.0001 {
+                    c.pos.v[axis] = c.target_pos.v[axis]
+                }
+                moved_position = true
+                did_update = true
+            }
+        }
+        axis += 1
+    }
+    if moved_position {
+        c.updated_position = true
+    }
+    let pitch_diff = c.target_pitch - c.pitch
+    let pitch_abs = pitch_diff.abs()
+    if pitch_abs > 0.001 {
+        let speed_cap = 192.0 * dt
+        let min_step = 16.0 * dt
+        let step = std.f64.min(pitch_abs, speed_cap)
+        if step < min_step {
+            step = std.f64.min(pitch_abs, min_step)
+        }
+        let delta = pitch_diff.signum() * step
+        c.pitch = common.utils.clamp(c.pitch + delta, c.min_raw_pitch(), c.max_raw_pitch())
+        if (c.target_pitch - c.pitch).abs() <= 0.001 {
+            c.pitch = c.target_pitch
+        }
+        did_update = true
+    } else {
+        c.pitch = c.target_pitch
+    }
+    let yaw_diff = normalize_yaw_delta(c.target_yaw - c.yaw)
+    let yaw_abs = yaw_diff.abs()
+    if yaw_abs > 0.001 {
+        let speed_cap = 512.0 * dt
+        let min_step = 10.0 * dt
+        let step = std.f64.min(yaw_abs, speed_cap)
+        if step < min_step {
+            step = std.f64.min(yaw_abs, min_step)
+        }
+        let delta = yaw_diff.signum() * step
+        c.yaw = wrap_yaw_internal(c.yaw + delta)
+        if normalize_yaw_delta(c.target_yaw - c.yaw).abs() <= 0.001 {
+            c.yaw = wrap_yaw_internal(c.target_yaw)
+        }
+        did_update = true
+    } else {
+        c.yaw = wrap_yaw_internal(c.target_yaw)
+    }
+    if did_update {
+        c.updated = true
+    }
+}
+
+/// Translate focal point and camera together (screen-space pan), rotated
+/// by the view yaw (and pitch when rotate_pitch). Named `r#move`
+/// because `move` is an ownership keyword.
+pub fn Camera.r#move(mut c: Camera, delta_x: f64, delta_y: f64, delta_z: f64, rotate_pitch: bool) {
+    let origin = js.Vec3.create()
+    let delta = js.Vec3.from_values(delta_x.to_f32(), delta_y.to_f32(), delta_z.to_f32())
+    let rotated = if rotate_pitch {
+        delta.rotate_x(origin, -c.get_scene_pitch_radians())
+    } else {
+        delta
+    }
+    let rotated = rotated.rotate_y(origin, (c.yaw - 1024.0) * rs.RS_TO_RADIANS)
+    c.focal_point = c.focal_point.add(rotated)
+    c.pos = c.pos.add(rotated)
+    c.target_pos = c.pos
+    c.updated = true
+    c.updated_position = true
+}
+
+pub fn Camera.update_pitch(mut c: Camera, delta_pitch: f64) {
+    let next = common.utils.clamp(c.target_pitch + delta_pitch, c.min_raw_pitch(), c.max_raw_pitch())
+    c.pitch = next
+    c.target_pitch = next
+    c.updated = true
+}
+
+/// Normalized yaw in RS units [0, 2048) as an integer, for debug/UI.
+pub fn Camera.get_yaw(c: Camera) -> i32 {
+    js.to_int32(wrap_yaw_internal(c.yaw)) & 2047
+}
+
+pub fn Camera.set_yaw(mut c: Camera, yaw: f64) {
+    let wrapped = wrap_yaw_internal(yaw)
+    c.yaw = wrapped
+    c.set_target_yaw(wrapped)
+}
+
+pub fn Camera.update_yaw(mut c: Camera, delta_yaw: f64) {
+    let next = wrap_yaw_internal(c.target_yaw + delta_yaw)
+    c.yaw = next
+    c.target_yaw = next
+    c.updated = true
+}
+
+/// The OSRS viewport measure for a device-pixel size: zoom and the
+/// letterboxed unit viewport (see compute_osrs_viewport_for_size).
+@derive(Copy, Eq, Show)
+pub struct OsrsViewport {
+    pub viewport_zoom: i32 = 0
+    pub viewport_width: i32 = 0
+    pub viewport_height: i32 = 0
+    pub viewport_x_offset: i32 = 0
+    pub viewport_y_offset: i32 = 0
+    /// The effective height in OSRS viewport units, for OSRS's own rules.
+    pub unit_viewport_height: i32 = 0
+    pub aspect: f64 = 1.0,
+}
+
+/// Viewport metrics in device pixels (zoom/width/height/unit height).
+@derive(Copy, Eq, Show)
+pub struct ViewportMetrics {
+    pub viewport_zoom: i32 = 0
+    pub viewport_width: i32 = 0
+    pub viewport_height: i32 = 0
+    pub unit_viewport_height: i32 = 0,
+}
+
+/// Rebuild projection/view matrices and the frustum for a screen and
+/// viewport rect (device pixels). update_screen covers the full-screen
+/// case (the TS defaults).
+pub fn Camera.update(mut c: Camera, screen_width: i32, screen_height: i32, viewport_x: i32, viewport_y: i32, viewport_width: i32, viewport_height: i32) {
+    c.screen_width = std.num.max(1, screen_width)
+    c.screen_height = std.num.max(1, screen_height)
+    let metrics = c.compute_osrs_viewport_for_size(viewport_width.to_f64(), viewport_height.to_f64())
+    c.viewport_zoom = metrics.viewport_zoom
+    c.viewport_width = metrics.viewport_width
+    c.viewport_height = metrics.viewport_height
+    c.viewport_x_offset = viewport_x + metrics.viewport_x_offset
+    c.viewport_y_offset = viewport_y + metrics.viewport_y_offset
+    c.viewport_aspect = metrics.aspect
+    c.projection_matrix = js.Mat4.identity()
+    if c.projection_type == .Perspective {
+        let fov_y = 2.0 * std.f64.atan(c.viewport_height.to_f64() / (2.0 * c.viewport_zoom.to_f64() * c.view_zoom_scale))
+        c.projection_matrix = js.Mat4.perspective(fov_y, c.viewport_aspect, c.near_clip, 4096.0)
+    } else {
+        c.projection_matrix = js.Mat4.ortho(
+            -c.viewport_width.to_f64() / c.ortho_zoom,
+            c.viewport_width.to_f64() / c.ortho_zoom,
+            -c.viewport_height.to_f64() / c.ortho_zoom,
+            c.viewport_height.to_f64() / c.ortho_zoom,
+            -4096.0,
+            4096.0,
+        )
+    }
+    c.apply_viewport_transform()
+    let pitch = c.get_scene_pitch_radians()
+    let yaw = (c.yaw - 1024.0) * rs.RS_TO_RADIANS
+    let camera_matrix = js.Mat4.identity()
+        .translate(c.pos)
+        .rotate_y(yaw)
+        .rotate_z(180.0 * rs.DEGREES_TO_RADIANS)
+        .rotate_x(pitch)
+    c.camera_matrix = camera_matrix
+    c.view_matrix = match camera_matrix.invert() {
+        .Some(v) => v,
+        .None => js.Mat4.identity(),
+    }
+    c.view_proj_matrix = c.projection_matrix.mul(c.view_matrix)
+    c.frustum.set_planes(c.view_proj_matrix)
+}
+
+/// Full-screen update (the TS defaults: viewport = screen at 0,0).
+pub fn Camera.update_screen(mut c: Camera, screen_width: i32, screen_height: i32) {
+    c.update(screen_width, screen_height, 0, 0, screen_width, screen_height)
+}
+
+pub fn Camera.compute_viewport_zoom_for_size(c: Camera, width: i32, height: i32) -> i32 {
+    let metrics = c.compute_osrs_viewport_for_size(width.to_f64(), height.to_f64())
+    std.num.max(1, metrics.viewport_zoom)
+}
+
+pub fn Camera.compute_viewport_metrics_for_size(c: Camera, width: i32, height: i32) -> ViewportMetrics {
+    let metrics = c.compute_osrs_viewport_for_size(width.to_f64(), height.to_f64())
+    ViewportMetrics {
+        viewport_zoom: std.num.max(1, metrics.viewport_zoom),
+        viewport_width: std.num.max(1, metrics.viewport_width),
+        viewport_height: std.num.max(1, metrics.viewport_height),
+        unit_viewport_height: metrics.unit_viewport_height,
+    }
+}
+
+pub fn Camera.get_viewport_fov_values(c: Camera) -> (i32, i32) {
+    (
+        Camera.fov_scale_to_script_value(c.viewport_fov_low),
+        Camera.fov_scale_to_script_value(c.viewport_fov_high),
+    )
+}
+
+pub fn Camera.set_viewport_fov_values(mut c: Camera, low: i32, high: i32) {
+    let next_low = Camera.script_fov_to_scale(low.to_f64())
+    let next_high = Camera.script_fov_to_scale(high.to_f64())
+    c.viewport_fov_low = if next_low > 0 { next_low.to_f64() } else { 256.0 }
+    c.viewport_fov_high = if next_high > 0 { next_high.to_f64() } else { 256.0 }
+    c.updated = true
+}
+
+pub fn Camera.get_viewport_zoom_range(c: Camera) -> (i32, i32) {
+    (c.viewport_zoom_height_min.to_i32(), c.viewport_zoom_height_max.to_i32())
+}
+
+pub fn Camera.set_viewport_zoom_range(mut c: Camera, min: i32, max: i32) {
+    c.viewport_zoom_height_min = if min > 0 { min.to_f64() } else { 256.0 }
+    c.viewport_zoom_height_max = if max > 0 { max.to_f64() } else { 320.0 }
+    c.updated = true
+}
+
+pub fn Camera.contains_screen_point(c: Camera, x: f64, y: f64) -> bool {
+    let viewport_width = c.viewport_width
+    let viewport_height = c.viewport_height
+    if viewport_width <= 0 || viewport_height <= 0 {
+        return false
+    }
+    let viewport_x = c.viewport_x_offset.to_f64()
+    let viewport_y = c.viewport_y_offset.to_f64()
+    x >= viewport_x
+        && y >= viewport_y
+        && x < viewport_x + viewport_width.to_f64()
+        && y < viewport_y + viewport_height.to_f64()
+}
+
+/// OSRS's viewport-size rules: FOV interpolates by unit height, zoom is
+/// clamped (letterboxing the unit viewport when the FOV clamp binds),
+/// then everything scales back to device pixels (aspect stays the unit
+/// one). Client.viewportZoom is an integer (var3 * var6 / 334).
+pub fn Camera.compute_osrs_viewport_for_size(c: Camera, width: f64, height: f64) -> OsrsViewport {
+    let unit_x = c.viewport_unit_scale_x
+    let unit_y = c.viewport_unit_scale_y
+    let viewport_width = std.f64.max(1.0, (width / unit_x).round())
+    let viewport_height = std.f64.max(1.0, (height / unit_y).round())
+    let viewport_x_offset = 0.0
+    let viewport_y_offset = 0.0
+    let diff = viewport_height - 334.0
+    let fov_scale = if diff < 0.0 {
+        c.viewport_fov_low
+    } else if diff >= 100.0 {
+        c.viewport_fov_high
+    } else {
+        ((c.viewport_fov_high - c.viewport_fov_low) * diff) / 100.0 + c.viewport_fov_low
+    }
+    let fov_scale = fov_scale
+    let viewport_width = viewport_width
+    let viewport_height = viewport_height
+    let viewport_x_offset = viewport_x_offset
+    let viewport_y_offset = viewport_y_offset
+    let zoom_ratio = (viewport_height * fov_scale * 512.0) / (viewport_width * 334.0)
+    if zoom_ratio < c.viewport_zoom_clamp_min {
+        let clamp_value = c.viewport_zoom_clamp_min
+        let adjusted = (clamp_value * viewport_width * 334.0) / (viewport_height * 512.0)
+        if adjusted > c.viewport_fov_clamp_max {
+            let scaled_width = (viewport_height * c.viewport_fov_clamp_max * 512.0) / (clamp_value * 334.0)
+            let gutter = std.f64.max(0.0, ((viewport_width - scaled_width) / 2.0).trunc())
+            viewport_x_offset += gutter
+            viewport_width -= gutter * 2.0
+            fov_scale = c.viewport_fov_clamp_max
+        } else {
+            fov_scale = adjusted
+        }
+    } else if zoom_ratio > c.viewport_zoom_clamp_max {
+        let clamp_value = c.viewport_zoom_clamp_max
+        let adjusted = (clamp_value * viewport_width * 334.0) / (viewport_height * 512.0)
+        if adjusted < c.viewport_fov_clamp_min {
+            let scaled_height = (clamp_value * viewport_width * 334.0) / (c.viewport_fov_clamp_min * 512.0)
+            let gutter = std.f64.max(0.0, ((viewport_height - scaled_height) / 2.0).trunc())
+            viewport_y_offset += gutter
+            viewport_height -= gutter * 2.0
+            fov_scale = c.viewport_fov_clamp_min
+        } else {
+            fov_scale = adjusted
+        }
+    }
+    let viewport_width_i = std.num.max(1, viewport_width.to_i32())
+    let viewport_height_i = std.num.max(1, viewport_height.to_i32())
+    let viewport_zoom = js.to_int32((viewport_height_i.to_f64() * fov_scale) / 334.0)
+    OsrsViewport {
+        viewport_zoom: js.to_int32(viewport_zoom.to_f64() * unit_y),
+        viewport_width: std.num.max(1, (viewport_width_i.to_f64() * unit_x).round().to_i32()),
+        viewport_height: std.num.max(1, (viewport_height_i.to_f64() * unit_y).round().to_i32()),
+        viewport_x_offset: (viewport_x_offset * unit_x).round().to_i32(),
+        viewport_y_offset: (viewport_y_offset * unit_y).round().to_i32(),
+        unit_viewport_height: viewport_height_i,
+        aspect: viewport_width_i.to_f64() / viewport_height_i.to_f64(),
+    }
+}
+
+pub fn Camera.on_frame_end(mut c: Camera) {
+    c.updated_last_frame = c.updated
+    c.updated = false
+    c.updated_position = false
+}
+
+pub fn Camera.get_pos_x(c: Camera) -> f64 {
+    c.pos.v[0].to_f64()
+}
+
+pub fn Camera.get_pos_y(c: Camera) -> f64 {
+    c.pos.v[1].to_f64()
+}
+
+pub fn Camera.get_pos_z(c: Camera) -> f64 {
+    c.pos.v[2].to_f64()
+}
+
+pub fn Camera.get_map_x(c: Camera) -> i32 {
+    js.sar(js.to_int32(c.get_pos_x()), 6)
+}
+
+pub fn Camera.get_map_y(c: Camera) -> i32 {
+    js.sar(js.to_int32(c.get_pos_z()), 6)
+}
+
+pub fn Camera.get_target_yaw(c: Camera) -> f64 {
+    c.target_yaw
+}
+
+pub fn Camera.get_target_pitch(c: Camera) -> f64 {
+    c.target_pitch
+}
+
+pub fn Camera.get_target_pos(c: Camera) -> js.Vec3 {
+    c.target_pos
+}
+
+/// Set the FOV and zoom clamp values for viewport calculations (the
+/// VIEWPORT_CLAMPFOV CS2 opcode). All values 0 resets to the defaults.
+pub fn Camera.set_clamp_fov(mut c: Camera, fov_clamp_min: f64, fov_clamp_max: f64, zoom_clamp_min: f64, zoom_clamp_max: f64) {
+    if fov_clamp_min == 0.0 && fov_clamp_max == 0.0 && zoom_clamp_min == 0.0 && zoom_clamp_max == 0.0 {
+        c.viewport_fov_clamp_min = 1.0
+        c.viewport_fov_clamp_max = 32767.0
+        c.viewport_zoom_clamp_min = 1.0
+        c.viewport_zoom_clamp_max = 32767.0
+    } else {
+        c.viewport_fov_clamp_min = fov_clamp_min
+        c.viewport_fov_clamp_max = fov_clamp_max
+        c.viewport_zoom_clamp_min = zoom_clamp_min
+        c.viewport_zoom_clamp_max = zoom_clamp_max
+    }
+    c.updated = true
+}
+
+pub fn Camera.apply_viewport_transform(mut c: Camera) {
+    let screen_width = std.num.max(1, c.screen_width).to_f64()
+    let screen_height = std.num.max(1, c.screen_height).to_f64()
+    let viewport_width = std.num.max(1, c.viewport_width).to_f64()
+    let viewport_height = std.num.max(1, c.viewport_height).to_f64()
+    let viewport_x = c.viewport_x_offset.to_f64()
+    let viewport_y = c.viewport_y_offset.to_f64()
+    let scale_x = viewport_width / screen_width
+    let scale_y = viewport_height / screen_height
+    let translate_x = (2.0 * viewport_x + viewport_width) / screen_width - 1.0
+    let translate_y = 1.0 - (2.0 * viewport_y + viewport_height) / screen_height
+    c.viewport_transform_matrix = js.Mat4.from_values(
+        scale_x.to_f32(), 0.0, 0.0, 0.0,
+        0.0, scale_y.to_f32(), 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        translate_x.to_f32(), translate_y.to_f32(), 0.0, 1.0,
+    )
+    c.projection_matrix = c.viewport_transform_matrix.mul(c.projection_matrix)
+}

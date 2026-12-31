@@ -1,0 +1,519 @@
+// Database operations. Port of rs/cs2/handlers/DbOps.ts.
+namespace rs.cs2.handlers
+
+/// One database column value: an int, a string, or a long. (The cache loader and the
+/// server-sent row overrides both decode into this shape.)
+@derive(Eq, Show)
+pub enum DbValue {
+    Int(i32),
+    Str(str),
+    Long(i64),
+}
+
+fn param_values_to_handler(values: [rs.config.ParamValue]) -> Vec<DbValue> {
+    let out: Vec<DbValue> = Vec.new()
+    let i: u64 = 0
+    while i < values.len() {
+        out.push(match values[i].clone() {
+            .Int(v) => DbValue.Int(v),
+            .Str(s) => DbValue.Str(s),
+        })
+        i += 1
+    }
+    out
+}
+
+fn db_result() -> rs.cs2.HandlerResult { rs.cs2.HandlerResult.new() }
+
+fn db_fail(mut vm: rs.cs2.Cs2Vm) -> rs.cs2.HandlerResult {
+    vm.fail_runtime()
+    rs.cs2.HandlerResult.new()
+}
+
+fn repo_tables(mut app: game.App) -> std.Map<i32, rs.config.db.DbTableDefinition> needs { host.Cache, host.Log } {
+    match move app.db_repository {
+        .Some(repo) => {
+            let repo = repo
+            let tables = repo.get_tables()
+            app.db_repository = .Some(move repo)
+            tables
+        },
+        .None => { app.db_repository = .None; std.Map.new() },
+    }
+}
+
+fn repo_rows(mut app: game.App, table_id: i32) -> Vec<rs.config.db.DbRow> needs { host.Cache, host.Log } {
+    match move app.db_repository {
+        .Some(repo) => {
+            let repo = repo
+            let rows = repo.get_rows(table_id)
+            app.db_repository = .Some(move repo)
+            rows
+        },
+        .None => { app.db_repository = .None; Vec.new() },
+    }
+}
+
+fn repo_row_by_id(mut app: game.App, row_id: i32) -> Option<rs.config.db.DbRow> needs { host.Cache, host.Log } {
+    match move app.db_repository {
+        .Some(repo) => {
+            let repo = repo
+            let row = repo.get_row_by_id(row_id)
+            app.db_repository = .Some(move repo)
+            row
+        },
+        .None => { app.db_repository = .None; .None },
+    }
+}
+
+fn to_handler_values(values: [rs.config.db.DbValue]) -> Vec<DbValue> {
+    let out: Vec<DbValue> = Vec.new()
+    let i: u64 = 0
+    while i < values.len() {
+        out.push(match values[i].clone() {
+            .Int(v) => DbValue.Int(v),
+            .Str(s) => DbValue.Str(s),
+            .Long(v) => DbValue.Long(v),
+        })
+        i += 1
+    }
+    out
+}
+
+/// A server-sent row's column: its values, typed by the table's column definition when
+/// the cache knows the table, else by the values themselves.
+fn override_column(mut app: game.App, table_id: i32, column_id: i32, override_row: common.gamemode.DbRowOverrideRow) -> Option<(Vec<DbValue>, Vec<i32>)> needs { host.Cache, host.Log } {
+    let .Some(raw_values) = override_row.columns.get_cloned(column_id) else { return .None }
+    let values = param_values_to_handler(raw_values.view_of())
+    if values.len() == 0 { return .None }
+    let defined = match repo_tables(mut app).lookup(table_id) {
+        .Some(table) => match table.get_column(column_id) {
+            .Some(col) => col.types.clone(),
+            .None => Vec<i32>.new(),
+        },
+        .None => Vec<i32>.new(),
+    }
+    let types = if defined.len() > 0 {
+        defined
+    } else {
+        let inferred: Vec<i32> = Vec.new()
+        for v in values.view_of() {
+            inferred.push(match v {
+                .Str(_) => rs.config.db.ScriptVarTypeId.String.value(),
+                _ => rs.config.db.ScriptVarTypeId.Integer.value(),
+            })
+        }
+        inferred
+    }
+    .Some((values, types))
+}
+
+/// The effective value for a column in a row, considering table defaults: the explicit
+/// value if present, else the table default. Returns (found, values, types).
+fn get_effective_column_value(mut app: game.App, table_id: i32, column_id: i32, row: rs.config.db.DbRow) -> (bool, Vec<DbValue>, Vec<i32>) needs { host.Cache, host.Log } {
+    match row.get_column(column_id) {
+        .Some(col) => {
+            if col.values.len() > 0 { return (true, to_handler_values(col.values.view_of()), col.types.clone()) }
+        },
+        .None => {},
+    }
+    match repo_tables(mut app).lookup(table_id) {
+        .Some(table) => match table.get_column(column_id) {
+            .Some(col_def) => {
+                if col_def.default_values.len() > 0 {
+                    return (true, to_handler_values(col_def.default_values.view_of()), col_def.types.clone())
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    (false, Vec<DbValue>.new(), Vec<i32>.new())
+}
+
+/// Whether a row's column holds `query`: in any value, or in the packed field's tuple element.
+fn column_holds(mut app: game.App, table_id: i32, table_column_packed: i32, row: rs.config.db.DbRow, query: DbValue) -> bool needs { host.Cache, host.Log } {
+    let column_id = (table_column_packed >> 4) & 0x7f
+    let (found, values, types) = get_effective_column_value(mut app, table_id, column_id, row)
+    if !found { return false }
+    let element = table_column_packed & 0xf
+    if element == 0 || types.len() == 0 {
+        for v in values.view_of() {
+            if v == query { return true }
+        }
+        return false
+    }
+    let at = element - 1
+    while at.to_i64() < values.len().to_i64() {
+        if values[at.to_u64()] == query { return true }
+        at += types.len().to_i32()
+    }
+    false
+}
+
+/// A packed field's tuple element (its low 4 bits): 0 is the whole tuple, n its (n-1)th value
+/// alone.
+fn tuple_element_of(table_column_packed: i32) -> i32 { table_column_packed & 0xf }
+
+/// The types an element selects: all of them, or the one element's.
+fn select_types(move types: Vec<i32>, element: i32) -> Vec<i32> {
+    if element == 0 { return types }
+    if element <= types.len().to_i32() {
+        let one: Vec<i32> = Vec.new()
+        one.push(types[(element - 1).to_u64()])
+        return one
+    }
+    Vec<i32>.new()
+}
+
+fn push_value(mut vm: rs.cs2.Cs2Vm, type_id: i32, val: DbValue) fails { rs.cs2.Cs2Error } {
+    if rs.config.db.is_string_type(type_id) {
+        match val {
+            .Str(s) => vm.push_string(s)?,
+            _ => vm.push_string("")?,
+        }
+    } else {
+        match val {
+            .Int(v) => vm.push_int(v)?,
+            .Long(v) => vm.push_int(v.to_i32())?,
+            .Str(_) => vm.push_int(0)?,
+        }
+    }
+}
+
+/// Pushes tuple `sub_index` of `values` (all of it, first type first, or one element), if it
+/// exists. Returns false when there is nothing to push.
+fn push_tuple(mut vm: rs.cs2.Cs2Vm, types: [i32], values: [DbValue], sub_index: i32, element: i32) -> bool fails { rs.cs2.Cs2Error } {
+    let tuple_size = types.len().to_i32()
+    let start = sub_index * tuple_size
+    if tuple_size == 0 || sub_index < 0 || start + tuple_size > values.len().to_i32() || element > tuple_size {
+        return false
+    }
+    if element > 0 {
+        push_value(mut vm, types[(element - 1).to_u64()], values[(start + element - 1).to_u64()].clone())?
+        return true
+    }
+    let i: i32 = 0
+    while i < tuple_size {
+        push_value(mut vm, types[i.to_u64()], values[(start + i).to_u64()].clone())?
+        i += 1
+    }
+    true
+}
+
+fn push_type_defaults(mut vm: rs.cs2.Cs2Vm, types: [i32], null_references: bool) fails { rs.cs2.Cs2Error } {
+    let ti: u64 = 0
+    while ti < types.len() {
+        let type_id = types[ti]
+        ti += 1
+        if rs.config.db.is_string_type(type_id) {
+            vm.push_string("")?
+        } else if null_references {
+            // OSRS: an absent value is null (-1) for every type but int (0) and boolean (1), which give 0.
+            vm.push_int(if type_id == 0 || type_id == 1 { 0 } else { -1 })?
+        } else {
+            vm.push_int(0)?
+        }
+    }
+}
+
+/// Pops the query (string when the flag is 2, else int) and the packed table/column.
+fn pop_query(mut vm: rs.cs2.Cs2Vm) -> (i32, DbValue) fails { rs.cs2.Cs2Error } {
+    let is_string = vm.pop_int()? == 2
+    let query: DbValue = if is_string {
+        .Str(vm.pop_string_text()?)
+    } else {
+        .Int(vm.pop_int()?)
+    }
+    let packed = vm.pop_int()?
+    (packed, query)
+}
+
+fn find_matching(mut app: game.App, table_id: i32, packed: i32, query: DbValue) -> Vec<i32> needs { host.Cache, host.Log } {
+    let row_query: Vec<i32> = Vec.new()
+    let rows = repo_rows(mut app, table_id)
+    for row in rows {
+        let id = row.id
+        if column_holds(mut app, table_id, packed, row, query.clone()) {
+            row_query.push(id)
+        }
+    }
+    row_query
+}
+
+pub fn db_find_with_count(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Cache, host.Log } fails { rs.cs2.Cs2Error } {
+    let (packed, query) = pop_query(mut vm)?
+    let table_id = (packed >> 12) & 0xffff
+    let row_query = find_matching(mut app, table_id, packed, query)
+    let count = row_query.len().to_i32()
+    vm.db_row_query = row_query
+    vm.db_row_index = -1
+    vm.db_table_id = table_id
+    vm.push_int(count)?
+    db_result()
+}
+
+pub fn db_find(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Cache, host.Log } fails { rs.cs2.Cs2Error } {
+    let (packed, query) = pop_query(mut vm)?
+    let table_id = (packed >> 12) & 0xffff
+    let row_query = find_matching(mut app, table_id, packed, query)
+    vm.db_row_query = row_query
+    vm.db_row_index = -1
+    vm.db_table_id = table_id
+    db_result()
+}
+
+pub fn db_findnext(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    vm.db_row_index += 1
+    if vm.db_row_index >= 0 && vm.db_row_index.to_u64() < vm.db_row_query.len() {
+        vm.push_int(vm.db_row_query[vm.db_row_index.to_u64()])?
+    } else {
+        vm.push_int(-1)?
+    }
+    db_result()
+}
+
+pub fn db_getfield(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Cache, host.Log } fails { rs.cs2.Cs2Error } {
+    let sub_index = vm.pop_int()?
+    let packed = vm.pop_int()?
+    let row_id = vm.pop_int()?
+    let table_id = (packed >> 12) & 0xffff
+    let column_id = (packed >> 4) & 0x7f
+    let element = tuple_element_of(packed)
+    let col_types: Vec<i32> = match repo_tables(mut app).lookup(table_id) {
+        .Some(table) => match table.get_column(column_id) {
+            .Some(col) => col.types.clone(),
+            .None => Vec<i32>.new(),
+        },
+        .None => Vec<i32>.new(),
+    }
+    // The null row: the null value of every type in the column's tuple, whichever element
+    // the field names, and never the table's default values.
+    if row_id == -1 {
+        push_type_defaults(mut vm, col_types.view_of(), true)?
+        if col_types.len() == 0 { vm.push_int(0)? }
+        return db_result()
+    }
+    // A server-sent row stands in for the cache's (a league's tasks, say); a column the row
+    // lacks takes the table's default values.
+    let mut_col: Option<(Vec<DbValue>, Vec<i32>)> = .None
+    match app.get_db_row_override(row_id) {
+        .Some(override_row) => {
+            mut_col = override_column(mut app, override_row.table_id, column_id, override_row)
+        },
+        .None => {
+            for row in repo_rows(mut app, table_id) {
+                if row.id == row_id {
+                    match row.get_column(column_id) {
+                        .Some(found) => {
+                            if found.values.len() > 0 && found.types.len() > 0 {
+                                mut_col = .Some((to_handler_values(found.values.view_of()), found.types.clone()))
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+    }
+    if mut_col.is_none() {
+        match repo_tables(mut app).lookup(table_id) {
+            .Some(table) => match table.get_column(column_id) {
+                .Some(col_def) => {
+                    if col_def.default_values.len() > 0 && col_types.len() > 0 {
+                        mut_col = .Some((to_handler_values(col_def.default_values.view_of()), col_types.clone()))
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    // An element past the end of the tuple is a script error.
+    let types_len = match mut_col {
+        .Some(col) => col.1.len().to_i32(),
+        .None => col_types.len().to_i32(),
+    }
+    if types_len > 0 && element > types_len { let failed_result = db_fail(mut vm)
+    return failed_result }
+    match mut_col {
+        .Some(col) => {
+            // So is a tuple index the column does not have: db_getfieldcount says how many there are.
+            if !push_tuple(mut vm, col.1.view_of(), col.0.view_of(), sub_index, element)? {
+                let failed_result = db_fail(mut vm)
+    return failed_result
+            }
+            return db_result()
+        },
+        .None => {},
+    }
+    // No values at all: reference types read -1 (null), ints and booleans 0.
+    push_type_defaults(mut vm, select_types(move col_types.clone(), element).view_of(), true)?
+    if col_types.len() == 0 { vm.push_int(0)? }
+    db_result()
+}
+
+pub fn db_getfieldcount(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Cache, host.Log } fails { rs.cs2.Cs2Error } {
+    let packed = vm.pop_int()?
+    let row_id = vm.pop_int()?
+    let table_id = (packed >> 12) & 0xffff
+    let column_id = (packed >> 4) & 0x7f
+    let count: i32 = 0
+    match app.get_db_row_override(row_id) {
+        .Some(override_row) => {
+            match override_column(mut app, override_row.table_id, column_id, override_row) {
+                .Some(col) => {
+                    if col.1.len() > 0 { count = (col.0.len() / col.1.len()).to_i32() }
+                },
+                .None => {},
+            }
+        },
+        .None => {
+            for row in repo_rows(mut app, table_id) {
+                if row.id == row_id {
+                    match row.get_column(column_id) {
+                        .Some(col) => {
+                            if col.values.len() > 0 && col.types.len() > 0 {
+                                count = (col.values.len() / col.types.len()).to_i32()
+                            }
+                        },
+                        .None => {
+                            match repo_tables(mut app).lookup(table_id) {
+                                .Some(table) => match table.get_column(column_id) {
+                                    .Some(col_def) => {
+                                        if col_def.default_values.len() > 0 && col_def.types.len() > 0 {
+                                            count = (col_def.default_values.len() / col_def.types.len()).to_i32()
+                                        }
+                                    },
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                        },
+                    }
+                }
+            }
+        },
+    }
+    vm.push_int(count)?
+    db_result()
+}
+
+pub fn db_findall_with_count(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Cache, host.Log } fails { rs.cs2.Cs2Error } {
+    let table_id = vm.pop_int()?
+    let row_query: Vec<i32> = Vec.new()
+    for row in repo_rows(mut app, table_id) {
+        row_query.push(row.id)
+    }
+    let count = row_query.len().to_i32()
+    vm.db_row_query = row_query
+    vm.db_row_index = -1
+    vm.db_table_id = table_id
+    vm.push_int(count)?
+    db_result()
+}
+
+/// Filters the current query down to rows whose column holds `query`. Returns the filtered
+/// ids, or an empty vec after clearing the query when the table does not match.
+fn filter_query(mut app: game.App, mut vm: rs.cs2.Cs2Vm, packed: i32, query: DbValue) -> Vec<i32> needs { host.Cache, host.Log } {
+    let table_id = (packed >> 12) & 0xffff
+    if table_id != vm.db_table_id {
+        vm.db_row_query = Vec<i32>.new()
+        vm.db_row_index = -1
+        return Vec<i32>.new()
+    }
+    let matching = find_matching(mut app, table_id, packed, query)
+    let filtered: Vec<i32> = Vec.new()
+    for id in vm.db_row_query.view_of() {
+        let keep = false
+        for hit in matching.view_of() {
+            if hit == id { keep = true }
+        }
+        if keep { filtered.push(id) }
+    }
+    filtered
+}
+
+// DB_FINDALL (7509) filters an existing query by column value (no count push).
+pub fn db_findall(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Cache, host.Log } fails { rs.cs2.Cs2Error } {
+    let (packed, query) = pop_query(mut vm)?
+    let filtered = filter_query(mut app, mut vm, packed, query)
+    vm.db_row_query = filtered
+    vm.db_row_index = -1
+    db_result()
+}
+
+pub fn db_getrowtable(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Cache, host.Log } fails { rs.cs2.Cs2Error } {
+    let row_id = vm.pop_int()?
+    match app.get_db_row_override(row_id) {
+        .Some(override_row) => {
+            vm.push_int(override_row.table_id)?
+            return db_result()
+        },
+        .None => {},
+    }
+    match repo_row_by_id(mut app, row_id) {
+        .Some(row) => vm.push_int(row.table_id)?,
+        .None => vm.push_int(-1)?,
+    }
+    db_result()
+}
+
+pub fn db_getrow(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult fails { rs.cs2.Cs2Error } {
+    let index = vm.pop_int()?
+    if index >= 0 && index.to_u64() < vm.db_row_query.len() {
+        vm.push_int(vm.db_row_query[index.to_u64()])?
+    } else {
+        vm.push_int(-1)?
+    }
+    db_result()
+}
+
+// DB_FIND_FILTER_WITH_COUNT (7507) filters an existing query by column value, push count.
+pub fn db_find_filter_with_count(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Cache, host.Log } fails { rs.cs2.Cs2Error } {
+    let (packed, query) = pop_query(mut vm)?
+    let table_id = (packed >> 12) & 0xffff
+    if table_id != vm.db_table_id {
+        vm.db_row_query = Vec<i32>.new()
+        vm.db_row_index = -1
+        vm.push_int(0)?
+        return db_result()
+    }
+    let filtered = filter_query(mut app, mut vm, packed, query)
+    let count = filtered.len().to_i32()
+    vm.db_row_query = filtered
+    vm.db_row_index = -1
+    vm.push_int(count)?
+    db_result()
+}
+
+// DB_FIND_FILTER (7510) initializes a query with all rows of a table (no count push).
+pub fn db_find_filter(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Cache, host.Log } fails { rs.cs2.Cs2Error } {
+    let table_id = vm.pop_int()?
+    let row_query: Vec<i32> = Vec.new()
+    for row in repo_rows(mut app, table_id) {
+        row_query.push(row.id)
+    }
+    vm.db_row_query = row_query
+    vm.db_row_index = -1
+    vm.db_table_id = table_id
+    db_result()
+}
+
+/// Runs `opcode` if this module implements it; `None` otherwise.
+pub fn dispatch_db_ops(mut app: game.App, mut vm: rs.cs2.Cs2Vm, opcode: i32, int_op: i32, string_op: Option<str>) -> Option<rs.cs2.HandlerResult> needs { host.Cache, host.Log } fails { rs.cs2.Cs2Error } {
+    match opcode {
+        rs.cs2.opcodes.DB_FIND_WITH_COUNT => .Some(db_find_with_count(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.DB_FIND => .Some(db_find(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.DB_FINDNEXT => .Some(db_findnext(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.DB_GETFIELD => .Some(db_getfield(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.DB_GETFIELDCOUNT => .Some(db_getfieldcount(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.DB_FINDALL_WITH_COUNT => .Some(db_findall_with_count(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.DB_FINDALL => .Some(db_findall(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.DB_GETROWTABLE => .Some(db_getrowtable(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.DB_GETROW => .Some(db_getrow(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.DB_FIND_FILTER_WITH_COUNT => .Some(db_find_filter_with_count(mut app, mut vm, int_op, string_op)?),
+        rs.cs2.opcodes.DB_FIND_FILTER => .Some(db_find_filter(mut app, mut vm, int_op, string_op)?),
+        _ => .None,
+    }
+}

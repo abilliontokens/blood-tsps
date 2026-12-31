@@ -1,0 +1,173 @@
+namespace network.packet.tests
+
+/// What the capture layer remembers, for assertions.
+pub service PacketWriterCaptureControl {
+    fn sent() -> Vec<Vec<u8>>
+    fn clear()
+}
+
+/// Recording `host.Net` for writer tests: keeps the exact send bytes.
+pub layer CaptureNet: host.Net, PacketWriterCaptureControl {
+    let sent_log: Shared<Mutex<Vec<Vec<u8>>>> = Shared.new_mutex([])
+
+    fn open(conn: i32, url: [u8], signal_url: [u8], ice_json: [u8], transport: i32) {}
+    fn prefer_webrtc_relay() {}
+    fn fetch_content(conn: i32, req: i32, path: [u8]) {}
+    fn send(conn: i32, bytes: [u8]) {
+        sent_log.with_mutex() { mut s => s.push(bytes.to_vec()) }
+    }
+    fn close(conn: i32, code: i32) {}
+    fn sent() -> Vec<Vec<u8>> {
+        sent_log.with_mutex() { mut s => s.clone() }
+    }
+    fn clear() {
+        sent_log.with_mutex() { mut s => s.clear() }
+    }
+}
+
+// Ported from tsps/client/tests/packet-flush-order.test.ts: queued packets
+// flush oldest-first in one batch.
+test "flush sends queued packets oldest first in one batch" {
+    provide { CaptureNet } {
+        let w = network.packet.PacketWriter.new()
+        w.set_socket(7)
+        w.set_socket_open(true)
+        assert w.is_connected()
+        let p1 = w.create_packet(common.network.ClientPacketId.IF_BUTTON1)
+        p1.packet_buffer.write_int(1111)
+        p1.packet_buffer.write_short(-1)
+        p1.packet_buffer.write_short(-1)
+        w.add_node(move p1)
+        let p2 = w.create_packet(common.network.ClientPacketId.IF_BUTTON1)
+        p2.packet_buffer.write_int(2222)
+        p2.packet_buffer.write_short(-1)
+        p2.packet_buffer.write_short(-1)
+        w.add_node(move p2)
+        assert w.queue_size() == 2u64
+        w.flush()
+        let sent = PacketWriterCaptureControl.sent()
+        assert sent.len() == 1u64
+        assert sent[0].len() == 18u64
+        assert sent[0][0] == 23u8
+        assert sent[0][1] == 0u8
+        assert sent[0][4] == 87u8
+        assert sent[0][9] == 23u8
+        assert sent[0][13] == 174u8
+        assert w.queue_size() == 0u64
+        assert w.get_buffer_size() == 0
+    }
+}
+
+test "flush drops the queue when disconnected" {
+    provide { CaptureNet } {
+        let w = network.packet.PacketWriter.new()
+        let p = w.create_packet(common.network.ClientPacketId.IF_BUTTON)
+        p.packet_buffer.write_int(5)
+        w.add_node(move p)
+        w.flush()
+        assert w.queue_size() == 0u64
+        assert w.get_buffer_size() == 0
+        assert PacketWriterCaptureControl.sent().len() == 0u64
+        w.set_socket(3)
+        let p2 = w.create_packet(common.network.ClientPacketId.IF_BUTTON)
+        p2.packet_buffer.write_int(6)
+        w.add_node(move p2)
+        w.flush()
+        assert w.queue_size() == 0u64
+        assert PacketWriterCaptureControl.sent().len() == 0u64
+    }
+}
+
+test "flush variable packets carry length prefixes" {
+    provide { CaptureNet } {
+        let w = network.packet.PacketWriter.new()
+        w.set_socket(1)
+        w.set_socket_open(true)
+        let p = w.create_packet(common.network.ClientPacketId.IF_TRIGGEROPLOCAL)
+        let i: i32 = 0
+        while i < 300 {
+            p.packet_buffer.write_byte(i)
+            i += 1
+        }
+        w.add_node(move p)
+        w.flush()
+        let sent = PacketWriterCaptureControl.sent()
+        assert sent.len() == 1u64
+        assert sent[0].len() == 303u64
+        assert sent[0][0] == 30u8
+        assert sent[0][1] == 1u8
+        assert sent[0][2] == 44u8
+    }
+}
+
+test "flush encrypts only opcodes with isaac" {
+    provide { CaptureNet } {
+        let w = network.packet.PacketWriter.new()
+        w.set_socket(1)
+        w.set_socket_open(true)
+        w.set_isaac_cipher(.Some(network.packet.IsaacCipher.with_seed([11, 22, 33, 44])))
+        let p1 = w.create_packet(common.network.ClientPacketId.IF_CLOSE)
+        w.add_node(move p1)
+        let p2 = w.create_packet(common.network.ClientPacketId.IF_CLOSE)
+        w.add_node(move p2)
+        w.flush()
+        let sent = PacketWriterCaptureControl.sent()
+        assert sent.len() == 1u64
+        assert sent[0].len() == 2u64
+        let probe = network.packet.IsaacCipher.with_seed([11, 22, 33, 44])
+        let first = ((55 + probe.next_int()) & 255).to_u8()
+        let second = ((55 + probe.next_int()) & 255).to_u8()
+        assert sent[0][0] == first
+        assert sent[0][1] == second
+    }
+}
+
+test "oversized packet sends on its own past the batch buffer" {
+    provide { CaptureNet } {
+        let w = network.packet.PacketWriter.new()
+        w.set_socket(1)
+        w.set_socket_open(true)
+        let p = w.create_packet(common.network.ClientPacketId.IF_TRIGGEROPLOCAL)
+        let i: i32 = 0
+        while i < 5100 {
+            p.packet_buffer.write_byte((i * 13 + 5) & 255)
+            i += 1
+        }
+        w.add_node(move p)
+        w.flush()
+        let sent = PacketWriterCaptureControl.sent()
+        assert sent.len() == 1u64
+        assert sent[0].len() == 5002u64
+        assert sent[0][1] == 19u8
+        assert sent[0][2] == 236u8
+    }
+}
+
+test "send immediate bypasses the queue" {
+    provide { CaptureNet } {
+        let w = network.packet.PacketWriter.new()
+        w.set_socket(1)
+        w.set_socket_open(true)
+        let p = w.create_packet(common.network.ClientPacketId.IF_CLOSE)
+        w.send_immediate(move p)
+        let sent = PacketWriterCaptureControl.sent()
+        assert sent.len() == 1u64
+        assert sent[0][0] == 55u8
+        assert w.queue_size() == 0u64
+    }
+}
+
+test "pooled nodes reset cleanly for the next packet" {
+    let w = network.packet.PacketWriter.new()
+    let p1 = w.create_packet(common.network.ClientPacketId.IF_BUTTON)
+    p1.packet_buffer.write_int(999)
+    w.add_node(move p1)
+    w.clear_buffer()
+    let p2 = w.create_packet(common.network.ClientPacketId.IF_CLOSE)
+    assert p2.packet_buffer.offset == 1u64
+    assert p2.to_array() == [55u8]
+    let p3 = w.create_packet(common.network.ClientPacketId.IF_TRIGGEROPLOCAL)
+    p3.packet_buffer.write_byte(1)
+    p3.packet_buffer.write_byte(2)
+    assert p3.to_array() == [30u8, 2u8, 1u8, 2u8]
+}

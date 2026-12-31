@@ -1,0 +1,602 @@
+// Draws attached actor effects and tile graphics for one map square
+// (`render/gfx/GfxRenderer.ts`). The original reaches its renderer,
+// manager and client through its constructor; here the renderer and
+// manager arrive as parameters beside `mut app`, and the texture the
+// actor data lives in is an `Option` (absent = nothing to draw).
+// The reserved pass offsets are -1 when a pass has no data this frame.
+namespace render.gfx
+
+/// Which render pass draws ("opaque" | "alpha").
+@derive(Copy, Eq, Show)
+pub enum GfxPass {
+    Opaque,
+    Alpha
+}
+
+pub fn GfxPass.value(p: GfxPass) -> str {
+    match p {
+        .Opaque => "opaque",
+        .Alpha => "alpha",
+    }
+}
+
+pub fn GfxPass.from_value(s: str) -> Option<GfxPass> {
+    match s {
+        "opaque" => .Some(.Opaque),
+        "alpha" => .Some(.Alpha),
+        _ => .None,
+    }
+}
+
+struct GfxGroupEntry {
+    slot: i32,
+    y_offset_units: i32,
+    rotation: i32,
+    hue_shift: f64
+}
+
+struct GfxGroupBucket {
+    spot_id: i32,
+    frame_idx: i32,
+    frame_cycle: i32,
+    entries: Vec<GfxGroupEntry>
+}
+
+struct GfxDrawEntry {
+    inst: GfxInstance,
+    slot: i32,
+    owner: GfxSoundOwner,
+    actor_ref: Option<content.ActorRef>,
+    rotation: i32,
+    y_off_units: i32,
+    move_mat: js.Mat4,
+    on_deck: bool
+}
+
+/// Splits actor entries into those aboard with a move of their own
+/// (each drawn alone with that move) and the rest (drawn together).
+fn split_actor_entries(move entries: Vec<GfxDrawEntry>, app: game.App, deck: Option<DeckInfo>) -> (Vec<GfxDrawEntry>, Vec<GfxDrawEntry>) {
+    let own: Vec<GfxDrawEntry> = []
+    let rest: Vec<GfxDrawEntry> = []
+    match deck {
+        .Some(d) => {
+            for entry in entries.view_of() {
+                let entry = entry.clone()
+                match entry.actor_ref {
+                    .Some(actor) => {
+                        match content.attachment_move(app, actor, d.transform) {
+                            .Some(mv) => {
+                                entry.move_mat = mv
+                                entry.on_deck = false
+                                own.push(move entry)
+                            },
+                            .None => rest.push(move entry),
+                        }
+                    },
+                    .None => rest.push(move entry),
+                }
+            }
+        },
+        .None => {
+            return ([], move entries)
+        },
+    }
+    (own, rest)
+}
+
+struct DeckInfo {
+    map_pos: js.Vec2,
+    transform: js.Mat4,
+    y_offset: i32
+}
+
+fn mat4_vec(mat: js.Mat4) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < 16 {
+        out.push(mat.m[i])
+        i += 1
+    }
+    out
+}
+
+fn vec2_vec(v: js.Vec2) -> Vec<f32> {
+    [v.v[0], v.v[1]]
+}
+
+/// Draws spot graphics for map squares: owns the CPU geometry cache and
+/// the GPU mesh cache, plus the per-pass scratch groupings.
+pub struct GfxRenderer {
+    pub cache: GfxCache = GfxCache.new(),
+    pub gpu_cache: SpotAnimGpuCache = SpotAnimGpuCache.new(192),
+    priv reusable_groups: std.OrderedMap<str, GfxGroupBucket> = std.OrderedMap.new(),
+    priv reusable_y_offset: std.OrderedMap<i32, Vec<GfxGroupEntry>> = std.OrderedMap.new(),
+    /// Cumulative frame offsets per spot (None = no frame lengths).
+    priv frame_offset_cache: std.Map<i32, Option<Vec<i32>>> = std.Map.new()
+}
+
+pub fn GfxRenderer.new() -> GfxRenderer {
+    GfxRenderer {}
+}
+
+/// The CPU geometry cache (the original's `getCache`).
+pub fn GfxRenderer.get_cache(g: GfxRenderer) -> view GfxCache from { g } {
+    g.cache
+}
+
+/// The GPU mesh cache (the original's `getGpuCache`).
+pub fn GfxRenderer.get_gpu_cache(g: GfxRenderer) -> view SpotAnimGpuCache from { g } {
+    g.gpu_cache
+}
+
+/// Drops every graphic's geometry and timing, CPU and GPU (custom
+/// graphics changed).
+pub fn GfxRenderer.clear(mut g: GfxRenderer, mut picogl_app: picogl.App) needs { gl.Gl } {
+    g.cache.clear()
+    g.gpu_cache.clear(mut picogl_app)
+    g.frame_offset_cache = std.Map.new()
+}
+
+fn get_frame_offsets(mut g: GfxRenderer, mut app: game.App, spot_id: i32) -> Option<Vec<i32>> needs { host.Cache, host.Log, host.Clock } {
+    match g.frame_offset_cache.get_view(spot_id) {
+        .Some(v) => return v.to_owned(),
+        .None => {}
+    }
+    let lengths = match g.cache.get_frame_lengths(mut app, spot_id) {
+        .Some(ls) => ls,
+        .None => {
+            g.frame_offset_cache.insert(spot_id, .None)
+            return .None
+        },
+    }
+    if lengths.is_empty() {
+        g.frame_offset_cache.insert(spot_id, .None)
+        return .None
+    }
+    let offsets: Vec<i32> = []
+    let acc: i32 = 0
+    for length in lengths.view_of() {
+        acc += if length > 1 { length } else { 1 }
+        offsets.push(acc)
+    }
+    g.frame_offset_cache.insert(spot_id, .Some(offsets.clone()))
+    .Some(offsets)
+}
+
+fn compute_spot_frame_idx_by_ms(mut g: GfxRenderer, mut app: game.App, spot_id: i32, age_ms: f64) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let cycles0 = js.to_int32((age_ms / 20.0).floor())
+    let cycles = if cycles0 > 0 { cycles0 } else { 0 }
+    match get_frame_offsets(mut g, mut app, spot_id) {
+        .Some(offsets) => {
+            if !offsets.is_empty() {
+                let total = offsets[offsets.len() - 1]
+                let t = if total > 0 {
+                    ((cycles % total) + total) % total
+                } else {
+                    cycles % offsets.len().to_i32()
+                }
+                let low: i32 = 0
+                let high: i32 = offsets.len().to_i32() - 1
+                while low < high {
+                    let mid = (low + high) / 2
+                    if t < offsets[mid.to_u64()] {
+                        high = mid
+                    } else {
+                        low = mid + 1
+                    }
+                }
+                return low
+            }
+        },
+        .None => {}
+    }
+    let fc0 = g.cache.get_frame_count(mut app, spot_id)
+    let fc = if fc0 > 1 { fc0 } else { 1 }
+    ((cycles % fc) + fc) % fc
+}
+
+fn render_attachments(
+    mut g: GfxRenderer,
+    mut app: game.App,
+    mut r: render.WebGLOsrsRenderer,
+    mut mgr: GfxManager,
+    map: render.WebGLMapSquare,
+    actor_data_texture: picogl.Texture,
+    transparent: bool,
+    program_key: str,
+    mut prog: picogl.Program,
+    base_offset: i32,
+    entries: Vec<GfxDrawEntry>,
+    deck: Option<DeckInfo>,
+    move_mat: js.Mat4,
+    on_deck: bool,
+    now_ms: f64,
+    blending: bool,
+) -> bool needs { gl.Gl, host.Audio, host.Cache, host.Clock, host.Log, host.Random } {
+    if entries.is_empty() {
+        return blending
+    }
+    let blending = blending
+    let map_pos = js.Vec2.from_values(map.render_pos_x.to_f32(), map.render_pos_y.to_f32())
+    g.reusable_groups = std.OrderedMap.new()
+    for entry in entries.view_of() {
+        let inst = entry.inst.clone()
+        if inst.start_time_ms.is_none() {
+            continue
+        }
+        let age_ms = graphic_age_ms(inst.clone(), now_ms)
+        let frame_idx = compute_spot_frame_idx_by_ms(mut g, mut app, inst.spot_id, age_ms)
+        // The graphic's frame sounds, once per frame change.
+        let sound_inst = inst.clone()
+        dispatch_gfx_frame_sounds(mut app, mut sound_inst, frame_idx, entry.owner.clone())
+        inst.last_sound_frame = sound_inst.last_sound_frame
+        mgr.set_instance(move inst.clone())
+        let frame_offsets = get_frame_offsets(mut g, mut app, inst.spot_id)
+        let frame_cycle = g.cache.smoothing_cycle(
+            mut app,
+            inst.spot_id,
+            frame_idx,
+            graphic_frame_cycle(frame_offsets, age_ms, frame_idx),
+        )
+        let hue = inst.hue_shift ?? 0.0
+        // HD face profiles are dropped with HD: the profile key is empty.
+        let key = "${inst.spot_id}|${frame_idx}|${frame_cycle}|${hue}|"
+        let grouped = GfxGroupEntry {
+            slot: entry.slot,
+            y_offset_units: entry.y_off_units,
+            rotation: entry.rotation,
+            hue_shift: hue
+        }
+        match g.reusable_groups.get_view(key.clone()) {
+            .Some(bucket) => {
+                let bucket = bucket.to_owned()
+                bucket.entries.push(move grouped)
+                g.reusable_groups.insert(key, move bucket)
+            },
+            .None => {
+                let bucket = GfxGroupBucket {
+                    spot_id: inst.spot_id,
+                    frame_idx,
+                    frame_cycle,
+                    entries: [move grouped]
+                }
+                g.reusable_groups.insert(key, move bucket)
+            },
+        }
+    }
+
+    for (key, bucket) in g.reusable_groups.entries().view_of() {
+        if bucket.entries.is_empty() {
+            continue
+        }
+        let record = match g.gpu_cache.get_or_create(
+            mut g.cache, mut app, mut r,
+            bucket.spot_id, bucket.frame_idx, transparent, program_key.clone(), prog,
+            bucket.frame_cycle, .Gfx, .None,
+        ) {
+            .Some(rec) => rec,
+            .None => continue,
+        }
+        // Translucent layers of several priorities are painted in the
+        // OSRS painter's order: colour without depth writes, then depth.
+        let painter_geom: Option<GfxFrameGeometry> = if transparent {
+            g.cache.ensure_frame_geometry(mut app, mut r, bucket.spot_id, bucket.frame_idx, true, bucket.frame_cycle, .Gfx, .None)
+        } else {
+            .None
+        }
+        let painter: bool = match painter_geom.clone() {
+            .Some(pg) => render.npc.has_mixed_priorities(pg.vertices.view_of(), pg.indices.view_of(), pg.face_priorities.view_of()),
+            .None => false,
+        }
+        let dc = record.draw_call.clone()
+        r.configure_draw_call(mut dc, prog.clone())
+        match r.scene_uniform_buffer.clone() {
+            .Some(sb) => dc.uniform_block(prog, "SceneUniforms", sb),
+            .None => {}
+        }
+        dc.uniform_f32("u_timeLoaded", -1.0)
+        match r.texture_array.clone() {
+            .Some(tex) => dc.texture(prog, "u_textures", tex),
+            .None => {}
+        }
+        match r.texture_materials.clone() {
+            .Some(tex) => dc.texture(prog, "u_textureMaterials", tex),
+            .None => {}
+        }
+        match r.water_textures.clone() {
+            .Some(tex) => dc.texture(prog, "u_waterTextures", tex),
+            .None => {}
+        }
+        dc.uniform_f32("u_worldEntityOpacity", 1.0)
+        let draw_map_pos: js.Vec2 = match deck.clone() {
+            .Some(d) => {
+                if on_deck { d.map_pos } else { map_pos }
+            },
+            .None => map_pos,
+        }
+        dc.uniform_f32s("u_mapPos", vec2_vec(draw_map_pos))
+        dc.uniform_i32("u_npcDataOffset", base_offset)
+        dc.uniform_f32s("u_worldEntityTransform", mat4_vec(move_mat))
+        dc.texture(prog, "u_npcDataTexture", actor_data_texture.clone())
+        dc.texture(prog, "u_heightMap", map.height_map_texture.clone())
+        dc.texture(prog, "u_waterMask", map.water_mask_texture.clone())
+        dc.uniform_i32("u_sceneBorderSize", map.border_size)
+        // Opaque faces blend too, for their parts under water (main.frag,
+        // ACTOR_FADE); elsewhere they write alpha 1. The opaque pass has
+        // blending off, so turn it on once, at its first graphic.
+        r.app.disable(gl.CULL_FACE)
+        if !transparent && !blending {
+            r.app.enable(gl.BLEND)
+            blending = true
+        }
+
+        g.reusable_y_offset = std.OrderedMap.new()
+        for inst in bucket.entries.view_of() {
+            match g.reusable_y_offset.get_view(inst.y_offset_units) {
+                .Some(group) => {
+                    let group = group.to_owned()
+                    group.push(inst.clone())
+                    g.reusable_y_offset.insert(inst.y_offset_units, move group)
+                },
+                .None => {
+                    g.reusable_y_offset.insert(inst.y_offset_units, [inst.clone()])
+                },
+            }
+        }
+
+        for (y_off, group) in g.reusable_y_offset.entries().view_of() {
+            let deck_y: i32 = match deck.clone() {
+                .Some(d) => {
+                    if on_deck { d.y_offset } else { 0 }
+                },
+                .None => 0,
+            }
+            dc.uniform_i32("u_modelYOffset", y_off + deck_y)
+            for inst in group.view_of() {
+                dc.uniform_i32("u_drawIdOverride", inst.slot)
+                dc.uniform_f32("u_visualHueShift", inst.hue_shift.to_f32() / 360.0)
+                dc.uniform_bool("u_opaqueGraphic", !transparent)
+                if painter {
+                    let pg = painter_geom.clone() ?? GfxFrameGeometry { key: "".clone(), vertices: [], indices: [], face_priorities: [] }
+                    let sorted = render.npc.get_painter_indices(
+                        "${key}|a",
+                        pg.vertices.view_of(),
+                        pg.indices.view_of(),
+                        mat4_vec(app.camera.view_matrix).view_of(),
+                        inst.rotation,
+                        pg.face_priorities.view_of(),
+                    )
+                    g.gpu_cache.set_painter_indices(
+                        mut r.app,
+                        g.cache.get_frame_geometry_key(bucket.spot_id, bucket.frame_idx, transparent, bucket.frame_cycle, .Gfx, .None),
+                        sorted.indices.clone(),
+                        sorted.key.clone(),
+                    )
+                }
+                if painter {
+                    r.app.depth_mask(false)
+                }
+                dc.draw(mut r.app.state, mut prog, record.vao, true)
+                if painter {
+                    r.app.depth_mask(true)
+                    r.app.color_mask(false, false, false, false)
+                    dc.draw(mut r.app.state, mut prog, record.vao, true)
+                    r.app.depth_mask(true)
+                    r.app.color_mask(true, true, true, true)
+                }
+                prog.uniform_f32("u_visualHueShift", 0.0)
+                prog.uniform_bool("u_opaqueGraphic", false)
+            }
+        }
+
+        if r.cull_back_face {
+            r.app.enable(gl.CULL_FACE)
+        }
+    }
+    blending
+}
+
+/// Renders the attached actor effects and world graphics of one map for
+/// one pass. Actor graphics aboard a deck take their actor's own move
+/// when one exists (each on its own), the deck's otherwise; world
+/// graphics take the deck's and its height.
+pub fn GfxRenderer.render_map_pass(
+    mut g: GfxRenderer,
+    mut app: game.App,
+    mut r: render.WebGLOsrsRenderer,
+    mut mgr: GfxManager,
+    map: render.WebGLMapSquare,
+    actor_data_texture: Option<picogl.Texture>,
+    pass: GfxPass,
+    player_offset: i32 = -1,
+    npc_offset: i32 = -1,
+    world_offset: i32 = -1,
+) needs { gl.Gl, host.Audio, host.Cache, host.Clock, host.Log, host.Random, host.Storage, host.Dom } {
+    let actor_data_texture = match actor_data_texture {
+        .Some(t) => t,
+        .None => return,
+    }
+    if player_offset < 0 && npc_offset < 0 && world_offset < 0 {
+        return
+    }
+    let transparent = pass == .Alpha
+    let now_ms = host.Clock.now_ms()
+    let now_cycle = network.server_connection.timing.get_client_cycle(mut app)
+    let prog = match (if transparent {
+        r.npc_program.clone()
+    } else {
+        match r.npc_program_opaque.clone() {
+            .Some(p) => std.Option.Some(p),
+            .None => r.npc_program.clone(),
+        }
+    }) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let program_key: str = if transparent { "npc-alpha".clone() } else { "npc-opaque".clone() }
+
+    // A boat deck's overlay map is drawn where the boat is: its world
+    // graphics take the map's render position, the boat's transform and
+    // the deck's height, as players aboard do.
+    let map_pos = js.Vec2.from_values(map.render_pos_x.to_f32(), map.render_pos_y.to_f32())
+    let deck: Option<DeckInfo> = {
+        let has_view = app.world_view_manager.get_world_view_by_overlay_map_id(map.id).is_some()
+        let deck_entity: Option<i32> = if has_view {
+            r.get_world_entity_index_for_map_id(map.id)
+        } else {
+            .None
+        }
+        match deck_entity {
+            .Some(entity) => {
+                let transform: js.Mat4 = match r.world_entity_animator {
+                    .Some(animator) => match animator.get_transform(entity) {
+                        .Some(t) => t,
+                        .None => js.Mat4.identity(),
+                    },
+                    .None => js.Mat4.identity(),
+                }
+                .Some(DeckInfo {
+                    map_pos,
+                    transform,
+                    y_offset: r.get_world_entity_deck_height(0, 0)
+                })
+            },
+            .None => .None,
+        }
+    }
+
+    let blending: bool = false
+
+    if player_offset >= 0 {
+        let pr: render.player.PlayerRenderer = std.mem.replace(mut r.player_renderer, render.player.PlayerRenderer.new())
+        let pids = pr.get_render_players_for_map(mut app, mut r, map.clone())
+        let dummy: render.player.PlayerRenderer = std.mem.replace(mut r.player_renderer, pr)
+        render.player.PlayerRenderer.release(move dummy)
+        let attached = mgr.get_attached_players_for_map(mut app, map, pids, now_cycle)
+        let entries: Vec<GfxDrawEntry> = []
+        for a in attached.view_of() {
+            let y_off: i32 = if a.inst.anchor == .Offset {
+                js.to_int32(((a.inst.y_offset_tiles ?? 0.0) * 128.0).round()) + game.scene.ACTOR_FLOOR_CLEARANCE
+            } else {
+                game.scene.ACTOR_FLOOR_CLEARANCE
+            }
+            entries.push(GfxDrawEntry {
+                inst: a.inst.clone(),
+                slot: a.slot,
+                owner: GfxSoundOwner { pid: .Some(a.pid) },
+                actor_ref: .Some(content.ActorRef { kind: .Player, index: a.pid }),
+                rotation: app.player_ecs.get_rotation(a.pid) & 2047,
+                y_off_units: y_off,
+                move_mat: js.Mat4.identity(),
+                on_deck: false
+            })
+        }
+        // Entries with their own move render on their own first.
+        let (own_move, rest) = split_actor_entries(move entries, app, deck.clone())
+        for e in own_move.view_of() {
+            let mv = e.move_mat
+            blending = render_attachments(
+                mut g, mut app, mut r, mut mgr, map, actor_data_texture.clone(), transparent,
+                program_key.clone(), mut prog, player_offset, [e.clone()], deck.clone(), mv, false, now_ms, blending,
+            )
+        }
+        blending = render_attachments(
+            mut g, mut app, mut r, mut mgr, map, actor_data_texture.clone(), transparent,
+            program_key.clone(), mut prog, player_offset, rest, deck.clone(), js.Mat4.identity(), false, now_ms, blending,
+        )
+    }
+
+    if npc_offset >= 0 {
+        let map_npcs: Vec<(i32, i32, i32)> = []
+        let ids = map.npc_entity_ids.view_of()
+        let slot: i32 = 0
+        while slot < ids.len().to_i32() {
+            let ecs_id = ids[slot.to_u64()]
+            if app.npc_ecs.is_active(ecs_id) && app.npc_ecs.is_linked(ecs_id) && r.should_render_npc_from_map(mut app, map, ecs_id) {
+                match app.npc_ecs.get_server_id(ecs_id) {
+                    sid => {
+                        if sid > 0 {
+                            map_npcs.push((ecs_id, slot, sid))
+                        }
+                    },
+                }
+            }
+            slot += 1
+        }
+        let attached = mgr.get_attached_npcs_for_map(map_npcs.view_of(), now_cycle)
+        let entries: Vec<GfxDrawEntry> = []
+        for a in attached.view_of() {
+            let y_off: i32 = if a.inst.anchor == .Offset {
+                let height = a.inst.y_offset_tiles ?? 0.0
+                let tiles = if app.world_view_manager.flattened_npcs.contains(a.ecs_id) {
+                    game.scene.flattened_graphic_height(height)
+                } else {
+                    height
+                }
+                js.to_int32((tiles * 128.0).round()) + game.scene.ACTOR_FLOOR_CLEARANCE
+            } else {
+                game.scene.ACTOR_FLOOR_CLEARANCE
+            }
+            entries.push(GfxDrawEntry {
+                inst: a.inst.clone(),
+                slot: a.slot,
+                owner: GfxSoundOwner { ecs_id: .Some(a.ecs_id) },
+                actor_ref: .Some(content.ActorRef { kind: .Npc, index: a.ecs_id }),
+                rotation: app.npc_ecs.get_rotation(a.ecs_id) & 2047,
+                y_off_units: y_off,
+                move_mat: js.Mat4.identity(),
+                on_deck: false
+            })
+        }
+        let (own_move, rest) = split_actor_entries(move entries, app, deck.clone())
+        for e in own_move.view_of() {
+            let mv = e.move_mat
+            blending = render_attachments(
+                mut g, mut app, mut r, mut mgr, map, actor_data_texture.clone(), transparent,
+                program_key.clone(), mut prog, npc_offset, [e.clone()], deck.clone(), mv, false, now_ms, blending,
+            )
+        }
+        blending = render_attachments(
+            mut g, mut app, mut r, mut mgr, map, actor_data_texture.clone(), transparent,
+            program_key.clone(), mut prog, npc_offset, rest, deck.clone(), js.Mat4.identity(), false, now_ms, blending,
+        )
+    }
+
+    if world_offset >= 0 {
+        let attached = mgr.get_world_instances_for_map(map, now_cycle)
+        let entries: Vec<GfxDrawEntry> = []
+        for a in attached.view_of() {
+            let tiles: f64 = match a.inst.world.clone() {
+                .Some(w) => a.inst.y_offset_tiles ?? w.height_offset_tiles ?? 0.0,
+                .None => a.inst.y_offset_tiles ?? 0.0,
+            }
+            let y_off: i32 = if a.inst.anchor == .Offset {
+                js.to_int32((tiles * 128.0).round()) + TILE_GFX_LIFT_UNITS
+            } else {
+                TILE_GFX_LIFT_UNITS
+            }
+            entries.push(GfxDrawEntry {
+                inst: a.inst.clone(),
+                slot: a.slot,
+                owner: GfxSoundOwner {},
+                actor_ref: .None,
+                rotation: 0,
+                y_off_units: y_off,
+                move_mat: js.Mat4.identity(),
+                on_deck: true
+            })
+        }
+        let world_move: js.Mat4 = match deck.clone() {
+            .Some(d) => d.transform,
+            .None => js.Mat4.identity(),
+        }
+        blending = render_attachments(
+            mut g, mut app, mut r, mut mgr, map, actor_data_texture.clone(), transparent,
+            program_key.clone(), mut prog, world_offset, entries, deck.clone(), world_move, true, now_ms, blending,
+        )
+    }
+
+    if blending {
+        r.app.disable(gl.BLEND)
+    }
+}

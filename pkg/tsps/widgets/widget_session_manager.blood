@@ -1,0 +1,231 @@
+// WidgetSessionManager.ts: tracks open interface groups (modal stack,
+// onLoad-initialized flags, server-close network suppression).
+//
+// Blood adaptation: TS entries store close/open closures. Stored closures
+// cannot capture in Blood, so an entry carries a SessionAction instead and
+// the closing/opening methods return the removed/updated entry for the
+// caller (the widgets.WidgetManager) to execute, in place of TS firing the
+// callback inline: close() returns the entry to close with the reason the
+// caller passed; force_close() marks network suppression until the caller
+// finishes the close and calls end_force_close() (TS try/finally).
+namespace widgets
+
+/// Why an interface session is closing (`WidgetCloseReason`).
+@derive(Copy, Eq, Show)
+pub enum WidgetCloseReason {
+    User,
+    Manager,
+    Server
+}
+
+pub fn WidgetCloseReason.name(reason: WidgetCloseReason) -> str {
+    match reason {
+        .User => "user",
+        .Manager => "manager",
+        .Server => "server",
+    }
+}
+
+/// What the manager does for a session entry's close/open point: run the
+/// group close/open, or nothing (the caller already handles it).
+@derive(Copy, Eq, Show)
+pub enum SessionAction {
+    None,
+    CloseGroup,
+    OpenGroup
+}
+
+/// One open interface group (`WidgetSessionEntry`).
+pub struct WidgetSessionEntry {
+    pub group_id: i32,
+    pub modal: bool = false,
+    /// True once the interface has had its onLoad scripts run this session.
+    pub initialized: bool = false,
+    pub close_action: SessionAction = .CloseGroup,
+    pub open_action: SessionAction = .OpenGroup
+}
+
+pub struct WidgetSessionManager {
+    priv entries: std.OrderedMap<i32, WidgetSessionEntry> = std.OrderedMap.new(),
+    priv suppress_network_for: std.Set<i32> = std.Set.new(),
+    priv modal_stack: Vec<i32> = []
+}
+
+pub fn WidgetSessionManager.new() -> WidgetSessionManager {
+    WidgetSessionManager {}
+}
+
+pub fn WidgetSessionManager.track_modal(mut s: WidgetSessionManager, gid: i32) {
+    s.untrack_modal(gid)
+    s.modal_stack.push(gid)
+}
+
+pub fn WidgetSessionManager.untrack_modal(mut s: WidgetSessionManager, gid: i32) {
+    let kept: Vec<i32> = []
+    for id in s.modal_stack.clone() {
+        if id != gid {
+            kept.push(id)
+        }
+    }
+    s.modal_stack = kept
+}
+
+fn top_modal_group_id(mut s: WidgetSessionManager) -> Option<i32> {
+    loop {
+        if s.modal_stack.is_empty() {
+            return .None
+        }
+        let gid = s.modal_stack[s.modal_stack.len() - 1]
+        let modal = match s.entries.get_view(gid) {
+            .Some(entry) => entry.modal,
+            .None => false,
+        }
+        if modal {
+            return .Some(gid)
+        }
+        match try s.modal_stack.pop() {
+            .Ok(_) => {},
+            .Err(_) => return .None,
+        }
+    }
+}
+
+/// Register an open session (replacing any existing entry for the group).
+pub fn WidgetSessionManager.open(
+    mut s: WidgetSessionManager,
+    group_id: i32,
+    modal: bool,
+    close_action: SessionAction,
+    open_action: SessionAction,
+) -> WidgetSessionEntry {
+    let record = WidgetSessionEntry {
+        group_id: group_id,
+        modal: modal,
+        initialized: false,
+        close_action: close_action,
+        open_action: open_action,
+    }
+    s.entries.insert(group_id, record.clone())
+    s.untrack_modal(group_id)
+    if record.modal {
+        s.track_modal(group_id)
+    }
+    record
+}
+
+/// Whether the group is open but its onLoad has not run yet.
+pub fn WidgetSessionManager.needs_init(s: WidgetSessionManager, group_id: i32) -> bool {
+    match s.entries.get_view(group_id) {
+        .Some(entry) => !entry.initialized,
+        .None => false,
+    }
+}
+
+pub fn WidgetSessionManager.mark_initialized(mut s: WidgetSessionManager, group_id: i32) {
+    let .Some(entry) = s.entries.get_cloned(group_id) else { return }
+    entry.initialized = true
+    s.entries.insert(group_id, move entry)
+}
+
+/// Remove the session; the caller executes the entry's close_action with
+/// `reason`. None when the group was not open.
+pub fn WidgetSessionManager.close(
+    mut s: WidgetSessionManager,
+    group_id: i32,
+    reason: WidgetCloseReason,
+) -> Option<WidgetSessionEntry> {
+    let _ = reason
+    let .Some(entry) = s.entries.remove(group_id) else { return .None }
+    s.untrack_modal(group_id)
+    .Some(entry)
+}
+
+pub fn WidgetSessionManager.is_open(s: WidgetSessionManager, group_id: i32) -> bool {
+    s.entries.contains(group_id)
+}
+
+/// Close every modal session top-down. Returns the removed entries in
+/// close order for the caller to execute (TS returned the group ids).
+pub fn WidgetSessionManager.close_modal(
+    mut s: WidgetSessionManager,
+    reason: WidgetCloseReason,
+) -> Vec<WidgetSessionEntry> {
+    let closed: Vec<WidgetSessionEntry> = []
+    loop {
+        let entry = match s.close_top_modal(reason) {
+            .Some(e) => e,
+            .None => break,
+        }
+        closed.push(entry)
+    }
+    closed
+}
+
+pub fn WidgetSessionManager.has_open_modal(s: WidgetSessionManager) -> bool {
+    for gid in s.modal_stack.clone() {
+        match s.entries.get_view(gid) {
+            .Some(entry) => {
+                if entry.modal {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+/// Close the top modal session; the caller executes its close_action.
+pub fn WidgetSessionManager.close_top_modal(
+    mut s: WidgetSessionManager,
+    reason: WidgetCloseReason,
+) -> Option<WidgetSessionEntry> {
+    let .Some(gid) = top_modal_group_id(mut s) else { return .None }
+    s.close(gid, reason)
+}
+
+/// Server-forced close: remove the session and suppress its network
+/// replies until end_force_close (the caller executes the close with
+/// reason Server between the two calls).
+pub fn WidgetSessionManager.force_close(
+    mut s: WidgetSessionManager,
+    group_id: i32,
+) -> Option<WidgetSessionEntry> {
+    let .Some(entry) = s.entries.remove(group_id) else { return .None }
+    s.suppress_network_for.insert(group_id)
+    s.untrack_modal(group_id)
+    .Some(entry)
+}
+
+pub fn WidgetSessionManager.end_force_close(mut s: WidgetSessionManager, group_id: i32) {
+    let _ = s.suppress_network_for.remove(group_id)
+}
+
+pub fn WidgetSessionManager.should_suppress_network(s: WidgetSessionManager, group_id: i32) -> bool {
+    s.suppress_network_for.contains(group_id)
+}
+
+/// Server acknowledgement of an open: optionally re-mark modal tracking,
+/// and hand the entry back so the caller fires its open_action when
+/// `trigger_open` (TS fired entry.open inline). None when not open.
+pub fn WidgetSessionManager.acknowledge_open(
+    mut s: WidgetSessionManager,
+    group_id: i32,
+    modal: Option<bool>,
+    trigger_open: bool,
+) -> Option<WidgetSessionEntry> {
+    let _ = trigger_open
+    let .Some(entry) = s.entries.get_cloned(group_id) else { return .None }
+    match modal {
+        .Some(m) => {
+            entry.modal = m
+            s.entries.insert(group_id, entry.clone())
+            s.untrack_modal(group_id)
+            if entry.modal {
+                s.track_modal(group_id)
+            }
+        },
+        .None => {},
+    }
+    .Some(entry)
+}

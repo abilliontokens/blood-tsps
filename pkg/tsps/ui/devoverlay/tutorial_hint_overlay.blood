@@ -1,0 +1,304 @@
+namespace ui.devoverlay
+
+/// A resolved hint anchor in world tile coordinates: where the hinted NPC (type 1) or world
+/// entity (type 4) is drawn, resolved by the client wiring (the original's
+/// `resolveNpcOverlayAnchor` / world-entity lookup) and handed to the overlay, which cannot
+/// reach the client through the overlay trait.
+pub struct TutorialHintAnchor {
+    pub world_x: f64,
+    pub world_z: f64,
+    pub plane: i32,
+    pub height_offset_tiles: f64
+}
+
+const HINT_SCREEN_VERT_SRC: str = """
+#version 300 es
+precision highp float;
+layout(location=0) in vec2 a_position;
+layout(location=1) in vec2 a_texCoord;
+uniform vec2 u_resolution;
+out vec2 v_uv;
+void main(){
+    vec2 zeroToOne = floor(a_position + 0.5) / u_resolution;
+    vec2 zeroToTwo = zeroToOne * 2.0;
+    vec2 clip = zeroToTwo - 1.0;
+    gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+    v_uv = a_texCoord;
+}
+"""
+
+fn hint_screen_frag_src() -> str {
+    """
+#version 300 es
+precision mediump float;
+in highp vec2 v_uv;
+uniform sampler2D u_sprite;
+out vec4 fragColor;
+${TEXEL_AA_GLSL}
+void main(){
+    fragColor = texelAa(u_sprite, v_uv);
+}
+"""
+}
+
+/// The native OSRS hint arrow (`headicons_hint` frame 0) above the tile the server points at,
+/// ported from the OSRS client: project the tile, blit the sprite at `(x - 12, y - 28)`, and
+/// blink it on `cycle % 20 < 10`. Actor hints (type 3) are overhead head icons, drawn elsewhere.
+/// The hint state and anchors are server/client state the trait cannot reach, so the wiring
+/// copies them in (`hint`, `npc_anchor`, `entity_anchor`) before each draw.
+pub struct TutorialHintOverlay {
+    pub scale: f64 = 1.0,
+    pub hint: game.HintArrowState = game.HintArrowState {},
+    pub npc_anchor: Option<TutorialHintAnchor> = .None,
+    pub entity_anchor: Option<TutorialHintAnchor> = .None,
+    priv cache_system: Option<rs.cache.CacheSystem> = .None,
+    priv positions: Option<picogl.VertexBuffer> = .None,
+    priv uvs: Option<picogl.VertexBuffer> = .None,
+    priv array: Option<picogl.VertexArray> = .None,
+    priv draw_call: Option<picogl.DrawCall> = .None,
+    priv screen_program: Option<picogl.Program> = .None,
+    priv screen_size: Vec<f32> = [0.0, 0.0],
+    priv quad_verts: Vec<f32> = Vec.filled(12, 0.0f32),
+    priv quad_uvs: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0],
+    priv texture: Option<picogl.Texture> = .None,
+    priv sprite_w: i32 = 0,
+    priv sprite_h: i32 = 0,
+    priv load_attempted: bool = false,
+    priv player_level: i32 = 0,
+    priv last_time: f64 = 0.0
+}
+
+pub fn TutorialHintOverlay.new(cache_system: rs.cache.CacheSystem) -> TutorialHintOverlay {
+    TutorialHintOverlay { cache_system: .Some(cache_system.clone()) }
+}
+
+/// Sets (or replaces) the cache system the hint sprite is loaded from.
+pub fn TutorialHintOverlay.set_cache_system(mut o: TutorialHintOverlay, cache_system: rs.cache.CacheSystem) {
+    o.cache_system = .Some(cache_system.clone())
+}
+
+fn sprite_to_rgba(sprite: rs.sprite.IndexedSprite) -> (Vec<u8>, i32, i32) {
+    let width = if sprite.width != 0 { sprite.width } else { sprite.sub_width }
+    let height = if sprite.height != 0 { sprite.height } else { sprite.sub_height }
+    let cw = if width > 1 { width } else { 1 }
+    let ch = if height > 1 { height } else { 1 }
+    let rgba: Vec<u8> = Vec.filled((cw.to_u64() * ch.to_u64() * 4u64), 0u8)
+    let sw = sprite.sub_width
+    let sh = sprite.sub_height
+    let ox = sprite.x_offset
+    let oy = sprite.y_offset
+    let y: i32 = 0
+    while y < sh {
+        let x: i32 = 0
+        while x < sw {
+            let si = (x + y * sw).to_u64()
+            let idx: u64 = if si < sprite.pixels.len() { sprite.pixels[si].to_u64() } else { 0 }
+            if idx != 0 {
+                let dx = x + ox
+                let dy = y + oy
+                if dx >= 0 && dy >= 0 && dx < cw && dy < ch && idx < sprite.palette.len() {
+                    let rgb = sprite.palette[idx]
+                    let di = ((dx + dy * cw) * 4).to_u64()
+                    rgba[di] = (js.ushr(rgb, 16) & 255).to_u8()
+                    rgba[di + 1] = (js.ushr(rgb, 8) & 255).to_u8()
+                    rgba[di + 2] = (rgb & 255).to_u8()
+                    rgba[di + 3] = 255u8
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    (rgba, cw, ch)
+}
+
+pub fn TutorialHintOverlay.ensure_texture(mut o: TutorialHintOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+    if o.texture.is_some() || o.load_attempted { return }
+    let cache_system = match o.cache_system.clone() {
+        .Some(cs) => cs,
+        .None => return
+    }
+    let sprite_index = match cache_system.get_index(rs.cache.IDX_DAT2_SPRITES) {
+        .Some(idx) => idx.clone(),
+        .None => return
+    }
+    o.load_attempted = true
+    let group_id = sprite_index.get_archive_id("headicons_hint")
+    if group_id < 0 { return }
+    let sprites = match try rs.sprite.SpriteLoader.load_into_indexed_sprites(sprite_index, group_id) {
+        .Ok(.Some(loaded)) => loaded,
+        _ => return
+    }
+    if sprites.is_empty() { return }
+    let sprite = sprites[0].clone()
+    let (rgba, w, h) = sprite_to_rgba(sprite)
+    let tex = app.create_texture_2d(.U8(move rgba), w, h, picogl.TextureOptions {
+        flip_y: false,
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST),
+        wrap_s: .Some(gl.CLAMP_TO_EDGE),
+        wrap_t: .Some(gl.CLAMP_TO_EDGE)
+    })
+    o.texture = .Some(tex)
+    o.sprite_w = w
+    o.sprite_h = h
+}
+
+pub fn TutorialHintOverlay.blink_on(o: TutorialHintOverlay) -> bool {
+    let cycle = (o.last_time / 20.0).floor()
+    let m = cycle - (cycle / 20.0).floor() * 20.0
+    m < 10.0
+}
+
+pub fn TutorialHintOverlay.init(mut o: TutorialHintOverlay, mut app: picogl.App, _scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        let positions = app.create_vertex_buffer(gl.FLOAT, 2, .F32(Vec.filled(12, 0.0f32)), gl.DYNAMIC_DRAW)
+        let uvs = app.create_vertex_buffer(gl.FLOAT, 2, .F32(o.quad_uvs.clone()), gl.STATIC_DRAW)
+        let array = app.create_vertex_array()
+        array.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+        array.vertex_attribute_buffer(mut app.state, 1, uvs, picogl.AttribOptions {})
+        let program = app.create_program(HINT_SCREEN_VERT_SRC, hint_screen_frag_src(), [])
+        let dc = app.create_draw_call(program, array.clone(), true)
+        dc.set_primitive(gl.TRIANGLES)
+        dc.uniform_f32s("u_resolution", o.screen_size.clone())
+        o.positions = .Some(positions)
+        o.uvs = .Some(uvs)
+        o.array = .Some(array)
+        o.draw_call = .Some(dc)
+        o.screen_program = .Some(program)
+    }
+
+impl ui.devoverlay.Overlay for TutorialHintOverlay {
+    fn update(mut o: TutorialHintOverlay, args: OverlayUpdateArgs) {
+        o.player_level = args.state.player_level
+        o.last_time = args.time
+    }
+
+}
+
+pub fn TutorialHintOverlay.draw(mut o: TutorialHintOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, _clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        match phase {
+            .ToFrameTexture => {}
+            _ => return
+        }
+        if o.draw_call.is_none() || o.positions.is_none() || o.uvs.is_none() || o.array.is_none() { return }
+        let hint_type = o.hint.type_
+        if hint_type != 1 && hint_type != 2 && hint_type != 4 { return }
+        let helpers = renderer.get_overlay_helpers(mut game_app)
+        let world_to_screen = match helpers.world_to_screen {
+            .Some(f) => f,
+            .None => return
+        }
+        if o.texture.is_none() {
+            o.ensure_texture(mut app)
+            if o.texture.is_none() { return }
+        }
+        if !o.blink_on() { return }
+        let (world_x, world_y, plane, height_offset): (f64, f64, i32, f64) = if hint_type == 1 {
+            match o.npc_anchor.clone() {
+                .Some(anchor) => (anchor.world_x, anchor.world_z, anchor.plane, anchor.height_offset_tiles),
+                .None => return
+            }
+        } else if hint_type == 2 {
+            let local_plane = o.player_level
+            if o.hint.plane != local_plane { return }
+            let (sub_x, sub_y) = game.hint_arrow_tile_offset(o.hint.position)
+            (o.hint.x.to_f64() + sub_x.to_f64() / 128.0, o.hint.y.to_f64() + sub_y.to_f64() / 128.0, local_plane, (o.hint.height * 2).to_f64() / 128.0)
+        } else {
+            match o.entity_anchor.clone() {
+                .Some(anchor) => (anchor.world_x, anchor.world_z, o.player_level, (o.hint.height * 2).to_f64() / 128.0),
+                .None => return
+            }
+        }
+        let get_min_height = helpers.get_min_tile_height_in_radius
+        let ground = get_min_height(mut game_app, mut renderer, world_x, world_y, plane, 0.0)
+        let screen = match world_to_screen(mut game_app, mut renderer, world_x, ground - height_offset, world_y) {
+            .Some(pos) => {
+                if pos.len() < 2 { return }
+                pos
+            }
+            .None => return
+        }
+        let scale: f64 = if o.scale.is_finite() && o.scale > 0.0 { o.scale } else { 1.0 }
+        let left = (screen[0].to_f64() - 12.0 * scale).round().to_i32()
+        let top = (screen[1].to_f64() - 28.0 * scale).round().to_i32()
+        let right = left + (o.sprite_w.to_f64() * scale).round().to_i32()
+        let bottom = top + (o.sprite_h.to_f64() * scale).round().to_i32()
+        let verts: Vec<f32> = o.quad_verts.clone()
+        verts[0] = left.to_f32()
+        verts[1] = top.to_f32()
+        verts[2] = left.to_f32()
+        verts[3] = bottom.to_f32()
+        verts[4] = right.to_f32()
+        verts[5] = bottom.to_f32()
+        verts[6] = left.to_f32()
+        verts[7] = top.to_f32()
+        verts[8] = right.to_f32()
+        verts[9] = bottom.to_f32()
+        verts[10] = right.to_f32()
+        verts[11] = top.to_f32()
+        match o.positions {
+            .Some(vb) => {
+                let buf = vb.clone()
+                buf.data(mut app.state, 0, .F32(verts.clone()))
+                o.positions = .Some(buf)
+            }
+            .None => return
+        }
+        o.quad_verts = verts
+        o.screen_size[0] = app.width.to_f32()
+        o.screen_size[1] = app.height.to_f32()
+        gl.Gl.enable(gl.BLEND)
+        gl.Gl.disable(gl.DEPTH_TEST)
+        let array = match o.array {
+            .Some(va) => va.clone(),
+            .None => return
+        }
+        let tex = match o.texture.clone() {
+            .Some(t) => t,
+            .None => return
+        }
+        match o.draw_call.clone() {
+            .Some(dc) => {
+                let dc = dc
+                dc.uniform_f32s("u_resolution", o.screen_size.clone())
+                match o.screen_program {
+                    .Some(prog) => {
+                        let prog2 = prog.clone()
+                        dc.texture(prog, "u_sprite", tex)
+                        dc.draw(mut app.state, mut prog2, array, true)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+pub fn TutorialHintOverlay.dispose(mut o: TutorialHintOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        match o.positions {
+            .Some(vb) => { let buf = vb.clone(); buf.delete() }
+            .None => {}
+        }
+        match o.uvs {
+            .Some(vb) => { let buf = vb.clone(); buf.delete() }
+            .None => {}
+        }
+        match o.array {
+            .Some(va) => { let arr = va.clone(); arr.delete(mut app.state) }
+            .None => {}
+        }
+        match o.texture {
+            .Some(tex) => { let tex2 = tex.clone(); tex2.delete(mut app.state) }
+            .None => {}
+        }
+        match o.screen_program {
+            .Some(prog) => { let prog2 = prog.clone(); prog2.delete(mut app.state) }
+            .None => {}
+        }
+        o.positions = .None
+        o.uvs = .None
+        o.array = .None
+        o.draw_call = .None
+        o.texture = .None
+        o.screen_program = .None
+    }

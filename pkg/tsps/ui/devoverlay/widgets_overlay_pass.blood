@@ -1,0 +1,635 @@
+namespace ui.devoverlay
+
+// The HUD pass entry points of WidgetsOverlay (the original's `draw`): see widgets_overlay_frame.blood for the update/size helpers this calls.
+
+/// Populates the client-wiring snapshot fields from the live game.App, the way
+/// the original reads them through its context getters every frame: camera yaw
+/// and drag, menu/drag-source flags, the mouseover-text gates and active menu
+/// entries, the spell/item selection, the trade input dialog, and the minimap
+/// signature source (refreshed in place, keeping its Vec capacity).
+pub fn WidgetsOverlay.sync_client_wiring(mut o: WidgetsOverlay, mut app: game.App) {
+    o.camera_yaw = app.camera.get_yaw()
+    o.camera_dragging = app.input_manager.is_camera_dragging()
+    o.drag_source_widget = match app.drag_source_widget() {
+        .Some(_) => true,
+        .None => false,
+    }
+    o.client_menu_open = app.menu_open
+    o.show_mouse_over_text = app.show_mouse_over_text
+    o.mouse_over_text_disabled = app.var_manager.get_varbit(common.VARBIT_MOUSEOVER_TEXT_DISABLED) == 1
+    o.menu_active_entries = app.menu_active_simple_entries.clone()
+    o.selected_item = app.client_state.is_item_selected == 1
+    o.spell_selected = app.client_state.is_spell_selected
+    o.selected_spell_name = app.client_state.selected_spell_name.clone()
+    o.selected_spell_action_name = app.client_state.selected_spell_action_name.clone()
+    o.trade_input_active = app.is_trade_quantity_input_active()
+    let vm_count: u64 = app.cs2_vms.len()
+    o.input_dialog_string = if vm_count > 0 {
+        app.cs2_vms[vm_count - 1].input_dialog_string.clone()
+    } else {
+        "".clone()
+    }
+    match move o.minimap_source {
+        .Some(src) => {
+            let src = src
+            src.refresh(app)
+            o.minimap_source = .Some(src)
+        }
+        .None => {
+            let src = widgets.gl.MinimapSignatureSource {
+                hint_arrow_type: 0,
+                controlled_player_server_id: -1,
+                minimap_zoom: .None,
+                camera_yaw: .None,
+                player_level: -1,
+                local_index: .None,
+                local_x: 0,
+                local_y: 0,
+                local_hidden: false,
+                local_world_view_id: -1,
+                destination_world_x: 0,
+                destination_world_y: 0,
+                ground_items_version: 0,
+                minimap_floors_version: 0,
+                active_world_entities: [],
+                players: [],
+                npcs: [],
+            }
+            src.refresh(app)
+            o.minimap_source = .Some(src)
+        }
+    }
+}
+
+/// One HUD pass (the original's `draw`): HUD-rate cap, dirty planning, full/partial tree
+/// passes, menu/mouseover/trade overlays, present, then input processing. Returns the input
+/// events for the game.App-side dispatcher.
+pub fn WidgetsOverlay.draw_frame(mut o: WidgetsOverlay, mut app: game.App, input: widgets.gl.ui_input.UiInputSnapshot, phase: RenderPhase) -> Vec<widgets.gl.ui_input.UiInputEvent> needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Log, host.Storage, host.Dom, host.Http, host.Net, host.Jobs, host.Audio, host.Random, host.Timer, host.Images } {
+    match phase {
+        .PostPresent => {}
+        _ => return []
+    }
+    if !o.enabled {
+        o.clear_and_hide()
+        return []
+    }
+    if o.gl_renderer.is_none() || o.ui_state.is_none() || o.overlay_canvas == 0 {
+        return []
+    }
+    o.sync_client_wiring(mut app)
+    o.update_frame(mut app)
+    // Low/Medium can cap HUD redraws, while frame-synchronized input still reaches the
+    // persistent targets on every frame.
+    let policy = game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, app.device_info.clone())
+    if policy.hud_max_hz > 0 {
+        let now = host.Clock.now_ms()
+        let mouse: i32 = js.shl(input.mouse_x, 16) | input.mouse_y
+        // Dragging the camera moves the pointer every frame; the world view changes, but the
+        // HUD does not, so keep it on the capped cadence until the drag ends.
+        let menu_open_now: bool = match app.choose_option_state.menu.clone() {
+            .Some(m) => m.open,
+            .None => false
+        }
+        let urgent = menu_open_now || (mouse != o.last_draw_mouse && !o.camera_dragging)
+        let interval_ms: f64 = 1000.0 / policy.hud_max_hz.to_f64()
+        if o.last_hud_max_hz != policy.hud_max_hz.to_f64() || o.next_hud_draw_at == 0.0 {
+            o.last_hud_max_hz = policy.hud_max_hz.to_f64()
+            o.next_hud_draw_at = o.last_draw_at + interval_ms
+        }
+        if !urgent && o.has_presented_frame && now + 1.0 < o.next_hud_draw_at {
+            match move o.ui_state {
+                .Some(ui) => {
+                    let events = widgets.gl.process_widget_ui_input(mut app, mut ui, input.clone())
+                    o.ui_state = .Some(ui)
+                    return events
+                },
+                .None => {
+                    o.ui_state = .None
+                    return []
+                }
+            }
+        }
+        if urgent || o.next_hud_draw_at <= now - interval_ms {
+            o.next_hud_draw_at = now + interval_ms
+        } else {
+            // Keep the phase: at 30 FPS a 25 Hz cap draws most frames and skips one now and
+            // then, instead of drawing every other frame (15 Hz) as an elapsed check does.
+            o.next_hud_draw_at += interval_ms
+        }
+        o.last_draw_at = now
+        o.last_draw_mouse = mouse
+    } else if o.last_hud_max_hz != 0.0 {
+        o.last_hud_max_hz = 0.0
+        o.next_hud_draw_at = 0.0
+    }
+    // The HD settings plugin is dropped: the stock hybrid UI scaling always applies.
+    match move o.gl_renderer {
+        .Some(glr) => {
+            if glr.set_ui_scaling_mode(widgets.gl.WidgetUiScalingMode.Hybrid) {
+                o.has_presented_frame = false
+                o.root_set_changed = true
+            }
+            o.gl_renderer = .Some(glr)
+        }
+        .None => { o.gl_renderer = .None }
+    }
+    // The click cross goes last: over the interfaces, under the menu. (Deliberately not
+    // dropped on the welcome screen: it is not a below-widget overlay.)
+    o.current_before_menu_overlays = [o.click_cross.clone()]
+    o.draw_frame_body(mut app, input)
+}
+
+pub fn WidgetsOverlay.draw_frame_body(mut o: WidgetsOverlay, mut app: game.App, input: widgets.gl.ui_input.UiInputSnapshot) -> Vec<widgets.gl.ui_input.UiInputEvent> needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Log, host.Storage, host.Dom, host.Http, host.Net, host.Jobs, host.Audio, host.Random, host.Timer, host.Images } {
+    let (glw, glh) = o.gl_dims()
+    if o.widget_entries.is_empty() {
+        if !o.has_presented_frame || manager_root_interface(app) == -1 {
+            o.clear_overlay_canvas()
+        }
+        return []
+    }
+    match move o.ui_state {
+        .Some(ui) => {
+            ui.mouse_x = input.mouse_x
+            ui.mouse_y = input.mouse_y
+            o.ui_state = .Some(ui)
+        }
+        .None => { o.ui_state = .None }
+    }
+    app.choose_option_state.mouse_x = input.mouse_x
+    app.choose_option_state.mouse_y = input.mouse_y
+    // Widget-manager updates and dirty reads (the original's manager block).
+    let any_dirty = true
+    let precise_widget_rects: Vec<DirtyRect> = []
+    let entry_root_rects: Vec<Option<DirtyRect>> = []
+    let mgr = app.widget_manager.clone()
+    mgr.update_compass_angle(o.camera_yaw)
+            match o.minimap_source.clone() {
+                .Some(src) => {
+                    let sig = widgets.gl.minimap_signature(src.clone())
+                    let dots = widgets.gl.minimap_dots_signature(src)
+                    let sig_f: Option<f64> = match sig {
+                        .Some(v) => .Some(v.to_f64()),
+                        .None => .None
+                    }
+                    mgr.update_minimap(sig_f, host.Clock.now_ms(), widgets.gl.MINIMAP_REFRESH_MS.to_i32(), dots.to_f64(), widgets.gl.MINIMAP_DOTS_MS.to_i32())
+                }
+                .None => {
+                    mgr.update_minimap(.None, host.Clock.now_ms(), 200, 0.0, 100)
+                }
+            }
+            let client_menu_open_now = o.client_menu_open
+            let drag_source_now = o.drag_source_widget
+            match move o.ui_state {
+                .Some(ui) => {
+                    update_if1_mouse_over_inner(mut mgr, mut ui, input, client_menu_open_now, drag_source_now)
+                    o.ui_state = .Some(ui)
+                }
+                .None => { o.ui_state = .None }
+            }
+            match o.ui_state {
+                .Some(ui) => {
+                    invalidate_hover_visuals_inner(mut o.last_hover_visual_widgets, mut mgr, ui)
+                }
+                .None => {}
+            }
+            mgr.flush_child_rebuilds()
+            any_dirty = mgr.is_any_root_dirty()
+            let precise_widgets = mgr.get_precise_dirty_widgets()
+            let precise_rects = mgr.get_precise_dirty_rects()
+            for uid in precise_widgets.view_of() {
+                match mgr.widget_by_uid(uid) {
+                    .Some(w) => {
+                        match o.get_widget_dirty_rect(w, glw, glh) {
+                            .Some(r) => precise_widget_rects.push(r),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            for r in precise_rects.view_of() {
+                match clamp_rect_to_canvas(r.x, r.y, r.w, r.h, glw, glh) {
+                    .Some(c) => precise_widget_rects.push(c),
+                    .None => {}
+                }
+            }
+            mgr.consume_precise_dirty()
+            for entry in o.widget_entries.view_of() {
+                entry_root_rects.push(o.get_root_rect(mgr, entry.root.root_index, glw, glh))
+            }
+    app.widget_manager = mgr
+    let precise_dirty_count: u64 = precise_widget_rects.len()
+    // Menu / trade / mouseover visual states.
+    let menu_open: bool = match app.choose_option_state.menu.clone() {
+        .Some(m) => m.open,
+        .None => false
+    }
+    let menu_visual = o.get_menu_visual_state(mut app, input)
+    let menu_visual_dirty = menu_visual.signature != o.last_menu_visual_signature
+    let menu_rect = menu_visual.rect.clone()
+    let trade_signature = o.get_trade_amount_overlay_signature(mut app)
+    let trade_dirty = trade_signature != o.last_trade_amount_signature
+    let mouseover_state = o.get_mouse_over_text_visual_state(app, menu_open, glw, glh)
+    let mouseover_dirty = mouseover_state.signature != o.last_mouseover_signature
+    // A changed overlay redraws where it was and where it will be when it can say so; one that
+    // cannot redraws the whole UI, as does a different set of overlays. (The overlay-fonts
+    // version check is dropped with the plugin overlays; no font changes these drawings.)
+    let scene_clip_changed = o.update_scene_clip(glw, glh)
+    let cross_signature = o.click_cross.signature()
+    let cross_coverage = o.click_cross.coverage()
+    let overlay_dirty_rects: Vec<DirtyRect> = []
+    let overlay_set_changed = false
+    // The server-content overlays' signatures: asking them is the work (the row pictures are
+    // prefetched, the skills tab and the windows update their widgets, the hints read the
+    // widget at the mouse). In the original's list order after the cross (index 0, where its
+    // rects are kept) and the tooltips (index 1): a changed one that cannot say where it
+    // draws forces a full redraw, as does a different set (the orb count changing).
+    let mouse_point = content.pointer(app)
+    let load_sig: str = content.load_images(mut app)
+    let skills_sig: str = content.skills_tab_signature(mut app)
+    content.tick(mut app)
+    let hint_box = content.box_at(mut app, mouse_point)
+    let hint_sig: str = content.signature(app, app.hints, hint_box, mouse_point)
+    let orb_sigs: Vec<str> = content.plugin_orb_signatures(mut app)
+    let tip_sources = tooltip_sources(mut app)
+    let tip_sig_texts: Vec<str> = []
+    for t in tip_sources.view_of() {
+        tip_sig_texts.push(t.text.clone())
+    }
+    let tip_sig: str = "${mouse_point.x},${mouse_point.y}:${std.text.join(tip_sig_texts, "|")}"
+    let (tip_scale_x, tip_scale_y) = o.get_overlay_text_scale()
+    let tip_layout = tooltip_layout(app, glw, glh, tip_scale_x, tip_scale_y, tip_sources)
+    let tip_coverage: Vec<DirtyRect> = []
+    for (_, r) in tip_layout.view_of() {
+        tip_coverage.push(r.clone())
+    }
+    let all_sigs: Vec<str> = [cross_signature, tip_sig, load_sig, skills_sig, "".clone(), hint_sig]
+    for s in orb_sigs.view_of() {
+        all_sigs.push(s.clone())
+    }
+    if !o.redraw_state.has_last || o.redraw_state.last_signatures.len() != all_sigs.len() {
+        overlay_set_changed = true
+    }
+    let server_force_full = false
+    let k: u64 = 0
+    while k < all_sigs.len() {
+        let sig: str = all_sigs[k].clone()
+        let changed: bool = match o.redraw_state.signatures.get_cloned(k) {
+            .Some(prev) => prev != sig,
+            .None => true,
+        }
+        o.redraw_state.signatures.insert(k, sig.clone())
+        if changed {
+            if k == 0 {
+                match o.redraw_state.rects.get_cloned(k) {
+                    .Some(prev_rects) => {
+                        for rect in prev_rects.view_of() {
+                            overlay_dirty_rects.push(rect.clone())
+                        }
+                    }
+                    .None => {}
+                }
+                for r in cross_coverage.view_of() {
+                    match clamp_rect_to_canvas(r.x, r.y, r.w + 1, r.h + 1, glw, glh) {
+                        .Some(c) => overlay_dirty_rects.push(c),
+                        .None => {}
+                    }
+                }
+            } else if k == 1 {
+                match o.redraw_state.rects.get_cloned(k) {
+                    .Some(prev_rects) => {
+                        for rect in prev_rects.view_of() {
+                            overlay_dirty_rects.push(rect.clone())
+                        }
+                    }
+                    .None => {}
+                }
+                for r in tip_coverage.view_of() {
+                    match clamp_rect_to_canvas(r.x, r.y, r.w + 1, r.h + 1, glw, glh) {
+                        .Some(c) => overlay_dirty_rects.push(c),
+                        .None => {}
+                    }
+                }
+            } else {
+                server_force_full = true
+            }
+        }
+        k += 1
+    }
+    o.redraw_state.last_signatures = all_sigs
+    o.redraw_state.has_last = true
+    // Force a full redraw only for root set changes, and as the Choose Option menu opens or
+    // closes. While it is open it draws over itself every frame, opaque, and the widgets under
+    // it are only drawn again where something else changed.
+    let menu_toggled: bool = menu_rect.is_some() != !o.menu_rects.is_empty()
+    let force_full_redraw: bool = !o.has_presented_frame
+        || o.root_set_changed
+        || menu_toggled
+        || (menu_rect.is_some() && trade_signature != "hidden")
+        || trade_dirty
+        || overlay_set_changed
+        || server_force_full
+        || scene_clip_changed
+    let should_redraw: bool = any_dirty
+        || precise_dirty_count > 0
+        || force_full_redraw
+        || menu_visual_dirty
+        || mouseover_dirty
+        || !overlay_dirty_rects.is_empty()
+    let menu_only: bool = {
+        let same_main: bool = match menu_rect.clone() {
+            .Some(mr) => {
+                if o.menu_rects.is_empty() { false } else { same_rect(mr, o.menu_rects[0]) }
+            }
+            .None => false
+        }
+        menu_rect.is_some()
+            && !force_full_redraw
+            && !any_dirty
+            && precise_dirty_count == 0
+            && !mouseover_dirty
+            && overlay_dirty_rects.is_empty()
+            && !o.menu_needs_restore
+            && same_main
+    }
+    if menu_only {
+        o.draw_menu_alone(mut app, input, menu_visual_dirty)
+        o.last_menu_visual_signature = menu_visual.signature.clone()
+    } else if should_redraw || menu_rect.is_some() {
+        let render_full: bool = force_full_redraw
+        let manager_present: bool = true
+        if !manager_present { render_full = true }
+        let dirty_rects: Vec<DirtyRect> = []
+        let consumed_root_indices: Vec<i32> = []
+        let dirty_root_without_rect = false
+        if !render_full {
+            let i: u64 = 0
+                    while i < o.widget_entries.len() {
+                        let root_index = o.widget_entries[i].root.root_index
+                        if root_index < 0 || !app.widget_manager.is_root_dirty(root_index) {
+                            i += 1
+                            continue
+                        }
+                        consumed_root_indices.push(root_index)
+                        let root_rect: Option<DirtyRect> = if i < entry_root_rects.len() { entry_root_rects[i].clone() } else { .None }
+                        match root_rect {
+                            .Some(r) => dirty_rects.push(r),
+                            .None => { dirty_root_without_rect = true }
+                        }
+                        i += 1
+                    }
+        }
+        if !render_full && precise_dirty_count > 0 {
+            for rect in precise_widget_rects.view_of() {
+                dirty_rects.push(rect.clone())
+            }
+        }
+        // The tree draws the menu after every dirty rect, whole: what it covered and covers
+        // is dirty too, so everything above it comes back over it.
+        match menu_rect.clone() {
+            .Some(mr) => {
+                dirty_rects.push(mr)
+                for rect in o.menu_rects.view_of() {
+                    dirty_rects.push(rect.clone())
+                }
+            }
+            .None => {}
+        }
+        if mouseover_dirty {
+            match o.last_mouseover_rect.clone() {
+                .Some(r) => dirty_rects.push(r),
+                .None => {}
+            }
+            match mouseover_state.rect.clone() {
+                .Some(r) => dirty_rects.push(r),
+                .None => {}
+            }
+        }
+        for rect in overlay_dirty_rects.view_of() {
+            dirty_rects.push(rect.clone())
+        }
+        let skip_redraw = false
+        if !render_full {
+            if dirty_rects.is_empty() {
+                // Dirt for hidden/offscreen precise widgets and stale roots has no pixels to
+                // repaint. Only a whole-UI invalidation or a dirty drawn root without bounds
+                // needs a full pass.
+                let global_dirty = app.widget_manager.is_global_dirty()
+                let no_visible_dirt: bool = !global_dirty
+                    && !dirty_root_without_rect
+                    && menu_rect.is_none()
+                    && !menu_visual_dirty
+                    && !mouseover_dirty
+                    && !o.menu_needs_restore
+                if no_visible_dirt {
+                    skip_redraw = true
+                    app.widget_manager.consume_all_root_dirty()
+                } else {
+                    render_full = true
+                }
+            } else {
+                dirty_rects = merge_dirty_rects(move dirty_rects)
+            }
+        }
+        if !skip_redraw {
+            // Overlays draw whole, so a partial pass touching one clears and redraws all.
+            let redraw_widget_overlays = false
+            if !render_full {
+                for rect in o.widget_overlay_rects.view_of() {
+                    for dirty in dirty_rects.view_of() {
+                        if rects_intersect(rect.clone(), dirty.clone()) {
+                            redraw_widget_overlays = true
+                        }
+                    }
+                }
+            }
+            if redraw_widget_overlays {
+                let combined: Vec<DirtyRect> = []
+                for rect in dirty_rects.view_of() { combined.push(rect.clone()) }
+                for rect in o.widget_overlay_rects.view_of() { combined.push(rect.clone()) }
+                dirty_rects = merge_dirty_rects(move combined)
+            }
+            if render_full {
+                app.widget_manager.consume_all_root_dirty()
+            } else {
+                for root_index in consumed_root_indices.view_of() {
+                    app.widget_manager.consume_root_dirty(root_index)
+                }
+            }
+            if render_full {
+                // Full pass: reset transient input targets, redraw all roots.
+                match move o.ui_state {
+                    .Some(ui) => {
+                        widgets.gl.begin_widget_ui_frame(mut ui)
+                        o.ui_state = .Some(ui)
+                    }
+                    .None => { o.ui_state = .None }
+                }
+                let if1 = app.widget_manager.if1_mouse_over.clone()
+                if1.clear()
+                app.widget_manager.if1_mouse_over = if1
+                match move o.gl_renderer {
+                    .Some(glr) => {
+                        glr.clear(0.0, 0.0, 0.0, 0.0)
+                        o.gl_renderer = .Some(glr)
+                    }
+                    .None => { o.gl_renderer = .None }
+                }
+                // Below-widget overlays: none survive (the click cross draws before the menu).
+                o.current_widget_overlays = [o.click_cross.clone()]
+                o.has_current_overlays = true
+                o.overlay_drawn_this_pass = false
+                o.anchor_drawn_this_pass = false
+                o.menu_overlay_drawn_this_pass = false
+                o.anchor_overlay_rects = []
+                o.above_overlay_rects = []
+                o.before_menu_overlay_rects = []
+                let ei: u64 = 0
+                while ei < o.widget_entries.len() {
+                    let entry = o.widget_entries[ei].clone()
+                    match move o.gl_renderer {
+                        .Some(glr) => {
+                            match move o.ui_state {
+                                .Some(ui) => {
+                                    widgets.gl.render_widget_tree_gl(mut app, mut glr, mut ui, mut entry.root, entry.opts)
+                                    o.ui_state = .Some(ui)
+                                }
+                                .None => { o.ui_state = .None }
+                            }
+                            o.gl_renderer = .Some(glr)
+                        }
+                        .None => { o.gl_renderer = .None }
+                    }
+                    // The tree stamps abs/text/live bounds on the root it is
+                    // given (TS mutates the stored entry root); keep them.
+                    o.widget_entries[ei].root = entry.root
+                    ei += 1
+                }
+                // Anchor overlays draw inside the tree so tooltips win; the rest draw above
+                // the tree as before.
+                o.draw_overlays_above_tree(mut app)
+                o.commit_widget_overlay_rects()
+                o.draw_trade_amount_overlay(mut app)
+                o.draw_mouse_over_text(mut app.text_templates, mouseover_state.clone())
+                o.root_set_changed = false
+            } else {
+                let manager_some: bool = true
+                if manager_some {
+                    // Partial pass: keep existing click targets and redraw only dirty regions.
+                    match move o.gl_renderer {
+                        .Some(glr) => {
+                            for dirty in dirty_rects.view_of() {
+                                clear_offscreen_rect(mut glr, dirty.clone())
+                            }
+                            o.gl_renderer = .Some(glr)
+                        }
+                        .None => { o.gl_renderer = .None }
+                    }
+                    o.redraw_dirty_rects(mut app, dirty_rects.clone(), entry_root_rects.clone(), redraw_widget_overlays)
+                    o.draw_trade_amount_overlay(mut app)
+                    let mouseover_rect = mouseover_state.rect.clone()
+                    let mouseover_touched = mouseover_dirty
+                    match mouseover_rect.clone() {
+                        .Some(mr) => {
+                            for dirty in dirty_rects.view_of() {
+                                if rects_intersect(dirty.clone(), mr) {
+                                    mouseover_touched = true
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    if mouseover_touched {
+                        o.draw_mouse_over_text(mut app.text_templates, mouseover_state.clone())
+                    }
+                }
+            }
+            o.update_menu_rects(app, menu_rect.clone(), glw, glh)
+            let present_rects: Vec<DirtyRect> = []
+            for rect in dirty_rects.view_of() { present_rects.push(rect.clone()) }
+            for rect in o.menu_rects.view_of() { present_rects.push(rect.clone()) }
+            o.present_overlay_canvas(render_full, present_rects)
+            o.last_menu_visual_signature = menu_visual.signature.clone()
+            o.last_trade_amount_signature = trade_signature.clone()
+            o.last_mouseover_signature = mouseover_state.signature.clone()
+            o.last_mouseover_rect = mouseover_state.rect.clone()
+        }
+    }
+    // Process input against the current click target registry. Targets are rebuilt on full
+    // redraws and persisted across partial/clean frames.
+    let events: Vec<widgets.gl.ui_input.UiInputEvent> = match move o.ui_state {
+        .Some(ui) => {
+            let ev = widgets.gl.process_widget_ui_input(mut app, mut ui, input.clone())
+            o.ui_state = .Some(ui)
+            ev
+        }
+        .None => { o.ui_state = .None; [] }
+    }
+    // Clear dirty flags AFTER draw, so next frame starts clean.
+    app.widget_manager.begin_frame()
+    events
+}
+
+/// The game.App-side dispatch of one frame's widget input events (the original
+/// ran the click targets' handler closures inline inside `processInput`):
+/// widget clicks go to the single click dispatcher, the cancel-selection
+/// target clears the spell/item selection, the close-menu target closes the
+/// widget menu, and a right-click the registry did not take opens the widget
+/// menu. Minimap custom clicks were already walked/zoom-reset inside
+/// `process_widget_ui_input`; hover changes already updated the registry (the
+/// next pass invalidates the hover visuals from it), so neither needs work here.
+pub fn WidgetsOverlay.dispatch_input_events(mut o: WidgetsOverlay, mut app: game.App, events: Vec<widgets.gl.ui_input.UiInputEvent>) needs { gl.Gl, host.Log, host.Net, host.Http, host.Cache, host.Storage, host.Clock, host.Jobs, host.Audio, host.Dom, host.Random, host.Timer } {
+    if events.is_empty() { return }
+    let taken_ui = move o.ui_state
+    let ui = match move taken_ui {
+        .Some(ui) => ui,
+        .None => {
+            o.ui_state = .None
+            return
+        }
+    }
+    let ui = ui
+    let taken_glr = move o.gl_renderer
+    let glr = match move taken_glr {
+        .Some(glr) => glr,
+        .None => {
+            o.gl_renderer = .None
+            o.ui_state = .Some(ui)
+            return
+        }
+    }
+    let glr = glr
+    for ev in events.view_of() {
+        match ev.clone() {
+            .Click(pe) => {
+                match pe.action.clone() {
+                    widgets.gl.click_registry.ClickAction.CancelSelection => {
+                        game.widgets.SpellSelectionController.clear_selected_spell(mut app)
+                        app.client_state.clear_item_selection()
+                    },
+                    widgets.gl.click_registry.ClickAction.CloseMenu => {
+                        ui.menu = .None
+                    },
+                    widgets.gl.click_registry.ClickAction.Widget { uid } => {
+                        let _ = uid
+                        widgets.gl.widgets_gl.dispatch_widget_click(mut app, mut ui, pe.target_id.clone(), .Some(pe.x), .Some(pe.y))
+                    },
+                    _ => {},
+                }
+            },
+            .HoverChanged { previous: _, current: _ } => {},
+            .OpenMenu { x, y } => {
+                if ui.bridge.menu_handler_is_set() {
+                    match o.cached_base_opts.clone() {
+                        .Some(opts) => {
+                            widgets.gl.widgets_gl.open_widget_menu(mut app, mut glr, mut ui, opts, x, y)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+    o.gl_renderer = .Some(glr)
+    o.ui_state = .Some(ui)
+}

@@ -1,0 +1,192 @@
+namespace network.server_connection.domain
+
+// Plugin-message routing (`domain/pluginMessages.ts` + the
+// `subscribePluginMessages` listener in `game/OsrsClient.ts`). The
+// plugin-host channels are gone with the plugin system; the kept
+// channels are the character picker's `characters:slots` announcement,
+// mid-session `account:chat-icons` rank changes, `teleport:destination`
+// preloads, and server actor GFX visuals (`actor-visuals`).
+// (The `protocol:version` greeting channel is consumed earlier, in the
+// auth-tick handler.)
+
+fn slots_max_account(data: std.json.Value) -> Option<i32> {
+    match try data.get("maxPerAccount") {
+        .Ok(v) => match v.as_i64() {
+            .Some(n) => if n >= 2 && n <= 6 { .Some(n.to_i32()) } else { .None },
+            .None => match v.as_f64() {
+                .Some(f) => {
+                    let n: i32 = f.to_i32()
+                    if f == n.to_f64() && n >= 2 && n <= 6 { .Some(n) } else { .None }
+                }
+                .None => .None
+            }
+        },
+        .Err(_) => .None
+    }
+}
+
+/// The `chatIcons` array of an `account:chat-icons` message as floats
+/// (None when the data carried no array; the TS `sanitizeChatIcons`
+/// null case). Non-number entries become NaN so the sanitizer drops
+/// them, matching `Number(icon)` for the values the server sends.
+fn chat_icons_raw(data: std.json.Value) -> Option<Vec<f64>> {
+    match try data.get("chatIcons") {
+        .Ok(v) => {
+            if !v.is_array() {
+                return .None
+            }
+            let out: Vec<f64> = []
+            let count: u64 = v.len()
+            let i: u64 = 0u64
+            while i < count {
+                let item: std.json.Value = match try v.at(i) {
+                    .Ok(x) => x,
+                    .Err(_) => std.json.Value.Null
+                }
+                match item.as_f64() {
+                    .Some(f) => out.push(f),
+                    .None => out.push(std.f64.NAN)
+                }
+                i += 1u64
+            }
+            .Some(out)
+        }
+        .Err(_) => .None
+    }
+}
+
+/// The chatbox widget uid (162:0) when the widget manager holds it.
+fn chatbox_uid(app: game.App) -> Option<i32> {
+    let uid: i32 = js.shl(162, 16)
+    match app.widget_manager.widget_by_uid(uid) {
+        .Some(_) => .Some(uid),
+        .None => .None
+    }
+}
+
+/// One integer field of a plugin message's data.
+fn data_int(data: std.json.Value, key: str) -> Option<i32> {
+    match try data.get(key) {
+        .Ok(v) => match v.as_i64() {
+            .Some(n) => .Some(n.to_i32()),
+            .None => match v.as_f64() {
+                .Some(f) => {
+                    let n: i32 = f.to_i32()
+                    if f == n.to_f64() { .Some(n) } else { .None }
+                }
+                .None => .None
+            }
+        },
+        .Err(_) => .None
+    }
+}
+
+/// Route one plugin message. Unknown channels are dropped: they existed
+/// for the removed plugin system.
+pub fn emit_plugin_message(mut app: game.App, payload: common.network.PluginMessagePayload) needs { host.Net, host.Log, host.Clock, host.Cache, host.Http, host.Audio, host.Dom, host.Images, host.Jobs, host.Storage, host.Random, gl.Gl, host.Timer } {
+    if payload.channel == "characters:slots" {
+        let max_per_account: Option<i32> = slots_max_account(payload.data.clone())
+        let has_welcome: bool = app.server_conn.last_welcome.is_some()
+        let _: bool = game.plugins.characters.CharactersPlugin.handle_slots_message(mut app.login_state, has_welcome, max_per_account)
+        return
+    }
+    // Mid-session rank/crown changes: swap the local chat icons and
+    // redraw the chatbox input line (script 223) when they changed.
+    if payload.channel == game.chat.CHAT_ICONS_CHANNEL {
+        match chat_icons_raw(payload.data.clone()) {
+            .Some(raw) => {
+                let next_icons: Vec<i32> = game.chat.sanitize_chat_icons(raw.view_of())
+                let prev: Vec<i32> = app.local_chat_name_icons.clone()
+                let changed: bool = next_icons.len() != prev.len()
+                if !changed {
+                    let i: u64 = 0u64
+                    while i < next_icons.len() {
+                        if prev[i] != next_icons[i] {
+                            changed = true
+                        }
+                        i += 1u64
+                    }
+                }
+                app.local_chat_name_icons = next_icons.clone()
+                if changed {
+                    game.TransmitCycles.mark_chat_transmit(mut app.transmit_cycles)
+                    match chatbox_uid(app) {
+                        .Some(uid) => {
+                            app.execute_script_listener(uid, [rs.cs2.Cs2Value.Int(game.input.CHAT_LINE_REDRAW_SCRIPT)], rs.cs2.ScriptEvent { widget_uid: uid })
+                        }
+                        .None => {}
+                    }
+                }
+                return
+            }
+            .None => {}
+        }
+    }
+    if payload.channel == "teleport:destination" {
+        match data_int(payload.data.clone(), "x") {
+            .Some(x) => match data_int(payload.data.clone(), "y") {
+                .Some(y) => match data_int(payload.data.clone(), "level") {
+                    .Some(level) => {
+                        match move app.renderer {
+                            .Some(renderer) => {
+                                app.renderer = .None
+                                render.WebGLOsrsRenderer.prepare_teleport(mut renderer, mut app, x, y, level)
+                                app.renderer = match move app.renderer {
+                                    .Some(existing) => {
+                                        render.WebGLOsrsRenderer.release(move existing)
+                                        .Some(move renderer)
+                                    },
+                                    .None => .Some(move renderer),
+                                }
+                            }
+                            .None => {
+                                app.renderer = .None
+                            }
+                        }
+                    }
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+        return
+    }
+    // Server actor GFX visuals: anything left on the plugin-message
+    // channel goes to the actor-visuals handler (it gates on its own
+    // `actor-visuals` channel).
+    match move app.renderer {
+        .Some(renderer) => {
+            app.renderer = .None
+            match move renderer.gfx_manager {
+                .Some(mgr) => {
+                    match move renderer.gfx_renderer {
+                        .Some(gr) => {
+                            let now_cycle: i32 = network.server_connection.timing.get_client_cycle(mut app)
+                            render.gfx.receive_actor_visual(mut mgr, mut app, mut gr.cache, payload.clone(), now_cycle)
+                            renderer.gfx_manager = .Some(move mgr)
+                            renderer.gfx_renderer = .Some(move gr)
+                        }
+                        .None => {
+                            renderer.gfx_manager = .Some(move mgr)
+                            renderer.gfx_renderer = .None
+                        }
+                    }
+                }
+                .None => {
+                    renderer.gfx_manager = .None
+                }
+            }
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move renderer)
+                },
+                .None => .Some(move renderer),
+            }
+        }
+        .None => {
+            app.renderer = .None
+        }
+    }
+}

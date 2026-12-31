@@ -1,0 +1,457 @@
+// Port of render/render/streaming.ts: stream-generation batches of built
+// map squares, the prepared-upload queue, and gamemode world loc overlays.
+// Methods on render.WebGLOsrsRenderer (TS `host.`); `host.osrsClient.*`
+// becomes `app.*`. Plugin object settings are dropped (off branch).
+namespace render
+
+fn streaming_floor_div_64(value: i32) -> i32 {
+    let quotient: i32 = value / 64
+    let remainder: i32 = value % 64
+    if remainder != 0 && value < 0 {
+        quotient - 1
+    } else {
+        quotient
+    }
+}
+
+fn streaming_opt_i32(value: Option<i32>) -> i32 {
+    match value {
+        .Some(v) => v,
+        .None => 0
+    }
+}
+
+fn streaming_take_manager(r: render.WebGLOsrsRenderer) -> Option<render.loader.SdMapData> {
+    match r.maps_to_load.front() {
+        .Some(m) => .Some(m.to_owned()),
+        .None => .None
+    }
+}
+
+/// TS getPendingStreamMapCount.
+pub fn WebGLOsrsRenderer.get_pending_stream_map_count(r: render.WebGLOsrsRenderer, app: game.App) -> i32 {
+    let count: i32 = 0
+    for batch in r.pending_stream_maps_by_generation.values() {
+        count += batch.len().to_i32()
+    }
+    count
+}
+
+/// TS cancelPendingMapUploads.
+pub fn WebGLOsrsRenderer.cancel_pending_map_uploads(mut r: render.WebGLOsrsRenderer) needs { gl.Gl } {
+    let queued: Vec<render.loader.SdMapData> = []
+    let i: u64 = 0
+    while i < r.maps_to_load.len() {
+        match r.maps_to_load.get(i) {
+            .Some(view) => {
+                let data: render.loader.SdMapData = view.to_owned()
+                queued.push(data)
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    for data in queued.view_of() {
+        render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, data.blob_id)
+    }
+    for batch in r.pending_stream_maps_by_generation.values() {
+        for data in batch.values() {
+            render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, data.blob_id)
+        }
+    }
+}
+
+/// TS takePreparedQueuedMap.
+pub fn WebGLOsrsRenderer.take_prepared_queued_map(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> Option<render.loader.SdMapData> needs { gl.Gl, host.Clock, host.Dom, host.Storage } {
+    let next_map: render.loader.SdMapData = match streaming_take_manager(r) {
+        .Some(m) => m,
+        .None => return .None
+    }
+    if !r.is_valid_map_data(mut app, next_map.clone()) {
+        render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, next_map.blob_id)
+        // The caller still clears loc-batch bookkeeping and rejects this payload.
+        return r.maps_to_load.pop_front()
+    }
+    let map_id: i32 = rs.map.get_map_square_id(next_map.map_x, next_map.map_y)
+    let can_prepare: bool = !next_map.door_only && !next_map.loc_only && !r.pending_loc_updates.contains(map_id)
+    if !can_prepare {
+        return r.maps_to_load.pop_front()
+    }
+    let policy: game.performance.PerformancePolicy = game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, app.device_info.clone())
+    let budget: render.MapUploadBudget = render.map_upload_budget(policy.held_map_upload_bytes, r.scene_frame_hold.is_holding())
+    if render.WebGLMapSquare.prepare_load(mut r.pending_geometry, next_map.blob_id, next_map.clone(), budget) {
+        r.maps_to_load.pop_front()
+    } else {
+        .None
+    }
+}
+
+/// TS hasPendingMapStreamingWork.
+pub fn WebGLOsrsRenderer.has_pending_map_streaming_work(r: render.WebGLOsrsRenderer, app: game.App) -> bool {
+    if r.instance_active && (r.instance_builds_in_flight > 0 || r.instance_loc_rebuild_timer != 0 || r.pending_instance_scene.is_some()) {
+        return true
+    }
+    if !r.maps_to_load.is_empty() {
+        return true
+    }
+    if !r.map_manager.loading_map_ids.is_empty() {
+        return true
+    }
+    if r.map_manager.has_pending_map_loads(r.stats.frame_count) {
+        return true
+    }
+    r.get_pending_stream_map_count(app) > 0
+}
+
+/// TS syncStreamGenerationFromMapManager.
+pub fn WebGLOsrsRenderer.sync_stream_generation_from_map_manager(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { gl.Gl } {
+    let revision: i32 = r.map_manager.get_grid_revision()
+    if revision == r.observed_grid_revision {
+        return
+    }
+    let next_expected: std.Set<i32> = std.Set.new()
+    for grid_id in r.map_manager.get_grid_map_ids_snapshot().view_of() {
+        next_expected.insert(grid_id)
+    }
+    let carry_forward: Option<std.Map<i32, render.loader.SdMapData>> = .None
+    for generation in r.pending_stream_maps_by_generation.keys() {
+        if generation >= revision {
+            continue
+        }
+        let batch: std.Map<i32, render.loader.SdMapData> = match r.pending_stream_maps_by_generation.get_cloned(generation) {
+            .Some(b) => b,
+            .None => continue
+        }
+        for entry in batch.entries() {
+            let map_id: i32 = entry.0
+            let map_data: render.loader.SdMapData = entry.1.clone()
+            if next_expected.contains(map_id) {
+                match carry_forward.clone() {
+                    .Some(existing) => {
+                        let existing = existing
+                        existing.insert(map_id, map_data.clone())
+                        carry_forward = .Some(move existing)
+                    }
+                    .None => {
+                        let created: std.Map<i32, render.loader.SdMapData> = std.Map.new()
+                        created.insert(map_id, map_data.clone())
+                        carry_forward = .Some(move created)
+                    }
+                }
+            } else {
+                render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, map_data.blob_id)
+                r.map_manager.loading_map_ids.remove(map_id)
+            }
+        }
+        let _ = r.pending_stream_maps_by_generation.remove(generation)
+    }
+    r.observed_grid_revision = revision
+
+    r.active_stream_generation = revision
+    r.active_stream_expected_map_ids = next_expected
+    match carry_forward.clone() {
+        .Some(carry) => {
+            if !carry.is_empty() {
+                let active: std.Map<i32, render.loader.SdMapData> = match r.pending_stream_maps_by_generation.get_cloned(revision) {
+                    .Some(b) => b,
+                    .None => std.Map.new()
+                }
+                for entry in carry.entries() {
+                    active.insert(entry.0, entry.1.clone())
+                }
+                r.pending_stream_maps_by_generation.insert(revision, move active)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// TS queueStreamMapData.
+pub fn WebGLOsrsRenderer.queue_stream_map_data(mut r: render.WebGLOsrsRenderer, move map_data: render.loader.SdMapData, stream_generation: Option<i32>) needs { gl.Gl } {
+    // Reject normal map data while an instance scene is active
+    if r.instance_active {
+        return
+    }
+    let map_id: i32 = rs.map.get_map_square_id(map_data.map_x, map_data.map_y)
+    let in_target_grid: bool = r.map_manager.is_map_in_target_grid(map_data.map_x, map_data.map_y)
+    if !in_target_grid {
+        r.map_manager.loading_map_ids.remove(map_id)
+        return
+    }
+
+    let current_generation: i32 = r.active_stream_generation
+    let queued_generation: i32 = streaming_opt_i32(stream_generation)
+    let target_generation: i32 = if queued_generation > current_generation {
+        queued_generation
+    } else if queued_generation > 0 && queued_generation < current_generation {
+        current_generation
+    } else if current_generation > queued_generation {
+        current_generation
+    } else {
+        queued_generation
+    }
+
+    let batch: std.Map<i32, render.loader.SdMapData> = match r.pending_stream_maps_by_generation.get_cloned(target_generation) {
+        .Some(b) => b,
+        .None => std.Map.new()
+    }
+    match batch.get_cloned(map_id) {
+        .Some(previous) => {
+            if previous.blob_id != map_data.blob_id {
+                render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, previous.blob_id)
+            }
+        }
+        .None => {}
+    }
+    batch.insert(map_id, move map_data)
+    r.pending_stream_maps_by_generation.insert(target_generation, move batch)
+}
+
+/// TS applyReadyStreamGenerationBatch.
+pub fn WebGLOsrsRenderer.apply_ready_stream_generation_batch(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { gl.Gl, host.Clock, host.Log, host.Cache, host.Timer, host.Jobs, host.Dom, host.Storage, host.Random } fails { rs.cache.CacheError, rs.io.DataError, std.Malformed } {
+    let generation: i32 = r.active_stream_generation
+    let expected: std.Set<i32> = r.active_stream_expected_map_ids.clone()
+    let pending: std.Map<i32, render.loader.SdMapData> = match r.pending_stream_maps_by_generation.get_cloned(generation) {
+        .Some(b) => b,
+        .None => return 0
+    }
+    if expected.is_empty() {
+        return 0
+    }
+    let main_program: picogl.Program = match r.main_program.clone() {
+        .Some(p) => p,
+        .None => return 0
+    }
+    let main_alpha_program: picogl.Program = match r.main_alpha_program.clone() {
+        .Some(p) => p,
+        .None => return 0
+    }
+    let npc_program: picogl.Program = match r.npc_program.clone() {
+        .Some(p) => p,
+        .None => return 0
+    }
+    let texture_array: picogl.Texture = match r.texture_array.clone() {
+        .Some(t) => t,
+        .None => return 0
+    }
+    let texture_materials: picogl.Texture = match r.texture_materials.clone() {
+        .Some(t) => t,
+        .None => return 0
+    }
+    let water_textures: picogl.Texture = match r.water_textures.clone() {
+        .Some(t) => t,
+        .None => return 0
+    }
+    let scene_uniform_buffer: picogl.UniformBuffer = match r.scene_uniform_buffer.clone() {
+        .Some(u) => u,
+        .None => return 0
+    }
+
+    // Apply maps as they arrive, but never apply surrounding chunks before
+    // the player's own chunk (index 0 in the ordered grid).  This ensures the
+    // map square the player is standing on always renders first.
+    let applied: i32 = 0
+    let started_at: f64 = host.Clock.now_ms()
+    let policy: game.performance.PerformancePolicy = game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, app.device_info.clone())
+    let budget: render.MapUploadBudget = render.map_upload_budget(policy.held_map_upload_bytes, r.scene_frame_hold.is_holding())
+    let all_ready: bool = true
+    let ordered_map_ids: Vec<i32> = r.map_manager.get_grid_map_ids_snapshot()
+    let player_chunk_ready: bool = false
+    if !ordered_map_ids.is_empty() {
+        let first_id: i32 = ordered_map_ids[0]
+        let first_mx: i32 = js.sar(first_id, 8)
+        let first_my: i32 = first_id & 0xff
+        player_chunk_ready = pending.contains(first_id) || r.map_manager.get_map(first_mx, first_my).is_some() || r.map_manager.invalid_map_ids.contains(first_id)
+    }
+    for map_id in ordered_map_ids.view_of() {
+        let map_data: render.loader.SdMapData = match pending.get_cloned(map_id) {
+            .Some(d) => d,
+            .None => {
+                let mx: i32 = js.sar(map_id, 8)
+                let my: i32 = map_id & 0xff
+                if r.map_manager.get_map(mx, my).is_none() && !r.map_manager.invalid_map_ids.contains(map_id) {
+                    all_ready = false
+                }
+                continue
+            }
+        }
+        if !player_chunk_ready {
+            all_ready = false
+            continue
+        }
+        if !r.is_valid_map_data(mut app, map_data.clone()) {
+            render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, map_data.blob_id)
+            let _ = pending.remove(map_id)
+            continue
+        }
+        // Low-end: one square per frame (nearest first, player's chunk first) so
+        // GPU uploads don't stall a frame; the rest stay queued for later frames.
+        if applied > 0 && (policy.one_map_square_per_frame || host.Clock.now_ms() - started_at >= budget.apply_ms) {
+            all_ready = false
+            break
+        }
+        if !map_data.door_only && !map_data.loc_only && !r.pending_loc_updates.contains(map_id) {
+            if !render.WebGLMapSquare.prepare_load(mut r.pending_geometry, map_data.blob_id, map_data.clone(), budget) {
+                all_ready = false
+                break
+            }
+        }
+        let _ = pending.remove(map_id)
+        applied += 1
+        let apply_started_at: f64 = host.Clock.now_ms()
+        r.load_map(mut app, main_program.clone(), main_alpha_program.clone(), npc_program.clone(), texture_array.clone(), texture_materials.clone(), water_textures.clone(), scene_uniform_buffer.clone(), map_data.clone()) catch { _ => ? }
+        render.log_map_applied(map_data.clone(), apply_started_at)
+    }
+    if all_ready || pending.is_empty() {
+        let _ = r.pending_stream_maps_by_generation.remove(generation)
+    } else {
+        r.pending_stream_maps_by_generation.insert(generation, move pending)
+    }
+    applied
+}
+
+/// TS getMapIdForWorldTile.
+pub fn WebGLOsrsRenderer.get_map_id_for_world_tile(r: render.WebGLOsrsRenderer, x: i32, y: i32) -> i32 {
+    rs.map.get_map_square_id(streaming_floor_div_64(x), streaming_floor_div_64(y))
+}
+
+fn streaming_opt_and3(value: Option<i32>) -> Option<i32> {
+    match value {
+        .Some(v) => .Some(v & 3),
+        .None => .None
+    }
+}
+
+fn streaming_parse_key_int(part: str) -> i32 {
+    let parsed: i64 = std.text.parse_i64(part) catch { _ => 0i64 }
+    parsed.to_i32()
+}
+
+fn streaming_key_xy(key: str) -> (i32, i32) {
+    let parts: Vec<str> = std.text.split(key.clone(), ",")
+    let x: i32 = if parts.is_empty() { 0 } else { streaming_parse_key_int(parts[0].clone()) }
+    let y: i32 = if parts.len() < 2 { 0 } else { streaming_parse_key_int(parts[1].clone()) }
+    (x, y)
+}
+
+/// TS applyGamemodeWorldLocs.
+pub fn WebGLOsrsRenderer.apply_gamemode_world_locs(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> std.Set<i32> {
+    let affected_map_ids: std.Set<i32> = std.Set.new()
+    let next_override_keys: std.Set<str> = std.Set.new()
+    let next_spawn_keys: std.Set<str> = std.Set.new()
+
+    for change in app.gamemode_content_store.get_world_loc_changes().view_of() {
+        let x: i32 = change.x
+        let y: i32 = change.y
+        let level: i32 = change.level
+        let old_id: i32 = change.old_id
+        let key: str = "${x},${y},${level},${old_id}"
+        next_override_keys.insert_str_view(key)
+        affected_map_ids.insert(streaming_map_id_for_tile(r, x, y))
+
+        let match_type: Option<rs.config.loctype.LocModelType> = match change.match_type {
+            .Some(v) => rs.config.loctype.LocModelType.from_value(v),
+            .None => .None
+        }
+        r.loc_overrides.insert(key.clone(), render.LocOverride {
+            new_id: rs.scene.loc_override_id_from_change(change.new_id),
+            new_rotation: streaming_opt_and3(change.new_rotation),
+            move_to_x: change.move_to_x,
+            move_to_y: change.move_to_y,
+            seq_id: .None,
+            seq_random_start: .None,
+            match_type,
+            match_rotation: streaming_opt_and3(change.match_rotation)
+        })
+    }
+
+    for spawn in app.gamemode_content_store.get_world_loc_spawns().view_of() {
+        let x: i32 = spawn.x
+        let y: i32 = spawn.y
+        let level: i32 = spawn.level
+        let key: str = "${x},${y},${level},${spawn.loc_id},${spawn.shape},${spawn.rotation & 3}"
+        next_spawn_keys.insert_str_view(key)
+        affected_map_ids.insert(streaming_map_id_for_tile(r, x, y))
+
+        r.loc_spawns.insert(key.clone(), render.LocSpawn {
+            id: spawn.loc_id,
+            type_: spawn.shape,
+            rotation: spawn.rotation & 3
+        })
+    }
+
+    let next_terrain_keys: std.Set<str> = std.Set.new()
+    for terrain in app.gamemode_content_store.get_world_terrain_overrides().view_of() {
+        let x: i32 = terrain.x
+        let y: i32 = terrain.y
+        let level: i32 = terrain.level
+        let key: str = "${x},${y},${level}"
+        next_terrain_keys.insert_str_view(key)
+        affected_map_ids.insert(streaming_map_id_for_tile(r, x, y))
+
+        let render_flags: Option<i32> = match terrain.render_flags {
+            .Some(v) => .Some(v & 0xff),
+            .None => .None
+        }
+        r.terrain_overrides.insert(key.clone(), render.TerrainOverride {
+            underlay: terrain.underlay,
+            overlay: terrain.overlay,
+            shape: terrain.shape,
+            rotation: streaming_opt_and3(terrain.rotation),
+            render_flags
+        })
+    }
+
+    for key in r.gamemode_world_loc_override_keys.items() {
+        if next_override_keys.contains_str(key) {
+            continue
+        }
+        let _ = r.loc_overrides.remove(key.clone())
+        let xy: (i32, i32) = streaming_key_xy(key.clone())
+        affected_map_ids.insert(streaming_map_id_for_tile(r, xy.0, xy.1))
+    }
+    for key in r.gamemode_world_loc_spawn_keys.items() {
+        if next_spawn_keys.contains_str(key) {
+            continue
+        }
+        let _ = r.loc_spawns.remove(key.clone())
+        let xy: (i32, i32) = streaming_key_xy(key.clone())
+        affected_map_ids.insert(streaming_map_id_for_tile(r, xy.0, xy.1))
+    }
+    for key in r.gamemode_world_terrain_override_keys.items() {
+        if next_terrain_keys.contains_str(key) {
+            continue
+        }
+        let _ = r.terrain_overrides.remove(key.clone())
+        let xy: (i32, i32) = streaming_key_xy(key.clone())
+        affected_map_ids.insert(streaming_map_id_for_tile(r, xy.0, xy.1))
+    }
+
+    r.gamemode_world_loc_override_keys = next_override_keys
+    r.gamemode_world_loc_spawn_keys = next_spawn_keys
+    r.gamemode_world_terrain_override_keys = next_terrain_keys
+
+    affected_map_ids
+}
+
+fn streaming_map_id_for_tile(r: render.WebGLOsrsRenderer, x: i32, y: i32) -> i32 {
+    r.get_map_id_for_world_tile(x, y)
+}
+
+/// TS refreshGamemodeWorldLocs.
+pub fn WebGLOsrsRenderer.refresh_gamemode_world_locs(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Log, host.Timer, host.Jobs, host.Dom, host.Clock, gl.Gl } {
+    let affected_map_ids: std.Set<i32> = r.apply_gamemode_world_locs(mut app)
+    if affected_map_ids.is_empty() || app.loaded_cache.is_none() || r.instance_active {
+        return
+    }
+
+    for map_id in affected_map_ids.items() {
+        if !r.map_manager.map_squares.contains(map_id) && !r.map_manager.loading_map_ids.contains(map_id) {
+            continue
+        }
+        let map_x: i32 = js.sar(map_id, 8)
+        let map_y: i32 = map_id & 0xff
+        r.pending_loc_updates.insert(map_id)
+        r.schedule_loc_reload(mut app, map_x, map_y)
+    }
+}

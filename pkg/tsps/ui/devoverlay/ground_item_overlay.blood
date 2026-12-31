@@ -1,0 +1,341 @@
+namespace ui.devoverlay
+
+/// A rendered ground-item label texture and its pixel size (`CachedTexture` in the original).
+pub struct CachedTexture {
+    pub tex: picogl.Texture,
+    pub w: i32,
+    pub h: i32
+}
+
+pub const GROUND_ITEM_H_PADDING: i32 = 2
+pub const GROUND_ITEM_V_PADDING: i32 = 2
+pub const GROUND_ITEM_TEXTURE_CACHE_MAX: u64 = 512
+
+const SCREEN_VERT_SRC: str = """
+#version 300 es
+precision highp float;
+layout(location=0) in vec2 a_position;
+layout(location=1) in vec2 a_texCoord;
+uniform vec2 u_resolution;
+out vec2 v_uv;
+void main(){
+    // Corners on whole pixels, as TEXEL_AA_GLSL needs.
+    vec2 zeroToOne = floor(a_position + 0.5) / u_resolution;
+    vec2 zeroToTwo = zeroToOne * 2.0;
+    vec2 clip = zeroToTwo - 1.0;
+    gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+    v_uv = a_texCoord;
+}
+"""
+
+fn screen_frag_src() -> str {
+    """
+#version 300 es
+precision mediump float;
+in highp vec2 v_uv;
+uniform sampler2D u_sprite;
+uniform vec4 u_tint;
+out vec4 fragColor;
+${TEXEL_AA_GLSL}
+void main(){
+    vec4 texel = texelAa(u_sprite, v_uv);
+    fragColor = vec4(texel.rgb * u_tint.rgb, texel.a * u_tint.a);
+}
+"""
+}
+
+/// Ground item labels: each stack's name (and despawn timer) drawn over its tile, as a cached
+/// text texture on a screen quad. The font comes from the cache system handed to the
+/// constructor (the original's `getCacheSystem` context), native-size 11px to stay crisp.
+pub struct GroundItemOverlay {
+    pub font_id: i32 = ui.FONT_PLAIN_11,
+    pub scale: f64 = 1.0,
+    priv cache_system: rs.cache.CacheSystem,
+    priv positions: Option<picogl.VertexBuffer> = .None,
+    priv uvs: Option<picogl.VertexBuffer> = .None,
+    priv array: Option<picogl.VertexArray> = .None,
+    priv draw_call: Option<picogl.DrawCall> = .None,
+    priv screen_program: Option<picogl.Program> = .None,
+    priv screen_size: Vec<f32> = [0.0, 0.0],
+    priv quad_verts: Vec<f32> = Vec.filled(12, 0.0f32),
+    priv quad_uvs: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0],
+    priv entries: Vec<game.data.ground.GroundItemOverlayEntry> = [],
+    priv font: Option<rs.font.BitmapFont> = .None,
+    priv text_cache: std.OrderedMap<str, CachedTexture> = std.OrderedMap.new()
+}
+
+pub fn GroundItemOverlay.new(cache_system: rs.cache.CacheSystem) -> GroundItemOverlay {
+    GroundItemOverlay { cache_system: cache_system.clone() }
+}
+
+pub fn GroundItemOverlay.ensure_font(mut o: GroundItemOverlay) needs { host.Cache } {
+    if o.font.is_some() { return }
+    let font = rs.font.BitmapFont.try_load(o.cache_system, o.font_id)
+    if font.is_none() && o.font_id != ui.FONT_PLAIN_11 {
+        font = rs.font.BitmapFont.try_load(o.cache_system, ui.FONT_PLAIN_11)
+    }
+    match font {
+        .Some(f) => { o.font = .Some(f) }
+        .None => {}
+    }
+}
+
+fn hex6(color: i32) -> str {
+    let hex = js.uint_to_string_radix(color.to_u32(), 16)
+    if hex.len() >= 6 {
+        hex
+    } else {
+        let pad: u64 = 6 - hex.len()
+        let out: str = ""
+        let i: u64 = 0
+        while i < pad {
+            out = "${out}0"
+            i += 1
+        }
+        "${out}${hex}"
+    }
+}
+
+pub fn GroundItemOverlay.get_text_texture(mut o: GroundItemOverlay, mut app: picogl.App, base_label: str, timer_label: str, base_color: i32, timer_color: i32) -> Option<CachedTexture> needs { gl.Gl, host.Cache, host.Canvas2d } {
+    o.ensure_font()
+    if o.font.is_none() { return .None }
+    let key = "${base_color.to_u32()}|${timer_color.to_u32()}|${base_label}|${timer_label}"
+    match o.text_cache.get_cloned(key.clone()) {
+        .Some(cached) => return .Some(cached),
+        .None => {}
+    }
+    let base_width: i64 = 0
+    let timer_width: i64 = 0
+    let ascent: i64 = 11
+    let descent: i64 = 2
+    if o.font is .Some(font) {
+        if base_label.len() > 0 { base_width = rs.font.BitmapFont.measure_plain(font, base_label).to_i64() }
+        if timer_label.len() > 0 { timer_width = rs.font.BitmapFont.measure_plain(font, timer_label).to_i64() }
+        let a = font.max_ascent
+        let d = font.max_descent
+        ascent = if a != 0 { a.to_i64() } else if font.ascent != 0 { font.ascent.to_i64() } else { 11 }
+        descent = if d != 0 { d.to_i64() } else { 2 }
+    }
+    let width_i = GROUND_ITEM_H_PADDING.to_i64() * 2 + base_width + timer_width
+    let width: i32 = if width_i > 1 { js.to_int32((width_i.to_f64()).ceil()) } else { 1 }
+    let height_i = GROUND_ITEM_V_PADDING.to_i64() * 2 + ascent + descent
+    let height: i32 = if height_i > 1 { js.to_int32((height_i.to_f64()).ceil()) } else { 1 }
+    let canvas = host.Canvas2d.create(width, height)
+    host.Canvas2d.clear_rect(canvas, 0.0, 0.0, width.to_f64(), height.to_f64())
+    let baseline = (GROUND_ITEM_V_PADDING.to_i64() + ascent).to_f64()
+    let pen_x = GROUND_ITEM_H_PADDING.to_f64()
+    match o.font.clone() {
+        .Some(font) => {
+            let font = font
+            if base_label.len() > 0 {
+                rs.font.BitmapFont.draw_plain(mut font, canvas, base_label, pen_x, baseline, "#${hex6(base_color)}")
+                pen_x += base_width.to_f64()
+            }
+            if timer_label.len() > 0 {
+                rs.font.BitmapFont.draw_plain(mut font, canvas, timer_label, pen_x, baseline, "#${hex6(timer_color)}")
+            }
+        }
+        .None => {}
+    }
+    let pixels: Vec<u8> = Vec.filled((width.to_u64() * height.to_u64() * 4u64), 0u8)
+    host.Canvas2d.get_image_data(canvas, 0, 0, width, height, mut pixels)
+    let tex = app.create_texture_2d(.U8(move pixels), width, height, picogl.TextureOptions {
+        flip_y: false,
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST),
+        wrap_s: .Some(gl.CLAMP_TO_EDGE),
+        wrap_t: .Some(gl.CLAMP_TO_EDGE)
+    })
+    let next = CachedTexture { tex: tex.clone(), w: width, h: height }
+    if o.text_cache.len() >= GROUND_ITEM_TEXTURE_CACHE_MAX {
+        let first_key: Option<str> = match o.text_cache.key_view_at(0) {
+            .Some(k) => .Some(k.to_owned()),
+            .None => .None
+        }
+        match first_key {
+            .Some(first_key) => {
+                match o.text_cache.get_cloned(first_key.clone()) {
+                    .Some(first) => { let first = first; first.tex.delete(mut app.state) }
+                    .None => {}
+                }
+                o.text_cache.remove(first_key)
+            }
+            .None => {}
+        }
+    }
+    o.text_cache.insert(key, next.clone())
+    .Some(next)
+}
+
+pub fn GroundItemOverlay.init(mut o: GroundItemOverlay, mut app: picogl.App, _scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        let positions = app.create_vertex_buffer(gl.FLOAT, 2, .F32(Vec.filled(12, 0.0f32)), gl.DYNAMIC_DRAW)
+        let uvs = app.create_vertex_buffer(gl.FLOAT, 2, .F32(o.quad_uvs.clone()), gl.STATIC_DRAW)
+        let array = app.create_vertex_array()
+        array.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+        array.vertex_attribute_buffer(mut app.state, 1, uvs, picogl.AttribOptions {})
+        let program = app.create_program(SCREEN_VERT_SRC, screen_frag_src(), [])
+        let dc = app.create_draw_call(program, array.clone(), true)
+        dc.set_primitive(gl.TRIANGLES)
+        dc.uniform_f32s("u_resolution", o.screen_size.clone())
+        dc.uniform_f32s("u_tint", [1.0, 1.0, 1.0, 1.0])
+        o.positions = .Some(positions)
+        o.uvs = .Some(uvs)
+        o.array = .Some(array)
+        o.draw_call = .Some(dc)
+        o.screen_program = .Some(program)
+        o.ensure_font()
+    }
+
+impl ui.devoverlay.Overlay for GroundItemOverlay {
+    fn update(mut o: GroundItemOverlay, args: OverlayUpdateArgs) {
+        match args.state.ground_items.clone() {
+            .Some(items) => { o.entries = items }
+            .None => {}
+        }
+    }
+
+}
+
+pub fn GroundItemOverlay.draw(mut o: GroundItemOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, _clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        match phase {
+            .PostPresent => {}
+            _ => return
+        }
+        if o.draw_call.is_none() || o.positions.is_none() || o.uvs.is_none() { return }
+        if o.entries.is_empty() { return }
+        let helpers = renderer.get_overlay_helpers(mut game_app)
+        let project = match helpers.world_to_screen {
+            .Some(f) => f,
+            .None => return
+        }
+        o.screen_size[0] = app.width.to_f32()
+        o.screen_size[1] = app.height.to_f32()
+        gl.Gl.enable(gl.BLEND)
+        gl.Gl.disable(gl.DEPTH_TEST)
+        let scale: f64 = if o.scale == 0.0 || o.scale.is_nan() { 1.0 } else { o.scale }
+        let get_height = helpers.get_tile_height_at_plane
+        let i: u64 = 0
+        while i < o.entries.len() {
+            let entry = o.entries[i].clone()
+            i += 1
+            let base_label = entry.label.clone()
+            let timer_label = match entry.timer_label.clone() {
+                .Some(t) => t,
+                .None => ""
+            }
+            if base_label.is_empty() && timer_label.is_empty() { continue }
+            let h = get_height(mut game_app, mut renderer, entry.tile_x.to_f64() + 0.5, entry.tile_y.to_f64() + 0.5, entry.level)
+            let line: i32 = match entry.line {
+                .Some(v) => if v > 0 { v } else { 0 },
+                .None => 0
+            }
+            let height_offset: f64 = match entry.height_offset_tiles {
+                .Some(v) => if v > 0 { v.to_f64() } else { 0.0 },
+                .None => 0.0
+            }
+            let center_y = h - height_offset - 0.05 - line.to_f64() * 0.22
+            let screen_pos = match project(mut game_app, mut renderer, entry.tile_x.to_f64() + 0.5, center_y, entry.tile_y.to_f64() + 0.5) {
+                .Some(pos) => {
+                    if pos.len() < 2 { continue }
+                    pos
+                }
+                .None => continue
+            }
+            let base_color: i32 = match entry.color {
+                .Some(c) => c,
+                .None => 0xffffff
+            }
+            let timer_color: i32 = match entry.timer_color {
+                .Some(c) => c,
+                .None => 0xffff00
+            }
+            let tex = match o.get_text_texture(mut app, base_label, timer_label, base_color, timer_color) {
+                .Some(t) => t,
+                .None => continue
+            }
+            let center_x = screen_pos[0].round().to_i32()
+            let center_y_px = screen_pos[1].round().to_i32()
+            let width_px: i32 = {
+                let w = (tex.w.to_f64() * scale).round().to_i32()
+                if w > 1 { w } else { 1 }
+            }
+            let height_px: i32 = {
+                let hh = (tex.h.to_f64() * scale).round().to_i32()
+                if hh > 1 { hh } else { 1 }
+            }
+            let left = center_x - (width_px.to_f64() / 2.0).round().to_i32()
+            let top = center_y_px - (height_px.to_f64() / 2.0).round().to_i32()
+            let verts: Vec<f32> = o.quad_verts.clone()
+            verts[0] = left.to_f32()
+            verts[1] = top.to_f32()
+            verts[2] = left.to_f32()
+            verts[3] = (top + height_px).to_f32()
+            verts[4] = (left + width_px).to_f32()
+            verts[5] = (top + height_px).to_f32()
+            verts[6] = left.to_f32()
+            verts[7] = top.to_f32()
+            verts[8] = (left + width_px).to_f32()
+            verts[9] = (top + height_px).to_f32()
+            verts[10] = (left + width_px).to_f32()
+            verts[11] = top.to_f32()
+            match o.positions {
+                .Some(vb) => {
+                    let buf = vb.clone()
+                    buf.data(mut app.state, 0, .F32(verts.clone()))
+                    o.positions = .Some(buf)
+                }
+                .None => return
+            }
+            let array = match o.array {
+                .Some(va) => va.clone(),
+                .None => return
+            }
+            match o.draw_call.clone() {
+                .Some(dc) => {
+                    let dc = dc
+                    dc.uniform_f32s("u_resolution", o.screen_size.clone())
+                    dc.uniform_f32s("u_tint", [1.0, 1.0, 1.0, 1.0])
+                    match o.screen_program {
+                        .Some(prog) => {
+                            let prog2 = prog.clone()
+                            dc.texture(prog, "u_sprite", tex.tex)
+                            dc.draw(mut app.state, mut prog2, array, true)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => return
+            }
+            o.quad_verts = verts
+        }
+    }
+
+pub fn GroundItemOverlay.dispose(mut o: GroundItemOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        match o.positions {
+            .Some(vb) => { let buf = vb.clone(); buf.delete() }
+            .None => {}
+        }
+        match o.uvs {
+            .Some(vb) => { let buf = vb.clone(); buf.delete() }
+            .None => {}
+        }
+        match o.array {
+            .Some(va) => { let arr = va.clone(); arr.delete(mut app.state) }
+            .None => {}
+        }
+        o.draw_call = .None
+        let cacheds = o.text_cache.values()
+        for cached in mut cacheds {
+            cached.tex.delete(mut app.state)
+        }
+        o.text_cache.clear()
+        match o.screen_program {
+            .Some(prog) => { let prog2 = prog.clone(); prog2.delete(mut app.state) }
+            .None => {}
+        }
+        o.positions = .None
+        o.uvs = .None
+        o.array = .None
+        o.screen_program = .None
+        o.font = .None
+    }

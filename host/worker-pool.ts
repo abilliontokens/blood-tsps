@@ -8,6 +8,12 @@ import type { CacheSnapshot } from "./cache";
 
 export type JobDoneCallback = (job: number, ok: boolean, blobId: number, header: Uint8Array) => void;
 
+/** How long the first start may take, its script's download included. Each retry gets this much more. */
+const START_LIMIT_MS = 60_000;
+/** The wait before a retry: the first, and the longest. */
+const RETRY_DELAY_MS = 1_000;
+const MAX_RETRY_DELAY_MS = 10_000;
+
 interface PendingJob {
     kind: number;
     payload: Uint8Array;
@@ -67,24 +73,54 @@ export class WorkerPool {
         // result when the reply lands.
     }
 
-    private spawn(): Worker {
+    /**
+     * Starts one worker, retrying a failed start with backoff (1 s doubling
+     * to 10 s, indefinitely) — mirroring the original client's
+     * `game/worker/WorkerStarter.ts`: a worker that never reports ready
+     * must never be handed a job, and a script that fails to load must not
+     * spin. Each attempt may take `START_LIMIT_MS * attempt` to report ready.
+     */
+    private spawn(attempt = 1): void {
         const worker = new Worker(this.opts.url, { type: "module" });
         this.workers.add(worker);
-        worker.addEventListener("message", (event: MessageEvent) => this.onMessage(worker, event.data));
-        worker.addEventListener("error", () => this.onWorkerTrap(worker, undefined));
+        let settled = false;
+        const fail = (error: unknown): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(startTimer);
+            this.workers.delete(worker);
+            worker.terminate();
+            const delay = Math.min(MAX_RETRY_DELAY_MS, RETRY_DELAY_MS * 2 ** (attempt - 1));
+            console.warn(`[tsps] worker start ${attempt} failed, trying again in ${delay / 1000} s`, error);
+            setTimeout(() => this.spawn(attempt + 1), delay);
+        };
+        const startTimer = setTimeout(
+            () => fail(new Error("worker did not report ready in time")),
+            START_LIMIT_MS * attempt,
+        );
+        worker.addEventListener("message", (event: MessageEvent) => {
+            if (!settled && (event.data as { type?: string } | null)?.type === "ready") {
+                settled = true;
+                clearTimeout(startTimer);
+            }
+            this.onMessage(worker, event.data);
+        });
+        worker.addEventListener("error", (event: ErrorEvent) => {
+            if (!settled) fail(event.message || "its script did not load");
+            else this.onWorkerTrap(worker, undefined);
+        });
         const snapshot = this.opts.cacheSnapshot?.();
         if (snapshot) worker.postMessage({ type: "cache", snapshot });
-        return worker;
     }
 
     /** Sends a fresh cache snapshot to one worker (after a range fetch). */
-    pushCache(worker: Worker, snapshot: CacheSnapshot): void {
-        worker.postMessage({ type: "cache", snapshot });
+    pushCache(worker: Worker, snapshot: CacheSnapshot, readyIndex?: number, readyArchive?: number): void {
+        worker.postMessage({ type: "cache", snapshot, readyIndex, readyArchive });
     }
 
-    /** Sends a fresh cache snapshot to every live worker. */
-    pushCacheAll(snapshot: CacheSnapshot): void {
-        for (const worker of this.workers) this.pushCache(worker, snapshot);
+    /** Sends a fresh cache snapshot to every live worker, naming the group that just landed. */
+    pushCacheAll(snapshot: CacheSnapshot, readyIndex?: number, readyArchive?: number): void {
+        for (const worker of this.workers) this.pushCache(worker, snapshot, readyIndex, readyArchive);
     }
 
     private pump(): void {

@@ -1,0 +1,80 @@
+namespace network.server_connection.connection
+
+// Socket close handling (`connection/closeHandler.ts`): clear per-socket
+// state, decide whether to reconnect (with backoff, via a due-time the
+// tick fires), and notify the client directly. The reconnect `setTimeout`
+// is `reconnect_due_ms` here, fired by `tick_reconnect`.
+
+fn min_delay(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+/// Handle a socket close for `conn`. `clean` is the WS clean-close flag and
+/// `reason` the close reason (the page passes code 1000 as clean with an
+/// empty reason; intentional closes also set `suppress_reconnect`).
+pub fn handle_socket_closed(mut app: game.App, conn: i32, code: i32, reason: str, clean: bool) needs { host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Cache, host.Audio, host.Dom, host.Timer, gl.Gl } {
+    if conn == 0 || conn != app.server_conn.conn_id {
+        return
+    }
+    network.server_connection.protocol_compatibility.clear_welcome_timer(mut app)
+    app.server_conn.conn_id = 0
+    app.server_conn.socket_open = false
+    if reason.len() > 0 {
+        host.Log.line("[ws] disconnected (code=$code, clean=$clean, reason=$reason)")
+    } else {
+        host.Log.line("[ws] disconnected (code=$code, clean=$clean)")
+    }
+    network.packet.set_packet_socket(mut app, -1)
+    network.packet.set_packet_socket_open(mut app, false)
+    app.server_conn.last_skills_state = .None
+    app.server_conn.last_system_update = .None
+    app.server_conn.player_sync_context = .None
+    app.server_conn.player_update_decoder = .None
+    network.server_connection.connection.clear_login_connect_retry_timer(mut app)
+    let suppress: bool = app.server_conn.suppress_reconnect
+    let intentional_close: bool = clean && (reason == "logout" || reason == "page unload")
+    // 4001 = WebRTC connectivity failure. Retry once, forcing the TURN relay
+    // (the host's `preferWebRtcRelay`, read back by `WebRtcGameSocket` on the
+    // next attempt). Never for a suppressed/intentional close: logging out
+    // drops the data channel, and treating that as a connectivity failure
+    // would pin the rest of the session to relay-only.
+    if code == 4001 && !suppress && !intentional_close {
+        host.Net.prefer_webrtc_relay()
+    }
+    let has_session: bool = app.server_conn.session_username.is_some() && app.server_conn.session_password.is_some()
+    let protocol_failure: bool = code == 4003 || code == 4004
+    let terminal_failure: bool = (code == 4000 && !app.server_conn.has_logged_in) || protocol_failure
+    let should_reconnect: bool = has_session && !suppress && !intentional_close && !terminal_failure && app.server_conn.reconnect_attempts < network.server_connection.constants.RECONNECT_MAX_ATTEMPTS
+    host.Log.line("[ws] reconnect check: hasSession=$has_session, suppress=$suppress, intentional=$intentional_close, attempts=${app.server_conn.reconnect_attempts}/${network.server_connection.constants.RECONNECT_MAX_ATTEMPTS}, willReconnect=$should_reconnect")
+    if should_reconnect && !app.server_conn.has_reconnect_timer {
+        app.server_conn.is_reconnecting = true
+        app.server_conn.reconnect_attempts += 1
+        let delay: i32 = min_delay(app.server_conn.reconnect_delay_ms, network.server_connection.constants.RECONNECT_DELAY_MAX_MS)
+        app.server_conn.reconnect_pending_delay_ms = delay
+        host.Log.line("[ws] reconnecting in ${delay}ms... (attempt ${app.server_conn.reconnect_attempts}/${network.server_connection.constants.RECONNECT_MAX_ATTEMPTS})")
+        app.server_conn.reconnect_due_ms = host.Clock.now_ms() + delay.to_f64()
+        app.server_conn.has_reconnect_timer = true
+    }
+    if !terminal_failure {
+        app.on_disconnect(should_reconnect)
+    }
+    if !protocol_failure && !should_reconnect && (app.server_conn.is_reconnecting || terminal_failure) {
+        app.server_conn.is_reconnecting = false
+        app.server_conn.has_logged_in = false
+        host.Log.line("[ws] reconnection failed after max attempts")
+        app.on_reconnect_failed()
+    }
+}
+
+/// Fire the reconnect timer when its deadline passes: double the backoff
+/// (capped) and reopen the connection at the last URL.
+pub fn tick_reconnect(mut app: game.App, now_ms: f64) needs { host.Net, host.Log, host.Clock, host.Dom, host.Jobs } {
+    if !app.server_conn.has_reconnect_timer || now_ms < app.server_conn.reconnect_due_ms {
+        return
+    }
+    app.server_conn.has_reconnect_timer = false
+    let doubled: i32 = app.server_conn.reconnect_pending_delay_ms * 2
+    app.server_conn.reconnect_delay_ms = min_delay(doubled, network.server_connection.constants.RECONNECT_DELAY_MAX_MS)
+    let url: str = app.server_conn.last_url.clone()
+    init_server_connection(mut app, url)
+}

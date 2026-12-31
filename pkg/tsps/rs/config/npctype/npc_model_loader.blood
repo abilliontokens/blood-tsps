@@ -1,0 +1,572 @@
+namespace rs.config.npctype
+
+/// Builds NPC models from model data (Stage 2: needs `rs.model`).
+pub struct NpcModelLoader {
+    pub npc_type_loader: NpcTypeLoader,
+    pub model_loader: rs.model.ModelLoader,
+    pub texture_loader: rs.texture.TextureLoader,
+    pub seq_type_loader: rs.config.seqtype.ArchiveSeqTypeLoader,
+    pub seq_frame_loader: rs.model.seq.SeqFrameLoader,
+    pub skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader>,
+    pub var_manager: rs.config.vartype.VarManager,
+    pub sampled: custom.animations.SampledAnimationRegistry,
+    pub max_cache_entries: i32,
+    priv model_cache: std.OrderedMap<i32, rs.model.Model>,
+    priv sampled_revision: i32
+}
+
+pub fn NpcModelLoader.new(npc_type_loader: NpcTypeLoader, model_loader: rs.model.ModelLoader, texture_loader: rs.texture.TextureLoader, seq_type_loader: rs.config.seqtype.ArchiveSeqTypeLoader, seq_frame_loader: rs.model.seq.SeqFrameLoader, skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader>, var_manager: rs.config.vartype.VarManager, sampled: custom.animations.SampledAnimationRegistry, max_cache_entries: i32) -> NpcModelLoader {
+    let sampled_revision: i32 = custom.animations.sampled_animation_revision(sampled)
+    NpcModelLoader {
+        npc_type_loader: npc_type_loader.clone(),
+        model_loader: model_loader.clone(),
+        texture_loader: custom.items.clone_texture_loader(texture_loader),
+        seq_type_loader: seq_type_loader.clone(),
+        seq_frame_loader: rs.model.seq.SeqFrameLoader.duplicate(seq_frame_loader),
+        skeletal_seq_loader: rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(skeletal_seq_loader),
+        var_manager: var_manager.duplicate(),
+        sampled: sampled.share(),
+        max_cache_entries,
+        model_cache: std.OrderedMap.new(),
+        sampled_revision
+    }
+}
+
+/// Clones the loader's sub-loaders; the sampled-animation registry is
+/// shared and the model cache's entries are cloned. (`VarManager`
+/// clones share its recorder list.)
+pub fn NpcModelLoader.duplicate(l: NpcModelLoader) -> NpcModelLoader {
+    let model_cache: std.OrderedMap<i32, rs.model.Model> = std.OrderedMap.new()
+    for entry in l.model_cache.entries() {
+        model_cache.insert(entry.0, entry.1.clone())
+    }
+    NpcModelLoader {
+        npc_type_loader: l.npc_type_loader.clone(),
+        model_loader: l.model_loader.clone(),
+        texture_loader: custom.items.clone_texture_loader(l.texture_loader),
+        seq_type_loader: l.seq_type_loader.clone(),
+        seq_frame_loader: rs.model.seq.SeqFrameLoader.duplicate(l.seq_frame_loader),
+        skeletal_seq_loader: rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(l.skeletal_seq_loader),
+        var_manager: l.var_manager.duplicate(),
+        sampled: l.sampled.share(),
+        max_cache_entries: l.max_cache_entries,
+        model_cache,
+        sampled_revision: l.sampled_revision,
+    }
+}
+
+/// Consumes the loader: releases the texture loader (boxed gear case)
+/// and the var manager (shared recorder list); the rest drops.
+pub fn NpcModelLoader.release(move l: NpcModelLoader) {
+    let NpcModelLoader { npc_type_loader, model_loader, texture_loader, seq_type_loader, seq_frame_loader, skeletal_seq_loader, var_manager, sampled, max_cache_entries, model_cache, sampled_revision } = move l
+    release_texture_loader(move texture_loader)
+    rs.config.vartype.VarManager.release(move var_manager)
+    custom.animations.SampledAnimationRegistry.release(move sampled)
+    rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+    match move skeletal_seq_loader {
+        .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+        .None => {}
+    }
+}
+
+priv fn release_texture_loader(move t: rs.texture.TextureLoader) {
+    match move t {
+        .Sprite(s) => {}
+        .Gear(g) => {
+            let gt = g.into_inner()
+            custom.items.GearVisualRegistry.release(move gt.gear)
+            release_texture_loader(move gt.base)
+        }
+    }
+}
+
+pub fn NpcModelLoader.get_model(mut l: NpcModelLoader, npc_type: NpcType, seq_id: i32, frame: i32, movement_seq_id: i32, movement_frame: i32, interpolation: Option<rs.model.seq.ActorInterpolation>, remove_vertex_snapping: bool) -> Option<rs.model.Model> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError, rs.io.DataError } {
+    if npc_type.transforms.is_some() {
+        match npc_type.transform_id(l.var_manager) {
+            .Some(id) => {
+                let transformed = l.npc_type_loader.load_cloned(id)?
+                return l.get_model(transformed, seq_id, frame, movement_seq_id, movement_frame, interpolation, remove_vertex_snapping)?
+            },
+            .None => return .None,
+        }
+    }
+    if !rs.config.npctype.npc_type_has_model(.Some(npc_type.clone())) {
+        return .None
+    }
+    if l.sampled_revision != custom.animations.sampled_animation_revision(l.sampled) {
+        l.clear_cache()
+    }
+    let model: rs.model.Model = match l.model_cache.get_cloned(npc_type.id) {
+        .Some(v) => {
+            if l.max_cache_entries > 0 {
+                let _ = l.model_cache.remove(npc_type.id)
+                l.model_cache.insert(npc_type.id, v.clone())
+            }
+            v
+        },
+        .None => {
+            let misses_before: i32 = l.model_loader.miss_count
+            let model_ids = match npc_type.model_ids.clone() {
+                .Some(ids) => ids,
+                .None => return .None,
+            }
+            let models: Vec<rs.model.ModelData> = []
+            let i: u64 = 0
+            while i < model_ids.len() {
+                match l.model_loader.get_model(model_ids[i])? {
+                    .Some(data) => {
+                        models.push(data)
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+            if l.model_loader.miss_count != misses_before {
+                // A part is still streaming in; don't cache a partial merge.
+                return .None
+            }
+            // A sampled model owns its exact vertex order, including coincident vertices.
+            let merged: rs.model.ModelData = if models.len() == 1 && custom.animations.sampled_animation_has_model(l.sampled, model_ids[0u64]) {
+                models[0u64].clone()
+            } else {
+                let opts: Vec<Option<rs.model.ModelData>> = []
+                let k: u64 = 0
+                while k < models.len() {
+                    opts.push(.Some(models[k].clone()))
+                    k += 1
+                }
+                let count = models.len().to_i32()
+                rs.model.ModelData.merge(opts.view_of(), count, [])
+            }
+            match npc_type.recolor_from.clone() {
+                .Some(from) => {
+                    let retexture: bool = npc_type.cache_info.game == rs.cache.GameType.Runescape && npc_type.cache_info.revision <= 464
+                    let to = npc_type.recolor_to.clone()
+                    let j: u64 = 0
+                    while j < from.len() {
+                        let target: i32 = match to.clone() {
+                            .Some(list) => if j < list.len() { list[j] } else { 0 },
+                            .None => 0,
+                        }
+                        merged.recolor(from[j], target)
+                        if retexture {
+                            merged.retexture(from[j], target)
+                        }
+                        j += 1
+                    }
+                },
+                .None => {},
+            }
+            match npc_type.retexture_from.clone() {
+                .Some(from) => {
+                    let to = npc_type.retexture_to.clone()
+                    let j: u64 = 0
+                    while j < from.len() {
+                        let target: i32 = match to.clone() {
+                            .Some(list) => if j < list.len() { list[j] } else { 0 },
+                            .None => 0,
+                        }
+                        merged.retexture(from[j], target)
+                        j += 1
+                    }
+                },
+                .None => {},
+            }
+            let built = merged.light(l.texture_loader, npc_type.ambient + 64, npc_type.contrast * 5 + 850, -30, -50, -30)?
+            l.model_cache.insert(npc_type.id, built.clone())
+            if l.max_cache_entries > 0 {
+                while l.model_cache.len().to_i64() > l.max_cache_entries.to_i64() {
+                    match try l.model_cache.key_at(0u64) {
+                        .Ok(k) => {
+                            let _ = l.model_cache.remove(k)
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+            built
+        },
+    }
+    let has_scale: bool = npc_type.width_scale != 128 || npc_type.height_scale != 128
+    let action_seq: Option<rs.config.seqtype.SeqType> = if seq_id >= 0 && frame >= 0 { .Some(l.seq_type_loader.load_cloned(seq_id)?) } else { .None }
+    let movement_seq: Option<rs.config.seqtype.SeqType> = if movement_seq_id >= 0 && movement_frame >= 0 { .Some(l.seq_type_loader.load_cloned(movement_seq_id)?) } else { .None }
+    if action_seq.is_some() || movement_seq.is_some() {
+        model = rs.model.Model.copy_animated(model, false, true, remove_vertex_snapping)
+        let sampled_action: bool = match action_seq.clone() {
+            .Some(s) => custom.animations.sampled_animation_is_sampled_sequence(l.sampled, s),
+            .None => false,
+        }
+        let sampled_movement: bool = match movement_seq.clone() {
+            .Some(s) => custom.animations.sampled_animation_is_sampled_sequence(l.sampled, s),
+            .None => false,
+        }
+        let sampled: bool = sampled_action || (action_seq.is_none() && sampled_movement)
+        if sampled {
+            match npc_type.model_ids.clone() {
+                .Some(ids) => {
+                    if ids.len() == 1 {
+                        let use_action: bool = sampled_action
+                        let sample_seq_id: i32 = if use_action { seq_id } else { movement_seq_id }
+                        let sample_frame: i32 = if use_action { frame } else { movement_frame }
+                        let blend_next: i32 = match interpolation.clone() {
+                            .Some(interp) => {
+                                let part = if use_action { interp.base.clone() } else { interp.overlay.clone() }
+                                match part {
+                                    .Some(b) => match b.next {
+                                        .Some(n) => n,
+                                        .None => sample_frame,
+                                    },
+                                    .None => sample_frame,
+                                }
+                            },
+                            .None => sample_frame,
+                        }
+                        let blend_alpha: f64 = match interpolation.clone() {
+                            .Some(interp) => {
+                                let part = if use_action { interp.base.clone() } else { interp.overlay.clone() }
+                                match part {
+                                    .Some(b) => b.alpha,
+                                    .None => 0.0,
+                                }
+                            },
+                            .None => 0.0,
+                        }
+                        model = custom.animations.sampled_animation_apply(l.sampled, move model, ids[0u64], sample_seq_id, sample_frame, blend_next, blend_alpha)
+                    }
+                },
+                .None => {},
+            }
+        } else {
+            model = l.apply_npc_sequence_transformations(mut model, action_seq.clone(), seq_id, frame, movement_seq.clone(), movement_seq_id, movement_frame, interpolation.clone(), remove_vertex_snapping)?
+        }
+    } else if has_scale {
+        model = rs.model.Model.copy_animated(model, true, true)
+    }
+    if has_scale {
+        model.scale(npc_type.width_scale, npc_type.height_scale, npc_type.width_scale)
+    }
+    .Some(model)
+}
+
+pub fn NpcModelLoader.load_skeletal(mut l: NpcModelLoader, id: i32) -> Option<view rs.model.skeletal.SkeletalSeq> from { l } needs { host.Cache } fails { rs.cache.CacheError } {
+    match move l.skeletal_seq_loader {
+        .Some(loader) => {
+            let loader = loader
+            match try loader.load(id) {
+                .Ok(_) => {
+                    l.skeletal_seq_loader = .Some(move loader)
+                    match l.skeletal_seq_loader {
+                        .Some(l2) => match l2 {
+                            .Index(i2) => i2.seqs.get_view(id),
+                        },
+                        .None => .None,
+                    }
+                }
+                .Err(e) => {
+                    l.skeletal_seq_loader = .Some(move loader)
+                    fail e
+                }
+            }
+        },
+        .None => {
+            l.skeletal_seq_loader = .None
+            .None
+        }
+    }
+}
+
+pub fn NpcModelLoader.apply_npc_sequence_transformations(mut l: NpcModelLoader, mut model: rs.model.Model, base_type: Option<rs.config.seqtype.SeqType>, base_seq_id: i32, base_frame: i32, overlay_type: Option<rs.config.seqtype.SeqType>, overlay_seq_id: i32, overlay_frame: i32, interpolation: Option<rs.model.seq.ActorInterpolation>, remove_vertex_snapping: bool) -> rs.model.Model needs { host.Cache } fails { rs.cache.CacheError } {
+    let _ = base_seq_id
+    let _ = overlay_seq_id
+    if remove_vertex_snapping && (base_type.is_some() || overlay_type.is_some()) {
+        model.enable_fractional_animation()
+    }
+    let base = match base_type.clone() {
+        .Some(b) => b,
+        .None => {
+            match overlay_type.clone() {
+                .Some(o) => {
+                    return l.apply_single_sequence_to_model(mut model, o, overlay_seq_id, overlay_frame, interpolation)?
+                },
+                .None => return model.clone(),
+            }
+        },
+    }
+    let overlay = match overlay_type.clone() {
+        .Some(o) => o,
+        .None => {
+            return l.apply_single_sequence_to_model(mut model, base, base_seq_id, base_frame, interpolation)?
+        },
+    }
+    match interpolation.clone() {
+        .Some(interp) => {
+            if !base.is_skeletal_seq() && !overlay.is_skeletal_seq() {
+                let _ = rs.model.seq.apply_interpolated_frames(mut model, mut l.seq_frame_loader, base.clone(), base_frame, interp, .Some(overlay.clone()), overlay_frame)?
+                return model.clone()
+            }
+        },
+        .None => {},
+    }
+    let base_cached: bool = base.is_skeletal_seq()
+    let overlay_cached: bool = overlay.is_skeletal_seq()
+    if base_cached {
+        let base_local: i32 = {
+            let d = base.get_skeletal_duration()
+            let duration: i32 = if d < 1 { 1 } else { d }
+            (if base_frame < 0 { 0 } else { base_frame }) % duration
+        }
+        if overlay_cached {
+            match base.skeletal_masks.clone() {
+                .None => {
+                    match l.load_skeletal(base.skeletal_id)? {
+                        .Some(skeletal) => model.animate_skeletal(skeletal, base_local),
+                        .None => {},
+                    }
+                    return model.clone()
+                },
+                .Some(masks) => {
+                    // Load both sequences, then take two views for the composite.
+                    let composited: bool = false
+                    match move l.skeletal_seq_loader {
+                        .Some(loader) => {
+                            let loader = loader
+                            match try loader.load(base.skeletal_id) {
+                                .Ok(_) => {},
+                                .Err(_) => {},
+                            }
+                            match try loader.load(overlay.skeletal_id) {
+                                .Ok(_) => {},
+                                .Err(_) => {},
+                            }
+                            match (loader.get(base.skeletal_id), loader.get(overlay.skeletal_id)) {
+                                (.Some(base_view), .Some(overlay_view)) => {
+                                    let overlay_duration_raw = overlay.get_skeletal_duration()
+                                    let overlay_duration: i32 = if overlay_duration_raw < 1 { 1 } else { overlay_duration_raw }
+                                    let overlay_local: i32 = (if overlay_frame < 0 { 0 } else { overlay_frame }) % overlay_duration
+                                    model.animate_skeletal_composite(base_view, base_local, .Some(masks.clone()), overlay_view, overlay_local)
+                                    composited = true
+                                },
+                                _ => {},
+                            }
+                            l.skeletal_seq_loader = .Some(move loader)
+                        },
+                        .None => {
+                            l.skeletal_seq_loader = .None
+                        },
+                    }
+                    if !composited {
+                        match l.load_skeletal(base.skeletal_id)? {
+                            .Some(skeletal) => model.animate_skeletal(skeletal, base_local),
+                            .None => {},
+                        }
+                    }
+                    return model.clone()
+                },
+            }
+        }
+        match l.load_skeletal(base.skeletal_id)? {
+            .Some(skeletal) => {
+                match base.skeletal_masks.clone() {
+                    .Some(masks) => {
+                        model.animate_skeletal_masked(skeletal, base_local, .Some(masks), false, .None)
+                    },
+                    .None => {
+                        model.animate_skeletal(skeletal, base_local)
+                    },
+                }
+            },
+            .None => return model.clone(),
+        }
+        return l.apply_frame_overlay_to_model(mut model, base, overlay, overlay_frame, interpolation)?
+    }
+    let base_ids: Vec<i32> = base.frame_ids.clone()
+    if base_ids.len() == 0 {
+        return model.clone()
+    }
+    let base_idx: i32 = (if base_frame < 0 { 0 } else { base_frame }) % base_ids.len().to_i32()
+    let base_seq_frame = match l.seq_frame_loader.load(base_ids[base_idx.to_u64()])? {
+        .Some(f) => f,
+        .None => return model.clone(),
+    }
+    let interleave: Option<Vec<i32>> = base.masks.clone()
+    let base_interp = rs.model.seq.interpolation_frame(base.clone(), match interpolation.clone() {
+        .Some(i) => i.base.clone(),
+        .None => .None,
+    }, mut l.seq_frame_loader)?
+    let base_alpha: Option<f64> = match interpolation.clone() {
+        .Some(i) => match i.base.clone() {
+            .Some(b) => .Some(b.alpha),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if overlay_cached {
+        let has_interleave: bool = match interleave.clone() {
+            .Some(list) => list.len() > 0,
+            .None => false,
+        }
+        if !has_interleave {
+            model.animate_interleaved_frame(base_seq_frame, base.op14, .None, false, base_interp.clone(), base_alpha)
+            return model.clone()
+        }
+        let overlay_skeletal = match l.load_skeletal(overlay.skeletal_id)? {
+            .Some(s) => s,
+            .None => {
+                model.animate_interleaved_frame(base_seq_frame, base.op14, .None, false, base_interp.clone(), base_alpha)
+                return model.clone()
+            },
+        }
+        let overlay_duration_raw = overlay.get_skeletal_duration()
+        let overlay_duration: i32 = if overlay_duration_raw < 1 { 1 } else { overlay_duration_raw }
+        let overlay_local: i32 = (if overlay_frame < 0 { 0 } else { overlay_frame }) % overlay_duration
+        model.animate_skeletal_masked(overlay_skeletal, overlay_local, overlay.skeletal_masks.clone(), true, .Some(false))
+        model.animate_interleaved_frame(base_seq_frame, base.op14, interleave.clone(), false, base_interp.clone(), base_alpha)
+        return model.clone()
+    }
+    let overlay_ids: Vec<i32> = overlay.frame_ids.clone()
+    let has_interleave2: bool = match interleave.clone() {
+        .Some(list) => list.len() > 0,
+        .None => false,
+    }
+    if overlay_ids.len() == 0 || !has_interleave2 {
+        model.animate_interleaved_frame(base_seq_frame, base.op14, .None, false, base_interp.clone(), base_alpha)
+        return model.clone()
+    }
+    let overlay_idx: i32 = (if overlay_frame < 0 { 0 } else { overlay_frame }) % overlay_ids.len().to_i32()
+    let overlay_seq_frame = match l.seq_frame_loader.load(overlay_ids[overlay_idx.to_u64()])? {
+        .Some(f) => f,
+        .None => {
+            model.animate_interleaved_frame(base_seq_frame, base.op14, .None, false, base_interp.clone(), base_alpha)
+            return model.clone()
+        },
+    }
+    let empty_interleave: Vec<i32> = []
+    let interleave_list: Vec<i32> = match interleave.clone() {
+        .Some(list) => list,
+        .None => empty_interleave,
+    }
+    model.animate_interleaved_frames(base_seq_frame, base.op14, overlay_seq_frame, overlay.op14, interleave_list.view_of())
+    model.clone()
+}
+
+pub fn NpcModelLoader.apply_single_sequence_to_model(mut l: NpcModelLoader, mut model: rs.model.Model, seq_type: rs.config.seqtype.SeqType, seq_id: i32, frame: i32, interpolation: Option<rs.model.seq.ActorInterpolation>) -> rs.model.Model needs { host.Cache } fails { rs.cache.CacheError } {
+    let _ = seq_id
+    if seq_type.is_skeletal_seq() {
+        match l.load_skeletal(seq_type.skeletal_id)? {
+            .Some(skeletal) => {
+                let duration_raw = seq_type.get_skeletal_duration()
+                let duration: i32 = if duration_raw < 1 { 1 } else { duration_raw }
+                let local_frame: i32 = (if frame < 0 { 0 } else { frame }) % duration
+                model.animate_skeletal(skeletal.clone(), local_frame)
+            },
+            .None => {},
+        }
+        return model.clone()
+    }
+    let frame_ids: Vec<i32> = seq_type.frame_ids.clone()
+    if frame_ids.len() == 0 {
+        return model.clone()
+    }
+    let idx: i32 = (if frame < 0 { 0 } else { frame }) % frame_ids.len().to_i32()
+    let seq_frame = match l.seq_frame_loader.load(frame_ids[idx.to_u64()])? {
+        .Some(f) => f,
+        .None => return model.clone(),
+    }
+    match interpolation.clone() {
+        .Some(interp) => {
+            let _ = rs.model.seq.apply_interpolated_frames(mut model, mut l.seq_frame_loader, seq_type.clone(), idx, interp, .None, idx)?
+        },
+        .None => {
+            model.animate(seq_frame.clone(), .None, seq_type.op14)
+        },
+    }
+    model.clone()
+}
+
+pub fn NpcModelLoader.apply_frame_overlay_to_model(mut l: NpcModelLoader, mut model: rs.model.Model, base_type: rs.config.seqtype.SeqType, overlay_type: rs.config.seqtype.SeqType, overlay_frame: i32, interpolation: Option<rs.model.seq.ActorInterpolation>) -> rs.model.Model needs { host.Cache } fails { rs.cache.CacheError } {
+    let overlay_ids: Vec<i32> = overlay_type.frame_ids.clone()
+    if overlay_ids.len() == 0 {
+        return model.clone()
+    }
+    let overlay_idx: i32 = (if overlay_frame < 0 { 0 } else { overlay_frame }) % overlay_ids.len().to_i32()
+    let overlay_seq_frame = match l.seq_frame_loader.load(overlay_ids[overlay_idx.to_u64()])? {
+        .Some(f) => f,
+        .None => return model.clone(),
+    }
+    let overlay_interp = rs.model.seq.interpolation_frame(overlay_type.clone(), match interpolation.clone() {
+        .Some(i) => i.overlay.clone(),
+        .None => .None,
+    }, mut l.seq_frame_loader)?
+    let overlay_alpha: Option<f64> = match interpolation.clone() {
+        .Some(i) => match i.overlay.clone() {
+            .Some(b) => .Some(b.alpha),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    model.animate_interleaved_frame(overlay_seq_frame.clone(), overlay_type.op14, base_type.masks.clone(), true, overlay_interp, overlay_alpha)
+    model.clone()
+}
+
+pub fn NpcModelLoader.transform_npc_model(mut l: NpcModelLoader, model: rs.model.Model, seq_type: rs.config.seqtype.SeqType, frame: i32) -> rs.model.Model needs { host.Cache } fails { rs.cache.CacheError } {
+    if seq_type.is_skeletal_seq() {
+        match l.load_skeletal(seq_type.skeletal_id)? {
+            .Some(skeletal) => {
+                let out = rs.model.Model.copy_animated(model, !skeletal.has_alpha_transform, true)
+                let duration_raw = seq_type.get_skeletal_duration()
+                let duration: i32 = if duration_raw < 1 { 1 } else { duration_raw }
+                let local_frame: i32 = (if frame < 0 { 0 } else { frame }) % duration
+                out.animate_skeletal(skeletal, local_frame)
+                return out
+            },
+            .None => return rs.model.Model.copy_animated(model, true, true),
+        }
+    }
+    let frame_ids: Vec<i32> = seq_type.frame_ids.clone()
+    if frame_ids.len() == 0 {
+        return rs.model.Model.copy_animated(model, true, true)
+    }
+    let frame_index: u64 = frame.to_u64()
+    if frame_index >= frame_ids.len() {
+        return rs.model.Model.copy_animated(model, true, true)
+    }
+    match l.seq_frame_loader.load(frame_ids[frame_index])? {
+        .Some(seq_frame) => {
+            let out = rs.model.Model.copy_animated(model, !seq_frame.has_alpha_transform, !seq_frame.has_color_transform)
+            out.animate(seq_frame, .None, seq_type.op14)
+            out
+        },
+        .None => rs.model.Model.copy_animated(model, true, true),
+    }
+}
+
+/// The cached base model for an NPC id, if built (`modelCache.get(id)`).
+pub fn NpcModelLoader.cached_model(l: NpcModelLoader, npc_id: i32) -> Option<view rs.model.Model> from { l } {
+    l.model_cache.get_view(npc_id)
+}
+
+/// Entries currently in the base-model cache (`modelCache.size`).
+pub fn NpcModelLoader.cached_model_count(l: NpcModelLoader) -> i32 {
+    l.model_cache.len().to_i32()
+}
+
+/// Drops the oldest cached base model; false when the cache is empty.
+pub fn NpcModelLoader.evict_oldest_cached_model(mut l: NpcModelLoader) -> bool {
+    match try l.model_cache.key_at(0u64) {
+        .Ok(oldest) => {
+            let _removed: Option<rs.model.Model> = l.model_cache.remove(oldest)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Drops one type's cached base model, if present.
+pub fn NpcModelLoader.remove_cached_model(mut l: NpcModelLoader, npc_id: i32) {
+    let _removed: Option<rs.model.Model> = l.model_cache.remove(npc_id)
+}
+
+pub fn NpcModelLoader.clear_cache(mut l: NpcModelLoader) {
+    l.model_cache.clear()
+    l.sampled_revision = custom.animations.sampled_animation_revision(l.sampled)
+}

@@ -1,0 +1,211 @@
+namespace rs.config.db
+
+/// `DbRepository` from `rs/config/db/DbRepository.ts`, cache path: db
+/// tables (config archive 39) and db rows (archive 38) from the DAT2
+/// configs index, lazily loaded on first read and cached. Load failures
+/// are logged and keep whatever decoded so far, as the original's catch.
+/// Archived (server-bundle) db rows merge over cache rows when an
+/// `ArchivedDefinitionRegistry` is set; quest rows merge in
+/// `db_repository_quests.blood`.
+pub struct DbRepository {
+    priv cache_system: rs.cache.CacheSystem,
+    priv archived_rows: Option<rs.config.ArchivedDefinitionRegistry> = .None,
+    pub tables: Option<std.Map<i32, DbTableDefinition>> = .None,
+    pub rows_by_table: Option<std.OrderedMap<i32, Vec<DbRow>>> = .None,
+    pub loaded: bool = false
+}
+
+pub fn DbRepository.new(cache_system: view rs.cache.CacheSystem) -> DbRepository {
+    DbRepository { cache_system: cache_system.to_owned(), archived_rows: .None, tables: .None, rows_by_table: .None, loaded: false }
+}
+
+/// The archived registry db rows merge from (the original's constructor
+/// callback, as a setter since closures cannot be stored).
+pub fn DbRepository.set_archived_registry(mut r: DbRepository, move registry: rs.config.ArchivedDefinitionRegistry) {
+    r.archived_rows = .Some(registry)
+    r.loaded = false
+}
+
+pub fn DbRepository.cache_system(r: DbRepository) -> view rs.cache.CacheSystem from { r } {
+    r.cache_system
+}
+
+/// Drops the loaded tables/rows; the next read reloads them.
+pub fn DbRepository.invalidate(mut r: DbRepository) {
+    r.tables = .None
+    r.rows_by_table = .None
+    r.loaded = false
+}
+
+fn load_tables(mut tables: std.Map<i32, DbTableDefinition>, configs: rs.cache.CacheIndex) -> bool needs { host.Cache, host.Log } {
+    match try configs.get_archive(rs.cache.CFG_OSRS_DB_TABLE, []) {
+        .Ok(archive) => {
+            let file_ids = archive.file_ids.clone()
+            for file_id in file_ids.view_of() {
+                let buf = archive.get_data_as_buffer(file_id)
+                match buf {
+                    .Some(bytes) => {
+                        match try load_db_table(file_id, mut bytes) {
+                            .Ok(table_def) => {
+                                let id = table_def.id
+                                tables.insert(id, move table_def)
+                            },
+                            .Err(_) => return false,
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .Err(_) => return false,
+    }
+    true
+}
+
+fn push_row(mut rows_by_table: std.OrderedMap<i32, Vec<DbRow>>, move row: DbRow) {
+    if row.table_id < 0 { return }
+    let table_id = row.table_id
+    match rows_by_table.get_cloned(table_id) {
+        .Some(list) => {
+            list.push(move row)
+            rows_by_table.insert(table_id, move list)
+        },
+        .None => rows_by_table.insert(table_id, [move row]),
+    }
+}
+
+fn load_rows(mut rows_by_table: std.OrderedMap<i32, Vec<DbRow>>, configs: rs.cache.CacheIndex, archived: Option<rs.config.ArchivedDefinitionRegistry>) -> bool needs { host.Cache, host.Log } {
+    match try configs.get_archive(rs.cache.CFG_OSRS_DB_ROW, []) {
+        .Ok(archive) => {
+            let file_ids = archive.file_ids.clone()
+            for file_id in file_ids.view_of() {
+                let archived_hit: bool = match archived {
+                    .Some(reg) => reg.get_file(rs.config.ArchivedFileKind.Dbrow, file_id).is_some(),
+                    .None => false,
+                }
+                if archived_hit { continue }
+                let buf = archive.get_data_as_buffer(file_id)
+                match buf {
+                    .Some(bytes) => {
+                        match try load_db_row(file_id, mut bytes) {
+                            .Ok(row) => push_row(mut rows_by_table, move row),
+                            .Err(_) => return false,
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .Err(_) => return false,
+    }
+    match archived {
+        .Some(reg) => {
+            let ids = reg.file_ids(rs.config.ArchivedFileKind.Dbrow)
+            for id in ids.view_of() {
+                match reg.get_file(rs.config.ArchivedFileKind.Dbrow, id) {
+                    .Some(bytes) => {
+                        let buf = rs.io.ByteBuffer.of(bytes.view_of())
+                        match try load_db_row(id, mut buf) {
+                            .Ok(row) => push_row(mut rows_by_table, move row),
+                            .Err(_) => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    true
+}
+
+/// Loads the cache tables/rows on first use (then a no-op). Pub so the
+/// quest-row merge in `db_repository_quests.blood` shares the one load.
+pub fn DbRepository.ensure_loaded(mut r: DbRepository) needs { host.Cache, host.Log } {
+    if r.loaded { return }
+    r.loaded = true
+    let tables: std.Map<i32, DbTableDefinition> = std.Map.new()
+    let rows_by_table: std.OrderedMap<i32, Vec<DbRow>> = std.OrderedMap.new()
+    let ok: bool = true
+    match r.cache_system.get_index(rs.cache.IDX_DAT2_CONFIGS) {
+        .Some(configs) => {
+            let configs_owned = configs.clone()
+            let archived_owned = r.archived_rows.clone()
+            if load_tables(mut tables, configs_owned.clone()) {
+                ok = load_rows(mut rows_by_table, configs_owned, archived_owned)
+            } else {
+                ok = false
+            }
+        },
+        .None => ok = false,
+    }
+    if !ok {
+        host.Log.line("DbRepository: failed to load")
+    }
+    r.tables = .Some(tables)
+    r.rows_by_table = .Some(rows_by_table)
+}
+
+/// The loaded db tables by id, owned (loads on first use); an empty map
+/// when nothing loaded.
+pub fn DbRepository.get_tables(mut r: DbRepository) -> std.Map<i32, DbTableDefinition> needs { host.Cache, host.Log } {
+    r.ensure_loaded()
+    match r.tables {
+        .Some(tables) => tables.clone(),
+        .None => std.Map.new(),
+    }
+}
+
+/// The loaded rows of one table (loads on first use); empty when unknown.
+pub fn DbRepository.get_rows(mut r: DbRepository, table_id: i32) -> Vec<DbRow> needs { host.Cache, host.Log } {
+    r.ensure_loaded()
+    match r.rows_by_table {
+        .Some(rows_by_table) => match rows_by_table.get_cloned(table_id) {
+            .Some(rows) => rows,
+            .None => [],
+        },
+        .None => [],
+    }
+}
+
+/// Every row (across tables, table order then row order) kept by the
+/// predicate, which receives the row and its table definition when known.
+pub fn DbRepository.find_rows(mut r: DbRepository, predicate: (view DbRow, Option<view DbTableDefinition>) -> bool) -> Vec<DbRow> needs { host.Cache, host.Log } {
+    r.ensure_loaded()
+    let out: Vec<DbRow> = []
+    match r.rows_by_table {
+        .Some(rows_by_table) => {
+            for (table_id, rows) in rows_by_table.entries() {
+                let table: Option<view DbTableDefinition> = match r.tables {
+                    .Some(tables) => tables.get_view(table_id),
+                    .None => .None,
+                }
+                for row in rows.view_of() {
+                    if predicate(row, table) {
+                        out.push(row.clone())
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+/// The row with `row_id` in any table (db_getrowtable's lookup).
+pub fn DbRepository.get_row_by_id(mut r: DbRepository, row_id: i32) -> Option<DbRow> needs { host.Cache, host.Log } {
+    r.ensure_loaded()
+    match r.rows_by_table {
+        .Some(rows_by_table) => {
+            for (_table_id, rows) in rows_by_table.entries() {
+                for row in rows.view_of() {
+                    if row.id == row_id {
+                        return .Some(row.clone())
+                    }
+                }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}

@@ -1,0 +1,877 @@
+namespace render.npc
+
+/// How long after an actor's last real pose a new sequence may keep
+/// showing it while its own first pose builds (a couple of frames,
+/// usually). Longer than this, it shows its neutral base instead, so a
+/// slow build never leaves it frozen in an obsolete action.
+pub const SHOWN_POSE_GRACE_MS: f64 = 150.0
+
+/// One queued pose job (`Job` in the original).
+pub struct PoseJob {
+    pub input: game.worker.NpcPoseInput,
+    pub priority: i32,
+    pub touched: f64,
+    pub created: f64,
+    pub order: i32,
+    pub owners: std.Set<i32>,
+}
+
+/// A started pose job and the pool job id carrying it.
+pub struct ActivePose {
+    pub job_id: i32,
+    pub job: PoseJob,
+    pub generation: i32,
+    pub started_ms: f64,
+}
+
+/// The pose one actor is currently waiting on (`ActorRequest`).
+pub struct ActorPoseRequest {
+    pub key: str,
+    pub appearance: str,
+    pub sequence: i32,
+    pub overlay: i32,
+    pub waiting_since: f64,
+    pub last_published_order: i32,
+}
+
+pub struct PoseCacheStats {
+    pub completed: i32 = 0,
+    pub fallbacks: i32 = 0,
+    pub absent: i32 = 0,
+    pub max_worker_latency_ms: f64 = 0.0,
+    pub first_usable_latency_ms: f64 = 0.0,
+    pub requested_frame: i32 = -1,
+    pub displayed_frame: i32 = -1,
+    pub pose_age_ms: f64 = 0.0,
+    pub max_pose_age_ms: f64 = 0.0,
+}
+
+/// Bounded current-first pose cache over the worker pool
+/// (`AsyncNpcPoseCache`). The original's abort controllers and timer
+/// become pool job ids and `pump` calls: `get`/`get_key` enqueue and
+/// pump inline, completions are collected from the pool on each pump,
+/// and a started job older than the pool's 3 s timeout is cancelled
+/// exactly as the original's timeout resolves it absent. The GPU
+/// residency probe is the renderer's resident-key set passed per call
+/// (Blood closures cannot capture the renderer).
+pub struct AsyncNpcPoseCache {
+    pub stats: PoseCacheStats,
+    priv queued: std.OrderedMap<str, PoseJob>,
+    priv previous: std.OrderedMap<str, str>,
+    priv shown_at: std.OrderedMap<str, f64>,
+    priv retry_at: std.OrderedMap<str, f64>,
+    priv context: str = "",
+    priv loader_context: str = "",
+    priv generation_seen: i32 = -1,
+    priv generation: i32 = 0,
+    priv textures: Vec<(i32, i32)> = [],
+    priv active: std.Map<i32, ActivePose>,
+    priv active_order: Vec<i32> = [],
+    priv request_order: i32 = 0,
+    priv actor_requests: std.OrderedMap<i32, ActorPoseRequest>,
+    priv disposed: bool = false,
+    priv first_request_at: Option<f64>,
+    priv appearance_ids: std.Map<str, i32>,
+    priv next_appearance_id: i32 = 0,
+    priv requested_at: std.Map<str, f64>,
+}
+
+pub fn AsyncNpcPoseCache.new() -> AsyncNpcPoseCache {
+    AsyncNpcPoseCache {
+        stats: PoseCacheStats {},
+        queued: std.OrderedMap.new(),
+        previous: std.OrderedMap.new(),
+        shown_at: std.OrderedMap.new(),
+        retry_at: std.OrderedMap.new(),
+        active: std.Map.new(),
+        actor_requests: std.OrderedMap.new(),
+        first_request_at: .None,
+        appearance_ids: std.Map.new(),
+        requested_at: std.Map.new(),
+    }
+}
+
+priv fn sync_context(mut cache: AsyncNpcPoseCache, mut loader: DynamicNpcAnimLoader, pool: game.worker.RenderDataWorkerPool) {
+    // Twice per actor per frame: only build the string when either input moved.
+    let loader_context: str = loader.get_context_key()
+    let generation: i32 = pool.npc_pose_generation
+    if loader_context == cache.loader_context && generation == cache.generation_seen { return }
+    cache.loader_context = loader_context.clone()
+    cache.generation_seen = generation
+    let context: str = "${loader_context}:${generation}"
+    if context != cache.context {
+        cache.cancel()
+        cache.context = context
+        let textures: Vec<(i32, i32)> = []
+        match loader.get_texture_id_index_map() {
+            .Some(map) => {
+                for entry in map.entries().view_of() {
+                    textures.push(entry.clone())
+                }
+            }
+            .None => {}
+        }
+        cache.textures = textures
+    }
+}
+
+priv fn resolve_pose(mut loader: DynamicNpcAnimLoader, request: NpcFrameRequest) -> Option<AsyncPoseRequest> needs { host.Cache, host.Log, host.Clock } {
+    match try loader.get_async_pose_request(request.clone()) {
+        .Ok(.Some(pose)) => .Some(pose),
+        .Ok(.None) => resolve_base_fallback(mut loader, request),
+        .Err(_) => resolve_base_fallback(mut loader, request),
+    }
+}
+
+priv fn resolve_base_fallback(mut loader: DynamicNpcAnimLoader, request: NpcFrameRequest) -> Option<AsyncPoseRequest> needs { host.Cache, host.Log, host.Clock } {
+    // Missing animation configuration must not hide an otherwise ready
+    // base model.
+    if request.seq_id < 0 { return .None }
+    match try loader.get_async_pose_request(npc_base_frame_request(request.npc_type_id, request.face_profile.clone())) {
+        .Ok(pose) => pose,
+        .Err(_) => .None,
+    }
+}
+
+pub fn AsyncNpcPoseCache.get_key(mut cache: AsyncNpcPoseCache, mut loader: DynamicNpcAnimLoader, pool: game.worker.RenderDataWorkerPool, gpu_resident: std.Set<str>, request: NpcFrameRequest, actor_identity: Option<i32>) -> Option<str> needs { host.Cache, host.Log, host.Clock } {
+    if cache.disposed { return .None }
+    sync_context(mut cache, mut loader, pool)
+    let pose: AsyncPoseRequest = match resolve_pose(mut loader, request.clone()) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    sync_context(mut cache, mut loader, pool)
+    claim_actor(mut cache, actor_identity, pose.clone())
+    retain_base(mut cache, mut loader, gpu_resident, pose.clone())
+    let key: str = cache_key_of(mut cache, pose.key.clone(), pose.appearance.clone())
+    match actor_identity {
+        .Some(actor) => {
+            if gpu_resident.contains(key.clone()) {
+                match cache.actor_requests.get_cloned(actor) {
+                    .Some(current) => {
+                        current.waiting_since = host.Clock.now_ms()
+                        cache.request_order += 1
+                        current.last_published_order = cache.request_order
+                        cache.actor_requests.insert(actor, current)
+                    }
+                    .None => {}
+                }
+                remember(mut cache, fallback_identity(mut cache, pose.clone(), actor_identity), key.clone())
+                remember_shown(mut cache, actor_identity, pose.clone(), key.clone())
+            }
+        }
+        .None => {}
+    }
+    .Some(key)
+}
+
+pub fn AsyncNpcPoseCache.get_fallback_key(mut cache: AsyncNpcPoseCache, mut loader: DynamicNpcAnimLoader, pool: game.worker.RenderDataWorkerPool, gpu_resident: std.Set<str>, request: NpcFrameRequest, actor_identity: Option<i32>) -> Option<str> needs { host.Cache, host.Log, host.Clock } {
+    if cache.disposed { return .None }
+    sync_context(mut cache, mut loader, pool)
+    let pose: AsyncPoseRequest = match resolve_pose(mut loader, request.clone()) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    sync_context(mut cache, mut loader, pool)
+    match cache.previous.get_cloned(fallback_identity(mut cache, pose.clone(), actor_identity)) {
+        .Some(previous) => {
+            if gpu_resident.is_empty() || gpu_resident.contains(previous.clone()) {
+                return .Some(previous)
+            }
+        }
+        .None => {}
+    }
+    match recently_shown(mut cache, pose.clone(), actor_identity) {
+        .Some(shown) => {
+            if gpu_resident.is_empty() || gpu_resident.contains(shown.clone()) {
+                return .Some(shown)
+            }
+        }
+        .None => {}
+    }
+    let actor_name: str = match actor_identity {
+        .Some(actor) => "${actor}",
+        .None => "shared",
+    }
+    match cache.previous.get_cloned("${actor_name}:${cache.aid(pose.appearance.clone())}:base") {
+        .Some(owned_base) => {
+            if gpu_resident.is_empty() || gpu_resident.contains(owned_base.clone()) {
+                return .Some(owned_base)
+            }
+        }
+        .None => {}
+    }
+    match resolve_pose(mut loader, npc_base_frame_request(pose.request.npc_type_id, pose.request.face_profile.clone())) {
+        .Some(base) => .Some(cache_key_of(mut cache, base.key, base.appearance)),
+        .None => .None,
+    }
+}
+
+pub fn AsyncNpcPoseCache.get(mut cache: AsyncNpcPoseCache, mut loader: DynamicNpcAnimLoader, mut pool: game.worker.RenderDataWorkerPool, gpu_resident: std.Set<str>, request: NpcFrameRequest, actor_identity: Option<i32>) -> Option<DynamicNpcFrameGeometry> needs { host.Cache, host.Log, host.Clock, host.Jobs } {
+    if cache.disposed { return .None }
+    sync_context(mut cache, mut loader, pool)
+    let pose: AsyncPoseRequest = match resolve_pose(mut loader, request.clone()) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    sync_context(mut cache, mut loader, pool)
+    let key: str = cache_key_of(mut cache, pose.key.clone(), pose.appearance.clone())
+    let base: Option<AsyncPoseRequest> = retain_base(mut cache, mut loader, gpu_resident, pose.clone())
+    if cache.first_request_at.is_none() {
+        cache.first_request_at = .Some(host.Clock.now_ms())
+    }
+    cache.stats.requested_frame = pose.request.frame_id
+    claim_actor(mut cache, actor_identity, pose.clone())
+    let identity: str = fallback_identity(mut cache, pose.clone(), actor_identity)
+    match loader.get_cached_geometry(key.clone()) {
+        .Some(cached) => {
+            match actor_identity {
+                .Some(actor) => {
+                    match cache.actor_requests.get_cloned(actor) {
+                        .Some(current) => {
+                            current.waiting_since = host.Clock.now_ms()
+                            cache.request_order += 1
+                            current.last_published_order = cache.request_order
+                            cache.actor_requests.insert(actor, current)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            cache.stats.displayed_frame = cached.frame_id
+            cache.stats.pose_age_ms = 0.0
+            remember(mut cache, identity.clone(), key.clone())
+            remember_shown(mut cache, actor_identity, pose.clone(), key.clone())
+            prefetch(mut cache, mut loader, pose.clone())
+            pump(mut cache, mut loader, mut pool, gpu_resident)
+            return .Some(cached)
+        }
+        .None => {}
+    }
+    // Until the pose is built: this sequence's last pose, else the last
+    // pose the actor showed (a new sequence's first frame, while the one
+    // before it just ended), else its base model.
+    let actor_name: str = match actor_identity {
+        .Some(actor) => "${actor}",
+        .None => "shared",
+    }
+    let candidates: Vec<str> = []
+    match cache.previous.get_cloned(identity.clone()) {
+        .Some(c) => candidates.push(c),
+        .None => {}
+    }
+    match recently_shown(mut cache, pose.clone(), actor_identity) {
+        .Some(c) => candidates.push(c),
+        .None => {}
+    }
+    match cache.previous.get_cloned("${actor_name}:${cache.aid(pose.appearance.clone())}:base") {
+        .Some(c) => candidates.push(c),
+        .None => {}
+    }
+    let previous: Option<str> = if candidates.len() > 0u64 { .Some(candidates[0u64].clone()) } else { .None }
+    let fallback: Option<DynamicNpcFrameGeometry> = .None
+    let resident: bool = false
+    for candidate in candidates.view_of() {
+        match loader.get_cached_geometry(candidate.clone()) {
+            .Some(g) => {
+                fallback = .Some(g)
+            }
+            .None => {
+                if gpu_resident.contains(candidate.clone()) {
+                    resident = true
+                }
+            }
+        }
+        if fallback.is_some() || resident { break }
+    }
+    if fallback.is_none() && !resident {
+        match base.clone() {
+            .Some(base_pose) => {
+                fallback = loader.get_cached_geometry(cache_key_of(mut cache, base_pose.key.clone(), base_pose.appearance.clone()))
+            }
+            .None => {}
+        }
+    }
+    match fallback.clone() {
+        .Some(f) => {
+            cache.stats.fallbacks += 1
+            cache.stats.displayed_frame = f.frame_id
+            let requested: f64 = cache.requested_at.get_cloned(f.key.clone()) ?? host.Clock.now_ms()
+            cache.stats.pose_age_ms = host.Clock.now_ms() - requested
+            if cache.stats.pose_age_ms > cache.stats.max_pose_age_ms {
+                cache.stats.max_pose_age_ms = cache.stats.pose_age_ms
+            }
+        }
+        .None => {
+            if !resident {
+                cache.stats.absent += 1
+            }
+        }
+    }
+    let previous_resident: bool = match previous.clone() {
+        .Some(p) => gpu_resident.contains(p),
+        .None => false,
+    }
+    if fallback.is_none() && !previous_resident && pose.request.seq_id >= 0 {
+        match base.clone() {
+            .Some(base_pose) => {
+                enqueue(mut cache, base_pose, -1, actor_identity, gpu_resident, mut loader)
+            }
+            .None => {}
+        }
+    }
+    enqueue(mut cache, pose.clone(), 0, actor_identity, gpu_resident, mut loader)
+    prefetch(mut cache, mut loader, pose.clone())
+    pump(mut cache, mut loader, mut pool, gpu_resident)
+    fallback
+}
+
+priv fn claim_actor(mut cache: AsyncNpcPoseCache, actor_identity: Option<i32>, pose: AsyncPoseRequest) needs { host.Clock } {
+    let actor: i32 = match actor_identity {
+        .Some(a) => a,
+        .None => return,
+    }
+    let key: str = cache_key_of(mut cache, pose.key.clone(), pose.appearance.clone())
+    let previous: Option<ActorPoseRequest> = cache.actor_requests.get_cloned(actor)
+    let previous_key: Option<str> = match previous.clone() {
+        .Some(p) => .Some(p.key.clone()),
+        .None => .None,
+    }
+    if previous_key.clone() == .Some(key.clone()) { return }
+    let queued_keys: Vec<str> = cache.queued.keys()
+    for queued_key in queued_keys.view_of() {
+        match cache.queued.get_cloned(queued_key.clone()) {
+            .Some(job) => {
+                job.owners.remove(actor)
+                if job.owners.len() == 0u64 && job.priority <= 0 {
+                    cache.queued.remove(queued_key.clone())
+                } else {
+                    cache.queued.insert(queued_key.clone(), job)
+                }
+            }
+            .None => {}
+        }
+    }
+    cache.actor_requests.remove(actor)
+    let waiting_since: f64 = match previous.clone() {
+        .Some(p) => p.waiting_since,
+        .None => host.Clock.now_ms(),
+    }
+    let last_order: i32 = match previous {
+        .Some(p) => p.last_published_order,
+        .None => 0,
+    }
+    cache.actor_requests.insert(actor, ActorPoseRequest {
+        key,
+        appearance: pose.appearance.clone(),
+        sequence: pose.request.seq_id,
+        overlay: pose.request.overlay_seq_id,
+        waiting_since,
+        last_published_order: last_order,
+    })
+    if cache.actor_requests.len() > 256u64 {
+        match try cache.actor_requests.key_at(0u64) {
+            .Ok(oldest) => {
+                let _evicted_actor: Option<ActorPoseRequest> = cache.actor_requests.remove(oldest)
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn cache_key_of(mut cache: AsyncNpcPoseCache, key: str, appearance: str) -> str {
+    "async-npc:${cache.context}:${cache.generation}:${key}:a${cache.aid(appearance)}"
+}
+
+priv fn AsyncNpcPoseCache.aid(mut cache: AsyncNpcPoseCache, appearance: str) -> i32 {
+    match cache.appearance_ids.get_cloned(appearance.clone()) {
+        .Some(id) => id,
+        .None => {
+            if cache.appearance_ids.len() >= 4096u64 {
+                cache.appearance_ids.clear()
+            }
+            cache.next_appearance_id += 1
+            let id: i32 = cache.next_appearance_id
+            cache.appearance_ids.insert(appearance.clone(), id)
+            id
+        }
+    }
+}
+
+priv fn retain_base(mut cache: AsyncNpcPoseCache, mut loader: DynamicNpcAnimLoader, gpu_resident: std.Set<str>, pose: AsyncPoseRequest) -> Option<AsyncPoseRequest> needs { host.Cache, host.Log, host.Clock } {
+    let base_pose: Option<AsyncPoseRequest> = if pose.request.seq_id < 0 {
+        .Some(pose.clone())
+    } else {
+        resolve_pose(mut loader, npc_base_frame_request(pose.request.npc_type_id, pose.request.face_profile.clone()))
+    }
+    match base_pose.clone() {
+        .Some(base) => {
+            let key: str = cache_key_of(mut cache, base.key.clone(), base.appearance.clone())
+            // Active actors need this neutral fallback across
+            // animation-family changes. Touch existing CPU/GPU entries
+            // (including known-empty alpha); never allocate or pin them.
+            loader.get_cached_geometry(key.clone())
+            gpu_resident.contains(key)
+        }
+        .None => {}
+    }
+    base_pose
+}
+
+priv fn fallback_identity(mut cache: AsyncNpcPoseCache, pose: AsyncPoseRequest, actor: Option<i32>) -> str {
+    let actor_name: str = match actor {
+        .Some(a) => "${a}",
+        .None => "shared",
+    }
+    "${actor_name}:${cache.aid(pose.appearance.clone())}:${pose.request.seq_id}:${pose.request.overlay_seq_id}"
+}
+
+priv fn shown_identity(mut cache: AsyncNpcPoseCache, pose: AsyncPoseRequest, actor: Option<i32>) -> str {
+    let actor_name: str = match actor {
+        .Some(a) => "${a}",
+        .None => "shared",
+    }
+    "${actor_name}:${cache.aid(pose.appearance.clone())}:shown"
+}
+
+priv fn remember_shown(mut cache: AsyncNpcPoseCache, actor: Option<i32>, pose: AsyncPoseRequest, key: str) needs { host.Clock } {
+    let identity: str = shown_identity(mut cache, pose.clone(), actor)
+    remember(mut cache, identity.clone(), key)
+    let _removed_at: Option<f64> = cache.shown_at.remove(identity.clone())
+    cache.shown_at.insert(move identity, host.Clock.now_ms())
+    if cache.shown_at.len() > 512u64 {
+        match try cache.shown_at.key_at(0u64) {
+            .Ok(oldest) => {
+                let _evicted_shown: Option<f64> = cache.shown_at.remove(oldest)
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn recently_shown(mut cache: AsyncNpcPoseCache, pose: AsyncPoseRequest, actor: Option<i32>) -> Option<str> needs { host.Clock } {
+    let identity: str = shown_identity(mut cache, pose.clone(), actor)
+    match cache.shown_at.get_cloned(identity.clone()) {
+        .Some(at) => {
+            if host.Clock.now_ms() - at > SHOWN_POSE_GRACE_MS { return .None }
+            cache.previous.get_cloned(identity)
+        }
+        .None => .None,
+    }
+}
+
+priv fn remember(mut cache: AsyncNpcPoseCache, identity: str, key: str) {
+    let _removed_prev: Option<str> = cache.previous.remove(identity.clone())
+    cache.previous.insert(identity.clone(), key.clone())
+    if cache.previous.len() > 512u64 {
+        match try cache.previous.key_at(0u64) {
+            .Ok(oldest) => {
+                let _evicted_prev: Option<str> = cache.previous.remove(oldest)
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn prefetch(mut cache: AsyncNpcPoseCache, mut loader: DynamicNpcAnimLoader, pose: AsyncPoseRequest) needs { host.Cache, host.Log, host.Clock } {
+    // Without an overlay/interpolated timeline the next in-range frame
+    // is known exactly.
+    if pose.request.seq_id < 0 || pose.request.overlay_seq_id >= 0 || pose.request.interpolation.is_some() || pose.request.frame_id + 1 >= pose.frame_count {
+        return
+    }
+    let next_request: NpcFrameRequest = {
+        let r: NpcFrameRequest = pose.request.clone()
+        r.frame_id += 1
+        r
+    }
+    match resolve_pose(mut loader, next_request) {
+        .Some(next) => {
+            // Enqueue needs the resident/cache probes; prefetch runs
+            // inside get() where they are available as empty sets: the
+            // real enqueue in get() covers the current frame, and the
+            // next frame is enqueued by the next get() a frame later if
+            // prefetch is starved. To keep the prefetch, enqueue with an
+            // empty resident set (a resident next frame is deduped by
+            // the queued/active checks in enqueue).
+            enqueue(mut cache, next, 1, .None, std.Set.new(), mut loader)
+        }
+        .None => {}
+    }
+}
+
+priv fn enqueue(mut cache: AsyncNpcPoseCache, pose: AsyncPoseRequest, priority: i32, owner: Option<i32>, gpu_resident: std.Set<str>, mut loader: DynamicNpcAnimLoader) needs { host.Clock } {
+    let key: str = cache_key_of(mut cache, pose.key.clone(), pose.appearance.clone())
+    let now: f64 = host.Clock.now_ms()
+    match cache.active_by_key(key.clone()) {
+        .Some(active_job_id) => {
+            match cache.active.get_cloned(active_job_id) {
+                .Some(active) => {
+                    if priority < active.job.priority { active.job.priority = priority }
+                    match owner {
+                        .Some(o) => {
+                            active.job.owners.insert(o)
+                        }
+                        .None => {}
+                    }
+                    cache.active.insert(active_job_id, active)
+                }
+                .None => {}
+            }
+            return
+        }
+        .None => {}
+    }
+    if gpu_resident.contains(key.clone()) { return }
+    if loader.get_cached_geometry(key.clone()).is_some() { return }
+    match cache.retry_at.get_cloned(key.clone()) {
+        .Some(retry) => {
+            if retry > now { return }
+        }
+        .None => {}
+    }
+    match cache.queued.get_cloned(key.clone()) {
+        .Some(queued_job) => {
+            if priority < queued_job.priority { queued_job.priority = priority }
+            queued_job.touched = now
+            match owner {
+                .Some(o) => {
+                    queued_job.owners.insert(o)
+                }
+                .None => {}
+            }
+            cache.queued.insert(key.clone(), queued_job)
+            return
+        }
+        .None => {}
+    }
+    cache.request_order += 1
+    let owners: std.Set<i32> = std.Set.new()
+    match owner {
+        .Some(o) => {
+            owners.insert(o)
+        }
+        .None => {}
+    }
+    cache.queued.insert(key.clone(), PoseJob {
+        input: game.worker.NpcPoseInput {
+            context: cache.context.clone(),
+            key: key.clone(),
+            appearance: pose.appearance.clone(),
+            request: pose.request.clone(),
+            textures: cache.textures.clone(),
+            remove_vertex_snapping: loader.remove_vertex_snapping,
+            preserve_vanilla_normals: loader.preserve_vanilla_normals,
+            collect_snow_contact: loader.collect_snow_contact,
+        },
+        priority,
+        touched: now,
+        created: now,
+        order: cache.request_order,
+        owners,
+    })
+    if cache.queued.len() > 24u64 {
+        // Drop the newest low-priority job (the original's bound).
+        let worst_key: str = ""
+        let worst_priority: i32 = -2147483648
+        let worst_created: f64 = -1.0
+        for entry in cache.queued.entries().view_of() {
+            let job: PoseJob = entry.1.clone()
+            if job.priority > worst_priority || (job.priority == worst_priority && job.created > worst_created) {
+                worst_key = entry.0.clone()
+                worst_priority = job.priority
+                worst_created = job.created
+            }
+        }
+        if worst_key.len() > 0u64 {
+            let _dropped: Option<PoseJob> = cache.queued.remove(worst_key)
+        }
+    }
+}
+
+priv fn AsyncNpcPoseCache.active_by_key(cache: AsyncNpcPoseCache, key: str) -> Option<i32> {
+    for job_id in cache.active_order.view_of() {
+        match cache.active.get_cloned(job_id) {
+            .Some(active) => {
+                if active.job.input.key == key { return .Some(job_id) }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Starts queued pose jobs up to the pool's pose concurrency, collects
+/// completions, and expires timed-out jobs. Called from `get` and
+/// available for the renderer to call per frame.
+pub fn AsyncNpcPoseCache.pump(mut cache: AsyncNpcPoseCache, mut loader: DynamicNpcAnimLoader, mut pool: game.worker.RenderDataWorkerPool, gpu_resident: std.Set<str>) needs { host.Cache, host.Log, host.Clock, host.Jobs } {
+    if cache.disposed { return }
+    collect_completions(mut cache, mut loader, mut pool)
+    expire_timed_out(mut cache, mut pool)
+    let now: f64 = host.Clock.now_ms()
+    let stale_keys: Vec<str> = []
+    for entry in cache.queued.entries().view_of() {
+        if now - entry.1.touched > 500.0 {
+            stale_keys.push(entry.0.clone())
+        }
+    }
+    for stale in stale_keys.view_of() {
+        cache.queued.remove(stale.clone())
+    }
+    while cache.active.len().to_i32() < pool.npc_pose_concurrency() {
+        let next: Option<(str, PoseJob)> = pick_next_job(cache.clone())
+        match next {
+            .Some((key, job)) => {
+                cache.queued.remove(key.clone())
+                match pool.begin_npc_pose(job.input.clone()) {
+                    .Started(job_id) => {
+                        cache.active.insert(job_id, ActivePose {
+                            job_id,
+                            job: job.clone(),
+                            generation: cache.generation,
+                            started_ms: now,
+                        })
+                        cache.active_order.push(job_id)
+                    }
+                    .Busy => {
+                        cache.retry_at.insert(key.clone(), now + 8.0)
+                        return
+                    }
+                    .Absent => {
+                        return
+                    }
+                }
+            }
+            .None => return,
+        }
+    }
+}
+
+priv fn pick_next_job(cache: AsyncNpcPoseCache) -> Option<(str, PoseJob)> {
+    let best_key: str = ""
+    let best_job: Option<PoseJob> = .None
+    let best_waiting: f64 = 1.7976931348623157e308
+    for entry in cache.queued.entries().view_of() {
+        let job: PoseJob = entry.1.clone()
+        let waiting: f64 = waiting_since_of(cache.clone(), job.clone())
+        match best_job.clone() {
+            .Some(current) => {
+                if job.priority < current.priority || (job.priority == current.priority && waiting < best_waiting) {
+                    best_key = entry.0.clone()
+                    best_job = .Some(job.clone())
+                    best_waiting = waiting
+                }
+            }
+            .None => {
+                best_key = entry.0.clone()
+                best_job = .Some(job.clone())
+                best_waiting = waiting
+            }
+        }
+    }
+    match best_job {
+        .Some(job) => .Some((best_key, job)),
+        .None => .None,
+    }
+}
+
+priv fn waiting_since_of(cache: AsyncNpcPoseCache, job: PoseJob) -> f64 {
+    if job.owners.len() == 0u64 { return job.created }
+    let earliest: f64 = job.created
+    let first: bool = true
+    for owner in job.owners.items_view() {
+        let since: f64 = match cache.actor_requests.get_cloned(owner) {
+            .Some(request) => request.waiting_since,
+            .None => job.created,
+        }
+        if first || since < earliest {
+            earliest = since
+            first = false
+        }
+    }
+    earliest
+}
+
+priv fn collect_completions(mut cache: AsyncNpcPoseCache, mut loader: DynamicNpcAnimLoader, mut pool: game.worker.RenderDataWorkerPool) needs { host.Cache, host.Log, host.Clock, host.Jobs } {
+    let job_ids: Vec<i32> = cache.active_order.clone()
+    for job_id in job_ids.view_of() {
+        match pool.take_npc_pose_result(job_id) {
+            .Some(outcome) => {
+                complete_pose(mut cache, mut loader, job_id, outcome)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn expire_timed_out(mut cache: AsyncNpcPoseCache, mut pool: game.worker.RenderDataWorkerPool) needs { host.Jobs, host.Clock } {
+    let now: f64 = host.Clock.now_ms()
+    let job_ids: Vec<i32> = cache.active_order.clone()
+    for job_id in job_ids.view_of() {
+        match cache.active.get_cloned(job_id) {
+            .Some(active) => {
+                if now - active.started_ms > 3000.0 {
+                    pool.cancel_npc_pose(job_id)
+                    cache.active.remove(job_id)
+                    remove_from_order(mut cache, job_id)
+                    cache.retry_at.insert(active.job.input.key.clone(), now + 250.0)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn remove_from_order(mut cache: AsyncNpcPoseCache, job_id: i32) {
+    let kept: Vec<i32> = []
+    for id in cache.active_order.view_of() {
+        if id != job_id {
+            kept.push(id)
+        }
+    }
+    cache.active_order = kept
+}
+
+priv fn complete_pose(mut cache: AsyncNpcPoseCache, mut loader: DynamicNpcAnimLoader, job_id: i32, outcome: game.worker.NpcPoseOutcome) needs { host.Clock } {
+    let active: ActivePose = match cache.active.remove(job_id) {
+        .Some(a) => a,
+        .None => return,
+    }
+    remove_from_order(mut cache, job_id)
+    let key: str = active.job.input.key.clone()
+    if cache.disposed || active.generation != cache.generation {
+        trim_retry_at(mut cache)
+        return
+    }
+    let now: f64 = host.Clock.now_ms()
+    match outcome {
+        .Busy => {
+            cache.retry_at.insert(key.clone(), now + 8.0)
+        }
+        .Geometry(geometry) => {
+            cache.stats.completed += 1
+            let latency: f64 = now - active.started_ms
+            if latency > cache.stats.max_worker_latency_ms {
+                cache.stats.max_worker_latency_ms = latency
+            }
+            if cache.stats.completed == 1 {
+                match cache.first_request_at.clone() {
+                    .Some(first) => {
+                        cache.stats.first_usable_latency_ms = now - first
+                    }
+                    .None => {}
+                }
+            }
+            cache.requested_at.insert(geometry.key.clone(), active.job.touched)
+            loader.adopt_geometry(geometry.clone())
+            if active.job.priority <= 0 {
+                publish_pose(mut cache, active.job.clone(), geometry.clone())
+            }
+        }
+        .Absent => {
+            cache.retry_at.insert(key.clone(), now + 250.0)
+        }
+    }
+    trim_retry_at(mut cache)
+}
+
+priv fn publish_pose(mut cache: AsyncNpcPoseCache, job: PoseJob, geometry: DynamicNpcFrameGeometry) needs { host.Clock } {
+    for owner in job.owners.items_view() {
+        let current: ActorPoseRequest = match cache.actor_requests.get_cloned(owner) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        if current.appearance != job.input.appearance { continue }
+        if job.input.request.seq_id >= 0 && (current.sequence != job.input.request.seq_id || current.overlay != job.input.request.overlay_seq_id) {
+            continue
+        }
+        if current.key != job.input.key && job.order <= current.last_published_order { continue }
+        let identity: str = "${owner}:${cache.aid(current.appearance.clone())}:${current.sequence}:${current.overlay}"
+        if job.input.request.seq_id < 0 {
+            remember(mut cache, "${owner}:${cache.aid(current.appearance.clone())}:base", geometry.key.clone())
+        }
+        if job.input.request.seq_id >= 0 || !cache.previous.contains(identity.clone()) {
+            remember(mut cache, identity.clone(), geometry.key.clone())
+        }
+        let updated: ActorPoseRequest = current.clone()
+        if current.key == job.input.key {
+            cache.request_order += 1
+            updated.last_published_order = cache.request_order
+        } else {
+            updated.last_published_order = job.order
+        }
+        if job.input.request.seq_id >= 0 {
+            updated.waiting_since = host.Clock.now_ms()
+        }
+        cache.actor_requests.insert(owner, updated)
+    }
+    if job.owners.len() == 0u64 {
+        remember(mut cache, "shared:${cache.aid(job.input.appearance.clone())}:${job.input.request.seq_id}:${job.input.request.overlay_seq_id}", geometry.key.clone())
+        if job.input.request.seq_id < 0 {
+            remember(mut cache, "shared:${cache.aid(job.input.appearance.clone())}:base", geometry.key.clone())
+        }
+    }
+}
+
+priv fn trim_retry_at(mut cache: AsyncNpcPoseCache) {
+    while cache.retry_at.len() > 128u64 {
+        match try cache.retry_at.key_at(0u64) {
+            .Ok(oldest) => {
+                let _evicted_retry: Option<f64> = cache.retry_at.remove(oldest)
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn AsyncNpcPoseCache.cancel(mut cache: AsyncNpcPoseCache) {
+    cache.generation += 1
+    cache.active.clear()
+    cache.active_order.clear()
+    cache.queued.clear()
+    cache.previous.clear()
+    cache.shown_at.clear()
+    cache.retry_at.clear()
+    cache.actor_requests.clear()
+}
+
+pub fn AsyncNpcPoseCache.forget_actor(mut cache: AsyncNpcPoseCache, actor_identity: i32) {
+    cache.actor_requests.remove(actor_identity)
+    for active in cache.active.values().view_of() {
+        let updated: ActivePose = active.clone()
+        updated.job.owners.remove(actor_identity)
+        cache.active.insert(updated.job_id, updated)
+    }
+    for entry in cache.queued.entries().view_of() {
+        let job: PoseJob = entry.1.clone()
+        job.owners.remove(actor_identity)
+        if job.owners.len() == 0u64 && job.priority <= 0 {
+            cache.queued.remove(entry.0.clone())
+        } else {
+            cache.queued.insert(entry.0.clone(), job)
+        }
+    }
+    let prefix: str = "${actor_identity}:"
+    let previous_keys: Vec<str> = cache.previous.keys()
+    for key in previous_keys.view_of() {
+        if std.text.starts_with(key.clone(), prefix.clone()) {
+            cache.previous.remove(key.clone())
+        }
+    }
+    let shown_keys: Vec<str> = cache.shown_at.keys()
+    for key in shown_keys.view_of() {
+        if std.text.starts_with(key.clone(), prefix.clone()) {
+            cache.shown_at.remove(key.clone())
+        }
+    }
+}
+
+pub fn AsyncNpcPoseCache.invalidate(mut cache: AsyncNpcPoseCache) {
+    cache.cancel()
+}
+
+pub fn AsyncNpcPoseCache.dispose(mut cache: AsyncNpcPoseCache) {
+    cache.disposed = true
+    cache.cancel()
+}
+

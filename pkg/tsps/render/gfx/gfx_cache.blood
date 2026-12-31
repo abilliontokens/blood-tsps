@@ -1,0 +1,539 @@
+// Cached graphic frame geometries, CPU side (`render/gfx/GfxCache.ts`).
+// The original reached the loaders and the renderer's texture state
+// through its renderer; here the client state arrives as `mut app` and
+// the renderer's texture state as `mut r` where geometry packing needs
+// it. Two HD/plugin hooks the original consulted are gone with their
+// features, keeping the off branch: vertex snapping is never removed
+// (HD setting) and graphics are never smoothed (a client-plugin hook no
+// shipped plugin implements), so frame cycles stay 0 and geometry keys
+// carry no ":precise" suffix. `prepareTriangleCorners` is likewise a
+// no-op with HD wireframe off and is not called.
+namespace render.gfx
+
+/// One graphic frame's mesh. `face_priorities` holds each triangle's
+/// cache face priority (0-11), in face order.
+pub struct GfxFrameGeometry {
+    pub key: str,
+    pub vertices: Vec<u8>,
+    pub indices: Vec<i32>,
+    pub face_priorities: Vec<u8>
+}
+
+/// Which draw the geometry is for ("gfx" | "projectile"): projectiles
+/// keep their ground back faces (they pitch and can show an underside).
+@derive(Copy, Eq, Show)
+pub enum GfxGeometryKind {
+    Gfx,
+    Projectile
+}
+
+pub fn GfxGeometryKind.value(k: GfxGeometryKind) -> str {
+    match k {
+        .Gfx => "gfx",
+        .Projectile => "projectile",
+    }
+}
+
+pub fn GfxGeometryKind.from_value(s: str) -> Option<GfxGeometryKind> {
+    match s {
+        "gfx" => .Some(.Gfx),
+        "projectile" => .Some(.Projectile),
+        _ => .None,
+    }
+}
+
+/// Geometry cache format version, bumped when packing changes.
+const FRAME_GEOMETRY_VERSION: i32 = 4
+
+/// Cached frame geometries kept (the GPU cache holds its own smaller set).
+const MAX_FRAME_GEOMETRIES: u64 = 1024
+
+/// The fishing cape pool: its water faces share the terrain's depth.
+const FISHING_CAPE_SPOT_ANIMATION: i32 = 819
+
+/// Cycles into `frameIdx` (1..its length) for a graphic `ageMs` old
+/// (20 ms per cycle), as the game counts them; `offsets` are the frames'
+/// cumulative lengths. 0 when unknown.
+pub fn graphic_frame_cycle(offsets: Option<Vec<i32>>, age_ms: f64, frame_idx: i32) -> i32 {
+    let offsets = match offsets {
+        .Some(o) => o,
+        .None => return 0,
+    }
+    if offsets.is_empty() || frame_idx >= offsets.len().to_i32() {
+        return 0
+    }
+    let total = offsets[offsets.len() - 1]
+    if total <= 0 {
+        return 0
+    }
+    let cycles = js.to_int32(age_ms) / 20
+    let t = if cycles > 0 { cycles } else { 0 }
+    t %= total
+    let start = if frame_idx > 0 { offsets[(frame_idx - 1).to_u64()] } else { 0 }
+    let v = t - start + 1
+    if v > 0 { v } else { 0 }
+}
+
+/// Without the faces lying in the model's ground plane (y 0) that face
+/// down. OSRS culls a spot animation's back faces, so these never show
+/// from above; graphics are drawn two-sided here, which painted them as
+/// black squares (spot animation 456, the Mogre's water splash). Checked
+/// on the posed model: frames flatten faces onto the ground that start
+/// above it.
+pub fn without_ground_back_faces(model: rs.model.Model, faces: Vec<render.buffer.ModelFace>) -> Vec<render.buffer.ModelFace> {
+    let out: Vec<render.buffer.ModelFace> = []
+    for face in faces.view_of() {
+        let idx = face.index
+        if idx < 0 || idx.to_u64() >= model.face_count.to_u64() {
+            out.push(face.clone())
+            continue
+        }
+        let a = model.indices1[idx.to_u64()]
+        let b = model.indices2[idx.to_u64()]
+        let c = model.indices3[idx.to_u64()]
+        let n = model.vertices_count.to_u64()
+        if a < 0 || b < 0 || c < 0 || a.to_u64() >= n || b.to_u64() >= n || c.to_u64() >= n {
+            out.push(face.clone())
+            continue
+        }
+        let (au, bu, cu) = (a.to_u64(), b.to_u64(), c.to_u64())
+        if model.vertices_y[au] != 0.0 || model.vertices_y[bu] != 0.0 || model.vertices_y[cu] != 0.0 {
+            out.push(face.clone())
+            continue
+        }
+        // y points down, so a positive y in (b - a) x (c - a) points into the ground.
+        let x = model.vertices_x.view_of()
+        let z = model.vertices_z.view_of()
+        let cross = (z[bu].to_i64() - z[au].to_i64()) * (x[cu].to_i64() - x[au].to_i64())
+            - (x[bu].to_i64() - x[au].to_i64()) * (z[cu].to_i64() - z[au].to_i64())
+        if cross <= 0 {
+            out.push(face.clone())
+        }
+    }
+    out
+}
+
+/// The spot anim definition for `id`: a registered client spot anim
+/// first, else the client loader's. `None` when neither can answer (the
+/// original's try/catch `undefined`).
+pub fn spot_type(mut app: game.App, id: i32) -> Option<rs.config.spotanimtype.SpotAnimType> needs { host.Cache, host.Log, host.Clock } {
+    match app.client_spot_anims.get_client_spot_anim(id) {
+        .Some(def) => return .Some(def.to_spot_anim_type()),
+        .None => {}
+    }
+    match try app.spot_anim_type_loader.load_cloned(app.custom_animations, id) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// The sequence definition for `id`, or `None` when unloaded.
+pub fn seq_type(mut app: game.App, id: i32) -> Option<rs.config.seqtype.SeqType> needs { host.Cache, host.Log, host.Clock } {
+    match try app.seq_type_loader.load_cloned(app.custom_animations, app.sampled_animations, id) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// One animation frame, or `None` when its group has not landed.
+pub fn load_seq_frame(mut app: game.App, id: i32) -> Option<rs.model.seq.SeqFrame> needs { host.Cache, host.Log, host.Clock } {
+    let loader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let result = try loader.load(id)
+    rs.model.seq.SeqFrameLoader.release(move loader)
+    match result {
+        .Ok(frame) => frame,
+        .Err(_) => .None,
+    }
+}
+
+/// One skeletal sequence, or `None` when unavailable.
+pub fn load_skeletal_seq(mut app: game.App, id: i32) -> Option<rs.model.skeletal.SkeletalSeq> needs { host.Cache, host.Log, host.Clock } {
+    let .Some(loader) = rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(app.skeletal_seq_loader) else { return .None }
+    let owned: Option<rs.model.skeletal.SkeletalSeq> = match try loader.load(id) {
+        .Ok(.Some(s)) => .Some(s.to_owned()),
+        .Ok(.None) => .None,
+        .Err(_) => .None,
+    }
+    rs.model.skeletal.SkeletalSeqLoader.release(move loader)
+    owned
+}
+
+/// Cached graphic models and frame geometries (CPU side).
+pub struct GfxCache {
+    priv base_by_spot: std.Map<i32, rs.model.Model> = std.Map.new(),
+    priv frame_geom: std.OrderedMap<str, GfxFrameGeometry> = std.OrderedMap.new(),
+    /// Meshes to click, by graphic and frame (AttachedGfxPick.ts).
+    pub pick_points: std.Map<str, Vec<f32>> = std.Map.new()
+}
+
+pub fn GfxCache.new() -> GfxCache {
+    GfxCache {}
+}
+
+/// Drops every graphic's model and frame geometry (custom graphics changed).
+pub fn GfxCache.clear(mut c: GfxCache) {
+    c.base_by_spot = std.Map.new()
+    c.frame_geom = std.OrderedMap.new()
+    c.pick_points = std.Map.new()
+}
+
+/// The lit, recoloured base model for a spot anim, built once per spot.
+pub fn GfxCache.ensure_base(mut c: GfxCache, mut app: game.App, spot_id: i32) -> Option<rs.model.Model> needs { host.Cache, host.Log, host.Clock } {
+    match c.base_by_spot.get_view(spot_id) {
+        .Some(v) => return .Some(v.to_owned()),
+        .None => {}
+    }
+    let spot = match spot_type(mut app, spot_id) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let md0 = match try app.model_loader.get_model(spot.model_id) {
+        .Ok(.Some(md)) => md,
+        .Ok(.None) => return .None,
+        .Err(_) => return .None,
+    }
+    let md = rs.model.ModelData.copy_from(md0, false, false, false, false)
+    let ri: i32 = 0
+    while ri < spot.recolor_from.len().to_i32() && ri < spot.recolor_to.len().to_i32() {
+        md.recolor(spot.recolor_from[ri.to_u64()], spot.recolor_to[ri.to_u64()])
+        ri += 1
+    }
+    let ti: i32 = 0
+    while ti < spot.retexture_from.len().to_i32() && ti < spot.retexture_to.len().to_i32() {
+        md.retexture(spot.retexture_from[ti.to_u64()], spot.retexture_to[ti.to_u64()])
+        ti += 1
+    }
+    let model = match try md.light(app.texture_loader, spot.ambient + 64, spot.contrast + 850, -30, -50, -30) {
+        .Ok(m) => m,
+        .Err(_) => return .None,
+    }
+    if spot_id == FISHING_CAPE_SPOT_ANIMATION {
+        // The water plane shares the terrain's depth. Bias those faces
+        // without moving the model.
+        let layers: Vec<i32> = []
+        let face: i32 = 0
+        while face < model.face_count {
+            layers.push(0)
+            face += 1
+        }
+        match model.face_render_priorities.clone() {
+            .Some(priorities) => {
+                let i: i32 = 0
+                while i < model.face_count && i < priorities.len().to_i32() {
+                    layers[i.to_u64()] = priorities[i.to_u64()]
+                    i += 1
+                }
+            },
+            .None => {}
+        }
+        let face: i32 = 0
+        while face < model.face_count {
+            let (a, b, cc) = (model.indices1[face.to_u64()], model.indices2[face.to_u64()], model.indices3[face.to_u64()])
+            let (au, bu, cu) = (a.to_u64(), b.to_u64(), cc.to_u64())
+            let n = model.vertices_count.to_u64()
+            if au < n && bu < n && cu < n
+                && model.vertices_y[au] == 0.0 && model.vertices_y[bu] == 0.0 && model.vertices_y[cu] == 0.0 {
+                layers[face.to_u64()] = 1
+            }
+            face += 1
+        }
+        model.face_render_layers = .Some(move layers)
+    }
+    // Scale and orientation come after the animation (place_as_spot), as
+    // OSRS's spot animation model does: its frames move and scale the
+    // model's own axes.
+    c.base_by_spot.insert(spot_id, model.clone())
+    .Some(model)
+}
+
+/// Frames in the spot's sequence (1 when it has none or is unknown).
+pub fn GfxCache.get_frame_count(mut c: GfxCache, mut app: game.App, spot_id: i32) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let spot = match spot_type(mut app, spot_id) {
+        .Some(s) => s,
+        .None => return 1,
+    }
+    if spot.sequence_id < 0 {
+        return 1
+    }
+    match seq_type(mut app, spot.sequence_id) {
+        .Some(seq) => {
+            if seq.is_skeletal_seq() {
+                let d = seq.get_skeletal_duration()
+                if d > 1 { d } else { 1 }
+            } else {
+                let n = seq.frame_ids.len().to_i32()
+                if n > 1 { n } else { 1 }
+            }
+        },
+        .None => 1,
+    }
+}
+
+/// Total duration in ticks for the spot's sequence.
+pub fn GfxCache.get_duration_ticks(mut c: GfxCache, mut app: game.App, spot_id: i32) -> Option<i32> needs { host.Cache, host.Log, host.Clock } {
+    let spot = match spot_type(mut app, spot_id) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if spot.sequence_id < 0 {
+        return .None
+    }
+    let seq = match seq_type(mut app, spot.sequence_id) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if seq.is_skeletal_seq() {
+        let d = seq.get_skeletal_duration()
+        return .Some(if d > 1 { d } else { 1 })
+    }
+    let fc = seq.frame_ids.len().to_i32()
+    let fc = if fc > 1 { fc } else { 1 }
+    let total: i32 = 0
+    let i: i32 = 0
+    while i < fc {
+        total += seq.get_frame_length(i)
+        i += 1
+    }
+    .Some(if total > 1 { total } else { 1 })
+}
+
+/// Per-frame lengths for non-skeletal sequences, or `None` for skeletal.
+pub fn GfxCache.get_frame_lengths(mut c: GfxCache, mut app: game.App, spot_id: i32) -> Option<Vec<i32>> needs { host.Cache, host.Log, host.Clock } {
+    let spot = match spot_type(mut app, spot_id) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if spot.sequence_id < 0 {
+        return .None
+    }
+    let seq = match seq_type(mut app, spot.sequence_id) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if seq.is_skeletal_seq() {
+        return .None
+    }
+    let fc = seq.frame_ids.len().to_i32()
+    let fc = if fc > 1 { fc } else { 1 }
+    let out: Vec<i32> = []
+    let i: i32 = 0
+    while i < fc {
+        out.push(seq.get_frame_length(i))
+        i += 1
+    }
+    .Some(out)
+}
+
+fn place_as_spot(mut app: game.App, mut model: rs.model.Model, spot_id: i32) -> rs.model.Model needs { host.Cache, host.Log, host.Clock } {
+    let spot = match spot_type(mut app, spot_id) {
+        .Some(s) => s,
+        .None => return model.clone(),
+    }
+    if spot.width_scale != 128 || spot.height_scale != 128 {
+        model.scale(spot.width_scale, spot.height_scale, spot.width_scale)
+    }
+    let ori = ((spot.orientation % 360) + 360) % 360
+    if ori == 90 {
+        model.rotate90()
+    } else if ori == 180 {
+        model.rotate180()
+    } else if ori == 270 {
+        model.rotate270()
+    }
+    model.clone()
+}
+
+fn apply_frame(
+    mut app: game.App,
+    base: rs.model.Model,
+    spot_id: i32,
+    frame_idx: i32,
+    frame_cycle: i32,
+) -> Option<rs.model.Model> needs { host.Cache, host.Log, host.Clock } {
+    let spot = match spot_type(mut app, spot_id) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if spot.sequence_id < 0 {
+        return .Some(rs.model.Model.copy_animated(base, true, true, false))
+    }
+    let seq = match seq_type(mut app, spot.sequence_id) {
+        .Some(s) => s,
+        .None => return .Some(rs.model.Model.copy_animated(base, true, true, false)),
+    }
+    if seq.is_skeletal_seq() {
+        let dur0 = seq.get_skeletal_duration()
+        let duration = if dur0 > 1 { dur0 } else { 1 }
+        let clamped = ((frame_idx % duration) + duration) % duration
+        let skeletal = match load_skeletal_seq(mut app, seq.skeletal_id) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        let out = rs.model.Model.copy_animated(base, !skeletal.has_alpha_transform, true, false)
+        out.animate_skeletal(skeletal, clamped)
+        return .Some(out)
+    }
+    if seq.frame_ids.is_empty() {
+        return .None
+    }
+    let count = seq.frame_ids.len().to_i32()
+    let idx = ((frame_idx % count) + count) % count
+    let frame_key = seq.frame_ids[idx.to_u64()]
+    let seq_frame = match load_seq_frame(mut app, frame_key) {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let out = rs.model.Model.copy_animated(base, !seq_frame.has_alpha_transform, !seq_frame.has_color_transform, frame_cycle > 0)
+    let next: Option<rs.model.seq.SeqFrame> = if frame_cycle > 0 && idx + 1 < count {
+        load_seq_frame(mut app, seq.frame_ids[(idx + 1).to_u64()])
+    } else {
+        .None
+    }
+    if frame_cycle > 0 {
+        let length = match next {
+            .Some(_) => seq.get_frame_length(idx),
+            .None => 0,
+        }
+        let alpha: f64 = if length > 0 {
+            let a = frame_cycle.to_f64() / length.to_f64()
+            if a > 1.0 { 1.0 } else { a }
+        } else {
+            0.0
+        }
+        out.animate_interpolated(seq_frame, next, alpha, seq.op14)
+    } else {
+        out.animate(seq_frame, .None, seq.op14)
+    }
+    .Some(out)
+}
+
+/// The animated model for one frame of a spot, scaled and turned as its
+/// definition says (after animating, as OSRS does).
+pub fn GfxCache.get_model(mut c: GfxCache, mut app: game.App, spot_id: i32, frame: i32, cycle: i32 = 0) -> Option<rs.model.Model> needs { host.Cache, host.Log, host.Clock } {
+    let base = match c.ensure_base(mut app, spot_id) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let animated = match apply_frame(mut app, base, spot_id, frame, cycle) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    .Some(place_as_spot(mut app, mut animated, spot_id))
+}
+
+/// The cache key of one frame's geometry.
+pub fn GfxCache.get_frame_geometry_key(
+    c: GfxCache,
+    spot_id: i32,
+    frame_idx: i32,
+    transparent: bool,
+    frame_cycle: i32,
+    kind: GfxGeometryKind,
+    face_profile: Option<i32>,
+) -> str {
+    let pass: i32 = if transparent { 1 } else { 0 }
+    let cycle_key: str = if frame_cycle > 0 { "~${frame_cycle}" } else { "".clone() }
+    let profile_key: str = match face_profile {
+        .Some(p) => "|face:${p}",
+        .None => "".clone(),
+    }
+    "${kind.value()}|${spot_id}|${frame_idx}${cycle_key}|${pass}|${FRAME_GEOMETRY_VERSION}${profile_key}"
+}
+
+/// Builds (and caches) the packed geometry for one spot frame and pass,
+/// uploading any textures it uses that the renderer has not loaded yet.
+pub fn GfxCache.ensure_frame_geometry(
+    mut c: GfxCache,
+    mut app: game.App,
+    mut r: render.WebGLOsrsRenderer,
+    spot_id: i32,
+    frame_idx: i32,
+    transparent: bool,
+    frame_cycle: i32 = 0,
+    kind: GfxGeometryKind = .Gfx,
+    face_profile: Option<i32> = .None,
+) -> Option<GfxFrameGeometry> needs { host.Cache, host.Log, host.Clock, gl.Gl } {
+    let key = c.get_frame_geometry_key(spot_id, frame_idx, transparent, frame_cycle, kind, face_profile)
+    match c.frame_geom.get_view(key.clone()) {
+        .Some(v) => return .Some(v.to_owned()),
+        .None => {}
+    }
+    let base = match c.ensure_base(mut app, spot_id) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let animated = match apply_frame(mut app, base, spot_id, frame_idx, frame_cycle) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let model = place_as_spot(mut app, mut animated, spot_id)
+    let scene_buf = render.buffer.SceneBuffer.new(custom.items.clone_texture_loader(app.texture_loader), r.texture_id_index_map.clone(), model.vertices_count + 16, true, false)
+    let pass_faces = render.buffer.get_model_faces_filtered(model.clone(), app.texture_loader, transparent)
+    let faces = if kind == .Projectile {
+        pass_faces
+    } else {
+        without_ground_back_faces(model.clone(), pass_faces)
+    }
+    if !faces.is_empty() {
+        let zeros: Vec<i32> = []
+        let i: i32 = 0
+        while i < model.vertices_count {
+            zeros.push(0)
+            i += 1
+        }
+        scene_buf.add_model(model.clone(), faces.clone(), .None, true, .Some(render.buffer.ActorNormalData { smooth: zeros, vanilla_flat: .None, baked_model: .None }), false, spot_id, match kind { .Gfx => 4, .Projectile => 5 }, .None, face_profile)
+    }
+    // The packed faces may have assigned texture ids the renderer does
+    // not hold yet; keep its id map in step with the packing.
+    for (tid, tidx) in scene_buf.texture_id_index_map.entries() {
+        r.texture_id_index_map.insert(tid, tidx)
+    }
+    let to_upload: std.Map<i32, Vec<i32>> = std.Map.new()
+    for id in scene_buf.used_texture_ids.view_of() {
+        if r.loaded_texture_ids.contains(id) {
+            continue
+        }
+        match try app.texture_loader.get_pixels_argb(id, 128, true, 1.0, 0) {
+            .Ok(pixels) => to_upload.insert(id, move pixels),
+            .Err(_) => {}
+        }
+    }
+    if !to_upload.is_empty() {
+        r.update_texture_array(to_upload.entries())
+    }
+    let face_priorities: Vec<u8> = []
+    for face in faces.view_of() {
+        face_priorities.push((face.render_layer ?? face.priority).to_u8())
+    }
+    let out = GfxFrameGeometry {
+        key: key.clone(),
+        vertices: scene_buf.vertex_buf.byte_array(),
+        indices: scene_buf.indices.slice(0, scene_buf.indices.length()),
+        face_priorities
+    }
+    render.buffer.SceneBuffer.release(move scene_buf)
+    c.frame_geom.insert(key.clone(), out.clone())
+    // Smoothed frames add an entry per cycle: keep the oldest from piling up.
+    while c.frame_geom.len() > MAX_FRAME_GEOMETRIES {
+        match try c.frame_geom.key_at(0u64) {
+            .Ok(oldest) => {
+                let _ = c.frame_geom.remove(oldest)
+            },
+            .Err(_) => break,
+        }
+    }
+    .Some(out)
+}
+
+/// Cycles into `frameIdx` (1..length) when animation smoothing blends
+/// this graphic's frame toward the next one, else 0. Smoothing was a
+/// client-plugin hook (`clientPlugins.smoothsGraphics`, implemented by
+/// no shipped plugin); with plugins dropped it never applies, and the
+/// last frame keeps its precise held pose either way.
+pub fn GfxCache.smoothing_cycle(c: GfxCache, mut app: game.App, spot_id: i32, frame_idx: i32, frame_cycle: i32) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let _ = (spot_id, frame_idx, frame_cycle)
+    0
+}

@@ -1,0 +1,1179 @@
+namespace widgets.gl
+
+/// The part of a sprite's canvas its pixels fill.
+@derive(Eq, Show)
+pub struct SpriteTrim {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// A texture held by the widget renderer. `tex` is a page GL texture id (0 = none).
+@derive(Eq, Show)
+pub struct Texture {
+    pub tex: u32,
+    pub w: i32,
+    pub h: i32,
+    pub trim: Option<SpriteTrim>,
+}
+
+pub fn Texture.new(tex: u32, w: i32, h: i32) -> Texture {
+    Texture { tex, w, h, trim: .None }
+}
+
+/// A damage rectangle for `update_texture_from_canvas`, in canvas pixels.
+pub struct TextureDamage {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Draw-call counters (`getPerfCounters` in the original).
+pub struct PerfCounters {
+    pub draw_calls: i32,
+    pub texture_draw_calls: i32,
+    pub solid_draw_calls: i32,
+    pub gradient_draw_calls: i32,
+    pub masked_draw_calls: i32,
+}
+
+pub const SOLID_BATCH_RECT_CAPACITY: i32 = 2048
+pub const TEXTURE_BATCH_TEXTURES: i32 = 8
+pub const TEXTURE_BATCH_QUADS: i32 = 2048
+
+const QUAD_CORNERS: [i32; 6] = [0, 1, 2, 0, 2, 3]
+
+fn color_at(color: [f64], i: u64) -> f64 {
+    if i < color.len() { color[i] } else { 0.0 }
+}
+
+fn tint_at(color: [f64], i: u64) -> f64 { color_at(color, i) }
+
+fn filled_vec(n: u64, value: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(value)
+        i += 1
+    }
+    out
+}
+
+fn ortho(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> Vec<f32> {
+    let out = filled_vec(16, 0.0)
+    out[0] = 2.0 / (r - l)
+    out[5] = 2.0 / (t - b)
+    out[10] = -2.0 / (f - n)
+    out[12] = -(r + l) / (r - l)
+    out[13] = -(t + b) / (t - b)
+    out[14] = -(f + n) / (f - n)
+    out[15] = 1.0
+    out
+}
+
+// Shader compile/link through the Gl service (the original's gl-utils helpers,
+// kept private here so this file stands alone; gl-b owns gl_utils.blood).
+fn gl_compile_shader(type_: u32, src: str) -> u32 needs { gl.Gl } {
+    let sh = gl.Gl.create_shader(type_)
+    gl.Gl.shader_source(sh, src)
+    gl.Gl.compile_shader(sh)
+    if gl.Gl.get_shader_parameter(sh, gl.COMPILE_STATUS) == 0 {
+        gl.Gl.delete_shader(sh)
+        return 0u32
+    }
+    sh
+}
+
+fn gl_create_program(vs_src: str, fs_src: str) -> u32 needs { gl.Gl } {
+    let vs = gl_compile_shader(gl.VERTEX_SHADER, vs_src)
+    if vs == 0u32 { return 0u32 }
+    let fs = gl_compile_shader(gl.FRAGMENT_SHADER, fs_src)
+    if fs == 0u32 {
+        gl.Gl.delete_shader(vs)
+        return 0u32
+    }
+    let prog = gl.Gl.create_program()
+    gl.Gl.attach_shader(prog, vs)
+    gl.Gl.attach_shader(prog, fs)
+    gl.Gl.link_program(prog)
+    if gl.Gl.get_program_parameter(prog, gl.LINK_STATUS) == 0 {
+        gl.Gl.delete_program(prog)
+        gl.Gl.delete_shader(vs)
+        gl.Gl.delete_shader(fs)
+        return 0u32
+    }
+    gl.Gl.delete_shader(vs)
+    gl.Gl.delete_shader(fs)
+    prog
+}
+
+fn vs_tex_source() -> str {
+    """
+#version 300 es
+precision highp float;
+layout(location=0) in vec2 aPos;
+layout(location=1) in vec2 aUV;
+layout(location=2) in vec4 aTint;
+layout(location=3) in vec2 aTextureMeta;
+uniform mat4 uProj;
+out vec2 vUV;
+flat out vec4 vTint;
+flat out vec2 vTextureMeta;
+void main(){ vUV=aUV; vTint=aTint; vTextureMeta=aTextureMeta; gl_Position=uProj*vec4(aPos,0.0,1.0); }
+""".clone()
+}
+
+fn fs_tex_source(advanced: bool) -> str {
+    let sampler_lines = "".clone()
+    let i: i32 = 0
+    while i < TEXTURE_BATCH_TEXTURES {
+        sampler_lines.push("    if (slot == $i) return texture(uSampler[$i], uv);\n")
+        i += 1
+    }
+    let advanced_chunk = if advanced {
+        "${WIDGET_CUBIC_SCALING}\n${WIDGET_XBR_SCALING}\n"
+    } else {
+        "".clone()
+    }
+    let sample_widget_tail = if advanced {
+        "    if (uScalingMode == ${WidgetUiScalingMode.Linear.value()}) return sampleTexture(slot, uv);\n    if (uScalingMode == ${WidgetUiScalingMode.Xbr.value()}) {\n        float scale = ceil(1.0 / max(fwidth(uv.x * size.x), 0.00001));\n        return widgetXbr(slot, uv, size, xbr_vert(uv, size), scale);\n    }\n    return widgetCubicSample(slot, uv, size, uScalingMode == ${WidgetUiScalingMode.CatmullRom.value()});"
+    } else {
+        "    return sampleTexture(slot, uv);"
+    }
+    """
+#version 300 es
+precision highp float;
+in vec2 vUV;
+flat in vec4 vTint;
+flat in vec2 vTextureMeta;
+uniform sampler2D uSampler[${TEXTURE_BATCH_TEXTURES}];
+uniform vec2 uTexSize[${TEXTURE_BATCH_TEXTURES}];
+uniform int uScalingMode;
+out vec4 o;
+vec2 texelAaUv(vec2 uv, vec2 size) {
+    if (size.x < 0.5 || size.y < 0.5) return uv;
+    vec2 pix = uv * size;
+    vec2 seam = floor(pix + 0.5);
+    vec2 dudv = max(fwidth(pix), vec2(1e-5));
+    pix = seam + clamp((pix - seam) / dudv, -0.5, 0.5);
+    return pix / size;
+}
+vec4 sampleTexture(int slot, vec2 uv) {
+    // WebGL2 sampler arrays require constant indices.
+${sampler_lines}    return texture(uSampler[0], uv);
+}
+${advanced_chunk}vec4 sampleWidget(int slot, vec2 uv, vec2 size) {
+    if (uScalingMode == ${WidgetUiScalingMode.Hybrid.value()} || min(size.x, size.y) < 0.5) {
+        return sampleTexture(slot, texelAaUv(uv, size));
+    }
+    if (uScalingMode == ${WidgetUiScalingMode.Nearest.value()}) {
+        return sampleTexture(slot, (floor(uv * size) + 0.5) / size);
+    }
+${sample_widget_tail}
+}
+void main(){
+    int slot = int(vTextureMeta.y);
+    vec4 c = sampleWidget(slot, vUV, uTexSize[slot]);
+    c.rgb /= max(c.a, 1e-4);
+    c.rgb = mix(c.rgb, vTint.rgb, clamp(vTint.a, 0.0, 1.0));
+    c.a *= vTextureMeta.x;
+    o = c;
+}
+""".clone()
+}
+
+fn vs_col_source() -> str {
+    """
+#version 300 es
+precision mediump float;
+layout(location=0) in vec2 aPos;
+layout(location=1) in vec4 aColor;
+uniform mat4 uProj;
+out vec4 vColor;
+void main(){
+    vColor = aColor;
+    gl_Position=uProj*vec4(aPos,0.0,1.0);
+}
+""".clone()
+}
+
+fn fs_col_source() -> str {
+    """
+#version 300 es
+precision mediump float;
+in vec4 vColor;
+out vec4 o;
+void main(){ o = vColor; }
+""".clone()
+}
+
+fn vs_grad_source() -> str {
+    "#version 300 es\nprecision mediump float; layout(location=0) in vec2 aPos; layout(location=1) in float aT; uniform mat4 uProj; out float vT; void main(){ vT=aT; gl_Position=uProj*vec4(aPos,0.0,1.0);} ".clone()
+}
+
+fn fs_grad_source() -> str {
+    "#version 300 es\nprecision mediump float; in float vT; uniform vec4 uColorTop; uniform vec4 uColorBot; out vec4 o; void main(){ o = mix(uColorTop, uColorBot, vT); }".clone()
+}
+
+fn vs_masked_source() -> str {
+    """
+#version 300 es
+precision mediump float;
+layout(location=0) in vec2 aPos;
+layout(location=1) in vec2 aContentUV;
+uniform mat4 uProj;
+uniform vec4 uMaskBounds; // x, y, width, height in screen coords
+out vec2 vContentUV;
+out vec2 vScreenPos;
+void main(){
+    vContentUV = aContentUV;
+    vScreenPos = aPos;
+    gl_Position = uProj * vec4(aPos, 0.0, 1.0);
+}
+""".clone()
+}
+
+fn fs_masked_source() -> str {
+    """
+#version 300 es
+precision mediump float;
+in vec2 vContentUV;
+in vec2 vScreenPos;
+uniform sampler2D uContent;
+uniform sampler2D uMask;
+uniform vec4 uMaskBounds; // x, y, width, height
+out vec4 o;
+void main(){
+    vec4 content = texture(uContent, vContentUV);
+    // Textures upload premultiplied; return to straight alpha for blending.
+    content.rgb /= max(content.a, 1e-4);
+    // Compute mask UV from screen position (axis-aligned to widget bounds)
+    vec2 maskUV = (vScreenPos - uMaskBounds.xy) / uMaskBounds.zw;
+    // Clamp to valid UV range and discard if outside
+    if (maskUV.x < 0.0 || maskUV.x > 1.0 || maskUV.y < 0.0 || maskUV.y > 1.0) {
+        discard;
+    }
+    vec4 mask = texture(uMask, maskUV);
+    // OSRS mask sprite 1179 is the orb FRAME - opaque where the frame is,
+    // transparent in the center hole where compass should show through
+    // So we INVERT: show content where mask is TRANSPARENT, hide where OPAQUE
+    if (mask.a > 0.5) discard;
+    // Show content with its alpha
+    o = content;
+}
+""".clone()
+}
+
+/// The widget GL renderer (`GLRenderer`): batched solid/texture/gradient/masked
+/// quads over the page's UI canvas, plus the keyed texture cache. Held in
+/// `game.App`; every draw method borrows it mutably and needs the Gl service.
+pub struct GlRenderer {
+    pub canvas: u32,
+    pub prog_tex: u32,
+    basic_texture_program: u32,
+    advanced_texture_program: u32,
+    pub prog_solid: u32,
+    pub prog_grad: u32,
+    prog_masked: u32,
+    pub a_pos_tex: i32,
+    pub a_uv_tex: i32,
+    pub a_pos_col: i32,
+    pub a_color_col: i32,
+    u_proj_tex: u32,
+    u_sampler_tex: u32,
+    u_tex_size_tex: u32,
+    u_scaling_mode_tex: u32,
+    pub ui_scaling_mode: WidgetUiScalingMode,
+    u_proj_col: u32,
+    u_proj_grad: u32,
+    u_color_top_grad: u32,
+    u_color_bot_grad: u32,
+    u_proj_masked: u32,
+    u_content_masked: u32,
+    u_mask_masked: u32,
+    u_mask_bounds_masked: u32,
+    vbo: u32,
+    ibo: u32,
+    vao_tex: u32,
+    vao_tex_batch: u32,
+    vao_col: u32,
+    vao_grad: u32,
+    pub width: i32,
+    pub height: i32,
+    pub proj: Vec<f32>,
+    pub textures: std.Map<str, Texture>,
+    rect_verts: Vec<f32>,
+    grad_verts: Vec<f32>,
+    tex_verts: Vec<f32>,
+    rotated_verts: Vec<f32>,
+    masked_verts: Vec<f32>,
+    perf_draw_calls: i32,
+    perf_texture_draw_calls: i32,
+    perf_solid_draw_calls: i32,
+    perf_gradient_draw_calls: i32,
+    perf_masked_draw_calls: i32,
+    solid_batch_data: Vec<f32>,
+    solid_batch_float_count: i32,
+    texture_batch_triangle_data: Vec<f32>,
+    texture_batch_quad_count: i32,
+    texture_batch_textures: Vec<Texture>,
+    texture_batch_samplers: Vec<i32>,
+    texture_batch_sizes: Vec<f32>,
+    /// What a model to draw with renderModelTexture is put in; None once the GPU has failed to.
+    pub model_triangles: Option<ui.model.ModelTriangles>,
+    model_triangle_renderer: Option<ModelTriangleRenderer>,
+    /// The PicoGL app the model triangle renderer draws through.
+    pub pico_app: picogl.App,
+}
+
+pub fn GlRenderer.new(canvas: u32) -> GlRenderer needs { gl.Gl } {
+    let r = GlRenderer {
+        canvas,
+        prog_tex: 0u32,
+        basic_texture_program: 0u32,
+        advanced_texture_program: 0u32,
+        prog_solid: 0u32,
+        prog_grad: 0u32,
+        prog_masked: 0u32,
+        a_pos_tex: -1,
+        a_uv_tex: -1,
+        a_pos_col: -1,
+        a_color_col: -1,
+        u_proj_tex: 0u32,
+        u_sampler_tex: 0u32,
+        u_tex_size_tex: 0u32,
+        u_scaling_mode_tex: 0u32,
+        ui_scaling_mode: WidgetUiScalingMode.Hybrid,
+        u_proj_col: 0u32,
+        u_proj_grad: 0u32,
+        u_color_top_grad: 0u32,
+        u_color_bot_grad: 0u32,
+        u_proj_masked: 0u32,
+        u_content_masked: 0u32,
+        u_mask_masked: 0u32,
+        u_mask_bounds_masked: 0u32,
+        vbo: 0u32,
+        ibo: 0u32,
+        vao_tex: 0u32,
+        vao_tex_batch: 0u32,
+        vao_col: 0u32,
+        vao_grad: 0u32,
+        width: 1,
+        height: 1,
+        proj: filled_vec(16, 0.0),
+        textures: std.Map.new(),
+        rect_verts: filled_vec(8, 0.0),
+        grad_verts: filled_vec(12, 0.0),
+        tex_verts: filled_vec(16, 0.0),
+        rotated_verts: filled_vec(16, 0.0),
+        masked_verts: filled_vec(16, 0.0),
+        perf_draw_calls: 0,
+        perf_texture_draw_calls: 0,
+        perf_solid_draw_calls: 0,
+        perf_gradient_draw_calls: 0,
+        perf_masked_draw_calls: 0,
+        solid_batch_data: filled_vec((SOLID_BATCH_RECT_CAPACITY * 36).to_u64(), 0.0),
+        solid_batch_float_count: 0,
+        texture_batch_triangle_data: filled_vec(60 * 256, 0.0),
+        texture_batch_quad_count: 0,
+        texture_batch_textures: [],
+        texture_batch_samplers: filled_vec_i32(8),
+        texture_batch_sizes: filled_vec(16, 0.0),
+        model_triangles: .Some(ui.model.ModelTriangles.new()),
+        model_triangle_renderer: .None,
+        pico_app: picogl.App.new(),
+    }
+    GlRenderer.init(mut r)
+    r
+}
+
+fn filled_vec_i32(n: u64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(0)
+        i += 1
+    }
+    out
+}
+
+fn set_texture_program(mut r: GlRenderer, program: u32) needs { gl.Gl } {
+    r.prog_tex = program
+    r.u_proj_tex = gl.Gl.get_uniform_location(program, "uProj")
+    r.u_sampler_tex = gl.Gl.get_uniform_location(program, "uSampler[0]")
+    r.u_tex_size_tex = gl.Gl.get_uniform_location(program, "uTexSize[0]")
+    r.u_scaling_mode_tex = gl.Gl.get_uniform_location(program, "uScalingMode")
+}
+
+pub fn GlRenderer.init(mut r: GlRenderer) needs { gl.Gl } {
+    // Programs (textures are LINEAR-filtered but sampled through texelAaUv:
+    // identical to NEAREST at integer scales, antialiased texels at fractional
+    // ones; uploads are premultiplied, the shader returns to straight alpha).
+    r.basic_texture_program = gl_create_program(vs_tex_source(), fs_tex_source(false))
+    r.prog_solid = gl_create_program(vs_col_source(), fs_col_source())
+    r.prog_grad = gl_create_program(vs_grad_source(), fs_grad_source())
+    r.prog_masked = gl_create_program(vs_masked_source(), fs_masked_source())
+    set_texture_program(mut r, r.basic_texture_program)
+    r.u_proj_col = gl.Gl.get_uniform_location(r.prog_solid, "uProj")
+    r.u_proj_grad = gl.Gl.get_uniform_location(r.prog_grad, "uProj")
+    r.u_color_top_grad = gl.Gl.get_uniform_location(r.prog_grad, "uColorTop")
+    r.u_color_bot_grad = gl.Gl.get_uniform_location(r.prog_grad, "uColorBot")
+    r.u_proj_masked = gl.Gl.get_uniform_location(r.prog_masked, "uProj")
+    r.u_content_masked = gl.Gl.get_uniform_location(r.prog_masked, "uContent")
+    r.u_mask_masked = gl.Gl.get_uniform_location(r.prog_masked, "uMask")
+    r.u_mask_bounds_masked = gl.Gl.get_uniform_location(r.prog_masked, "uMaskBounds")
+
+    // Buffers and VAOs
+    r.vbo = gl.Gl.create_buffer()
+    r.ibo = gl.Gl.create_buffer()
+    let idx: Vec<u16> = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+    gl.Gl.bind_buffer(gl.ELEMENT_ARRAY_BUFFER, r.ibo)
+    gl.Gl.buffer_data_u16(gl.ELEMENT_ARRAY_BUFFER, idx.view_of(), gl.STATIC_DRAW)
+    // VAO for textured quads (the rotated/masked single-quad path)
+    r.vao_tex = gl.Gl.create_vertex_array()
+    gl.Gl.bind_vertex_array(r.vao_tex)
+    gl.Gl.bind_buffer(gl.ARRAY_BUFFER, r.vbo)
+    gl.Gl.enable_vertex_attrib_array(0)
+    gl.Gl.vertex_attrib_pointer(0, 2, gl.FLOAT, false, 16, 0)
+    gl.Gl.enable_vertex_attrib_array(1)
+    gl.Gl.vertex_attrib_pointer(1, 2, gl.FLOAT, false, 16, 8)
+    gl.Gl.bind_buffer(gl.ELEMENT_ARRAY_BUFFER, r.ibo)
+    // VAO for the texture batch (pos, uv, tint, meta)
+    r.vao_tex_batch = gl.Gl.create_vertex_array()
+    gl.Gl.bind_vertex_array(r.vao_tex_batch)
+    let attribs: [(i32, i32, i32); 4] = [(0, 2, 0), (1, 2, 8), (2, 4, 16), (3, 2, 32)]
+    for (location, size, offset) in attribs {
+        gl.Gl.enable_vertex_attrib_array(location.clone())
+        gl.Gl.vertex_attrib_pointer(location.clone(), size.clone(), gl.FLOAT, false, 40, offset.clone())
+    }
+    // VAO for solid (pos + color)
+    r.vao_col = gl.Gl.create_vertex_array()
+    gl.Gl.bind_vertex_array(r.vao_col)
+    gl.Gl.bind_buffer(gl.ARRAY_BUFFER, r.vbo)
+    gl.Gl.enable_vertex_attrib_array(0)
+    gl.Gl.vertex_attrib_pointer(0, 2, gl.FLOAT, false, 24, 0)
+    gl.Gl.enable_vertex_attrib_array(1)
+    gl.Gl.vertex_attrib_pointer(1, 4, gl.FLOAT, false, 24, 8)
+    gl.Gl.bind_buffer(gl.ELEMENT_ARRAY_BUFFER, r.ibo)
+    // VAO for gradient (pos + t)
+    r.vao_grad = gl.Gl.create_vertex_array()
+    gl.Gl.bind_vertex_array(r.vao_grad)
+    gl.Gl.bind_buffer(gl.ARRAY_BUFFER, r.vbo)
+    gl.Gl.enable_vertex_attrib_array(0)
+    gl.Gl.vertex_attrib_pointer(0, 2, gl.FLOAT, false, 12, 0)
+    gl.Gl.enable_vertex_attrib_array(1)
+    gl.Gl.vertex_attrib_pointer(1, 1, gl.FLOAT, false, 12, 8)
+    gl.Gl.bind_buffer(gl.ELEMENT_ARRAY_BUFFER, r.ibo)
+    gl.Gl.bind_vertex_array(0u32)
+
+    gl.Gl.disable(gl.DEPTH_TEST)
+    gl.Gl.enable(gl.BLEND)
+    // Preserve destination alpha in the offscreen UI buffer so semi-transparent
+    // widget sprites do not become transparent again when composited.
+    gl.Gl.blend_func_separate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    r.proj = ortho(0.0, r.width.to_f32(), r.height.to_f32(), 0.0, -1.0, 1.0)
+}
+
+pub fn GlRenderer.resize(mut r: GlRenderer, w: i32, h: i32) needs { gl.Gl } {
+    r.width = if w > 1 { w } else { 1 }
+    r.height = if h > 1 { h } else { 1 }
+    gl.Gl.canvas_resize(r.width, r.height)
+    gl.Gl.viewport(0, 0, r.width, r.height)
+    r.proj = ortho(0.0, r.width.to_f32(), r.height.to_f32(), 0.0, -1.0, 1.0)
+}
+
+pub fn GlRenderer.clear(mut r: GlRenderer, cr: f32, cg: f32, cb: f32, ca: f32) needs { gl.Gl } {
+    r.solid_batch_float_count = 0
+    r.texture_batch_quad_count = 0
+    r.texture_batch_textures = []
+    gl.Gl.clear_color(cr, cg, cb, ca)
+    gl.Gl.clear(gl.COLOR_BUFFER_BIT)
+}
+
+pub fn GlRenderer.get_perf_counters(r: GlRenderer) -> PerfCounters {
+    PerfCounters {
+        draw_calls: r.perf_draw_calls,
+        texture_draw_calls: r.perf_texture_draw_calls,
+        solid_draw_calls: r.perf_solid_draw_calls,
+        gradient_draw_calls: r.perf_gradient_draw_calls,
+        masked_draw_calls: r.perf_masked_draw_calls,
+    }
+}
+
+pub fn GlRenderer.reset_perf_counters(mut r: GlRenderer) {
+    r.perf_draw_calls = 0
+    r.perf_texture_draw_calls = 0
+    r.perf_solid_draw_calls = 0
+    r.perf_gradient_draw_calls = 0
+    r.perf_masked_draw_calls = 0
+}
+
+pub fn GlRenderer.flush(mut r: GlRenderer) needs { gl.Gl } {
+    flush_solid_batch(mut r)
+    flush_texture_batch(mut r)
+}
+
+fn flush_solid_batch(mut r: GlRenderer) needs { gl.Gl } {
+    if r.solid_batch_float_count == 0 { return }
+    gl.Gl.use_program(r.prog_solid)
+    gl.Gl.uniform_matrix4fv(r.u_proj_col, false, r.proj.view_of())
+    gl.Gl.bind_vertex_array(r.vao_col)
+    gl.Gl.bind_buffer(gl.ARRAY_BUFFER, r.vbo)
+    gl.Gl.buffer_data_f32(gl.ARRAY_BUFFER, r.solid_batch_data[0u64..r.solid_batch_float_count.to_u64()], gl.DYNAMIC_DRAW)
+    gl.Gl.draw_arrays(gl.TRIANGLES, 0, r.solid_batch_float_count / 6)
+    r.perf_draw_calls += 1
+    r.perf_solid_draw_calls += 1
+    r.solid_batch_float_count = 0
+}
+
+fn ensure_texture_triangle_batch_capacity(mut r: GlRenderer, quad_count: i32) {
+    let required_floats = quad_count.to_u64() * 60
+    if required_floats <= r.texture_batch_triangle_data.len() { return }
+    let next_length = if r.texture_batch_triangle_data.len() > 60 { r.texture_batch_triangle_data.len() } else { 60 }
+    while next_length < required_floats {
+        next_length *= 2
+    }
+    let next = filled_vec(next_length, 0.0)
+    let copy_count = r.texture_batch_quad_count.to_u64() * 60
+    let i: u64 = 0
+    while i < copy_count {
+        next[i] = r.texture_batch_triangle_data[i]
+        i += 1
+    }
+    r.texture_batch_triangle_data = move next
+}
+
+fn flush_texture_batch(mut r: GlRenderer) needs { gl.Gl } {
+    if r.texture_batch_quad_count == 0 { return }
+    gl.Gl.use_program(r.prog_tex)
+    gl.Gl.uniform_matrix4fv(r.u_proj_tex, false, r.proj.view_of())
+    let i: i32 = 0
+    while i < TEXTURE_BATCH_TEXTURES {
+        let tex_opt: Option<Texture> = if i.to_u64() < r.texture_batch_textures.len() { r.texture_batch_textures.get_cloned(i.to_u64()) } else { std.Option.None }
+        r.texture_batch_samplers[i.to_u64()] = if tex_opt.is_some() { i } else { 0 }
+        match tex_opt {
+            .Some(tex) => {
+                gl.Gl.active_texture(gl.TEXTURE0 + i.to_u32())
+                gl.Gl.bind_texture(gl.TEXTURE_2D, tex.tex)
+                r.texture_batch_sizes[(i * 2).to_u64()] = tex.w.to_f32()
+                r.texture_batch_sizes[(i * 2 + 1).to_u64()] = tex.h.to_f32()
+            },
+            .None => {},
+        }
+        i += 1
+    }
+    gl.Gl.uniform1iv(r.u_sampler_tex, r.texture_batch_samplers.view_of())
+    gl.Gl.uniform2fv(r.u_tex_size_tex, r.texture_batch_sizes.view_of())
+    gl.Gl.uniform1i(r.u_scaling_mode_tex, r.ui_scaling_mode.value())
+    gl.Gl.bind_vertex_array(r.vao_tex_batch)
+    gl.Gl.bind_buffer(gl.ARRAY_BUFFER, r.vbo)
+    // Keep primitive order; flat metadata changes texture/tint without sorting alpha draws.
+    let floats = (r.texture_batch_quad_count * 60).to_u64()
+    gl.Gl.buffer_data_f32(gl.ARRAY_BUFFER, r.texture_batch_triangle_data[0u64..floats], gl.DYNAMIC_DRAW)
+    gl.Gl.draw_arrays(gl.TRIANGLES, 0, r.texture_batch_quad_count * 6)
+    r.perf_draw_calls += 1
+    r.perf_texture_draw_calls += 1
+    r.texture_batch_quad_count = 0
+    r.texture_batch_textures = []
+}
+
+fn prepare_texture_batch(mut r: GlRenderer, tex: Texture, add_quads: i32) -> i32 needs { gl.Gl } {
+    let slot: i32 = -1
+    let i: u64 = 0
+    while i < r.texture_batch_textures.len() {
+        match r.texture_batch_textures.get_view(i) {
+            .Some(t) => {
+                if t.tex == tex.tex && t.w == tex.w && t.h == tex.h { slot = i.to_i32() }
+            },
+            .None => {},
+        }
+        i += 1
+    }
+    if r.texture_batch_quad_count + add_quads > TEXTURE_BATCH_QUADS
+        || (slot < 0 && r.texture_batch_textures.len().to_i32() >= TEXTURE_BATCH_TEXTURES) {
+        flush_texture_batch(mut r)
+        slot = -1
+    }
+    if slot < 0 {
+        slot = r.texture_batch_textures.len().to_i32()
+        r.texture_batch_textures.push(tex.clone())
+    }
+    ensure_texture_triangle_batch_capacity(mut r, r.texture_batch_quad_count + add_quads)
+    slot
+}
+
+fn append_texture_quads(mut r: GlRenderer, tex: Texture, vertices: [f32], quad_count: i32, tint_strength: f64, tint_color: [f64], alpha: f64) needs { gl.Gl } {
+    let first: i32 = 0
+    while first < quad_count {
+        let remaining = quad_count - first
+        let count = if remaining < TEXTURE_BATCH_QUADS { remaining } else { TEXTURE_BATCH_QUADS }
+        let slot = prepare_texture_batch(mut r, tex.clone(), count)
+        let target = r.texture_batch_quad_count * 60
+        let quad = first
+        while quad < first + count {
+            let vertex: i32 = 0
+            while vertex < 6 {
+                let corner = QUAD_CORNERS[vertex.to_u64()]
+                let source = (quad * 16 + corner * 4).to_u64()
+                r.texture_batch_triangle_data[target.to_u64()] = vertices[source]
+                target += 1
+                r.texture_batch_triangle_data[target.to_u64()] = vertices[source + 1]
+                target += 1
+                r.texture_batch_triangle_data[target.to_u64()] = vertices[source + 2]
+                target += 1
+                r.texture_batch_triangle_data[target.to_u64()] = vertices[source + 3]
+                target += 1
+                r.texture_batch_triangle_data[target.to_u64()] = tint_at(tint_color, 0).to_f32()
+                target += 1
+                r.texture_batch_triangle_data[target.to_u64()] = tint_at(tint_color, 1).to_f32()
+                target += 1
+                r.texture_batch_triangle_data[target.to_u64()] = tint_at(tint_color, 2).to_f32()
+                target += 1
+                r.texture_batch_triangle_data[target.to_u64()] = tint_strength.to_f32()
+                target += 1
+                r.texture_batch_triangle_data[target.to_u64()] = alpha.to_f32()
+                target += 1
+                r.texture_batch_triangle_data[target.to_u64()] = slot.to_f32()
+                target += 1
+                vertex += 1
+            }
+            quad += 1
+        }
+        r.texture_batch_quad_count += count
+        first += count
+    }
+}
+
+fn append_texture_quad(
+    mut r: GlRenderer,
+    tex: Texture,
+    x0: f64, y0: f64, x1: f64, y1: f64,
+    u0: f64, v0: f64, u1: f64, v1: f64,
+    tint_strength: f64, tint_color: [f64], alpha: f64,
+) needs { gl.Gl } {
+    r.tex_verts[0] = x0.to_f32()
+    r.tex_verts[1] = y0.to_f32()
+    r.tex_verts[2] = u0.to_f32()
+    r.tex_verts[3] = v0.to_f32()
+    r.tex_verts[4] = x1.to_f32()
+    r.tex_verts[5] = y0.to_f32()
+    r.tex_verts[6] = u1.to_f32()
+    r.tex_verts[7] = v0.to_f32()
+    r.tex_verts[8] = x1.to_f32()
+    r.tex_verts[9] = y1.to_f32()
+    r.tex_verts[10] = u1.to_f32()
+    r.tex_verts[11] = v1.to_f32()
+    r.tex_verts[12] = x0.to_f32()
+    r.tex_verts[13] = y1.to_f32()
+    r.tex_verts[14] = u0.to_f32()
+    r.tex_verts[15] = v1.to_f32()
+    let verts = r.tex_verts.clone()
+    append_texture_quads(mut r, tex, verts.view_of(), 1, tint_strength, tint_color, alpha)
+}
+
+fn append_solid_triangle(
+    mut r: GlRenderer,
+    ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64,
+    color: [f64],
+) needs { gl.Gl } {
+    if r.solid_batch_float_count + 18 > r.solid_batch_data.len().to_i32() {
+        flush_solid_batch(mut r)
+    }
+    let o = r.solid_batch_float_count
+    let points: [(f64, f64); 3] = [(ax, ay), (bx, by), (cx, cy)]
+    for (px, py) in points {
+        r.solid_batch_data[o.to_u64()] = px.clone().to_f32()
+        o += 1
+        r.solid_batch_data[o.to_u64()] = py.clone().to_f32()
+        o += 1
+        r.solid_batch_data[o.to_u64()] = color_at(color, 0).to_f32()
+        o += 1
+        r.solid_batch_data[o.to_u64()] = color_at(color, 1).to_f32()
+        o += 1
+        r.solid_batch_data[o.to_u64()] = color_at(color, 2).to_f32()
+        o += 1
+        r.solid_batch_data[o.to_u64()] = color_at(color, 3).to_f32()
+        o += 1
+    }
+    r.solid_batch_float_count = o
+}
+
+fn append_solid_rect(mut r: GlRenderer, x: f64, y: f64, w: f64, h: f64, color: [f64]) needs { gl.Gl } {
+    if r.solid_batch_float_count + 36 > r.solid_batch_data.len().to_i32() {
+        flush_solid_batch(mut r)
+    }
+    let o = r.solid_batch_float_count
+    let x1 = x + w
+    let y1 = y + h
+    let cr = color_at(color, 0).to_f32()
+    let cg = color_at(color, 1).to_f32()
+    let cb = color_at(color, 2).to_f32()
+    let ca = color_at(color, 3).to_f32()
+    let corners: [(f64, f64); 6] = [(x, y), (x1, y), (x1, y1), (x, y), (x1, y1), (x, y1)]
+    for (px, py) in corners {
+        r.solid_batch_data[o.to_u64()] = px.clone().to_f32()
+        o += 1
+        r.solid_batch_data[o.to_u64()] = py.clone().to_f32()
+        o += 1
+        r.solid_batch_data[o.to_u64()] = cr
+        o += 1
+        r.solid_batch_data[o.to_u64()] = cg
+        o += 1
+        r.solid_batch_data[o.to_u64()] = cb
+        o += 1
+        r.solid_batch_data[o.to_u64()] = ca
+        o += 1
+    }
+    r.solid_batch_float_count = o
+}
+
+pub fn GlRenderer.draw_rect(mut r: GlRenderer, x: f64, y: f64, w: f64, h: f64, color: [f64]) needs { gl.Gl } {
+    flush_texture_batch(mut r)
+    append_solid_rect(mut r, x, y, w, h, color)
+}
+
+/// Fills a convex polygon (points in order, device pixels) as a triangle fan.
+pub fn GlRenderer.draw_polygon(mut r: GlRenderer, points: [(f64, f64)], color: [f64]) needs { gl.Gl } {
+    if points.len() < 3 || !(color_at(color, 3) > 0.0) { return }
+    flush_texture_batch(mut r)
+    let (x0, y0) = points[0]
+    let i: u64 = 1
+    while i + 1 < points.len() {
+        append_solid_triangle(mut r, x0, y0, points[i].0, points[i].1, points[i + 1].0, points[i + 1].1, color)
+        i += 1
+    }
+}
+
+/// Strokes a line through the points, `width` device pixels wide (each segment a quad with
+/// square caps so corners meet), closing back to the first point when `closed`.
+pub fn GlRenderer.draw_polyline(mut r: GlRenderer, points: [(f64, f64)], width: f64, color: [f64], closed: bool) needs { gl.Gl } {
+    if points.len() < 2 || !(width > 0.0) || !(color_at(color, 3) > 0.0) { return }
+    flush_texture_batch(mut r)
+    let half = width / 2.0
+    let count = if closed { points.len() } else { points.len() - 1 }
+    let i: u64 = 0
+    while i < count {
+        let (ax, ay) = points[i]
+        let (bx, by) = points[(i + 1) % points.len()]
+        let dx = bx - ax
+        let dy = by - ay
+        let len = (dx * dx + dy * dy).sqrt()
+        if len > 0.0 {
+            let ux = dx / len
+            let uy = dy / len
+            let nx = -uy * half
+            let ny = ux * half
+            let sx = ax - ux * half
+            let sy = ay - uy * half
+            let ex = bx + ux * half
+            let ey = by + uy * half
+            append_solid_triangle(mut r, sx + nx, sy + ny, ex + nx, ey + ny, ex - nx, ey - ny, color)
+            append_solid_triangle(mut r, sx + nx, sy + ny, ex - nx, ey - ny, sx - nx, sy - ny, color)
+        }
+        i += 1
+    }
+}
+
+/// Draw a vertical gradient rectangle (fillMode=1: interpolates color top to bottom).
+pub fn GlRenderer.draw_rect_gradient_vertical(mut r: GlRenderer, x: f64, y: f64, w: f64, h: f64, color_top: [f64], color_bot: [f64]) needs { gl.Gl } {
+    flush_texture_batch(mut r)
+    flush_solid_batch(mut r)
+    r.grad_verts[0] = x.to_f32()
+    r.grad_verts[1] = y.to_f32()
+    r.grad_verts[2] = 0.0
+    r.grad_verts[3] = (x + w).to_f32()
+    r.grad_verts[4] = y.to_f32()
+    r.grad_verts[5] = 0.0
+    r.grad_verts[6] = (x + w).to_f32()
+    r.grad_verts[7] = (y + h).to_f32()
+    r.grad_verts[8] = 1.0
+    r.grad_verts[9] = x.to_f32()
+    r.grad_verts[10] = (y + h).to_f32()
+    r.grad_verts[11] = 1.0
+    let verts = r.grad_verts.clone()
+    gl.Gl.use_program(r.prog_grad)
+    gl.Gl.uniform_matrix4fv(r.u_proj_grad, false, r.proj.view_of())
+    let top4: Vec<f32> = [color_at(color_top, 0).to_f32(), color_at(color_top, 1).to_f32(), color_at(color_top, 2).to_f32(), color_at(color_top, 3).to_f32()]
+    let bot4: Vec<f32> = [color_at(color_bot, 0).to_f32(), color_at(color_bot, 1).to_f32(), color_at(color_bot, 2).to_f32(), color_at(color_bot, 3).to_f32()]
+    gl.Gl.uniform4fv(r.u_color_top_grad, top4.view_of())
+    gl.Gl.uniform4fv(r.u_color_bot_grad, bot4.view_of())
+    gl.Gl.bind_vertex_array(r.vao_grad)
+    gl.Gl.bind_buffer(gl.ARRAY_BUFFER, r.vbo)
+    gl.Gl.buffer_data_f32(gl.ARRAY_BUFFER, verts.view_of(), gl.DYNAMIC_DRAW)
+    gl.Gl.draw_elements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0)
+    r.perf_draw_calls += 1
+    r.perf_gradient_draw_calls += 1
+}
+
+/// Draw a vertical gradient rectangle with separate alpha values (fillMode=2).
+pub fn GlRenderer.draw_rect_gradient_alpha(mut r: GlRenderer, x: f64, y: f64, w: f64, h: f64, color_top: i32, color_bot: i32, alpha_top: i32, alpha_bot: i32) needs { gl.Gl } {
+    let rt = ((color_top >> 16) & 0xff).to_f64() / 255.0
+    let gt = ((color_top >> 8) & 0xff).to_f64() / 255.0
+    let bt = (color_top & 0xff).to_f64() / 255.0
+    let rb = ((color_bot >> 16) & 0xff).to_f64() / 255.0
+    let gb = ((color_bot >> 8) & 0xff).to_f64() / 255.0
+    let bb = (color_bot & 0xff).to_f64() / 255.0
+    let at = alpha_top.to_f64() / 255.0
+    let ab = alpha_bot.to_f64() / 255.0
+    let top: [f64; 4] = [rt, gt, bt, at]
+    let bot: [f64; 4] = [rb, gb, bb, ab]
+    GlRenderer.draw_rect_gradient_vertical(mut r, x, y, w, h, top, bot)
+}
+
+pub fn GlRenderer.draw_texture(
+    mut r: GlRenderer,
+    tex: Texture,
+    x: f64, y: f64, w: f64, h: f64,
+    u_scale: f64, v_scale: f64,
+    tint_strength: f64, tint_color: [f64],
+    flip_x: bool, flip_y: bool,
+    alpha: f64,
+    u_offset: f64, v_offset: f64,
+) needs { gl.Gl } {
+    if tex.tex == 0u32 { return }
+    flush_solid_batch(mut r)
+    let u0 = u_offset + (if flip_x { u_scale } else { 0.0 })
+    let u1 = u_offset + (if flip_x { 0.0 } else { u_scale })
+    let v0 = v_offset + (if flip_y { v_scale } else { 0.0 })
+    let v1 = v_offset + (if flip_y { 0.0 } else { v_scale })
+    append_texture_quad(mut r, tex, x, y, x + w, y + h, u0, v0, u1, v1, tint_strength, tint_color, alpha)
+}
+
+pub fn GlRenderer.draw_texture_quads(mut r: GlRenderer, tex: Texture, vertices: [f32], quad_count: i32, tint_strength: f64, tint_color: [f64], alpha: f64) needs { gl.Gl } {
+    if tex.tex == 0u32 || quad_count <= 0 { return }
+    flush_solid_batch(mut r)
+    append_texture_quads(mut r, tex, vertices, quad_count, tint_strength, tint_color, alpha)
+}
+
+fn rotated_corners(x: f64, y: f64, w: f64, h: f64, angle: f64, angle_scale: f64) -> [(f64, f64); 4] {
+    let radians = angle * rs.TAU / angle_scale
+    let cos = radians.cos()
+    let sin = radians.sin()
+    let cx = x + w / 2.0
+    let cy = y + h / 2.0
+    let hw = w / 2.0
+    let hh = h / 2.0
+    [
+        (cx + (-hw * cos - -hh * sin), cy + (-hw * sin + -hh * cos)),
+        (cx + (hw * cos - -hh * sin), cy + (hw * sin + -hh * cos)),
+        (cx + (hw * cos - hh * sin), cy + (hw * sin + hh * cos)),
+        (cx + (-hw * cos - hh * sin), cy + (-hw * sin + hh * cos)),
+    ]
+}
+
+/// Draw a texture rotated around its center (compass rotation, spriteAngle widgets).
+pub fn GlRenderer.draw_texture_rotated(
+    mut r: GlRenderer,
+    tex: Texture,
+    x: f64, y: f64, w: f64, h: f64,
+    angle: f64, angle_scale: f64,
+    tint_strength: f64, tint_color: [f64],
+    alpha: f64,
+) needs { gl.Gl } {
+    flush_texture_batch(mut r)
+    flush_solid_batch(mut r)
+    gl.Gl.use_program(r.prog_tex)
+    gl.Gl.uniform_matrix4fv(r.u_proj_tex, false, r.proj.view_of())
+    gl.Gl.active_texture(gl.TEXTURE0)
+    gl.Gl.bind_texture(gl.TEXTURE_2D, tex.tex)
+    gl.Gl.uniform1i(r.u_sampler_tex, 0)
+    gl.Gl.uniform2f(r.u_tex_size_tex, tex.w.to_f32(), tex.h.to_f32())
+    gl.Gl.uniform1i(r.u_scaling_mode_tex, r.ui_scaling_mode.value())
+    gl.Gl.vertex_attrib_4f(2, tint_at(tint_color, 0).to_f32(), tint_at(tint_color, 1).to_f32(), tint_at(tint_color, 2).to_f32(), tint_strength.to_f32())
+    gl.Gl.vertex_attrib_2f(3, alpha.to_f32(), 0.0)
+    let corners = rotated_corners(x, y, w, h, angle, angle_scale)
+    let uvs: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    let i: u64 = 0
+    while i < 4 {
+        r.rotated_verts[i * 4] = corners[i].0.to_f32()
+        r.rotated_verts[i * 4 + 1] = corners[i].1.to_f32()
+        r.rotated_verts[i * 4 + 2] = uvs[i].0.to_f32()
+        r.rotated_verts[i * 4 + 3] = uvs[i].1.to_f32()
+        i += 1
+    }
+    let verts = r.rotated_verts.clone()
+    gl.Gl.bind_vertex_array(r.vao_tex)
+    gl.Gl.bind_buffer(gl.ARRAY_BUFFER, r.vbo)
+    gl.Gl.buffer_data_f32(gl.ARRAY_BUFFER, verts.view_of(), gl.DYNAMIC_DRAW)
+    gl.Gl.draw_elements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0)
+    r.perf_draw_calls += 1
+    r.perf_texture_draw_calls += 1
+}
+
+/// Draw a texture rotated with a mask applied (compass, contentType 1339).
+pub fn GlRenderer.draw_texture_rotated_masked(
+    mut r: GlRenderer,
+    content_tex: Texture,
+    mask_tex: Texture,
+    x: f64, y: f64, w: f64, h: f64,
+    angle: f64, angle_scale: f64,
+    content_u0: f64, content_v0: f64, content_u1: f64, content_v1: f64,
+) needs { gl.Gl } {
+    flush_texture_batch(mut r)
+    flush_solid_batch(mut r)
+    gl.Gl.use_program(r.prog_masked)
+    gl.Gl.uniform_matrix4fv(r.u_proj_masked, false, r.proj.view_of())
+    gl.Gl.active_texture(gl.TEXTURE0)
+    gl.Gl.bind_texture(gl.TEXTURE_2D, content_tex.tex)
+    gl.Gl.uniform1i(r.u_content_masked, 0)
+    gl.Gl.active_texture(gl.TEXTURE1)
+    gl.Gl.bind_texture(gl.TEXTURE_2D, mask_tex.tex)
+    gl.Gl.uniform1i(r.u_mask_masked, 1)
+    gl.Gl.uniform4f(r.u_mask_bounds_masked, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
+    let corners = rotated_corners(x, y, w, h, angle, angle_scale)
+    let uvs: [(f64, f64); 4] = [(content_u0, content_v0), (content_u1, content_v0), (content_u1, content_v1), (content_u0, content_v1)]
+    let i: u64 = 0
+    while i < 4 {
+        r.masked_verts[i * 4] = corners[i].0.to_f32()
+        r.masked_verts[i * 4 + 1] = corners[i].1.to_f32()
+        r.masked_verts[i * 4 + 2] = uvs[i].0.to_f32()
+        r.masked_verts[i * 4 + 3] = uvs[i].1.to_f32()
+        i += 1
+    }
+    let verts = r.masked_verts.clone()
+    gl.Gl.bind_vertex_array(r.vao_tex)
+    gl.Gl.bind_buffer(gl.ARRAY_BUFFER, r.vbo)
+    gl.Gl.buffer_data_f32(gl.ARRAY_BUFFER, verts.view_of(), gl.DYNAMIC_DRAW)
+    gl.Gl.draw_elements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0)
+    r.perf_draw_calls += 1
+    r.perf_masked_draw_calls += 1
+    gl.Gl.active_texture(gl.TEXTURE0)
+}
+
+/// Whether textures are drawn through texelAaUv, which a quad's edge needs to fall between pixels.
+pub fn GlRenderer.blends_texel_steps(r: GlRenderer) -> bool {
+    r.ui_scaling_mode == WidgetUiScalingMode.Hybrid
+}
+
+pub fn GlRenderer.set_ui_scaling_mode(mut r: GlRenderer, mode: WidgetUiScalingMode) -> bool needs { gl.Gl } {
+    if r.ui_scaling_mode == mode { return false }
+    flush_texture_batch(mut r)
+    if mode.is_advanced() {
+        if r.advanced_texture_program == 0u32 {
+            r.advanced_texture_program = gl_create_program(vs_tex_source(), fs_tex_source(true))
+        }
+        if r.advanced_texture_program != r.prog_tex {
+            set_texture_program(mut r, r.advanced_texture_program)
+        }
+    } else if r.basic_texture_program != r.prog_tex {
+        set_texture_program(mut r, r.basic_texture_program)
+    }
+    r.ui_scaling_mode = mode
+    true
+}
+
+/// Creates (or returns the cached) texture for a page canvas. `canvas` is a
+/// host canvas id; the page uploads it as the texture image.
+pub fn GlRenderer.create_texture_from_canvas(mut r: GlRenderer, key: str, canvas: u32) -> Texture needs { gl.Gl, host.Canvas2d } {
+    let width = host.Canvas2d.width(canvas)
+    let height = host.Canvas2d.height(canvas)
+    match r.textures.get_cloned_str(key) {
+        .Some(existing) => return existing,
+        .None => {},
+    }
+    // Reset to texture unit 0 and unbind to avoid state pollution from PicoGL.
+    gl.Gl.active_texture(gl.TEXTURE0)
+    gl.Gl.bind_texture(gl.TEXTURE_2D, 0u32)
+    let tex = gl.Gl.create_texture()
+    if tex == 0u32 {
+        return Texture { tex: 0u32, w: width, h: height, trim: .None }
+    }
+    gl.Gl.bind_texture(gl.TEXTURE_2D, tex)
+    // LINEAR + the texelAaUv shader path gives NEAREST-identical output at integer
+    // scales with antialiased texels at fractional scales; never wrap (UI tiling is
+    // explicit, and repeat sampling causes edge bleed).
+    gl.Gl.tex_parameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR.to_i32())
+    gl.Gl.tex_parameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR.to_i32())
+    gl.Gl.tex_parameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE.to_i32())
+    gl.Gl.tex_parameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE.to_i32())
+    gl.Gl.pixel_storei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1)
+    gl.Gl.tex_image_2d_canvas(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas)
+    gl.Gl.pixel_storei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0)
+    let t = Texture { tex, w: width, h: height, trim: .None }
+    r.textures.insert(key.clone(), t.clone())
+    t
+}
+
+fn setup_linear_clamp_texture() needs { gl.Gl } {
+    gl.Gl.tex_parameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR.to_i32())
+    gl.Gl.tex_parameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR.to_i32())
+    gl.Gl.tex_parameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE.to_i32())
+    gl.Gl.tex_parameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE.to_i32())
+}
+
+pub fn GlRenderer.create_texture_from_rgba_pixels(mut r: GlRenderer, key: str, pixels: [u8], width: i32, height: i32) -> Texture needs { gl.Gl } {
+    match r.textures.get_cloned_str(key) {
+        .Some(existing) => return existing,
+        .None => {},
+    }
+    let tex_width = if width > 1 { width } else { 1 }
+    let tex_height = if height > 1 { height } else { 1 }
+    gl.Gl.active_texture(gl.TEXTURE0)
+    gl.Gl.bind_texture(gl.TEXTURE_2D, 0u32)
+    let tex = gl.Gl.create_texture()
+    if tex == 0u32 {
+        return Texture { tex: 0u32, w: tex_width, h: tex_height, trim: .None }
+    }
+    gl.Gl.bind_texture(gl.TEXTURE_2D, tex)
+    setup_linear_clamp_texture()
+    gl.Gl.pixel_storei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1)
+    gl.Gl.tex_image_2d_u8(gl.TEXTURE_2D, 0, gl.RGBA, tex_width, tex_height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+    gl.Gl.pixel_storei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0)
+    let t = Texture { tex, w: tex_width, h: tex_height, trim: .None }
+    r.textures.insert(key.clone(), t.clone())
+    t
+}
+
+/// Creates (or returns the cached) texture uploaded straight from a kept worker
+/// blob's RGBA section, without copying the pixels through wasm memory. The
+/// caller marks/releases the blob only when the returned texture's `tex` is
+/// nonzero. Signature per WorldMapUi's request.
+pub fn GlRenderer.create_texture_from_rgba_blob(mut r: GlRenderer, key: str, width: i32, height: i32, blob_id: i32, offset: i32, len: i32) -> Texture needs { gl.Gl } {
+    match r.textures.get_cloned_str(key) {
+        .Some(existing) => return existing,
+        .None => {},
+    }
+    let tex_width = if width > 1 { width } else { 1 }
+    let tex_height = if height > 1 { height } else { 1 }
+    gl.Gl.active_texture(gl.TEXTURE0)
+    gl.Gl.bind_texture(gl.TEXTURE_2D, 0u32)
+    let tex = gl.Gl.create_texture()
+    if tex == 0u32 {
+        return Texture { tex: 0u32, w: tex_width, h: tex_height, trim: .None }
+    }
+    gl.Gl.bind_texture(gl.TEXTURE_2D, tex)
+    setup_linear_clamp_texture()
+    gl.Gl.pixel_storei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1)
+    let blob = if blob_id >= 0 { blob_id.to_u32() } else { 0u32 }
+    gl.Gl.tex_image_blob(gl.TEXTURE_2D, 0, gl.RGBA, tex_width, tex_height, 0, gl.RGBA, gl.UNSIGNED_BYTE, blob, offset, len)
+    gl.Gl.pixel_storei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0)
+    let t = Texture { tex, w: tex_width, h: tex_height, trim: .None }
+    r.textures.insert(key.clone(), t.clone())
+    t
+}
+
+/// Draws a model's triangles into `key`'s texture (created or resized to the model's
+/// picture), as uploading its software-drawn picture would leave it. None when the
+/// GPU cannot draw it (interface models are then drawn in software).
+pub fn GlRenderer.render_model_texture(mut r: GlRenderer, key: str, triangles: ui.model.ModelTriangles) -> Option<Texture> needs { gl.Gl, host.Log } {
+    let existing = r.textures.get_cloned_str(key)
+    // Everything queued draws to the screen, and with the texture as it was.
+    GlRenderer.flush(mut r)
+    let texture = match existing {
+        .Some(t) => {
+            if t.tex != 0u32 { t } else { Texture { tex: gl.Gl.create_texture(), w: 0, h: 0, trim: .None } }
+        },
+        .None => Texture { tex: gl.Gl.create_texture(), w: 0, h: 0, trim: .None },
+    }
+    let had_existing = existing.is_some()
+    if r.model_triangle_renderer.is_none() {
+        r.model_triangle_renderer = .Some(ModelTriangleRenderer.new(mut r.pico_app))
+    }
+    let drawn = false
+    match r.model_triangle_renderer.clone() {
+        .Some(renderer) => {
+            let target = widgets.gl.ModelTextureTarget { tex: texture.tex, w: texture.w, h: texture.h }
+            drawn = ModelTriangleRenderer.render(mut renderer, mut r.pico_app, mut target, triangles, r.width, r.height)
+            texture.w = target.w
+            texture.h = target.h
+            r.model_triangle_renderer = .Some(renderer)
+        },
+        .None => {},
+    }
+    if drawn {
+        let t = texture.clone()
+        r.textures.insert(key.clone(), t.clone())
+        return .Some(t)
+    }
+    host.Log.line("[GLRenderer] interface models are drawn in software")
+    r.model_triangles = .None
+    if !had_existing {
+        gl.Gl.delete_texture(texture.tex)
+    } else {
+        // Emptied by a failed draw: an upload of any size replaces it.
+        texture.w = 0
+        texture.h = 0
+        r.textures.insert(key.clone(), texture.clone())
+    }
+    .None
+}
+
+pub fn GlRenderer.get_texture(r: GlRenderer, key: str) -> Option<Texture> {
+    r.textures.get_cloned_str(key)
+}
+
+pub fn GlRenderer.delete_texture(mut r: GlRenderer, key: str) -> bool needs { gl.Gl } {
+    let existing = match r.textures.get_cloned_str(key) {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let in_batch = false
+    for t in r.texture_batch_textures.view_of() {
+        if t.tex == existing.tex && existing.tex != 0u32 { in_batch = true }
+    }
+    if in_batch { flush_texture_batch(mut r) }
+    if existing.tex != 0u32 {
+        gl.Gl.delete_texture(existing.tex)
+    }
+    r.textures.remove(key).is_some()
+}
+
+/// Update an existing texture from a canvas, or create it if it does not exist.
+/// Unlike create_texture_from_canvas this re-uploads the canvas, or the supplied
+/// damage region. Used for dynamic textures like the minimap.
+pub fn GlRenderer.update_texture_from_canvas(mut r: GlRenderer, key: str, canvas: u32, damage: Option<TextureDamage>) -> Texture needs { gl.Gl, host.Canvas2d } {
+    let width = host.Canvas2d.width(canvas)
+    let height = host.Canvas2d.height(canvas)
+    let existing = r.textures.get_cloned_str(key)
+    match existing {
+        .Some(tex) => {
+            if tex.tex != 0u32 {
+                let in_batch = false
+                for t in r.texture_batch_textures.view_of() {
+                    if t.tex == tex.tex { in_batch = true }
+                }
+                if in_batch { flush_texture_batch(mut r) }
+                let resized = tex.w != width || tex.h != height
+                let dx = match damage {
+                    .Some(d) => { if !resized { let v = d.x.floor().to_i32(); if v > 0 { v } else { 0 } } else { 0 } },
+                    .None => 0,
+                }
+                let dy = match damage {
+                    .Some(d) => { if !resized { let v = d.y.floor().to_i32(); if v > 0 { v } else { 0 } } else { 0 } },
+                    .None => 0,
+                }
+                let dw = match damage {
+                    .Some(d) => { if !resized { let end = (d.x + d.w).ceil().to_i32(); if end < width { end } else { width } - dx } else { width } },
+                    .None => width,
+                }
+                let dh = match damage {
+                    .Some(d) => { if !resized { let end = (d.y + d.h).ceil().to_i32(); if end < height { end } else { height } - dy } else { height } },
+                    .None => height,
+                }
+                if dw > 0 && dh > 0 {
+                    gl.Gl.active_texture(gl.TEXTURE0)
+                    gl.Gl.bind_texture(gl.TEXTURE_2D, tex.tex)
+                    gl.Gl.pixel_storei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1)
+                    if resized {
+                        gl.Gl.tex_image_2d_canvas(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas)
+                    } else {
+                        gl.Gl.pixel_storei(gl.UNPACK_SKIP_PIXELS, dx)
+                        gl.Gl.pixel_storei(gl.UNPACK_SKIP_ROWS, dy)
+                        gl.Gl.tex_sub_image_2d_canvas(gl.TEXTURE_2D, 0, dx, dy, gl.RGBA, gl.UNSIGNED_BYTE, canvas)
+                    }
+                    gl.Gl.pixel_storei(gl.UNPACK_SKIP_PIXELS, 0)
+                    gl.Gl.pixel_storei(gl.UNPACK_SKIP_ROWS, 0)
+                    gl.Gl.pixel_storei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0)
+                }
+                tex.w = width
+                tex.h = height
+                r.textures.insert(key.clone(), tex.clone())
+                return tex
+            }
+            GlRenderer.create_texture_from_canvas(mut r, key, canvas)
+        },
+        .None => GlRenderer.create_texture_from_canvas(mut r, key, canvas),
+    }
+}

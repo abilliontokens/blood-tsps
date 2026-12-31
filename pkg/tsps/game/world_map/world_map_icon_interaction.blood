@@ -1,0 +1,201 @@
+namespace game.world_map
+
+pub fn get_world_map_icon_key(icon: WorldMapRenderedIcon) -> str {
+    "${icon.element_id}:${icon.coord1}:${icon.coord2}"
+}
+
+/// True when a screen position is on the part of the world map that is drawn.
+pub fn is_in_world_map_viewport(viewport: Option<WorldMapViewport>, screen_x: i32, screen_y: i32) -> bool {
+    match viewport {
+        .Some(v) => screen_x >= v.x && screen_y >= v.y && screen_x < v.x + v.width && screen_y < v.y + v.height,
+        .None => false,
+    }
+}
+
+/// Icons under a screen position, topmost first. Icons cut off by the map's
+/// edges keep their full box, which lies under the panels around it.
+pub fn get_world_map_icons_at(controller: WorldMapController, screen_x: i32, screen_y: i32) -> Vec<WorldMapRenderedIcon> {
+    let hits: Vec<WorldMapRenderedIcon> = []
+    if !is_in_world_map_viewport(controller.world_map_viewport, screen_x, screen_y) { return hits }
+    let i = controller.rendered_world_map_icons.len()
+    while i > 0 {
+        i -= 1
+        let icon = controller.rendered_world_map_icons[i]
+        if screen_x >= icon.x0 && screen_x <= icon.x1 && screen_y >= icon.y0 && screen_y <= icon.y1 {
+            hits.push(icon)
+        }
+    }
+    hits
+}
+
+/// Loads a client script if it exists. The loader now also takes the whole
+/// app (for the quest-progress transform), so both it and the cache system
+/// are taken out of the app for the call and put back after.
+fn load_world_map_client_script(mut app: game.App, script_id: i32) -> Option<rs.cs2.Script> needs { host.Cache, host.Log } {
+    let cache = std.mem.replace(mut app.cache_system, rs.cache.CacheSystem.new([], .None))
+    let loader = game.cs2.ClientScriptLoader.new()
+    std.mem.swap(mut loader, mut app.client_scripts)
+    let result = loader.load_if_exists(cache, mut app, script_id)
+    app.cache_system = cache
+    std.mem.swap(mut loader, mut app.client_scripts)
+    game.cs2.ClientScriptLoader.release(move loader)
+    result
+}
+
+fn load_world_map_event_script_if_valid(mut app: game.App, script_id: i32) -> Option<rs.cs2.Script> needs { host.Cache, host.Log } {
+    let script = load_world_map_client_script(mut app, script_id)
+    match script {
+        .Some(s) => {
+            let seen: std.Set<i32> = std.Set.new()
+            if is_world_map_event_script(mut app, s, mut seen) { .Some(s) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+fn is_world_map_event_script(mut app: game.App, script: rs.cs2.Script, mut seen: std.Set<i32>) -> bool needs { host.Cache, host.Log } {
+    let script_id = script.id
+    if seen.contains(script_id) { return false }
+    seen.insert(script_id)
+    if script_id == WORLD_MAP_ELEMENT_TOOLTIP_CLEAR_SCRIPT_ID { return true }
+    let i: u64 = 0
+    while i < script.instructions.len() {
+        let opcode = script.instructions[i]
+        if opcode == rs.cs2.opcodes.WORLDMAP_ELEMENT || opcode == rs.cs2.opcodes.WORLDMAP_ELEMENTCOORD1 || opcode == rs.cs2.opcodes.WORLDMAP_ELEMENTCOORD {
+            return true
+        }
+        if opcode == rs.cs2.opcodes.INVOKE && i < script.int_operands.len() {
+            let sub_id = script.int_operands[i]
+            match load_world_map_client_script(mut app, sub_id) {
+                .Some(sub) => {
+                    if is_world_map_event_script(mut app, sub, mut seen) { return true }
+                },
+                .None => {},
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+@overflow(wrap)
+fn load_world_map_script(mut app: game.App, event_type: i32, element_id: i32, category_id: i32) -> Option<rs.cs2.Script> needs { host.Cache, host.Log } {
+    let element_script_id = (element_id << 8) + event_type
+    let category_script_id = ((-3 - category_id) << 8) + event_type
+    let fallback_script_id = event_type - 512
+    match load_world_map_event_script_if_valid(mut app, element_script_id) {
+        .Some(s) => return .Some(s),
+        .None => {},
+    }
+    match load_world_map_event_script_if_valid(mut app, category_script_id) {
+        .Some(s) => return .Some(s),
+        .None => {},
+    }
+    match load_world_map_event_script_if_valid(mut app, fallback_script_id) {
+        .Some(s) => return .Some(s),
+        .None => {},
+    }
+    match event_type {
+        15 | 17 => load_world_map_event_script_if_valid(mut app, WORLD_MAP_ELEMENT_TOOLTIP_SCRIPT_ID),
+        16 => load_world_map_event_script_if_valid(mut app, WORLD_MAP_ELEMENT_TOOLTIP_CLEAR_SCRIPT_ID),
+        _ => .None,
+    }
+}
+
+fn copy_world_map_event(event: Option<rs.map.WorldMapEventState>) -> Option<rs.map.WorldMapEventState> {
+    match event {
+        .Some(e) => .Some(rs.map.WorldMapEventState { element: e.element, coord1: e.coord1, coord2: e.coord2 }),
+        .None => .None,
+    }
+}
+
+/// Runs the map-element script event for an icon (15 enter, 16 leave,
+/// 17 over, 10..14 for ops 1..5) with the map's current event set, then
+/// restores it and invalidates the widgets.
+pub fn run_world_map_script_event(mut app: game.App, event_type: i32, icon: WorldMapRenderedIcon, int_args: [i32]) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let script = match load_world_map_script(mut app, event_type, icon.element_id, icon.category) {
+        .Some(s) => s,
+        .None => return,
+    }
+    let previous = copy_world_map_event(app.world_map_state.current_event)
+    app.world_map_state.set_current_event(.Some(rs.map.WorldMapEventState { element: icon.element_id, coord1: icon.coord1, coord2: icon.coord2 }))
+    let args: Vec<i32> = int_args.to_vec()
+    let no_obj_args: Vec<rs.cs2.Cs2Value> = []
+    let no_long_args: Vec<i64> = []
+    rs.cs2.run_cs2(mut app, move script, args.view_of(), no_obj_args.view_of(), no_long_args.view_of())
+    app.widget_manager.invalidate_all()
+    app.world_map_state.set_current_event(previous)
+}
+
+/// The menu-handler entry point (opcodes 1008-1012): runs ops 1..5 as
+/// script events 10..14 for the captured icon.
+pub fn run_world_map_menu_action(mut app: game.App, opcode: i32, element_id: i32, category: i32, coord1: i32, coord2: i32) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let icon = WorldMapRenderedIcon { element_id, category, coord1, coord2, x0: 0, y0: 0, x1: 0, y1: 0 }
+    let no_args: Vec<i32> = []
+    run_world_map_script_event(mut app, opcode - 998, icon, no_args.view_of())
+}
+
+pub fn update_world_map_icon_hover(mut app: game.App, screen_x: f64, screen_y: f64) needs { host.Cache, host.Log, host.Clock, host.Net, host.Random, host.Storage, host.Http, host.Jobs, host.Audio, host.Dom, gl.Gl, host.Timer } {
+    let x = js.to_int32(screen_x)
+    let y = js.to_int32(screen_y)
+    let hits = get_world_map_icons_at(app.world_map, x, y)
+    let mouse_args: Vec<i32> = []
+    mouse_args.push(x)
+    mouse_args.push(y)
+    let next: std.OrderedMap<str, WorldMapRenderedIcon> = std.OrderedMap.new()
+    for icon in hits {
+        let key = get_world_map_icon_key(icon)
+        let was_hovered = app.world_map.hovered_world_map_icons.contains(key.clone())
+        next.insert(move key, icon)
+        run_world_map_script_event(mut app, if was_hovered { 17 } else { 15 }, icon, mouse_args.view_of())
+    }
+    let old_entries = app.world_map.hovered_world_map_icons.entries()
+    for entry in old_entries {
+        let (key, icon) = entry
+        if !next.contains(key.clone()) {
+            run_world_map_script_event(mut app, 16, icon, mouse_args.view_of())
+        }
+    }
+    app.world_map.hovered_world_map_icons = next
+}
+
+pub fn get_world_map_menu_entries_at(mut app: game.App, screen_x: f64, screen_y: f64) -> Vec<ui.menu.SimpleMenuEntry> needs { host.Cache, host.Log, host.Clock } {
+    let icons = get_world_map_icons_at(app.world_map, js.to_int32(screen_x), js.to_int32(screen_y))
+    let opcodes: [ui.menu.MenuOpcode; 5] = [ui.menu.MenuOpcode.WorldMap1, ui.menu.MenuOpcode.WorldMap2, ui.menu.MenuOpcode.WorldMap3, ui.menu.MenuOpcode.WorldMap4, ui.menu.MenuOpcode.WorldMap5]
+    for icon in icons {
+        let info = load_map_element_info(mut app, icon.element_id)
+        let entries: Vec<ui.menu.SimpleMenuEntry> = []
+        let i: u64 = 0
+        while i < 5u64 {
+            let option = match info.ops.get_cloned(i) {
+                .Some(.Some(text)) => text.trim().clone(),
+                _ => "".clone(),
+            }
+            if !option.is_empty() {
+                let opcode = opcodes[i]
+                let entry = ui.menu.SimpleMenuEntry { option }
+                entry.target = .Some(match info.target_name.clone() { .Some(t) => t, .None => "".clone() })
+                entry.handler = .WorldMap { opcode: ui.menu.MenuOpcode.value(opcode), element_id: icon.element_id, category: icon.category, coord1: icon.coord1, coord2: icon.coord2 }
+                entry.opcode = .Some(ui.menu.MenuOpcode.value(opcode))
+                entry.target_id = .Some(icon.element_id)
+                entry.map_x = .Some(icon.coord1)
+                entry.map_y = .Some(icon.coord2)
+                entry.param0 = .Some(icon.category)
+                entries.push(move entry)
+            }
+            i += 1
+        }
+        if !entries.is_empty() {
+            let cancel = ui.menu.SimpleMenuEntry { option: "Cancel".clone() }
+            cancel.opcode = .Some(ui.menu.MenuOpcode.value(ui.menu.MenuOpcode.Cancel))
+            entries.push(move cancel)
+            return entries
+        }
+    }
+    []
+}
+
+pub fn clear_world_map_render_caches(mut controller: WorldMapController) {
+    controller.rendered_world_map_icons = []
+    controller.hovered_world_map_icons.clear()
+}

@@ -1,0 +1,626 @@
+namespace game.data.ground
+
+// Ground item stacks by tile, with OSRS pile ordering: a new item joins the
+// back of its tile's pile, and after every change to the tile the most
+// valuable item moves to the front. Mutations (spawn/despawn/quantity) are
+// queued and drained by the renderer instead of firing listeners.
+//
+// Item metadata (name/prices) comes from a per-item cache the caller fills
+// (set_metadata); the original's resolver closure cannot be stored in
+// Blood. Missing items use the default "Item <id>" metadata.
+
+/// A ground item's tile.
+@derive(Copy, Eq, Show)
+pub struct GroundItemTile {
+    pub x: i32
+    pub y: i32
+    pub level: i32
+}
+
+/// Native OBJ operation index (zero-based) enabled on a stack.
+pub fn is_ground_item_operation_enabled(enabled_ops: i32, index: i32) -> bool {
+    index >= 0 && index < 5 && ((enabled_ops & js.shl(1, index)) != 0)
+}
+
+/// One ground-item stack as the client keeps it (server fields plus the
+/// resolved item metadata).
+pub struct ClientGroundItemStack {
+    pub id: i32
+    pub item_id: i32
+    pub enabled_ops: i32
+    pub quantity: i32
+    pub tile: GroundItemTile
+    pub created_tick: Option<i32>
+    pub private_until_tick: Option<i32>
+    pub expires_tick: Option<i32>
+    pub owner_id: Option<i32>
+    pub is_private: bool
+    pub ownership: i32
+    pub name: str
+    pub ge_price: i32
+    pub ha_price: i32
+    pub tradeable: bool
+    /// Mesh input only: its place in the drawn pile, 0 at the bottom.
+    pub pile_layer: Option<i32> = .None
+}
+
+/// Item definition metadata used for names, prices and pile ordering.
+pub struct GroundItemMetadata {
+    pub name: str
+    pub ge_price: i32 = 0
+    pub ha_price: i32 = 0
+    pub tradeable: bool = false
+    pub cost: Option<i32> = .None
+    pub stackable: bool = false
+}
+
+/// One labelled ground item for overlay drawing.
+pub struct GroundItemOverlayEntry {
+    pub tile_x: i32
+    pub tile_y: i32
+    pub level: i32
+    pub label: str
+    pub color: Option<i32> = .None
+    pub timer_label: Option<str> = .None
+    pub timer_color: Option<i32> = .None
+    pub line: Option<i32> = .None
+    pub height_offset_tiles: Option<i32> = .None
+}
+
+/// What changed about a ground item stack.
+@derive(Copy, Eq, Show)
+pub enum GroundItemMutationKind {
+    Spawn,
+    Despawn,
+    Quantity,
+}
+
+/// One queued ground-item mutation for the renderer to drain.
+pub struct GroundItemMutation {
+    pub kind: GroundItemMutationKind
+    pub stack: ClientGroundItemStack
+    pub old_quantity: Option<i32> = .None
+}
+
+/// All ground item stacks, grouped by tile and by id, with per-tile piles.
+pub struct GroundItemStore {
+    pub stacks_by_tile: std.OrderedMap<str, Vec<ClientGroundItemStack>> = std.OrderedMap.new()
+    pub stacks_by_id: std.OrderedMap<i32, ClientGroundItemStack> = std.OrderedMap.new()
+    /// Each tile's pile as OSRS keeps it (stack ids, front first).
+    pub piles_by_tile: std.OrderedMap<str, Vec<i32>> = std.OrderedMap.new()
+    pub metadata: std.Map<i32, GroundItemMetadata> = std.Map.new()
+    pub version: i32 = 0
+    pub pending_mutations: Vec<GroundItemMutation> = []
+}
+
+pub fn GroundItemStore.new() -> GroundItemStore {
+    GroundItemStore {}
+}
+
+/// Record one item's metadata (replaces the original's resolver closure).
+pub fn GroundItemStore.set_metadata(mut store: GroundItemStore, item_id: i32, move metadata: GroundItemMetadata) {
+    store.metadata.insert(item_id, move metadata)
+}
+
+/// Set one item's display name, keeping any other metadata.
+pub fn GroundItemStore.set_name(mut store: GroundItemStore, item_id: i32, move name: str) {
+    let current = match store.metadata.get_cloned(item_id) {
+        .Some(m) => m,
+        .None => GroundItemMetadata { name: "Item ${item_id}", ge_price: 0, ha_price: 0, tradeable: false, cost: .None, stackable: false },
+    }
+    store.metadata.insert(
+        item_id,
+        GroundItemMetadata {
+            name,
+            ge_price: current.ge_price,
+            ha_price: current.ha_price,
+            tradeable: current.tradeable,
+            cost: current.cost,
+            stackable: current.stackable,
+        },
+    )
+}
+
+/// Apply a ground-items payload (None clears everything, as an absent
+/// payload did in the original).
+pub fn GroundItemStore.update(mut store: GroundItemStore, payload: Option<network.packet.GroundItemsPayload>) {
+    match payload {
+        .None => {
+            clear_entries(mut store)
+            notify(mut store)
+        }
+        .Some(.Snapshot { serial: _, stacks: stacks }) => {
+            clear_entries(mut store)
+            for stack in stacks.view_of() {
+                match normalize_stack(store, stack.clone()) {
+                    .Some(entry) => {
+                        upsert_entry(mut store, move entry)
+                    }
+                    .None => {}
+                }
+            }
+            notify(mut store)
+        }
+        .Some(.Delta { serial: _, upserts: upserts, removes: removes }) => {
+            for stack_id in removes.view_of() {
+                match store.stacks_by_id.get_cloned(stack_id) {
+                    .Some(existing) => {
+                        remove_entry(mut store, existing.clone())
+                        store.stacks_by_id.remove(stack_id)
+                        let pile_key = tile_key(existing.tile.x, existing.tile.y, existing.tile.level)
+                        remove_from_pile(mut store, pile_key.clone(), stack_id)
+                        promote_most_valuable(mut store, pile_key)
+                        emit_mutation(
+                            mut store,
+                            GroundItemMutation {
+                                kind: .Despawn,
+                                stack: existing,
+                                old_quantity: .None,
+                            },
+                        )
+                    }
+                    .None => {}
+                }
+            }
+            for stack in upserts.view_of() {
+                match normalize_stack(store, stack.clone()) {
+                    .Some(entry) => {
+                        upsert_entry(mut store, move entry)
+                    }
+                    .None => {}
+                }
+            }
+            notify(mut store)
+        }
+    }
+}
+
+/// Clear all ground items (disconnect/logout).
+pub fn GroundItemStore.clear(mut store: GroundItemStore) {
+    clear_entries(mut store)
+    notify(mut store)
+}
+
+/// The store version, bumped on every accepted update.
+pub fn GroundItemStore.get_version(store: GroundItemStore) -> i32 {
+    store.version
+}
+
+/// Drain the queued mutations since the last drain, in emission order.
+pub fn GroundItemStore.drain_mutations(mut store: GroundItemStore) -> Vec<GroundItemMutation> {
+    let drained = store.pending_mutations.clone()
+    store.pending_mutations = []
+    drained
+}
+
+/// The tile's stacks in insertion order.
+pub fn GroundItemStore.get_stacks_at(store: GroundItemStore, tile_x: i32, tile_y: i32, level: i32) -> Vec<ClientGroundItemStack> {
+    match store.stacks_by_tile.get_cloned(tile_key(tile_x, tile_y, level)) {
+        .Some(list) => list,
+        .None => [],
+    }
+}
+
+/// The tile's stacks in right-click menu order, top first: the most
+/// valuable, then the rest from oldest to newest.
+pub fn GroundItemStore.get_pile_at(store: GroundItemStore, tile_x: i32, tile_y: i32, level: i32) -> Vec<ClientGroundItemStack> {
+    let result: Vec<ClientGroundItemStack> = []
+    match store.piles_by_tile.get_cloned(tile_key(tile_x, tile_y, level)) {
+        .Some(pile) => {
+            for id in pile.view_of() {
+                match store.stacks_by_id.get_cloned(id) {
+                    .Some(entry) => {
+                        result.push(entry)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    result
+}
+
+/// One stack by id.
+pub fn GroundItemStore.get_stack_by_id(store: GroundItemStore, stack_id: i32) -> Option<ClientGroundItemStack> {
+    store.stacks_by_id.get_cloned(stack_id)
+}
+
+/// How many ground item stacks there are.
+pub fn GroundItemStore.stack_count(store: GroundItemStore) -> i32 {
+    store.get_all_stacks().len().to_i32()
+}
+
+/// Every stack, grouped by tile in insertion order.
+pub fn GroundItemStore.get_all_stacks(store: GroundItemStore) -> Vec<ClientGroundItemStack> {
+    let result: Vec<ClientGroundItemStack> = []
+    for list in store.stacks_by_tile.values() {
+        for stack in list.view_of() {
+            result.push(stack.clone())
+        }
+    }
+    result
+}
+
+/// What is drawn of every pile, bottom first. Native shows at most three
+/// items of a tile: the most valuable on top, and under it the first two of
+/// other kinds.
+pub fn GroundItemStore.get_drawn_stacks(store: GroundItemStore) -> Vec<ClientGroundItemStack> {
+    let result: Vec<ClientGroundItemStack> = []
+    for pile in store.piles_by_tile.values() {
+        let drawn: Vec<ClientGroundItemStack> = []
+        for id in pile.view_of() {
+            match store.stacks_by_id.get_cloned(id) {
+                .Some(stack) => {
+                    let duplicate = false
+                    for other in drawn.view_of() {
+                        if other.item_id == stack.item_id {
+                            duplicate = true
+                        }
+                    }
+                    if !duplicate {
+                        drawn.push(stack.clone())
+                        if drawn.len() == 3 {
+                            break
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !drawn.is_empty() {
+            // Bottom first: the under-items in order, then the top item.
+            let layer: i32 = 0
+            let i: u64 = 1
+            while i < drawn.len() {
+                let under = drawn[i]
+                result.push(with_pile_layer(under.clone(), layer))
+                layer += 1
+                i += 1
+            }
+            result.push(with_pile_layer(drawn[0].clone(), layer))
+        }
+    }
+    result
+}
+
+/// Stacks within Chebyshev `radius` tiles of a centre on one level.
+pub fn GroundItemStore.get_stacks_in_radius(
+    store: GroundItemStore,
+    center_x: i32,
+    center_y: i32,
+    level: i32,
+    radius: i32 = 12,
+    max_entries: i32 = 512,
+) -> Vec<ClientGroundItemStack> {
+    let radius = std.num.max(1, radius)
+    let max_entries = std.num.max(1, max_entries)
+    let result: Vec<ClientGroundItemStack> = []
+    for (_, stacks) in store.stacks_by_tile.entries() {
+        if stacks.is_empty() {
+            continue
+        }
+        let tile = stacks[0].tile
+        if tile.level != level {
+            continue
+        }
+        let dx = tile.x - center_x
+        let dy = tile.y - center_y
+        let chebyshev = std.num.max(if dx < 0 { -dx } else { dx }, if dy < 0 { -dy } else { dy })
+        if chebyshev > radius {
+            continue
+        }
+        for stack in stacks.view_of() {
+            result.push(stack.clone())
+            if result.len().to_i32() >= max_entries {
+                return result
+            }
+        }
+    }
+    result
+}
+
+/// Overlay labels for nearby ground items (deduplicated by stack id).
+pub fn GroundItemStore.get_overlay_entries(
+    store: GroundItemStore,
+    center_x: i32,
+    center_y: i32,
+    level: i32,
+    radius: i32 = 12,
+    max_entries: i32 = 40,
+) -> Vec<GroundItemOverlayEntry> {
+    let radius = std.num.max(1, radius)
+    let max_entries = std.num.max(1, max_entries)
+    let entries: Vec<GroundItemOverlayEntry> = []
+    let visited: std.Set<i32> = std.Set.new()
+    for (_, stacks) in store.stacks_by_tile.entries() {
+        if stacks.is_empty() {
+            continue
+        }
+        let tile = stacks[0].tile
+        if tile.level != level {
+            continue
+        }
+        let dx = tile.x - center_x
+        let dy = tile.y - center_y
+        let chebyshev = std.num.max(if dx < 0 { -dx } else { dx }, if dy < 0 { -dy } else { dy })
+        if chebyshev > radius {
+            continue
+        }
+        for stack in stacks.view_of() {
+            if visited.contains(stack.id) {
+                continue
+            }
+            visited.insert(stack.id)
+            let label = if stack.quantity > 1 {
+                "${stack.name} (${stack.quantity})"
+            } else {
+                stack.name.clone()
+            }
+            entries.push(GroundItemOverlayEntry {
+                tile_x: tile.x,
+                tile_y: tile.y,
+                level: tile.level,
+                label,
+                color: .None,
+                timer_label: .None,
+                timer_color: .None,
+                line: .None,
+                height_offset_tiles: .None,
+            })
+            if entries.len().to_i32() >= max_entries {
+                return entries
+            }
+        }
+    }
+    entries
+}
+
+fn with_pile_layer(stack: ClientGroundItemStack, layer: i32) -> ClientGroundItemStack {
+    let layered = stack.clone()
+    layered.pile_layer = .Some(layer)
+    layered
+}
+
+fn tile_key(x: i32, y: i32, level: i32) -> str {
+    "${level}|${x}|${y}"
+}
+
+@overflow(wrap)
+fn notify(mut store: GroundItemStore) {
+    store.version += 1
+}
+
+fn emit_mutation(mut store: GroundItemStore, move mutation: GroundItemMutation) {
+    store.pending_mutations.push(move mutation)
+}
+
+fn clear_entries(mut store: GroundItemStore) {
+    let stacks = store.stacks_by_id.values()
+    for stack in stacks {
+        emit_mutation(mut store, GroundItemMutation { kind: .Despawn, stack: stack.clone(), old_quantity: .None })
+    }
+    store.stacks_by_tile.clear()
+    store.stacks_by_id.clear()
+    store.piles_by_tile.clear()
+}
+
+fn metadata_for(store: GroundItemStore, item_id: i32) -> GroundItemMetadata {
+    match store.metadata.get_cloned(item_id) {
+        .Some(m) => m,
+        .None => GroundItemMetadata {
+            name: "Item ${item_id}",
+            ge_price: 0,
+            ha_price: 0,
+            tradeable: false,
+            cost: .None,
+            stackable: false,
+        },
+    }
+}
+
+fn pile_value(store: GroundItemStore, stack: ClientGroundItemStack) -> i64 {
+    let metadata = metadata_for(store, stack.item_id)
+    let cost = match metadata.cost {
+        .Some(c) => c.to_i64(),
+        .None => metadata.ge_price.to_i64(),
+    }
+    if !metadata.stackable {
+        return cost
+    }
+    let quantity = stack.quantity
+    cost * (if quantity < 2147483647 { quantity.to_i64() + 1 } else { quantity.to_i64() })
+}
+
+fn promote_most_valuable(mut store: GroundItemStore, key: str) {
+    let pile = match store.piles_by_tile.get_cloned(key.clone()) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let best: i32 = -1
+    let best_value: i64 = -99999999
+    let i: u64 = 0
+    while i < pile.len() {
+        match store.stacks_by_id.get_cloned(pile[i]) {
+            .Some(stack) => {
+                let value = pile_value(store, stack.clone())
+                if value > best_value {
+                    best_value = value
+                    best = i.to_i32()
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    if best > 0 {
+        let promoted = pile[best.to_u64()]
+        let reordered: Vec<i32> = [promoted]
+        let n: u64 = 0
+        while n < pile.len() {
+            if n != best.to_u64() {
+                reordered.push(pile[n])
+            }
+            n += 1
+        }
+        store.piles_by_tile.insert(key.clone(), move reordered)
+    }
+}
+
+fn remove_from_pile(mut store: GroundItemStore, key: str, stack_id: i32) {
+    let pile = match store.piles_by_tile.get_cloned(key.clone()) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let kept: Vec<i32> = []
+    let removed = false
+    for id in pile.view_of() {
+        if id == stack_id && !removed {
+            removed = true
+        } else {
+            kept.push(id)
+        }
+    }
+    if kept.is_empty() {
+        let _ = store.piles_by_tile.remove(key)
+    } else {
+        store.piles_by_tile.insert(key.clone(), move kept)
+    }
+}
+
+fn normalize_stack(store: GroundItemStore, stack: network.packet.GroundItemStack) -> Option<ClientGroundItemStack> {
+    if !(stack.id > 0) || !(stack.item_id >= 0) {
+        return .None
+    }
+    let metadata = metadata_for(store, stack.item_id)
+    let name = if !metadata.name.is_empty() {
+        metadata.name
+    } else {
+        "Item ${stack.item_id}"
+    }
+    .Some(ClientGroundItemStack {
+        id: stack.id,
+        item_id: stack.item_id,
+        enabled_ops: stack.enabled_ops & 31,
+        quantity: std.num.max(1, stack.quantity),
+        tile: GroundItemTile { x: stack.tile.x, y: stack.tile.y, level: stack.level },
+        created_tick: match stack.created_tick {
+            .Some(v) => {
+                if v >= 0 { .Some(v) } else { .None }
+            }
+            .None => .None,
+        },
+        private_until_tick: match stack.private_until_tick {
+            .Some(v) => {
+                if v > 0 { .Some(v) } else { .None }
+            }
+            .None => .None,
+        },
+        expires_tick: match stack.expires_tick {
+            .Some(v) => {
+                if v > 0 { .Some(v) } else { .None }
+            }
+            .None => .None,
+        },
+        owner_id: match stack.owner_id {
+            .Some(v) => {
+                if v >= 0 { .Some(v) } else { .None }
+            }
+            .None => .None,
+        },
+        is_private: stack.is_private,
+        ownership: if stack.ownership >= 0 && stack.ownership <= 3 { stack.ownership } else { 0 },
+        name,
+        ge_price: std.num.max(0, metadata.ge_price),
+        ha_price: std.num.max(0, metadata.ha_price),
+        tradeable: metadata.tradeable,
+        pile_layer: .None,
+    })
+}
+
+fn remove_entry(mut store: GroundItemStore, entry: ClientGroundItemStack) {
+    let key = tile_key(entry.tile.x, entry.tile.y, entry.tile.level)
+    let list = match store.stacks_by_tile.get_cloned(key.clone()) {
+        .Some(l) => l,
+        .None => return,
+    }
+    let kept: Vec<ClientGroundItemStack> = []
+    for stack in list.view_of() {
+        if stack.id != entry.id {
+            kept.push(stack.clone())
+        }
+    }
+    if kept.is_empty() {
+        let _ = store.stacks_by_tile.remove(key)
+    } else {
+        store.stacks_by_tile.insert(key, move kept)
+    }
+}
+
+fn upsert_entry(mut store: GroundItemStore, move entry: ClientGroundItemStack) {
+    let existing = store.stacks_by_id.get_cloned(entry.id)
+    match existing.clone() {
+        .Some(old) => {
+            remove_entry(mut store, old)
+        }
+        .None => {}
+    }
+    let key = tile_key(entry.tile.x, entry.tile.y, entry.tile.level)
+    match store.stacks_by_tile.get_cloned(key.clone()) {
+        .Some(list) => {
+            list.push(entry.clone())
+            store.stacks_by_tile.insert(key.clone(), move list)
+        }
+        .None => {
+            store.stacks_by_tile.insert(key.clone(), [entry.clone()])
+        }
+    }
+    store.stacks_by_id.insert(entry.id, entry.clone())
+    let old_key: Option<str> = match existing.clone() {
+        .Some(old) => .Some(tile_key(old.tile.x, old.tile.y, old.tile.level)),
+        .None => .None,
+    }
+    let moved_tile = match old_key.clone() {
+        .Some(k) => k != key,
+        .None => true,
+    }
+    if moved_tile {
+        match old_key.clone() {
+            .Some(old) => {
+                remove_from_pile(mut store, old.clone(), entry.id)
+                promote_most_valuable(mut store, old)
+            }
+            .None => {}
+        }
+        match store.piles_by_tile.get_cloned(key.clone()) {
+            .Some(pile) => {
+                pile.push(entry.id)
+                store.piles_by_tile.insert(key.clone(), move pile)
+            }
+            .None => {
+                store.piles_by_tile.insert(key.clone(), [entry.id])
+            }
+        }
+    }
+    promote_most_valuable(mut store, key.clone())
+    match existing {
+        .None => {
+            emit_mutation(mut store, GroundItemMutation { kind: .Spawn, stack: entry, old_quantity: .None })
+        }
+        .Some(old) => {
+            if old.item_id != entry.item_id
+                || old.tile.x != entry.tile.x
+                || old.tile.y != entry.tile.y
+                || old.tile.level != entry.tile.level
+            {
+                emit_mutation(mut store, GroundItemMutation { kind: .Despawn, stack: old, old_quantity: .None })
+                emit_mutation(mut store, GroundItemMutation { kind: .Spawn, stack: entry, old_quantity: .None })
+            } else if old.quantity != entry.quantity {
+                emit_mutation(
+                    mut store,
+                    GroundItemMutation { kind: .Quantity, stack: entry, old_quantity: .Some(old.quantity) },
+                )
+            }
+        }
+    }
+}

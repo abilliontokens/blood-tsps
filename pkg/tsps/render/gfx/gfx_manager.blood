@@ -1,0 +1,965 @@
+// Tracks actor-attached and tile spot animations and exposes per-map
+// instance queries for the renderer (`render/gfx/GfxManager.ts`). The
+// original reached the client state, the frame cache and the clocks
+// through its renderer; here those arrive as parameters (`mut app` for
+// the client state, `mut cache` for frame durations, and the current
+// client cycle / wall-clock ms at each call), because the renderer owns
+// this manager in the original and a struct cannot own its owner.
+namespace render.gfx
+
+/// How far a graphic played on a tile is drawn above it, in model units
+/// (a tile is 128). Tile graphics are painted after the floor's flat
+/// decorations, so a falling rock's shadow always shows on top of them.
+pub const TILE_GFX_LIFT_UNITS: i32 = 8
+
+/// How long a chained tile graphic outlives its end waiting for the next (ms).
+const CHAIN_GRACE_MS: f64 = 150.0
+
+/// The same graphic sent within this of the last one on its tile continues it (ms).
+const CHAIN_WINDOW_MS: f64 = 800.0
+
+/// Server tick length in ms, mirroring
+/// `network/serverConnection/constants.ts` (`DEFAULT_SERVER_TICK_MS`):
+/// only graphics spanning a tick chain across sends.
+const DEFAULT_SERVER_TICK_MS: i32 = 600
+
+/// Which kind of actor a graphic is attached to ("player" | "npc").
+@derive(Copy, Eq, Show)
+pub enum GfxActorKind {
+    Player,
+    Npc
+}
+
+pub fn GfxActorKind.value(k: GfxActorKind) -> str {
+    match k {
+        .Player => "player",
+        .Npc => "npc",
+    }
+}
+
+pub fn GfxActorKind.from_value(s: str) -> Option<GfxActorKind> {
+    match s {
+        "player" => .Some(.Player),
+        "npc" => .Some(.Npc),
+        _ => .None,
+    }
+}
+
+/// Where a graphic sits relative to its actor ("ground" | "offset").
+@derive(Copy, Eq, Show)
+pub enum GfxAnchor {
+    Ground,
+    Offset
+}
+
+pub fn GfxAnchor.value(a: GfxAnchor) -> str {
+    match a {
+        .Ground => "ground",
+        .Offset => "offset",
+    }
+}
+
+pub fn GfxAnchor.from_value(s: str) -> Option<GfxAnchor> {
+    match s {
+        "ground" => .Some(.Ground),
+        "offset" => .Some(.Offset),
+        _ => .None,
+    }
+}
+
+/// The tile a world graphic plays on, and its map binding once a draw pass
+/// has placed it (`map_id`/`slot` are written by the draw pass through
+/// `GfxManager.set_world_binding`).
+pub struct GfxWorldPlacement {
+    pub tile_x: i32,
+    pub tile_y: i32,
+    pub level: i32,
+    pub height_offset_tiles: Option<f64> = .None,
+    pub map_id: Option<i32> = .None,
+    pub slot: Option<i32> = .None
+}
+
+/// One playing graphic (`GfxInstance`).
+pub struct GfxInstance {
+    pub id: i32,
+    pub spot_id: i32,
+    pub playback_speed: Option<f64> = .None,
+    pub hue_shift: Option<f64> = .None,
+    pub repeat_visual: bool = false,
+    pub source_duration_ms: Option<f64> = .None,
+    pub visual_token: Option<str> = .None,
+    /// OSRS spot animation slot (0..255); newer instances replace older
+    /// ones for the same anchor and slot.
+    pub slot: Option<i32> = .None,
+    pub attach_player_server_id: Option<i32> = .None,
+    pub attach_npc_server_id: Option<i32> = .None,
+    pub anchor: GfxAnchor = .Ground,
+    pub y_offset_tiles: Option<f64> = .None,
+    pub loop_: bool = false,
+    /// Client cycle when scheduled to start.
+    pub start_cycle: i32 = 0,
+    /// Wall-clock playback start (ms), set when the start-cycle gate passes.
+    pub start_time_ms: Option<f64> = .None,
+    pub duration_ms: Option<f64> = .None,
+    pub end_time_ms: Option<f64> = .None,
+    /// Last frame its frame-sounds were dispatched for.
+    pub last_sound_frame: Option<i32> = .None,
+    pub world: Option<GfxWorldPlacement> = .None,
+    /// A tile graphic sent again on its tile each tick: it keeps playing a
+    /// moment past its end, until the next one starts.
+    pub chained: bool = false,
+    pub grace_until_ms: Option<f64> = .None,
+    /// Tile and graphic of a tile graphic, the key it chains by.
+    pub chain_key: Option<str> = .None
+}
+
+/// A server-sent actor visual clip (`playVisual`'s clip in the original).
+pub struct VisualClip {
+    pub id: i32,
+    pub speed: f64,
+    pub duration_ms: f64,
+    pub loop_: bool,
+    pub height: f64,
+    pub hue_shift: Option<f64> = .None,
+    pub delay_ms: f64 = 0.0
+}
+
+/// An attached graphic instance with the map slot of its actor.
+pub struct AttachedPlayerEntry {
+    pub inst: GfxInstance,
+    pub pid: i32,
+    pub slot: i32
+}
+
+/// An attached graphic instance with the map slot of its NPC.
+pub struct AttachedNpcEntry {
+    pub inst: GfxInstance,
+    pub ecs_id: i32,
+    pub slot: i32
+}
+
+/// A world graphic instance with its map slot.
+pub struct WorldGfxEntry {
+    pub inst: GfxInstance,
+    pub slot: i32
+}
+
+/// The frame and cycles into it `getActorFrame` reports.
+pub struct ActorFrame {
+    pub frame: i32,
+    pub cycle: i32
+}
+
+/// Native sequence age; extended non-looping clips hold the final frame.
+pub fn graphic_age_ms(instance: GfxInstance, now: f64) -> f64 {
+    let start = instance.start_time_ms ?? now
+    let speed = instance.playback_speed ?? 1.0
+    let age = if now - start > 0.0 { now - start } else { 0.0 } * speed
+    if instance.visual_token.is_some() && !instance.repeat_visual {
+        let cap = instance.source_duration_ms ?? 1000.0
+        let cap = if cap > 1.0 { cap - 1.0 } else { 0.0 }
+        if age < cap { age } else { cap }
+    } else {
+        age
+    }
+}
+
+/// The graphic manager: every live instance by id, plus per-actor indexes
+/// (actor server id -> instance ids, in spawn order, as the original's
+/// insertion-ordered sets held them).
+pub struct GfxManager {
+    priv next_id: i32 = 1,
+    priv instances: std.OrderedMap<i32, GfxInstance> = std.OrderedMap.new(),
+    priv actor_player: std.Map<i32, Vec<i32>> = std.Map.new(),
+    priv actor_npc: std.Map<i32, Vec<i32>> = std.Map.new(),
+    /// When each graphic was last sent on each tile (chain key).
+    priv last_tile_spawn_ms: std.Map<str, f64> = std.Map.new(),
+    /// The chained tile graphic outliving its end on each chain key.
+    priv grace_by_chain_key: std.Map<str, i32> = std.Map.new()
+}
+
+pub fn GfxManager.new() -> GfxManager {
+    GfxManager {}
+}
+
+/// Every live instance, in spawn order.
+pub fn GfxManager.active_instances(m: GfxManager) -> Vec<GfxInstance> {
+    m.instances.values()
+}
+
+/// The stored instance for `id`, if it is still live.
+pub fn GfxManager.get_instance(m: GfxManager, id: i32) -> Option<GfxInstance> {
+    match m.instances.get_view(id) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Stores `inst` under its id (spawn order kept when it replaces itself).
+pub fn GfxManager.set_instance(mut m: GfxManager, move inst: GfxInstance) {
+    m.instances.insert(inst.id, move inst)
+}
+
+fn actor_index_add(mut index: std.Map<i32, Vec<i32>>, server_id: i32, id: i32) {
+    match index.get_view(server_id) {
+        .Some(ids) => {
+            let ids = ids.to_owned()
+            ids.push(id)
+            index.insert(server_id, move ids)
+        },
+        .None => {
+            let ids: Vec<i32> = [id]
+            index.insert(server_id, move ids)
+        },
+    }
+}
+
+fn actor_index_remove(mut index: std.Map<i32, Vec<i32>>, server_id: i32, id: i32) {
+    match index.get_view(server_id) {
+        .Some(ids) => {
+            let kept: Vec<i32> = []
+            for x in ids.view_of() {
+                if x != id {
+                    kept.push(x)
+                }
+            }
+            if kept.is_empty() {
+                let _ = index.remove(server_id)
+            } else {
+                index.insert(server_id, move kept)
+            }
+        },
+        .None => {}
+    }
+}
+
+fn actor_index_ids(index: std.Map<i32, Vec<i32>>, server_id: i32) -> Vec<i32> {
+    match index.get_view(server_id) {
+        .Some(ids) => ids.to_owned(),
+        .None => [],
+    }
+}
+
+fn add_instance(mut m: GfxManager, move inst: GfxInstance) {
+    let id = inst.id
+    match inst.attach_player_server_id {
+        .Some(server_id) => actor_index_add(mut m.actor_player, server_id, id),
+        .None => {}
+    }
+    match inst.attach_npc_server_id {
+        .Some(server_id) => actor_index_add(mut m.actor_npc, server_id, id),
+        .None => {}
+    }
+    m.instances.insert(id, move inst)
+}
+
+/// Removes an instance and announces the actor's resulting slot-zero
+/// graphic (`notifyActorGraphic` in the original).
+pub fn GfxManager.remove_instance(mut m: GfxManager, mut app: game.App, id: i32) {
+    let inst = match m.get_instance(id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let _ = m.instances.remove(id)
+    match inst.chain_key.clone() {
+        .Some(key) => {
+            if m.grace_by_chain_key.get_cloned_str(key.clone()) == .Some(id) {
+                let _ = m.grace_by_chain_key.remove(key)
+            }
+        },
+        .None => {}
+    }
+    match inst.attach_player_server_id {
+        .Some(server_id) => actor_index_remove(mut m.actor_player, server_id, id),
+        .None => {}
+    }
+    match inst.attach_npc_server_id {
+        .Some(server_id) => actor_index_remove(mut m.actor_npc, server_id, id),
+        .None => {}
+    }
+    match inst.attach_player_server_id {
+        .Some(server_id) => app.notify_actor_graphic("player", server_id, m.get_actor_graphic(.Player, server_id)),
+        .None => {}
+    }
+    match inst.attach_npc_server_id {
+        .Some(server_id) => app.notify_actor_graphic("npc", server_id, m.get_actor_graphic(.Npc, server_id)),
+        .None => {}
+    }
+}
+
+/// Ends the instance with this id, if live.
+pub fn GfxManager.kill(mut m: GfxManager, mut app: game.App, id: i32) {
+    m.remove_instance(mut app, id)
+}
+
+/// Removes every visual of one server-sent token (`clearVisualToken`).
+pub fn GfxManager.clear_visual_token(mut m: GfxManager, mut app: game.App, token: str) {
+    let ids: Vec<i32> = []
+    for (id, inst) in m.instances.entries() {
+        if inst.visual_token.clone() == .Some(token.clone()) {
+            ids.push(id)
+        }
+    }
+    for id in ids.view_of() {
+        m.remove_instance(mut app, id)
+    }
+}
+
+fn duration_for_spawn(mut app: game.App, mut cache: GfxCache, spot_id: i32) -> Option<f64> needs { host.Cache, host.Log, host.Clock } {
+    match cache.get_duration_ticks(mut app, spot_id) {
+        .Some(ticks) => {
+            if ticks > 0 {
+                return .Some(ticks.to_f64() * 20.0)
+            }
+        },
+        .None => {}
+    }
+    let fc = cache.get_frame_count(mut app, spot_id)
+    if fc > 0 {
+        let ms = fc.to_f64() * 20.0
+        .Some(if ms > 20.0 { ms } else { 20.0 })
+    } else {
+        .None
+    }
+}
+
+fn spawn_attached(
+    mut m: GfxManager,
+    mut app: game.App,
+    mut cache: GfxCache,
+    kind: GfxActorKind,
+    spot_id: i32,
+    server_id: i32,
+    anchor: GfxAnchor,
+    y_offset_tiles: Option<f64>,
+    loop_: bool,
+    start_cycle_arg: Option<i32>,
+    slot_arg: Option<i32>,
+    now_cycle: i32,
+) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let slot: Option<i32> = match slot_arg {
+        .Some(s) => .Some(s & 0xff),
+        .None => .None,
+    }
+    if slot.is_some() {
+        let ids = m.get_actor_instances(kind, server_id)
+        for inst in ids.view_of() {
+            if inst.slot == slot {
+                m.remove_instance(mut app, inst.id)
+            }
+        }
+    }
+    let id = m.next_id
+    m.next_id += 1
+    let duration_ms = duration_for_spawn(mut app, mut cache, spot_id)
+    let start_cycle = match start_cycle_arg {
+        .Some(c) => c,
+        .None => now_cycle,
+    }
+    let inst = GfxInstance {
+        id,
+        spot_id,
+        attach_player_server_id: if kind == .Player { .Some(server_id) } else { .None },
+        attach_npc_server_id: if kind == .Npc { .Some(server_id) } else { .None },
+        slot,
+        anchor,
+        y_offset_tiles,
+        loop_,
+        start_cycle,
+        duration_ms
+    }
+    add_instance(mut m, move inst)
+    id
+}
+
+/// Spawns a graphic on a player (by server id). `slot_arg` replaces any
+/// live graphic in that OSRS spot slot on the same player.
+pub fn GfxManager.spawn_attached_to_player(
+    mut m: GfxManager,
+    mut app: game.App,
+    mut cache: GfxCache,
+    spot_id: i32,
+    server_id: i32,
+    anchor: GfxAnchor = .Ground,
+    y_offset_tiles: Option<f64> = .None,
+    loop_: bool = false,
+    start_cycle_arg: Option<i32> = .None,
+    slot_arg: Option<i32> = .None,
+    now_cycle: i32 = -1,
+) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let now_cycle = if now_cycle < 0 { network.server_connection.timing.get_client_cycle(mut app) } else { now_cycle }
+    spawn_attached(mut m, mut app, mut cache, .Player, spot_id, server_id, anchor, y_offset_tiles, loop_, start_cycle_arg, slot_arg, now_cycle)
+}
+
+/// Spawns a graphic on an NPC (by server id).
+pub fn GfxManager.spawn_attached_to_npc(
+    mut m: GfxManager,
+    mut app: game.App,
+    mut cache: GfxCache,
+    spot_id: i32,
+    server_id: i32,
+    anchor: GfxAnchor = .Ground,
+    y_offset_tiles: Option<f64> = .None,
+    loop_: bool = false,
+    start_cycle_arg: Option<i32> = .None,
+    slot_arg: Option<i32> = .None,
+    now_cycle: i32 = -1,
+) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let now_cycle = if now_cycle < 0 { network.server_connection.timing.get_client_cycle(mut app) } else { now_cycle }
+    spawn_attached(mut m, mut app, mut cache, .Npc, spot_id, server_id, anchor, y_offset_tiles, loop_, start_cycle_arg, slot_arg, now_cycle)
+}
+
+/// Plays one server-sent actor visual (`playVisual`): a capped per-actor
+/// set of token visuals, outside the OSRS slot system.
+pub fn GfxManager.play_visual(
+    mut m: GfxManager,
+    mut app: game.App,
+    mut cache: GfxCache,
+    kind: GfxActorKind,
+    server_id: i32,
+    clip: VisualClip,
+    token: str,
+    now_cycle: i32,
+) needs { host.Cache, host.Log, host.Clock } {
+    let visuals: Vec<i32> = []
+    for inst in m.get_actor_instances(kind, server_id).view_of() {
+        if inst.visual_token.is_some() {
+            visuals.push(inst.id)
+        }
+    }
+    if visuals.len() >= 48 {
+        m.remove_instance(mut app, visuals[0])
+    }
+    let id = spawn_attached(
+        mut m, mut app, mut cache, kind, clip.id, server_id, .Offset,
+        .Some(clip.height / 128.0), clip.loop_, .Some(now_cycle), .None, now_cycle,
+    )
+    let inst = match m.get_instance(id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let source = inst.duration_ms ?? 1000.0
+    inst.source_duration_ms = .Some(source)
+    inst.hue_shift = .Some(clip.hue_shift ?? 0.0)
+    inst.playback_speed = .Some(clip.speed)
+    inst.repeat_visual = clip.loop_
+    inst.visual_token = .Some(token.clone())
+    let wanted = if clip.duration_ms != 0.0 { clip.duration_ms } else { source / clip.speed }
+    let cap = 120000.0 - clip.delay_ms
+    inst.duration_ms = .Some(if wanted < cap { wanted } else { cap })
+    m.set_instance(move inst)
+}
+
+/// Spawns a graphic on a tile (`spawnAtTile`), chaining a re-send of the
+/// same graphic on the same tile across the previous one's end.
+pub fn GfxManager.spawn_at_tile(
+    mut m: GfxManager,
+    mut app: game.App,
+    mut cache: GfxCache,
+    spot_id: i32,
+    tile_x: i32,
+    tile_y: i32,
+    level: i32,
+    height_tiles: Option<f64>,
+    start_cycle_arg: Option<i32>,
+    loop_: bool,
+    now_ms: f64,
+    now_cycle: i32,
+) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    let id = m.next_id
+    m.next_id += 1
+    let chain_key = "${tile_x},${tile_y},${level},${spot_id}"
+    let last = m.last_tile_spawn_ms.get_cloned_str(chain_key.clone())
+    let chained = !loop_ && last.is_some() && now_ms - (last ?? 0.0) <= CHAIN_WINDOW_MS
+    m.last_tile_spawn_ms.insert(chain_key.clone(), now_ms)
+    if m.last_tile_spawn_ms.len() > 4096 {
+        let stale: Vec<str> = []
+        for (key, at) in m.last_tile_spawn_ms.entries() {
+            if now_ms - at > CHAIN_WINDOW_MS {
+                stale.push(key.clone())
+            }
+        }
+        for key in stale.view_of() {
+            let _g = m.last_tile_spawn_ms.remove(key.clone())
+        }
+    }
+    match m.grace_by_chain_key.get_cloned_str(chain_key.clone()) {
+        .Some(waiting) => m.remove_instance(mut app, waiting),
+        .None => {}
+    }
+    let duration_ms = duration_for_spawn(mut app, mut cache, spot_id)
+    let raised = match height_tiles {
+        .Some(h) => h != 0.0,
+        .None => false,
+    }
+    let chained = chained && duration_ms.is_some() && (duration_ms ?? 0.0) >= DEFAULT_SERVER_TICK_MS.to_f64()
+    let inst = GfxInstance {
+        id,
+        spot_id,
+        anchor: if raised { .Offset } else { .Ground },
+        y_offset_tiles: height_tiles,
+        loop_,
+        start_cycle: match start_cycle_arg {
+            .Some(c) => c,
+            .None => now_cycle,
+        },
+        duration_ms,
+        chained,
+        chain_key: .Some(chain_key),
+        world: .Some(GfxWorldPlacement {
+            tile_x,
+            tile_y,
+            level,
+            height_offset_tiles: height_tiles
+        })
+    }
+    add_instance(mut m, move inst)
+    id
+}
+
+/// The legacy graphic getter: the default (slot zero) actor spot anim, or
+/// -1 when the actor has none.
+pub fn GfxManager.get_actor_graphic(m: GfxManager, kind: GfxActorKind, server_id: i32) -> i32 {
+    let ids = match kind {
+        .Player => actor_index_ids(m.actor_player, server_id),
+        .Npc => actor_index_ids(m.actor_npc, server_id),
+    }
+    for id in ids.view_of() {
+        match m.get_instance(id) {
+            .Some(inst) => {
+                if inst.visual_token.is_none() && (inst.slot ?? 0) == 0 {
+                    return inst.spot_id
+                }
+            },
+            .None => {}
+        }
+    }
+    -1
+}
+
+/// The live instances attached to one actor, in spawn order.
+pub fn GfxManager.get_actor_instances(m: GfxManager, kind: GfxActorKind, server_id: i32) -> Vec<GfxInstance> {
+    let ids = match kind {
+        .Player => actor_index_ids(m.actor_player, server_id),
+        .Npc => actor_index_ids(m.actor_npc, server_id),
+    }
+    let out: Vec<GfxInstance> = []
+    for id in ids.view_of() {
+        match m.get_instance(id) {
+            .Some(inst) => out.push(move inst),
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Removes every graphic attached to one actor.
+pub fn GfxManager.remove_actor_instances(mut m: GfxManager, mut app: game.App, kind: GfxActorKind, server_id: i32) {
+    let insts = m.get_actor_instances(kind, server_id)
+    for inst in insts.view_of() {
+        m.remove_instance(mut app, inst.id)
+    }
+}
+
+fn clear_attached_slot(mut m: GfxManager, mut app: game.App, kind: GfxActorKind, server_id: i32, slot_arg: Option<i32>) {
+    let slot = match slot_arg {
+        .Some(s) => s & 0xff,
+        .None => 0,
+    }
+    let insts = m.get_actor_instances(kind, server_id)
+    for inst in insts.view_of() {
+        if inst.visual_token.is_none() && (inst.slot ?? 0) == slot {
+            m.remove_instance(mut app, inst.id)
+        }
+    }
+}
+
+/// Clears one OSRS spot slot on a player (slot zero when none is given).
+pub fn GfxManager.clear_attached_slot_player(mut m: GfxManager, mut app: game.App, server_id: i32, slot_arg: Option<i32>) {
+    clear_attached_slot(mut m, mut app, .Player, server_id, slot_arg)
+}
+
+/// Clears one OSRS spot slot on an NPC (slot zero when none is given).
+pub fn GfxManager.clear_attached_slot_npc(mut m: GfxManager, mut app: game.App, server_id: i32, slot_arg: Option<i32>) {
+    clear_attached_slot(mut m, mut app, .Npc, server_id, slot_arg)
+}
+
+/// The frame and cycles into it a graphic has reached at `now_ms`
+/// (0 when it has not started).
+pub fn GfxManager.get_actor_frame(m: GfxManager, mut app: game.App, mut cache: GfxCache, inst: GfxInstance, now_ms: f64) -> ActorFrame needs { host.Cache, host.Log, host.Clock } {
+    if inst.start_time_ms.is_none() {
+        return ActorFrame { frame: -1, cycle: 0 }
+    }
+    let lengths = cache.get_frame_lengths(mut app, inst.spot_id)
+    let cycles = js.to_int32((graphic_age_ms(inst.clone(), now_ms) / 20.0).floor())
+    let cycles = if cycles > 0 { cycles } else { 0 }
+    let total: i32 = match lengths.clone() {
+        .Some(ls) => {
+            let t: i32 = 0
+            for v in ls.view_of() {
+                t += if v > 1 { v } else { 1 }
+            }
+            if t > 0 { t } else { 1 }
+        },
+        .None => {
+            let fc = cache.get_frame_count(mut app, inst.spot_id)
+            if fc > 1 { fc } else { 1 }
+        },
+    }
+    let remaining = cycles % total
+    match lengths {
+        .Some(ls) => {
+            let frame: i32 = 0
+            while frame < ls.len().to_i32() {
+                let length = ls[frame.to_u64()]
+                let length = if length > 1 { length } else { 1 }
+                if remaining < length {
+                    return ActorFrame { frame, cycle: remaining }
+                }
+                remaining -= length
+                frame += 1
+            }
+        },
+        .None => {}
+    }
+    ActorFrame { frame: remaining, cycle: 0 }
+}
+
+/// Rewinds or fast-forwards a graphic to a frame (`setActorFrame`),
+/// mutating the given instance.
+pub fn GfxManager.set_actor_frame(
+    m: GfxManager,
+    mut inst: GfxInstance,
+    mut app: game.App,
+    mut cache: GfxCache,
+    frame: i32,
+    cycle: i32 = 0,
+    now_ms: f64 = -1.0,
+) needs { host.Cache, host.Log, host.Clock } {
+    if frame < 0 {
+        inst.start_time_ms = .None
+        inst.end_time_ms = .None
+        return
+    }
+    let now_ms = if now_ms < 0.0 { host.Clock.now_ms() } else { now_ms }
+    let lengths = cache.get_frame_lengths(mut app, inst.spot_id)
+    let elapsed: i32 = 0
+    match lengths {
+        .Some(ls) => {
+            let upto = if frame < ls.len().to_i32() { frame } else { ls.len().to_i32() }
+            let i: i32 = 0
+            while i < upto {
+                let v = ls[i.to_u64()]
+                elapsed += if v > 1 { v } else { 1 }
+                i += 1
+            }
+        },
+        .None => {
+            elapsed = frame
+        },
+    }
+    elapsed += if cycle > 0 { cycle } else { 0 }
+    let speed = inst.playback_speed ?? 1.0
+    inst.start_time_ms = .Some(now_ms - elapsed.to_f64() * 20.0 / speed)
+    match inst.duration_ms {
+        .Some(d) => inst.end_time_ms = .Some((inst.start_time_ms ?? now_ms) + d),
+        .None => {}
+    }
+}
+
+/// The stored instance with its frame rewound (`setActorFrame` by id).
+pub fn GfxManager.set_actor_frame_by_id(
+    mut m: GfxManager,
+    mut app: game.App,
+    mut cache: GfxCache,
+    id: i32,
+    frame: i32,
+    cycle: i32 = 0,
+    now_ms: f64 = -1.0,
+) needs { host.Cache, host.Log, host.Clock } {
+    let inst = match m.get_instance(id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    m.set_actor_frame(mut inst, mut app, mut cache, frame, cycle, now_ms)
+    m.set_instance(move inst)
+}
+
+/// Advances starts and ends: activates graphics whose start cycle has
+/// passed, ends finished non-looping ones (chained ones through their
+/// grace), and drops token visuals whose player has left.
+pub fn GfxManager.update(mut m: GfxManager, mut app: game.App, now_ms: f64, now_cycle: i32) {
+    let snapshot = m.instances.entries()
+    for (id, inst0) in snapshot.view_of() {
+        let inst = inst0.clone()
+        if m.get_instance(id).is_none() {
+            continue
+        }
+        if inst.visual_token.is_some() {
+            match inst.attach_player_server_id {
+                .Some(server_id) => {
+                    if app.player_ecs.get_index_for_server_id(server_id).is_none() {
+                        m.remove_instance(mut app, id)
+                        continue
+                    }
+                },
+                .None => {}
+            }
+        }
+        let changed: bool = false
+        if inst.start_cycle <= now_cycle && inst.start_time_ms.is_none() {
+            inst.start_time_ms = .Some(now_ms)
+            changed = true
+            if !inst.loop_ {
+                match inst.duration_ms {
+                    .Some(d) => {
+                        if d > 0.0 {
+                            inst.end_time_ms = .Some(now_ms + d)
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        }
+        let remove_now: bool = false
+        if !inst.loop_ {
+            match inst.end_time_ms {
+                .Some(end) => {
+                    if now_ms >= end {
+                        if inst.chained && inst.grace_until_ms.is_none() {
+                            inst.grace_until_ms = .Some(now_ms + CHAIN_GRACE_MS)
+                            changed = true
+                            match inst.chain_key.clone() {
+                                .Some(key) => m.grace_by_chain_key.insert(key, id),
+                                .None => {}
+                            }
+                        } else {
+                            match inst.grace_until_ms {
+                                .Some(grace) => {
+                                    if now_ms >= grace {
+                                        remove_now = true
+                                    }
+                                },
+                                .None => remove_now = true,
+                            }
+                        }
+                    }
+                },
+                .None => {}
+            }
+        }
+        if remove_now {
+            m.remove_instance(mut app, id)
+        } else if changed {
+            m.set_instance(move inst)
+        }
+    }
+}
+
+// The original auto-attaches spot 833 to every visible player from a
+// private policy the current code never calls; kept for parity.
+fn find_attached_instance_key(m: GfxManager, spot_id: i32, server_id: i32) -> Option<i32> {
+    for inst in m.get_actor_instances(.Player, server_id).view_of() {
+        if inst.spot_id == spot_id {
+            return .Some(inst.id)
+        }
+    }
+    .None
+}
+
+fn ensure_attached_833_for_all_players(mut m: GfxManager, mut app: game.App, mut cache: GfxCache, now_cycle: i32) needs { host.Log, host.Cache, host.Clock } {
+    let n = app.player_ecs.size()
+    let i: i32 = 0
+    while i < n {
+        match app.player_ecs.get_server_id_for_index(i) {
+            .Some(sid) => {
+                if sid > 0 && find_attached_instance_key(m, 833, sid).is_none() {
+                    let _ = m.spawn_attached_to_player(mut app, mut cache, 833, sid, .Ground, .None, false, .None, .None, now_cycle)
+                }
+            },
+            .None => {}
+        }
+        i += 1
+    }
+}
+
+/// Clears every instance's map binding (a world change).
+pub fn GfxManager.reset_world_bindings(mut m: GfxManager) {
+    let snapshot = m.instances.entries()
+    for (id, inst0) in snapshot.view_of() {
+        let inst = inst0.clone()
+        match inst.world.clone() {
+            .Some(w) => {
+                let w = w
+                w.map_id = .None
+                w.slot = .None
+                inst.world = .Some(move w)
+                m.set_instance(move inst)
+            },
+            .None => {}
+        }
+        let _ = id
+    }
+}
+
+/// Writes the map binding a draw pass chose for a world instance (the
+/// original sets `world.mapId`/`world.slot` on the shared instance).
+pub fn GfxManager.set_world_binding(mut m: GfxManager, id: i32, map_id: Option<i32>, slot: Option<i32>) {
+    let inst = match m.get_instance(id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    match inst.world.clone() {
+        .Some(w) => {
+            let w = w
+            w.map_id = map_id
+            w.slot = slot
+            inst.world = .Some(move w)
+            m.set_instance(move inst)
+        },
+        .None => {}
+    }
+}
+
+/// The attached-player instances inside one drawn map, with each player's
+/// slot in that map (`pids_in_map` is the renderer's per-map player list,
+/// in slot order).
+pub fn GfxManager.get_attached_players_for_map(
+    m: GfxManager,
+    mut app: game.App,
+    map: render.WebGLMapSquare,
+    pids_in_map: [i32],
+    now_cycle: i32,
+) -> Vec<AttachedPlayerEntry> {
+    let out: Vec<AttachedPlayerEntry> = []
+    if pids_in_map.is_empty() {
+        return out
+    }
+    let slot: i32 = 0
+    while slot < pids_in_map.len().to_i32() {
+        let pid = pids_in_map[slot.to_u64()]
+        let sid = match app.player_ecs.get_server_id_for_index(pid) {
+            .Some(s) => s,
+            .None => 0,
+        }
+        for inst in m.get_actor_instances(.Player, sid).view_of() {
+            if inst.start_cycle > now_cycle {
+                continue
+            }
+            out.push(AttachedPlayerEntry { inst: inst.clone(), pid, slot })
+        }
+        slot += 1
+    }
+    out
+}
+
+/// The attached-NPC instances inside one drawn map. `map_npcs` holds
+/// `(ecs_id, slot, server_id)` for every NPC the renderer draws from the
+/// map (active, linked, and passing its own visibility rule), in map
+/// order.
+pub fn GfxManager.get_attached_npcs_for_map(
+    m: GfxManager,
+    map_npcs: [(i32, i32, i32)],
+    now_cycle: i32,
+) -> Vec<AttachedNpcEntry> {
+    let out: Vec<AttachedNpcEntry> = []
+    if map_npcs.is_empty() {
+        return out
+    }
+    let sid_map: std.Map<i32, (i32, i32)> = std.Map.new()
+    for (ecs_id, slot, server_id) in map_npcs {
+        sid_map.insert(server_id, (ecs_id, slot))
+    }
+    for inst in m.active_instances().view_of() {
+        match inst.attach_npc_server_id {
+            .Some(sid) => {
+                if sid > 0 && inst.start_cycle <= now_cycle {
+                    match sid_map.get_view(sid) {
+                        .Some(info) => {
+                            let (ecs_id, slot) = (info.to_owned().0, info.to_owned().1)
+                            out.push(AttachedNpcEntry { inst: inst.clone(), ecs_id, slot })
+                        },
+                        .None => {}
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+    out
+}
+
+fn world_in_range(inst: GfxInstance, base_x: i32, base_y: i32, span: i32, now_cycle: i32) -> bool {
+    match inst.world.clone() {
+        .Some(w) => {
+            inst.start_cycle <= now_cycle && w.tile_x >= base_x && w.tile_x < base_x + span && w.tile_y >= base_y && w.tile_y < base_y + span
+        },
+        .None => false,
+    }
+}
+
+/// The world graphics on the tiles this map draws (an instance scene
+/// starts at its centre chunk less 6, not at its map square's start).
+pub fn GfxManager.list_world_instances_for_drawn_map(m: GfxManager, map: render.WebGLMapSquare, now_cycle: i32) -> Vec<GfxInstance> {
+    let base_x = map.get_render_base_tile_x()
+    let base_y = map.get_render_base_tile_y()
+    let span0 = map.get_local_tile_span()
+    let span = if span0 != 0 { span0 } else { 64 }
+    let out: Vec<GfxInstance> = []
+    for inst in m.active_instances().view_of() {
+        if world_in_range(inst.clone(), base_x, base_y, span, now_cycle) {
+            out.push(inst.clone())
+        }
+    }
+    out
+}
+
+/// The world graphics on one map square's tiles.
+pub fn GfxManager.list_world_instances_for_map(m: GfxManager, map_x: i32, map_y: i32, now_cycle: i32) -> Vec<GfxInstance> {
+    let out: Vec<GfxInstance> = []
+    for inst in m.active_instances().view_of() {
+        if world_in_range(inst.clone(), map_x * 64, map_y * 64, 64, now_cycle) {
+            out.push(inst.clone())
+        }
+    }
+    out
+}
+
+/// The world graphics on a view's own tiles (a world entity's deck).
+pub fn GfxManager.list_world_instances_in_view(m: GfxManager, view: game.worldview.WorldView, now_cycle: i32) -> Vec<GfxInstance> {
+    let out: Vec<GfxInstance> = []
+    for inst in m.active_instances().view_of() {
+        match inst.world.clone() {
+            .Some(w) => {
+                if inst.start_cycle <= now_cycle && view.contains_tile(w.tile_x, w.tile_y) {
+                    out.push(inst.clone())
+                }
+            },
+            .None => {}
+        }
+    }
+    out
+}
+
+/// The world graphics a draw pass has bound to this map, with their slots.
+pub fn GfxManager.get_world_instances_for_map(m: GfxManager, map: render.WebGLMapSquare, now_cycle: i32) -> Vec<WorldGfxEntry> {
+    let out: Vec<WorldGfxEntry> = []
+    for inst in m.active_instances().view_of() {
+        match inst.world.clone() {
+            .Some(w) => {
+                if inst.start_cycle > now_cycle {
+                    continue
+                }
+                if w.map_id != .Some(map.id) {
+                    continue
+                }
+                match w.slot {
+                    .Some(slot) => out.push(WorldGfxEntry { inst: inst.clone(), slot }),
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+    }
+    out
+}

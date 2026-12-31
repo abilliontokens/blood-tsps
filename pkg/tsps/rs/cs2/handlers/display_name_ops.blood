@@ -1,0 +1,316 @@
+// The display name changer (displayname_menu, interface 980): its scripts ask through
+// displaynames_status/check/claim/cancel and poll the matching *_result op every tick
+// (script10213, script10202). Requests go to the server on the "display-names" plugin channel;
+// each reply replaces that request's latest result, which the result ops return until the next.
+// Port of rs/cs2/handlers/DisplayNameOps.ts.
+//
+// The original subscribes to plugin messages itself and sends through the
+// socket directly; here the network layer routes "display-names" replies to
+// `accept_display_name_reply` (decoding each JSON scalar of `result` into a
+// DisplayValue: number -> Int, string -> Text, boolean -> Flag) and requests
+// leave through `app.send_display_name_request`.
+namespace rs.cs2.handlers
+
+/// The plugin channel display-name requests and replies travel on.
+pub const DISPLAY_NAMES_CHANNEL: str = "display-names"
+
+/// The status reply's seconds-left slot: script10200 draws the session timer
+/// from it every tick, so it counts down from when the reply arrived.
+const STATUS_SECONDS_LEFT: u64 = 5
+
+/// Which display-name request a reply or a result op belongs to.
+@derive(Eq, Show, Copy)
+pub enum DisplayNameRequest {
+    Status,
+    Check,
+    Claim,
+    Cancel
+}
+
+pub fn DisplayNameRequest.name_of(request: DisplayNameRequest) -> str {
+    match request {
+        .Status => "status",
+        .Check => "check",
+        .Claim => "claim",
+        .Cancel => "cancel"
+    }
+}
+
+pub fn DisplayNameRequest.from_name(name: str) -> Option<DisplayNameRequest> {
+    match name {
+        "status" => .Some(.Status),
+        "check" => .Some(.Check),
+        "claim" => .Some(.Claim),
+        "cancel" => .Some(.Cancel),
+        _ => .None
+    }
+}
+
+/// One reply value, in the result op's order (ints, the name string and the
+/// boolean in place).
+pub enum DisplayValue {
+    Int(i32),
+    Text(str),
+    Flag(bool)
+}
+
+/// The latest reply per request, plus when the status reply arrived.
+pub struct DisplayNames {
+    status: Option<Vec<DisplayValue>> = .None,
+    check: Option<Vec<DisplayValue>> = .None,
+    claim: Option<Vec<DisplayValue>> = .None,
+    cancel: Option<Vec<DisplayValue>> = .None,
+    status_received_at_ms: f64 = 0.0
+}
+
+pub fn DisplayNames.new() -> DisplayNames { DisplayNames {} }
+
+/// Forget every reply (a new login starts with no session).
+pub fn DisplayNames.reset(mut s: DisplayNames) {
+    s.status = .None
+    s.check = .None
+    s.claim = .None
+    s.cancel = .None
+}
+
+fn latest_of(s: DisplayNames, request: DisplayNameRequest) -> Option<Vec<DisplayValue>> {
+    match request {
+        .Status => s.status.clone(),
+        .Check => s.check.clone(),
+        .Claim => s.claim.clone(),
+        .Cancel => s.cancel.clone()
+    }
+}
+
+fn set_latest(mut s: DisplayNames, request: DisplayNameRequest, move values: Vec<DisplayValue>) {
+    match request {
+        .Status => { s.status = .Some(move values) },
+        .Check => { s.check = .Some(move values) },
+        .Claim => { s.claim = .Some(move values) },
+        .Cancel => { s.cancel = .Some(move values) }
+    }
+}
+
+/// Each result op's values, in the order the op returns them: the neutral
+/// (no reply yet) shape has empty strings and zeroed numbers/flags.
+fn neutral(request: DisplayNameRequest) -> Vec<DisplayValue> {
+    let values: Vec<DisplayValue> = []
+    match request {
+        .Status => {
+            values.push(.Int(0))
+            values.push(.Int(0))
+            values.push(.Text(""))
+            values.push(.Flag(false))
+            values.push(.Int(0))
+            values.push(.Int(0))
+        },
+        .Check => {
+            values.push(.Int(0))
+            values.push(.Int(0))
+            values.push(.Text(""))
+            values.push(.Int(0))
+            values.push(.Flag(false))
+            values.push(.Int(0))
+            values.push(.Int(0))
+        },
+        .Claim => {
+            values.push(.Int(0))
+            values.push(.Int(0))
+            values.push(.Text(""))
+            values.push(.Int(0))
+        },
+        .Cancel => {
+            values.push(.Int(0))
+            values.push(.Int(0))
+            values.push(.Text(""))
+        }
+    }
+    values
+}
+
+fn value_int(value: DisplayValue) -> i32 {
+    match value {
+        .Int(i) => i,
+        .Flag(b) => if b { 1 } else { 0 },
+        .Text(t) => {
+            // Number(text) | 0 for the shapes the server actually sends (whole ints).
+            let trimmed: str = t.trim()
+            let parsed: i64 = std.text.parse_i64(trimmed) catch { _ => 0i64 }
+            js.to_int32(parsed.to_f64())
+        }
+    }
+}
+
+fn value_flag(value: DisplayValue) -> bool {
+    match value {
+        .Flag(b) => b,
+        .Int(i) => i != 0,
+        .Text(t) => t.len() > 0
+    }
+}
+
+fn value_text(value: DisplayValue) -> str {
+    match value {
+        .Int(i) => js.int_to_string_radix(i, 10),
+        .Flag(b) => if b { "true" } else { "false" },
+        .Text(t) => t.clone()
+    }
+}
+
+/// A server reply: its op name and result values in the op's order. Values
+/// past the op's shape are dropped, missing ones stay neutral.
+pub fn accept_display_name_reply(mut app: game.App, op: str, values: [DisplayValue]) {
+    let .Some(request) = DisplayNameRequest.from_name(op) else { return }
+    let merged: Vec<DisplayValue> = neutral(request)
+    let count: u64 = if values.len() < merged.len() { values.len() } else { merged.len() }
+    let i: u64 = 0
+    while i < count {
+        merged[i] = values[i].clone()
+        i += 1
+    }
+    set_latest(mut app.display_names, request, move merged)
+    if request == .Status { app.display_names.status_received_at_ms = app.now_ms }
+}
+
+/// Forget every reply (a new login starts with no session).
+pub fn reset_display_names(mut app: game.App) {
+    app.display_names.reset()
+}
+
+/// The seconds left now: it must fall as time passes, not stay at the
+/// reply's value (script10202 ends the session when it reaches 0). A
+/// non-positive reply value passes through unchanged.
+fn status_seconds_left(app: game.App, value: DisplayValue) -> i32 {
+    let seconds: i32 = value_int(value)
+    if seconds <= 0 { return seconds }
+    let elapsed: f64 = ((app.now_ms - app.display_names.status_received_at_ms) / 1000.0).floor()
+    let left: i32 = seconds - elapsed.to_i32()
+    if left < 0 { 0 } else { left }
+}
+
+fn request_display_name(mut app: game.App, request: DisplayNameRequest, name: Option<str>) needs { host.Net, host.Log } {
+    // Pending until the server answers: the scripts show "Checking..." / "Requesting..." / disconnecting.
+    if request != .Status {
+        let pending: Vec<DisplayValue> = neutral(request)
+        pending[0] = .Int(1)
+        set_latest(mut app.display_names, request, move pending)
+    }
+    app.send_display_name_request(DisplayNameRequest.name_of(request), name.clone())
+}
+
+fn push_result(mut app: game.App, mut vm: rs.cs2.Cs2Vm, request: DisplayNameRequest) fails { rs.cs2.Cs2Error } {
+    let values: Vec<DisplayValue> = match latest_of(app.display_names, request) {
+        .Some(v) => v,
+        .None => neutral(request)
+    }
+    let shape: Vec<DisplayValue> = neutral(request)
+    let i: u64 = 0
+    while i < shape.len() {
+        let value: DisplayValue = if i < values.len() { values[i].clone() } else { shape[i].clone() }
+        match shape[i].clone() {
+            .Text(_) => vm.push_string(value_text(value))?,
+            .Flag(_) => vm.push_int(if value_flag(value) { 1 } else { 0 })?,
+            .Int(_) => {
+                if request == .Status && i == STATUS_SECONDS_LEFT {
+                    vm.push_int(status_seconds_left(app, value))?
+                } else {
+                    vm.push_int(value_int(value))?
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn displaynames_status(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Net, host.Log } {
+    request_display_name(mut app, .Status, .None)
+    rs.cs2.HandlerResult.new()
+}
+
+pub fn displaynames_status_result(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        push_result(mut app, mut vm, .Status)?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        rs.cs2.Cs2Error.Msg(m) => rs.cs2.handlers.abort_result(mut vm, .Msg(m)),
+        _ => rs.cs2.handlers.abort_result(mut vm, rs.cs2.Cs2Error.runtime()),
+    }
+}
+
+pub fn displaynames_check(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Net, host.Log } {
+    try {
+        let name: str = vm.pop_string_text()?
+        request_display_name(mut app, .Check, .Some(move name))
+        rs.cs2.HandlerResult.new()
+    } catch {
+        rs.cs2.Cs2Error.Msg(m) => rs.cs2.handlers.abort_result(mut vm, .Msg(m)),
+        _ => rs.cs2.handlers.abort_result(mut vm, rs.cs2.Cs2Error.runtime()),
+    }
+}
+
+pub fn displaynames_check_result(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        push_result(mut app, mut vm, .Check)?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        rs.cs2.Cs2Error.Msg(m) => rs.cs2.handlers.abort_result(mut vm, .Msg(m)),
+        _ => rs.cs2.handlers.abort_result(mut vm, rs.cs2.Cs2Error.runtime()),
+    }
+}
+
+pub fn displaynames_claim(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Net, host.Log } {
+    try {
+        let name: str = vm.pop_string_text()?
+        request_display_name(mut app, .Claim, .Some(move name))
+        rs.cs2.HandlerResult.new()
+    } catch {
+        rs.cs2.Cs2Error.Msg(m) => rs.cs2.handlers.abort_result(mut vm, .Msg(m)),
+        _ => rs.cs2.handlers.abort_result(mut vm, rs.cs2.Cs2Error.runtime()),
+    }
+}
+
+pub fn displaynames_claim_result(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        push_result(mut app, mut vm, .Claim)?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        rs.cs2.Cs2Error.Msg(m) => rs.cs2.handlers.abort_result(mut vm, .Msg(m)),
+        _ => rs.cs2.handlers.abort_result(mut vm, rs.cs2.Cs2Error.runtime()),
+    }
+}
+
+pub fn displaynames_cancel(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult needs { host.Net, host.Log } {
+    request_display_name(mut app, .Cancel, .None)
+    rs.cs2.HandlerResult.new()
+}
+
+pub fn displaynames_cancel_result(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    try {
+        push_result(mut app, mut vm, .Cancel)?
+        rs.cs2.HandlerResult.new()
+    } catch {
+        rs.cs2.Cs2Error.Msg(m) => rs.cs2.handlers.abort_result(mut vm, .Msg(m)),
+        _ => rs.cs2.handlers.abort_result(mut vm, rs.cs2.Cs2Error.runtime()),
+    }
+}
+
+pub fn displaynames_openurl(mut app: game.App, mut vm: rs.cs2.Cs2Vm, int_op: i32, string_op: Option<str>) -> rs.cs2.HandlerResult {
+    // No account website to open.
+    rs.cs2.HandlerResult.new()
+}
+
+/// Runs `opcode` if this module implements it; `None` otherwise.
+pub fn dispatch_display_name_ops(mut app: game.App, mut vm: rs.cs2.Cs2Vm, opcode: i32, int_op: i32, string_op: Option<str>) -> Option<rs.cs2.HandlerResult> needs { host.Net, host.Log } fails { rs.cs2.Cs2Error } {
+    match opcode {
+        5100 => .Some(displaynames_status(mut app, mut vm, int_op, string_op)),
+        5101 => .Some(displaynames_status_result(mut app, mut vm, int_op, string_op)),
+        5102 => .Some(displaynames_check(mut app, mut vm, int_op, string_op)),
+        5103 => .Some(displaynames_check_result(mut app, mut vm, int_op, string_op)),
+        5104 => .Some(displaynames_claim(mut app, mut vm, int_op, string_op)),
+        5105 => .Some(displaynames_claim_result(mut app, mut vm, int_op, string_op)),
+        5106 => .Some(displaynames_cancel(mut app, mut vm, int_op, string_op)),
+        5107 => .Some(displaynames_cancel_result(mut app, mut vm, int_op, string_op)),
+        5108 => .Some(displaynames_openurl(mut app, mut vm, int_op, string_op)),
+        _ => .None,
+    }
+}

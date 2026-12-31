@@ -1,0 +1,361 @@
+// Binary player appearance decoder (`game/sync/AppearanceDecoder.ts`).
+//
+// Binary format:
+// 1. gender (byte)
+// 2. headIconPk (byte) - skull icon
+// 3. headIconPrayer (byte) - prayer icon
+// 4. equipment array (12 slots, variable length)
+// 5. secondary equipment array (12 slots)
+// 6. body colors (5 bytes)
+// 7. Animation sequences (7 unsigned shorts): idle, turnLeft, walk, walkBack, walkLeft, walkRight, run
+// 8. username (null-terminated CP1252 string)
+// 9. combatLevel (byte)
+// 10. skillLevel (unsigned short)
+// 11. isHidden (byte)
+// 12. color/texture override flags (unsigned short)
+// 13. actions (3 null-terminated strings)
+// 14. text pronouns (byte)
+// 15. custom ammo quantity (signed int)
+// 16. custom ammo item id (signed int)
+// 17. custom ring item id (signed int)
+namespace game.sync
+
+priv const EQUIPMENT_SLOTS: i32 = 12
+/// The beard's wire slot. An item in it (a Clan wars cape) is drawn in the beard's place.
+priv const JAW_SLOT: i32 = 11
+priv const BODY_COLOR_COUNT: i32 = 5
+
+/// Decoded animation sequences (`DecodedAppearance.anim`).
+@derive(Copy, Eq, Show)
+pub struct AppearanceAnim {
+    pub idle: i32,
+    pub turn_left: i32,
+    pub turn_right: i32,
+    pub walk: i32,
+    pub walk_back: i32,
+    pub walk_left: i32,
+    pub walk_right: i32,
+    pub run: i32,
+}
+
+/// Decoded appearance data.
+pub struct DecodedAppearance {
+    pub gender: i32,
+    pub pronouns: i32,
+    pub head_icon_pk: i32,
+    pub head_icon_prayer: i32,
+    pub npc_transformation_id: i32,
+    pub equipment: Vec<i32>,
+    /// The item shown in the beard's place, or -1.
+    pub jaw_item_id: i32,
+    pub secondary_equipment: Vec<i32>,
+    pub colors: Vec<i32>,
+    pub kits: Vec<i32>,
+    pub anim: AppearanceAnim,
+    pub name: str,
+    pub combat_level: i32,
+    pub skill_level: i32,
+    pub is_hidden: bool,
+    pub actions: PlayerActionStrings,
+    pub ammo_quantity: i32,
+    pub ammo_item_id: i32,
+    pub ring_item_id: i32,
+    pub weapon_quantity: i32,
+    /// Wearpos-indexed recolour/retexture overrides from the customisation block.
+    pub color_texture_overrides: Vec<Option<rs.config.player.ColorTextureOverride>>,
+}
+
+/// Binary buffer reader for appearance decoding. Reads past the end yield 0,
+/// exactly as the original.
+priv struct AppearanceReader {
+    pub buffer: Vec<u8>,
+    pub offset: i32 = 0,
+}
+
+priv fn AppearanceReader.read_byte(mut r: AppearanceReader) -> i32 {
+    if r.offset < 0 || r.offset.to_u64() >= r.buffer.len() {
+        return 0
+    }
+    let value = r.buffer[r.offset.to_u64()].to_i32() & 0xff
+    r.offset += 1
+    if value > 127 { value - 256 } else { value }
+}
+
+priv fn AppearanceReader.read_unsigned_byte(mut r: AppearanceReader) -> i32 {
+    r.read_byte() & 0xff
+}
+
+priv fn AppearanceReader.read_unsigned_short(mut r: AppearanceReader) -> i32 {
+    let high = r.read_unsigned_byte()
+    let low = r.read_unsigned_byte()
+    ((high << 8) | low) & 0xffff
+}
+
+@overflow(wrap)
+priv fn AppearanceReader.read_int(mut r: AppearanceReader) -> i32 {
+    let b0 = r.read_unsigned_byte()
+    let b1 = r.read_unsigned_byte()
+    let b2 = r.read_unsigned_byte()
+    let b3 = r.read_unsigned_byte()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+priv fn AppearanceReader.read_string_cp1252_null_terminated(mut r: AppearanceReader) -> str {
+    let out: Vec<u8> = []
+    while r.offset >= 0 && r.offset.to_u64() < r.buffer.len() {
+        let byte = r.read_unsigned_byte()
+        if byte == 0 {
+            break
+        }
+        let _ = out.push_scalar(cp1252_scalar(byte.to_u32()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn AppearanceReader.has_more(r: AppearanceReader) -> bool {
+    r.offset >= 0 && r.offset.to_u64() < r.buffer.len()
+}
+
+/// One decoded equipment slot.
+@derive(Copy, Eq, Show)
+pub enum EquipmentSlotKind {
+    Empty,
+    Kit,
+    Item,
+}
+
+@derive(Copy, Eq, Show)
+priv struct DecodedSlot {
+    pub kind: EquipmentSlotKind,
+    pub value: i32,
+    pub raw: i32,
+}
+
+/// Decode equipment slot value.
+/// OSRS format: 0 empty; 256-2047 kit (id = value - 256); >= 2048 item
+/// (itemId = value - 2048).
+priv fn decode_equipment_slot(mut r: AppearanceReader) -> DecodedSlot {
+    let high = r.read_unsigned_byte()
+    if high == 0 {
+        return DecodedSlot { kind: .Empty, value: -1, raw: 0 }
+    }
+    let low = r.read_unsigned_byte()
+    let value = (high << 8) | low
+    if value >= 2048 {
+        DecodedSlot { kind: .Item, value: value - 2048, raw: value }
+    } else if value >= 256 {
+        DecodedSlot { kind: .Kit, value: value - 256, raw: value }
+    } else {
+        DecodedSlot { kind: .Empty, value: -1, raw: value }
+    }
+}
+
+/// OSRS uses 65535 to represent -1 (no animation).
+priv fn decode_anim_sequence(value: i32) -> i32 {
+    if value == 65535 { -1 } else { value }
+}
+
+/// Rev 241 obj-type customisation: flags, then the flagged recolour/retexture
+/// lists and modelled extras.
+priv fn read_obj_type_customisation(mut r: AppearanceReader) -> rs.config.player.ColorTextureOverride {
+    let flags = r.read_unsigned_byte()
+    let colors: Option<Vec<i32>> = if (flags & 0x1) != 0 { .Some(read_replacements(mut r)) } else { .None }
+    let textures: Option<Vec<i32>> = if (flags & 0x2) != 0 { .Some(read_replacements(mut r)) } else { .None }
+    if (flags & 0x10) != 0 {
+        let _ = r.read_unsigned_byte()
+        let _ = r.read_unsigned_short()
+    }
+    if (flags & 0x4) != 0 {
+        let _ = r.read_int()
+        let _ = r.read_int()
+    }
+    if (flags & 0x8) != 0 {
+        let _ = r.read_int()
+        let _ = r.read_int()
+    }
+    rs.config.player.ColorTextureOverride { colors, textures }
+}
+
+/// Sparse replacement list: index/value pairs; unwritten indices read -1
+/// here where the original leaves holes.
+priv fn read_replacements(mut r: AppearanceReader) -> Vec<i32> {
+    let count = r.read_unsigned_byte()
+    let values: Vec<i32> = []
+    let i: i32 = 0
+    while i < count {
+        let index = r.read_unsigned_byte()
+        let value = r.read_unsigned_short()
+        while index.to_u64() >= values.len() {
+            values.push(-1)
+        }
+        values[index.to_u64()] = value
+        i += 1
+    }
+    values
+}
+
+/// Decode player appearance from OSRS binary format; `None` for buffers
+/// shorter than 10 bytes, as the original.
+pub fn decode_appearance_binary(buffer: [u8]) -> Option<DecodedAppearance> {
+    if buffer.len() < 10 {
+        return .None
+    }
+    let r = AppearanceReader { buffer: buffer.to_vec() }
+
+    let gender = r.read_unsigned_byte()
+    let head_icon_pk = r.read_byte()
+    let head_icon_prayer = r.read_byte()
+
+    let equipment: Vec<i32> = std.Vec.filled(EQUIPMENT_SLOTS.to_u64(), -1)
+    let kits: Vec<i32> = std.Vec.filled(8, -1)
+    let jaw_item_id: i32 = -1
+    let npc_transformation_id: i32 = -1
+
+    let slot: i32 = 0
+    while slot < EQUIPMENT_SLOTS {
+        let result = decode_equipment_slot(mut r)
+
+        // Special case: NPC transform (slot 0 raw value 0xffff, then the NPC id)
+        if slot == 0 && result.raw == 65535 {
+            npc_transformation_id = r.read_unsigned_short()
+            break
+        }
+
+        if result.kind == .Item {
+            // Map wire slot to EquipmentSlot index (server equip array ordering)
+            let eq_index: Option<i32> = match slot {
+                0 => .Some(0),
+                1 => .Some(1),
+                2 => .Some(2),
+                3 => .Some(3),
+                4 => .Some(4),
+                5 => .Some(5),
+                7 => .Some(6),
+                9 => .Some(7),
+                10 => .Some(8),
+                _ => .None,
+            }
+            match eq_index {
+                .Some(eq) => equipment[eq.to_u64()] = result.value,
+                .None => {
+                    if slot == JAW_SLOT {
+                        jaw_item_id = result.value
+                    }
+                }
+            }
+        } else if result.kind == .Kit {
+            // Map wire slot to kit array index (body part index)
+            let kit_index: Option<i32> = match slot {
+                8 => .Some(0),
+                11 => .Some(1),
+                4 => .Some(2),
+                6 => .Some(3),
+                9 => .Some(4),
+                7 => .Some(5),
+                10 => .Some(6),
+                _ => .None,
+            }
+            match kit_index {
+                .Some(kit) => kits[kit.to_u64()] = result.value,
+                .None => {}
+            }
+        }
+        slot += 1
+    }
+
+    let secondary_equipment: Vec<i32> = std.Vec.filled(EQUIPMENT_SLOTS.to_u64(), -1)
+    if npc_transformation_id == -1 {
+        let sec_slot: i32 = 0
+        while sec_slot < EQUIPMENT_SLOTS {
+            let result = decode_equipment_slot(mut r)
+            if result.kind == .Item {
+                secondary_equipment[sec_slot.to_u64()] = result.value
+            }
+            sec_slot += 1
+        }
+    }
+
+    let colors: Vec<i32> = []
+    let c: i32 = 0
+    while c < BODY_COLOR_COUNT {
+        colors.push(r.read_unsigned_byte())
+        c += 1
+    }
+
+    let idle = decode_anim_sequence(r.read_unsigned_short())
+    let turn_left = decode_anim_sequence(r.read_unsigned_short())
+    let turn_right = turn_left
+    let walk = decode_anim_sequence(r.read_unsigned_short())
+    let walk_back = decode_anim_sequence(r.read_unsigned_short())
+    let walk_left = decode_anim_sequence(r.read_unsigned_short())
+    let walk_right = decode_anim_sequence(r.read_unsigned_short())
+    let run = decode_anim_sequence(r.read_unsigned_short())
+
+    let name = r.read_string_cp1252_null_terminated()
+    let combat_level = r.read_unsigned_byte()
+    let skill_level = r.read_unsigned_short()
+    let is_hidden = r.read_unsigned_byte() == 1
+
+    // Color/texture override flags (unsigned short). Bit 1<<(12-wearpos) marks
+    // a slot; bit 0x8000 is a model-refresh marker with no extra bytes.
+    let override_flags = r.read_unsigned_short()
+    let color_texture_overrides: Vec<Option<rs.config.player.ColorTextureOverride>> = std.Vec.filled(EQUIPMENT_SLOTS.to_u64(), .None)
+    if override_flags > 0 {
+        let oslot: i32 = 0
+        while oslot < EQUIPMENT_SLOTS {
+            if ((override_flags >> (12 - oslot)) & 1) != 0 {
+                color_texture_overrides[oslot.to_u64()] = .Some(read_obj_type_customisation(mut r))
+            }
+            oslot += 1
+        }
+    }
+
+    let action1 = r.read_string_cp1252_null_terminated()
+    let action2 = r.read_string_cp1252_null_terminated()
+    let action3 = r.read_string_cp1252_null_terminated()
+
+    // The native appearance textGender byte, separate from body type.
+    let pronouns: i32 = if r.has_more() { r.read_byte() } else { gender }
+
+    // Project extension tail.
+    let ammo_quantity: i32 = if r.has_more() { let v = r.read_int(); if v < 0 { 0 } else { v } } else { 0 }
+    let ammo_item_id: i32 = if r.has_more() { r.read_int() } else { -1 }
+    let ring_item_id: i32 = if r.has_more() { r.read_int() } else { -1 }
+    if ring_item_id >= 0 {
+        equipment[9] = ring_item_id
+    }
+    let weapon_quantity: i32 = if r.has_more() { let v = r.read_int(); if v < 0 { 0 } else { v } } else { 0 }
+
+    .Some(DecodedAppearance {
+        gender,
+        pronouns,
+        head_icon_pk,
+        head_icon_prayer,
+        npc_transformation_id,
+        equipment: move equipment,
+        jaw_item_id,
+        secondary_equipment: move secondary_equipment,
+        colors: move colors,
+        kits: move kits,
+        anim: AppearanceAnim {
+            idle,
+            turn_left,
+            turn_right,
+            walk,
+            walk_back,
+            walk_left,
+            walk_right,
+            run,
+        },
+        name,
+        combat_level,
+        skill_level,
+        is_hidden,
+        actions: PlayerActionStrings { first: action1, second: action2, third: action3 },
+        ammo_quantity,
+        ammo_item_id,
+        ring_item_id,
+        weapon_quantity,
+        color_texture_overrides: move color_texture_overrides,
+    })
+}

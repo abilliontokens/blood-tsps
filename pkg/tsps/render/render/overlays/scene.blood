@@ -1,0 +1,427 @@
+// Port of render/render/overlays/scene.ts: the scene-pass overlay
+// update args, the tile-marker overlay state, and the scene tile
+// overlay draw. TS `host.x` is `r.x`; `host.osrsClient.x` is `app.x`.
+// The tile-markers config comes from the (dropped) plugins in the
+// original; with none answering it is always the disabled config, so
+// draw_scene_tile_overlays syncs those colours and populate keeps its
+// full config-driven shape for the frame path's callers. The cached
+// args/helpers return clones in the port (the original shares the
+// objects); callers mutate their copy and hand it to the overlays.
+namespace render.render.overlays
+
+/// The overlay update args for a pass, created fresh with this
+/// renderer's helpers bound (the original shares one object per pass;
+/// callers mutate their copy, so a fresh build is equivalent).
+pub fn render.WebGLOsrsRenderer.ensure_overlay_update_args(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+    scene_pass: bool,
+) -> ui.devoverlay.OverlayUpdateArgs {
+    ui.devoverlay.OverlayUpdateArgs {
+        time: 0.0,
+        delta: 0.0,
+        resolution: ui.devoverlay.Resolution { width: 0, height: 0 },
+        state: ui.devoverlay.OverlayState.new(),
+        helpers: r.get_overlay_helpers(mut app),
+    }
+}
+
+/// Pushes the tile-marker colours onto the overlay.
+pub fn render.WebGLOsrsRenderer.sync_tile_marker_overlay_config(
+    mut r: render.WebGLOsrsRenderer,
+    config: game.plugins.tilemarkers.types.TileMarkersPluginConfig,
+) {
+    match move r.overlay_manager {
+        .Some(manager) => { let manager = manager
+            manager.tile_marker_sync_config(config.destination_tile_color, config.current_tile_color)
+            r.overlay_manager = .Some(manager)
+        }
+        .None => { r.overlay_manager = .None }
+    }
+}
+
+/// Fills the tile-marker slice of an overlay state: hover tile, native
+/// tile highlights (script slots plus tagged-NPC tiles), heading
+/// indicator, and the config's destination/current tiles.
+pub fn render.WebGLOsrsRenderer.populate_tile_marker_overlay_state(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+    mut state: ui.devoverlay.OverlayState,
+    config: game.plugins.tilemarkers.types.TileMarkersPluginConfig,
+    player_level: i32,
+    player_raw_level: i32,
+) needs { host.Cache, host.Log, host.Clock, host.Dom } {
+    state.hover_enabled = app.hover_overlay_enabled
+    if r.hover_tile_x != -1 && r.hover_tile_y != -1 {
+        let plane: Option<i32> = match app.hovered_tile.clone() {
+            .Some(picked) => {
+                if picked.tile_x == r.hover_tile_x && picked.tile_y == r.hover_tile_y {
+                    picked.plane.clone()
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+        state.hover_tile = .Some(ui.devoverlay.HoverTile {
+            x: r.hover_tile_x,
+            y: r.hover_tile_y,
+            plane,
+        })
+    } else {
+        state.hover_tile = .None
+    }
+    state.player_level = player_level
+    state.player_raw_level = .Some(player_raw_level)
+    state.dest_tile = .None
+    state.current_tile = .None
+
+    let dest_world_x: i32 = app.client_state.destination_world_x
+    let dest_world_y: i32 = app.client_state.destination_world_y
+    let active_dest_x: i32 = dest_world_x
+    let active_dest_y: i32 = dest_world_y
+    if active_dest_x == 0 && active_dest_y == 0 {
+        let dest_local_x: i32 = app.client_state.destination_x
+        let dest_local_y: i32 = app.client_state.destination_y
+        if dest_local_x != 0 || dest_local_y != 0 {
+            active_dest_x = app.client_state.local_to_world_x(dest_local_x)
+            active_dest_y = app.client_state.local_to_world_y(dest_local_y)
+        }
+    }
+    let has_active_destination: bool = active_dest_x != 0 || active_dest_y != 0
+    let native_tile_highlights: Vec<game.highlights.TileHighlightRenderEntry> = game.highlights.merge_tile_highlight_entries(
+        app.tile_highlight_manager.get_render_entries(),
+        game.highlights.collect_npc_highlight_tile_entries(mut app),
+    )
+    let should_own_destination_tile: bool = config.enabled && config.show_destination_tile && has_active_destination
+    let destination_color: i32 = config.destination_tile_color & 0xffffff
+    let default_native_destination_color: i32 = 0xa9a753
+    let visible_tile_highlights: Vec<game.highlights.TileHighlightRenderEntry> = if should_own_destination_tile {
+        let kept: Vec<game.highlights.TileHighlightRenderEntry> = []
+        for highlight in native_tile_highlights.view_of() {
+            let color: i32 = highlight.color_rgb & 0xffffff
+            if highlight.slot != 4 && color != destination_color && color != default_native_destination_color {
+                kept.push(highlight.clone())
+            }
+        }
+        kept
+    } else {
+        native_tile_highlights
+    }
+    state.tile_highlights = if visible_tile_highlights.is_empty() {
+        .None
+    } else {
+        .Some(visible_tile_highlights.clone())
+    }
+    state.heading_indicator = heading_triangles_for(mut r, mut app)
+
+    if !config.enabled {
+        return
+    }
+    let native_has_current_tile: bool = {
+        let found: bool = false
+        for highlight in visible_tile_highlights.view_of() {
+            if highlight.slot == 3 {
+                found = true
+                break
+            }
+        }
+        found
+    }
+    if config.show_destination_tile && has_active_destination {
+        state.dest_tile = .Some(ui.devoverlay.TileCoord { x: active_dest_x, y: active_dest_y })
+    }
+    if !config.show_current_tile || native_has_current_tile {
+        return
+    }
+    let controlled_server_id: i32 = app.controlled_player_server_id
+    if controlled_server_id <= 0 {
+        return
+    }
+    let movement_state: game.movement.MovementState = match app.player_movement_sync.get_state(controlled_server_id) {
+        .Some(s) => s,
+        .None => return,
+    }
+    if movement_state.ecs_index < 0 || !app.player_ecs.is_moving(movement_state.ecs_index) {
+        return
+    }
+    state.current_tile = .Some(ui.devoverlay.HoverTile {
+        x: movement_state.tile_x,
+        y: movement_state.tile_y,
+        plane: .Some(r.get_height_sample_plane_for_tile(mut app, movement_state.tile_x, movement_state.tile_y, r.get_player_raw_plane(mut app))),
+    })
+}
+
+fn heading_triangles_for(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+) -> Option<Vec<game.sailing.OverlayTriangleBatch>> needs { host.Cache, host.Log, host.Clock } {
+    let boat_index: i32 = match app.player_ecs.get_index_for_server_id(app.controlled_player_server_id) {
+        .Some(idx) => app.player_ecs.get_world_view_id(idx),
+        .None => -1,
+    }
+    if boat_index < 0 {
+        return .None
+    }
+    let boat: game.sailing.BoatPosition = match app.world_view_manager.get_world_entity(boat_index) {
+        .Some(entity) => {
+            if !entity.has_position {
+                return .None
+            }
+            game.sailing.BoatPosition {
+                x: entity.position.x.to_i32(),
+                z: entity.position.z.to_i32(),
+                orientation: entity.position.orientation.to_i32(),
+                has_position: true,
+            }
+        }
+        .None => return .None,
+    }
+    let view_size: (i32, i32) = match app.world_view_manager.get_world_view(boat_index) {
+        .Some(view) => (view.size_x_entity, view.size_z_entity),
+        .None => return .None,
+    }
+    let mouse: Option<(f64, f64)> = if app.input_manager.mouse_x >= 0.0 && app.input_manager.mouse_y >= 0.0 {
+        .Some((app.input_manager.mouse_x, app.input_manager.mouse_y))
+    } else {
+        .None
+    }
+    let camera_contains: bool = match mouse.clone() {
+        .Some((mx, my)) => app.camera.contains_screen_point(mx, my),
+        .None => false,
+    }
+    let model_loader: rs.model.ModelLoader = app.model_loader.clone()
+    let heading_modes = app.interaction_modes.clone()
+    let heading_palette = app.palette.clone()
+    let heading_menu_open = app.menu_open
+    let saved_indicator = std.mem.replace(mut app.heading_indicator, game.sailing.HeadingIndicator.new())
+    let result = game.sailing.heading_indicator_triangles_with_renderer(
+        mut r,
+        mut app,
+        mut saved_indicator,
+        heading_modes,
+        heading_palette,
+        host.Clock.now_ms(),
+        boat_index,
+        .Some(boat),
+        .Some(view_size),
+        mouse,
+        heading_menu_open,
+        camera_contains,
+        { id => model_loader.get_model(id) catch { _ => .None } },
+    )
+    let dummy_indicator = std.mem.replace(mut app.heading_indicator, saved_indicator)
+    match move dummy_indicator {
+        _ => {}
+    }
+    result
+}
+
+/// Draws the scene tile overlays (tile markers and native tile
+/// highlights) into the scene framebuffer, skipping the other overlays
+/// when the performance policy reduces overlay work and nothing marks.
+pub fn render.WebGLOsrsRenderer.draw_scene_tile_overlays(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+    time: f64,
+    delta_time: f64,
+) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Log, host.Dom, host.Storage, host.Random, host.Net, host.Http, host.Jobs, host.Audio, host.Timer, host.Images } {
+    if r.ui_hidden || r.overlay_manager.is_none() {
+        return
+    }
+    let has_marker: bool = false
+    match move r.overlay_manager {
+        .Some(manager) => { let manager = manager
+            has_marker = manager.has_tile_marker()
+            r.overlay_manager = .Some(manager)
+        }
+        .None => { r.overlay_manager = .None }
+    }
+    if !has_marker { return }
+    let config: game.plugins.tilemarkers.types.TileMarkersPluginConfig = game.plugins.tilemarkers.types.DISABLED_TILE_MARKERS_CONFIG.clone()
+    r.sync_tile_marker_overlay_config(config.clone())
+    let player_level: i32 = r.get_player_base_plane(mut app)
+    let player_raw_level: i32 = r.get_player_raw_plane(mut app)
+    let args: ui.devoverlay.OverlayUpdateArgs = r.ensure_overlay_update_args(mut app, true)
+    args.time = time
+    args.delta = delta_time
+    args.resolution.width = r.app.width
+    args.resolution.height = r.app.height
+    r.populate_tile_marker_overlay_state(mut app, mut args.state, config, player_level, player_raw_level)
+    args.state.client_tick_phase = r.client_tick_phase
+    args.state.player_world_x = .None
+    args.state.player_world_z = .None
+    args.state.player_frame_count = .None
+    args.state.player_freeze_frame = .None
+    args.state.player_fixed_frame = .None
+    args.state.player_frame_index = .None
+    args.state.player_frame_height_tiles = .None
+    args.state.player_default_height_tiles = .None
+    args.state.actor_server_tiles = .None
+    args.state.hitsplats = .None
+    args.state.health_bars = .None
+    args.state.overhead_texts = .None
+    args.state.overhead_prayers = .None
+    args.state.ground_items = .None
+    args.state.game_cycle = .None
+    match move args.state.actor_2d_stacks {
+        .Some(stacks) => Shared.release_mutex(move stacks),
+        .None => {}
+    }
+    args.state.actor_2d_stacks = .None
+    let policy: game.performance.PerformancePolicy = game.performance.get_performance_policy(
+        mut app.performance_policy_state,
+        mut app.performance_settings,
+        app.device_info.clone(),
+    )
+    if policy.reduced_overlay_work {
+        // Hover outline is cosmetic. Only the tile marker draws in this
+        // phase, so skip updating every other overlay (the main pass
+        // updates them) and bail when idle.
+        args.state.hover_enabled = false
+        args.state.hover_tile = .None
+        if args.state.dest_tile.is_none()
+            && args.state.current_tile.is_none()
+            && args.state.tile_highlights.is_none()
+            && args.state.heading_indicator.is_none() {
+            ui.devoverlay.OverlayUpdateArgs.release_stacks(move args)
+            return
+        }
+        match move r.overlay_manager {
+            .Some(manager) => { let manager = manager
+                r.overlay_manager = .None
+                let picogl_app = std.mem.replace(mut r.app, picogl.App.new())
+                manager.tile_marker_update_and_draw(args.duplicate(), mut picogl_app, mut app, mut r, ui.devoverlay.RenderPhase.ToSceneFramebuffer)
+                let app_fresh = std.mem.replace(mut r.app, picogl_app)
+                let _ = move app_fresh
+                r.overlay_manager = match move r.overlay_manager {
+                    .Some(existing) => {
+                        ui.devoverlay.OverlayManager.release(move existing)
+                        .Some(manager)
+                    },
+                    .None => .Some(manager),
+                }
+            }
+            .None => { r.overlay_manager = .None }
+        }
+        ui.devoverlay.OverlayUpdateArgs.release_stacks(move args)
+        return
+    }
+    match move r.overlay_manager {
+        .Some(manager) => { let manager = manager
+            r.overlay_manager = .None
+            manager.update(mut r.profiler, args.duplicate())
+            let picogl_app = std.mem.replace(mut r.app, picogl.App.new())
+            let profiler = std.mem.replace(mut r.profiler, render.PerformanceProfiler.new())
+            manager.draw(mut picogl_app, mut app, mut r, mut profiler, ui.devoverlay.RenderPhase.ToSceneFramebuffer, .None)
+            let app_fresh = std.mem.replace(mut r.app, picogl_app)
+            let _ = move app_fresh
+            let profiler_fresh = std.mem.replace(mut r.profiler, profiler)
+            let _ = move profiler_fresh
+            r.overlay_manager = match move r.overlay_manager {
+                .Some(existing) => {
+                    ui.devoverlay.OverlayManager.release(move existing)
+                    .Some(manager)
+                },
+                .None => .Some(manager),
+            }
+        }
+        .None => { r.overlay_manager = .None }
+    }
+    ui.devoverlay.OverlayUpdateArgs.release_stacks(move args)
+}
+
+// The overlay helpers are plain functions in the original (bound
+// renderer methods). They cannot capture the renderer in the port, so
+// each takes the app first, then the renderer (the integration retypes
+// OverlayHelpers' fields to these signatures).
+fn helper_get_tile_height_at_plane(mut app: game.App, mut r: render.WebGLOsrsRenderer, world_x: f64, world_y: f64, plane: i32) -> f64 {
+    r.get_tile_height_at_plane(mut app, world_x, world_y, plane)
+}
+
+fn helper_get_min_tile_height_in_radius(mut app: game.App, mut r: render.WebGLOsrsRenderer, world_x: f64, world_z: f64, plane: i32, radius: f64) -> f64 {
+    r.get_min_tile_height_in_radius(mut app, world_x, world_z, plane, radius)
+}
+
+fn helper_sample_height_at_exact_plane(mut app: game.App, mut r: render.WebGLOsrsRenderer, world_x: f64, world_y: f64, plane: i32) -> f64 {
+    r.sample_height_at_exact_plane(mut app, world_x, world_y, plane)
+}
+
+fn helper_get_effective_plane_for_tile(mut app: game.App, mut r: render.WebGLOsrsRenderer, tile_x: i32, tile_y: i32, base_plane: i32) -> i32 {
+    r.get_effective_plane_for_tile(mut app, tile_x, tile_y, base_plane)
+}
+
+fn helper_get_height_sample_plane_for_tile(mut app: game.App, mut r: render.WebGLOsrsRenderer, tile_x: i32, tile_y: i32, base_plane: i32) -> i32 {
+    r.get_height_sample_plane_for_tile(mut app, tile_x, tile_y, base_plane)
+}
+
+fn helper_get_occupancy_plane_for_tile(mut app: game.App, mut r: render.WebGLOsrsRenderer, tile_x: i32, tile_y: i32, base_plane: i32) -> i32 {
+    r.get_occupancy_plane_for_tile(mut app, tile_x, tile_y, base_plane)
+}
+
+fn helper_get_tile_render_flag_at(app: game.App, r: render.WebGLOsrsRenderer, level: i32, tile_x: i32, tile_y: i32) -> i32 {
+    let _ = app
+    r.get_tile_render_flag_at(level, tile_x, tile_y)
+}
+
+fn helper_is_bridge_surface_tile(mut app: game.App, mut r: render.WebGLOsrsRenderer, tile_x: i32, tile_y: i32, plane: i32) -> bool {
+    r.is_bridge_surface_tile(mut app, tile_x, tile_y, plane)
+}
+
+fn helper_world_to_screen(mut app: game.App, mut r: render.WebGLOsrsRenderer, x: f64, y: f64, z: f64) -> Option<Vec<f32>> {
+    match r.world_to_screen(mut app, x, y, z) {
+        .Some(v) => {
+            let out: Vec<f32> = []
+            out.push(v.v[0])
+            out.push(v.v[1])
+            .Some(move out)
+        }
+        .None => .None,
+    }
+}
+
+fn helper_get_collision_flag_at(mut app: game.App, mut r: render.WebGLOsrsRenderer, plane: i32, x: i32, y: i32) -> i32 {
+    r.get_collision_flag_at(mut app, plane, x, y)
+}
+
+fn helper_get_loc_ids_at_tile_all_levels(mut app: game.App, mut r: render.WebGLOsrsRenderer, tile_x: i32, tile_y: i32) -> Vec<ui.devoverlay.LocIdLevel> {
+    let rows = r.get_loc_ids_at_tile_all_levels(mut app, tile_x, tile_y)
+    let out: Vec<ui.devoverlay.LocIdLevel> = []
+    for row in rows.view_of() {
+        out.push(ui.devoverlay.LocIdLevel { id: row.id, level: row.level })
+    }
+    out
+}
+
+/// The scene queries the overlays need, bound to this renderer. The
+/// adapter signatures are app-first; the OverlayHelpers field types
+/// gain the leading `mut app` (and the renderer parameter) at integration.
+pub fn render.WebGLOsrsRenderer.get_overlay_helpers(
+    mut r: render.WebGLOsrsRenderer,
+    mut app: game.App,
+) -> ui.devoverlay.OverlayHelpers {
+    let helpers: ui.devoverlay.OverlayHelpers = ui.devoverlay.OverlayHelpers {
+        get_tile_height_at_plane: helper_get_tile_height_at_plane,
+        get_min_tile_height_in_radius: helper_get_min_tile_height_in_radius,
+        sample_height_at_exact_plane: helper_sample_height_at_exact_plane,
+        get_effective_plane_for_tile: helper_get_effective_plane_for_tile,
+        get_tile_render_flag_at: helper_get_tile_render_flag_at,
+        get_height_sample_plane_for_tile: .Some(helper_get_height_sample_plane_for_tile),
+        get_occupancy_plane_for_tile: .Some(helper_get_occupancy_plane_for_tile),
+        is_bridge_surface_tile: .Some(helper_is_bridge_surface_tile),
+        world_to_screen: .Some(helper_world_to_screen),
+        get_collision_flag_at: .Some(helper_get_collision_flag_at),
+        get_loc_ids_at_tile_all_levels: .Some(helper_get_loc_ids_at_tile_all_levels),
+    }
+    helpers
+}
+
+/// The tile render flag at a tile (bridge promotion included).
+pub fn render.WebGLOsrsRenderer.get_tile_render_flag_at(
+    r: render.WebGLOsrsRenderer,
+    level: i32,
+    tile_x: i32,
+    tile_y: i32,
+) -> i32 {
+    game.scene.get_tile_render_flag_at(r.map_manager, level, tile_x, tile_y)
+}

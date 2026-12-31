@@ -5,6 +5,7 @@ import { logLine, text, type WasmEnv } from "./bridge";
 export function miscImports(env: WasmEnv) {
     return {
         clock_now: () => performance.now(),
+        clock_epoch: () => Date.now(),
         rand_next: () => Math.random(),
         log_line: (ptr: number, len: number) => logLine(text(env, ptr, len)),
     };

@@ -1,0 +1,391 @@
+// render/PlayerChatheadFactory.ts: lightweight player chathead builder
+// using IDK kits for head/jaw, cached by appearance key. Loader failures
+// read as misses (the TS try/catch behavior); verbose console dumps are
+// dropped, a few notable fallbacks log through host.Log.
+namespace render
+
+const PLAYER_CHATHEAD_CACHE_VERSION: str = "chathead_v3"
+
+pub struct PlayerChatheadFactory {
+    priv model_loader: rs.model.ModelLoader
+    priv texture_loader: rs.texture.TextureLoader
+    priv idk_loader: rs.config.idktype.IdkTypeLoader
+    priv obj_type_loader: Option<rs.config.objtype.ObjTypeLoader>
+    priv cache: std.Map<str, rs.model.Model> = std.Map.new()
+}
+
+/// Consumes the factory: releases the texture loader; the model/idk/obj
+/// loaders and cache drop.
+pub fn PlayerChatheadFactory.release(move f: PlayerChatheadFactory) {
+    let PlayerChatheadFactory { model_loader, texture_loader, idk_loader, obj_type_loader, cache } = move f
+    rs.texture.TextureLoader.release(move texture_loader)
+    let _ = move model_loader
+    let _ = move idk_loader
+    let _ = move obj_type_loader
+    let _ = move cache
+}
+
+pub fn PlayerChatheadFactory.new(move model_loader: rs.model.ModelLoader, move texture_loader: rs.texture.TextureLoader, move idk_loader: rs.config.idktype.IdkTypeLoader, move obj_type_loader: Option<rs.config.objtype.ObjTypeLoader>) -> PlayerChatheadFactory {
+    PlayerChatheadFactory { model_loader: move model_loader, texture_loader: move texture_loader, idk_loader: move idk_loader, obj_type_loader: move obj_type_loader }
+}
+
+fn player_chathead_valid_item(item: rs.config.objtype.ObjType) -> bool {
+    !item.name.is_empty() && item.name != "null"
+}
+
+fn player_chathead_push_item_models(mut f: PlayerChatheadFactory, mut parts: Vec<Option<rs.model.ModelData>>, mut model_ids: Vec<i32>, mut preloaded: std.Set<i32>, ids: [i32], item: rs.config.objtype.ObjType) needs { host.Cache } {
+    for mid in ids {
+        if mid < 0 {
+            continue
+        }
+        let md = match try f.model_loader.get_model(mid) {
+            .Ok(.Some(m)) => m,
+            _ => continue
+        }
+        match (item.recolor_from.clone(), item.recolor_to.clone()) {
+            (.Some(froms), .Some(tos)) => {
+                let i: u64 = 0
+                while i < froms.len() {
+                    if i < tos.len() {
+                        md.recolor(froms[i], tos[i])
+                    }
+                    i += 1
+                }
+            }
+            _ => {}
+        }
+        match (item.retexture_from.clone(), item.retexture_to.clone()) {
+            (.Some(froms), .Some(tos)) => {
+                let i: u64 = 0
+                while i < froms.len() {
+                    if i < tos.len() {
+                        md.retexture(froms[i], tos[i])
+                    }
+                    i += 1
+                }
+            }
+            _ => {}
+        }
+        parts.push(.Some(md))
+        preloaded.insert(mid)
+        model_ids.push(mid)
+    }
+}
+
+pub fn PlayerChatheadFactory.get(mut f: PlayerChatheadFactory, gear: custom.items.GearVisualRegistry, appearance_in: Option<rs.config.player.PlayerAppearance>) -> Option<rs.model.Model> needs { host.Cache, host.Log, host.Clock } {
+    let appearance0 = match appearance_in {
+        .Some(a) => a.clone(),
+        .None => return .None
+    }
+    let key = "${appearance0.get_cache_key(gear)}|${PLAYER_CHATHEAD_CACHE_VERSION}"
+    match f.cache.get_view(key.clone()) {
+        .Some(cached) => return .Some(cached.to_owned()),
+        .None => {}
+    }
+    let is_female = appearance0.gender == rs.config.player.Gender.Female.value()
+    let kits = appearance0.kits.clone()
+    let equip = appearance0.equip.clone()
+    // Detect malformed appearance where kits is actually equipment (length > 7)
+    // or plain missing kits.
+    if kits.len() > 7 {
+        if equip.is_empty() || equip[0] == -1 {
+            equip = kits.clone()
+        }
+        let def = if is_female {
+            rs.config.player.PlayerAppearance.default_female(mut f.idk_loader)
+        } else {
+            rs.config.player.PlayerAppearance.default_male(mut f.idk_loader)
+        }
+        kits = def.kits
+    }
+    // If head/jaw kits are missing, seed them from defaults so the chathead
+    // still renders when equipment definitions lack dedicated chat models.
+    let kits_short = kits.len() < 2
+    let head_missing = kits_short || kits[0] == -1
+    let jaw_missing = kits.len() < 2 || kits[1] == -1
+    if kits.is_empty() || kits_short || head_missing || jaw_missing {
+        let def = if is_female {
+            rs.config.player.PlayerAppearance.default_female(mut f.idk_loader)
+        } else {
+            rs.config.player.PlayerAppearance.default_male(mut f.idk_loader)
+        }
+        let safe0 = kits.clone()
+        let safe: Vec<i32> = []
+        let i: u64 = 0
+        while i < 7 {
+            safe.push(if i < safe0.len() { safe0[i] } else { -1 })
+            i += 1
+        }
+        if safe[0] == -1 {
+            safe[0] = def.kits[0]
+        }
+        if safe[1] == -1 {
+            safe[1] = def.kits[1]
+        }
+        kits = safe
+    }
+    let head_kit_id = if kits.is_empty() { -1 } else { kits[0] }
+    let jaw_kit_id = if kits.len() < 2 { -1 } else { kits[1] }
+    let idk_count = f.idk_loader.get_count()
+    let model_ids: Vec<i32> = []
+    let parts: Vec<Option<rs.model.ModelData>> = []
+    let preloaded: std.Set<i32> = std.Set.new()
+    let head_covered_by_item = false
+    let jaw_covered_by_item = false
+    // 1. Equipment (helmets/masks): equip[0] is the head slot.
+    if !equip.is_empty() {
+        let raw_head = equip[0]
+        if raw_head >= 256 && raw_head < 512 {
+            // 256-511 encodes a kit (id = val - 256)
+            let kit_id = raw_head - 256
+            match try f.idk_loader.load_cloned(kit_id) {
+                .Ok(kit) => {
+                    for mid in kit.if_model_ids.view_of() {
+                        if mid >= 0 {
+                            model_ids.push(mid)
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+            head_covered_by_item = true
+        } else if raw_head >= 0 {
+            match f.obj_type_loader.clone() {
+                .Some(obj_loader_in) => {
+                    let obj_loader = obj_loader_in
+                    let obj_count = obj_loader.get_count()
+                    // Native appearances already contain decoded item IDs; legacy
+                    // encodings are fallback candidates, not replacements.
+                    let candidates0: Vec<i32> = [raw_head]
+                    let masked = raw_head & 32767
+                    let offsets: [i32; 7] = [0, -512, -1024, -2048, 512, 1024, 2048]
+                    for off_view in offsets {
+                        let cand = masked + off_view
+                        if cand >= 0 && !candidates0.contains(cand) {
+                            candidates0.push(cand)
+                        }
+                    }
+                    let head_preferred: Vec<(rs.config.objtype.ObjType, i32)> = []
+                    let any_valid: Vec<(rs.config.objtype.ObjType, i32)> = []
+                    let candidates: Vec<i32> = candidates0.clone()
+                    let ci: u64 = 0
+                    while ci < candidates.len() {
+                        let cand = candidates[ci]
+                        ci += 1
+                        if obj_count >= 0 && cand >= obj_count {
+                            continue
+                        }
+                        let item = match try obj_loader.load_cloned(cand) {
+                            .Ok(v) => v,
+                            .Err(_) => continue
+                        }
+                        let head_present = item.male_head_model >= 0 || item.male_head_model_2 >= 0 || item.female_head_model >= 0 || item.female_head_model_2 >= 0
+                        if player_chathead_valid_item(item.clone()) {
+                            if head_present {
+                                head_preferred.push((item.clone(), cand))
+                            }
+                            any_valid.push((item, cand))
+                        }
+                    }
+                    let found_item: Option<rs.config.objtype.ObjType> = .None
+                    let resolved_item_id: i32 = -1
+                    if !head_preferred.is_empty() {
+                        found_item = .Some(head_preferred[0].0.clone())
+                        resolved_item_id = head_preferred[0].1
+                    } else if !any_valid.is_empty() {
+                        found_item = .Some(any_valid[0].0.clone())
+                        resolved_item_id = any_valid[0].1
+                    }
+                    match found_item.clone() {
+                        .Some(found0) => {
+                            let found1 = found0
+                            let found2 = player_chathead_unplaceholder(found1, mut obj_loader)
+                            match found2 {
+                                .Some(item) => {
+                                    resolved_item_id = item.id
+                                    let is_female2 = is_female
+                                    let primary = if is_female2 { item.female_head_model } else { item.male_head_model }
+                                    let secondary = if is_female2 { item.female_head_model_2 } else { item.male_head_model_2 }
+                                    let models: Vec<i32> = []
+                                    if primary >= 0 {
+                                        models.push(primary)
+                                    }
+                                    if secondary >= 0 {
+                                        models.push(secondary)
+                                    }
+                                    if !models.is_empty() {
+                                        player_chathead_push_item_models(mut f, mut parts, mut model_ids, mut preloaded, models.view_of(), item.clone())
+                                        head_covered_by_item = item.wear_pos2 == 8 || item.wear_pos3 == 8
+                                        jaw_covered_by_item = item.wear_pos2 == 11 || item.wear_pos3 == 11
+                                    } else {
+                                        // Fallback: body models as head fallback so helmets still show.
+                                        let body_models: Vec<i32> = []
+                                        let b1 = if is_female2 { item.female_model } else { item.male_model }
+                                        let b2 = if is_female2 { item.female_model_1 } else { item.male_model_1 }
+                                        let b3 = if is_female2 { item.female_model_2 } else { item.male_model_2 }
+                                        if b1 >= 0 {
+                                            body_models.push(b1)
+                                        }
+                                        if b2 >= 0 {
+                                            body_models.push(b2)
+                                        }
+                                        if b3 >= 0 {
+                                            body_models.push(b3)
+                                        }
+                                        if !body_models.is_empty() {
+                                            player_chathead_push_item_models(mut f, mut parts, mut model_ids, mut preloaded, body_models.view_of(), item.clone())
+                                            head_covered_by_item = true
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {
+                            host.Log.line("[PlayerChatheadFactory] Head item not found in candidates raw=${raw_head} resolved=${resolved_item_id}")
+                            for cand_view in candidates.view_of() {
+                                match try f.model_loader.get_model(cand_view) {
+                                    .Ok(.Some(md)) => {
+                                        parts.push(.Some(md))
+                                        model_ids.push(cand_view)
+                                        head_covered_by_item = true
+                                        break
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    // 2. Kits (hair/jaw). If the head kit is missing, fall back to the
+    // first head kit in the IDK file.
+    let effective_head_kit_id = head_kit_id
+    if effective_head_kit_id == -1 {
+        host.Log.line("[PlayerChatheadFactory] Head kit missing, scanning IDKs")
+        let id: i32 = 0
+        while id < idk_count {
+            let kit = match try f.idk_loader.load_cloned(id) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    id += 1
+                    continue
+                }
+            }
+            if kit.body_part_id == 0 {
+                effective_head_kit_id = id
+                break
+            }
+            id += 1
+        }
+    }
+    // Preserve head and jaw kits unless the equipped item explicitly covers them.
+    if !head_covered_by_item && effective_head_kit_id >= 0 {
+        match try f.idk_loader.load_cloned(effective_head_kit_id) {
+            .Ok(kit) => {
+                for mid in kit.if_model_ids.view_of() {
+                    if mid >= 0 {
+                        model_ids.push(mid)
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if !jaw_covered_by_item && jaw_kit_id >= 0 {
+        match try f.idk_loader.load_cloned(jaw_kit_id) {
+            .Ok(kit) => {
+                for mid in kit.if_model_ids.view_of() {
+                    if mid >= 0 {
+                        model_ids.push(mid)
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if model_ids.is_empty() {
+        return .None
+    }
+    let misses_before = f.model_loader.miss_count
+    let mi: u64 = 0
+    while mi < model_ids.len() {
+        let mid = model_ids[mi]
+        mi += 1
+        if preloaded.contains(mid) {
+            continue
+        }
+        match try f.model_loader.get_model(mid) {
+            .Ok(.Some(md)) => {
+                parts.push(.Some(md))
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    if f.model_loader.miss_count != misses_before {
+        // A part is still streaming in; don't cache a partial chathead.
+        return .None
+    }
+    let count = parts.len().to_i32()
+    let merged = rs.model.ModelData.merge(parts.view_of(), count, [])
+    // Match the PlayerComposition palette applied to in-world player models:
+    // the chathead contains head/jaw kits, so this covers hair and skin.
+    let colors = appearance0.colors.clone()
+    let from1 = rs.config.player.player_body_recolor_from_1()
+    let from2 = rs.config.player.player_body_recolor_from_2()
+    let color_index: i32 = 0
+    while color_index < 5 {
+        let palette_index = if color_index.to_u64() < colors.len() { colors[color_index.to_u64()] } else { 0 }
+        let primary_palette = rs.config.player.player_body_recolor_to_1(color_index)
+        if palette_index >= 0 && palette_index.to_u64() < primary_palette.len() && color_index.to_u64() < from1.len() {
+            merged.recolor(from1[color_index.to_u64()] & 65535, primary_palette[palette_index.to_u64()] & 65535)
+        }
+        let secondary_palette = rs.config.player.player_body_recolor_to_2(color_index)
+        if palette_index >= 0 && palette_index.to_u64() < secondary_palette.len() && color_index.to_u64() < from2.len() {
+            merged.recolor(from2[color_index.to_u64()] & 65535, secondary_palette[palette_index.to_u64()] & 65535)
+        }
+        color_index += 1
+    }
+    let model = match try merged.light(f.texture_loader, 128, 850, -30, -50, -30) {
+        .Ok(m) => m,
+        .Err(_) => return .None
+    }
+    f.cache.insert(key, model.clone())
+    .Some(model)
+}
+
+fn player_chathead_unplaceholder(found: rs.config.objtype.ObjType, mut obj_loader: rs.config.objtype.ObjTypeLoader) -> Option<rs.config.objtype.ObjType> needs { host.Cache, host.Log, host.Clock } {
+    let item = found.clone()
+    // Unnote, then unplaceholder, to get the real wearable definition.
+    if item.note_template != -1 && item.unnoted_id >= 0 {
+        match try obj_loader.load_cloned(item.unnoted_id) {
+            .Ok(base) => {
+                if player_chathead_valid_item(base.clone()) {
+                    item = base
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if item.placeholder_template != -1 && item.placeholder != -1 {
+        match try obj_loader.load_cloned(item.placeholder) {
+            .Ok(base) => {
+                if player_chathead_valid_item(base.clone()) {
+                    item = base
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .Some(item)
+}
+
+pub fn PlayerChatheadFactory.clear(mut f: PlayerChatheadFactory) {
+    f.cache.clear()
+}

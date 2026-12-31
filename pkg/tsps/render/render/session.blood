@@ -1,0 +1,237 @@
+// Port of render/render/session.ts: clearing per-session caches at
+// logout and full renderer cleanup. Methods on
+// render.WebGLOsrsRenderer (TS `host.`); `host.osrsClient.*` becomes
+// `app.*`. Dropped with their features/host seams: the ShaderFx plugin
+// target/program, the plugin disposeRenderer call, the shaders-promise
+// program deletion (no such field by design), and the canvas/window
+// listener removals (the host shell owns listener registration).
+namespace render
+
+/// TS clearSessionCaches: drops everything that grows with the session
+/// (NPC type caches, loc overrides, ground-item and minimap caches,
+/// cached overlay state and type ids) so the next login starts clean.
+pub fn WebGLOsrsRenderer.clear_session_caches(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Timer, gl.Gl } {
+    r.cancel_pending_map_uploads()
+    r.early_scene.clear()
+    r.set_skybox(-1)
+
+    r.npc_default_height_cache.clear()
+    r.npc_name_cache.clear()
+
+    r.npc_hitsplats.clear()
+    r.player_hitsplats.clear()
+    r.npc_health_bars.clear()
+    r.player_health_bars.clear()
+    r.hitsplat_seen_npc.clear()
+    r.actor_server_tiles_seen_npc.clear()
+
+    r.loc_overrides.clear()
+    r.added_locs.clear()
+    for (_, timer) in r.loc_anim_timers.clone().entries() {
+        host.Timer.clear_timeout(timer)
+    }
+    r.loc_anim_timers.clear()
+    r.loc_spawns.clear()
+    r.terrain_overrides.clear()
+    r.map_region_replacements.clear()
+    r.gamemode_world_loc_override_keys.clear()
+    r.gamemode_world_loc_spawn_keys.clear()
+    r.gamemode_world_terrain_override_keys.clear()
+    r.maps_to_load.clear()
+    r.pending_stream_maps_by_generation.clear()
+    r.observed_grid_revision = -1
+    r.active_stream_generation = 0
+    r.active_stream_expected_map_ids.clear()
+    r.pending_loc_updates.clear()
+    r.pending_loc_geometry_updates.clear()
+    r.pending_door_loc_updates.clear()
+    r.pending_loc_reload_maps.clear()
+    r.pending_loc_reload_batches.clear()
+    r.queued_loc_reload_batch_by_map.clear()
+    r.next_loc_reload_batch_id = 1
+    if r.pending_loc_reload_flush_timer != 0 {
+        host.Timer.clear_timeout(r.pending_loc_reload_flush_timer)
+        r.pending_loc_reload_flush_timer = 0
+    }
+
+    r.ground_item_stacks.clear()
+    r.ground_item_stack_hashes.clear()
+    r.clear_interact_highlight_active_target()
+    r.clear_interact_highlight_hover_target()
+    r.interact_highlight_draw_targets.clear()
+
+    r.minimap_icons.clear()
+
+    r.projectile_render_debug_counts.clear()
+
+    r.cached_loc_ids.clear()
+    r.cached_obj_ids.clear()
+    r.cached_npc_ids.clear()
+    match move r.interact_loc_model_loader {
+        .Some(loader) => {
+            loader.clear_cache()
+            r.interact_loc_model_loader = .Some(move loader)
+        }
+        .None => {
+            r.interact_loc_model_loader = .None
+        }
+    }
+    match move r.interact_npc_model_loader {
+        .Some(loader) => {
+            loader.clear_cache()
+            r.interact_npc_model_loader = .Some(move loader)
+        }
+        .None => {
+            r.interact_npc_model_loader = .None
+        }
+    }
+    match move r.scene_raycaster {
+        .Some(raycaster) => {
+            raycaster.clear_cache()
+            r.scene_raycaster = .Some(move raycaster)
+        }
+        .None => {
+            r.scene_raycaster = .None
+        }
+    }
+    r.clear_dynamic_npc_anim_runtime_state()
+
+    // Reset camera follow state for the next login.
+    r.follow_cam_focal_initialized = false
+    r.follow_cam_focal_last_client_cycle = -1.0
+    r.camera_terrain_pitch_pressure = 0
+    r.clear_camera_shake()
+    r.map_data_loaded_notified = false
+}
+
+fn delete_texture_opt(mut r: render.WebGLOsrsRenderer, move tex: Option<picogl.Texture>) needs { gl.Gl } {
+    match move tex {
+        .Some(texture) => texture.delete(mut r.app.state),
+        .None => {}
+    }
+}
+
+fn delete_framebuffer_opt(mut r: render.WebGLOsrsRenderer, move fb: Option<picogl.Framebuffer>) needs { gl.Gl } {
+    match move fb {
+        .Some(framebuffer) => framebuffer.delete(mut r.app.state),
+        .None => {}
+    }
+}
+
+fn delete_renderbuffer_opt(mut r: render.WebGLOsrsRenderer, move rb: Option<picogl.Renderbuffer>) needs { gl.Gl } {
+    match move rb {
+        .Some(renderbuffer) => renderbuffer.delete(),
+        .None => {}
+    }
+}
+
+/// TS cleanUp: releases every GL resource and overlay the renderer owns.
+pub fn WebGLOsrsRenderer.clean_up(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { gl.Gl, host.Log, host.Timer, host.Cache, host.Canvas2d, host.Clock, host.Jobs, host.Dom } {
+    // GameRenderer.cleanUp base behaviour (super() in TS) runs in clean_up_renderer below.
+    r.early_scene.clear()
+    render.WebGLMapSquare.cancel_prepared_loads(mut r.pending_geometry)
+    r.clean_up_renderer(mut app)
+
+    r.destroy_mobile_login_input()
+    r.player_health_bars.clear()
+    match move r.overlay_manager {
+        .Some(manager) => { let manager = manager
+            manager.dispose(mut r.app)
+            r.overlay_manager = .Some(manager)
+        }
+        .None => { r.overlay_manager = .None }
+    }
+    // The tick subscription itself is unwired by the server-connection
+    // teardown (see the report); the renderer just drops its handle.
+    r.hitsplat_tick_unsub = 0
+    let pr: render.player.PlayerRenderer = std.mem.replace(mut r.player_renderer, render.player.PlayerRenderer.new())
+    pr.cleanup_appearance_cache(mut r, .None)
+    let dummy: render.player.PlayerRenderer = std.mem.replace(mut r.player_renderer, pr)
+    render.player.PlayerRenderer.release(move dummy)
+    r.clear_player_geometry_runtime_state()
+    r.clear_interact_highlight_active_target()
+    r.clear_interact_highlight_hover_target()
+    r.interact_highlight_draw_targets.clear()
+    match move r.interact_loc_model_loader {
+        .Some(loader) => rs.config.loctype.LocModelLoader.release(move loader),
+        .None => {}
+    }
+    r.interact_loc_model_loader = .None
+    match move r.interact_npc_model_loader {
+        .Some(loader) => rs.config.npctype.NpcModelLoader.release(move loader),
+        .None => {}
+    }
+    r.interact_npc_model_loader = .None
+    r.npc_health_bars.clear()
+    match move app.worker_pool {
+        .Some(pool) => {
+            pool.reset_loader(r.data_loader.clone())
+            app.worker_pool = .Some(move pool)
+        }
+        .None => {
+            app.worker_pool = .None
+        }
+    }
+
+    r.dispose_skyboxes()
+
+    match r.quad_array.clone() {
+        .Some(array) => array.delete(mut r.app.state),
+        .None => {}
+    }
+    r.quad_array = .None
+    match r.quad_positions.clone() {
+        .Some(positions) => positions.delete(),
+        .None => {}
+    }
+    r.quad_positions = .None
+
+    match r.scene_uniform_buffer.clone() {
+        .Some(buffer) => buffer.delete(mut r.app.state),
+        .None => {}
+    }
+    r.scene_uniform_buffer = .None
+
+    delete_framebuffer_opt(mut r, r.framebuffer.clone())
+    r.framebuffer = .None
+    delete_renderbuffer_opt(mut r, r.color_target.clone())
+    r.color_target = .None
+    delete_renderbuffer_opt(mut r, r.depth_target.clone())
+    r.depth_target = .None
+    delete_framebuffer_opt(mut r, r.scene_resolve_framebuffer.clone())
+    r.scene_resolve_framebuffer = .None
+    delete_renderbuffer_opt(mut r, r.scene_resolve_color_target.clone())
+    r.scene_resolve_color_target = .None
+    delete_framebuffer_opt(mut r, r.texture_framebuffer.clone())
+    r.texture_framebuffer = .None
+    delete_texture_opt(mut r, r.texture_color_target.clone())
+    r.texture_color_target = .None
+    delete_renderbuffer_opt(mut r, r.texture_depth_target.clone())
+    r.texture_depth_target = .None
+
+    delete_texture_opt(mut r, r.texture_array.clone())
+    r.texture_array = .None
+    delete_texture_opt(mut r, r.texture_materials.clone())
+    r.texture_materials = .None
+    delete_texture_opt(mut r, r.water_textures.clone())
+    r.water_textures = .None
+
+    match r.draw_backend.clone() {
+        .Some(backend) => backend.dispose(mut r.app.state),
+        .None => {}
+    }
+    r.draw_backend = .None
+
+    let i: u64 = 0
+    while i < 2 {
+        delete_texture_opt(mut r, r.actor_data_textures[i].clone())
+        i += 1
+    }
+    r.actor_data_textures = [.None, .None]
+    r.actor_data_texture_buffer.clear()
+
+    r.clear_maps()
+    r.dispose_dynamic_npc_anim_state()
+
+    host.Log.line("Renderer cleaned up")
+}

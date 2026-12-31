@@ -1,0 +1,1400 @@
+namespace ui.devoverlay
+
+// The per-frame pass of WidgetsOverlay (the original's `update` and `draw` bodies), split from
+// widgets_overlay.blood for size. These entry points take the `game.App` the widget-GL ports
+// thread through `render_widget_tree_gl` & friends; the renderer calls `draw_frame` once per
+// frame (after the trait update has stored the resolution), and uses the returned input events
+// for its game.App-side dispatch. The GL renderer and UI state live in the overlay's fields and are
+// borrowed in place through matches at each use site, so no helper ever holds the whole overlay
+// and its UI state at once. See widgets_overlay.blood for the snapshot/wiring model.
+
+fn manager_root_interface(app: game.App) -> i32 {
+    app.widget_manager.root_interface
+}
+
+fn rects_intersect(a: DirtyRect, b: DirtyRect) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+fn rects_overlap_or_touch(a: DirtyRect, b: DirtyRect) -> bool {
+    a.x <= b.x + b.w && a.x + a.w >= b.x && a.y <= b.y + b.h && a.y + a.h >= b.y
+}
+
+fn merge_dirty_rects(move rects: Vec<DirtyRect>) -> Vec<DirtyRect> {
+    if rects.len() <= 1 { return rects }
+    let merged: Vec<DirtyRect> = []
+    for rect in rects.view_of() {
+        let current = rect.clone()
+        let changed = true
+        while changed {
+            changed = false
+            let i: u64 = 0
+            while i < merged.len() {
+                let existing = merged[i].clone()
+                if rects_overlap_or_touch(current, existing) {
+                    let x0: i32 = if current.x < existing.x { current.x } else { existing.x }
+                    let y0: i32 = if current.y < existing.y { current.y } else { existing.y }
+                    let cx1 = current.x + current.w
+                    let ex1 = existing.x + existing.w
+                    let x1: i32 = if cx1 > ex1 { cx1 } else { ex1 }
+                    let cy1 = current.y + current.h
+                    let ey1 = existing.y + existing.h
+                    let y1: i32 = if cy1 > ey1 { cy1 } else { ey1 }
+                    current = DirtyRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+                    match try merged.remove(i) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    changed = true
+                    break
+                }
+                i += 1
+            }
+        }
+        merged.push(current)
+    }
+    merged
+}
+
+fn scissor_on(mut glr: widgets.gl.GlRenderer, rect: DirtyRect) needs { gl.Gl } {
+    glr.flush()
+    gl.Gl.use_context(gl.Context.Ui)
+    gl.Gl.enable(gl.SCISSOR_TEST)
+    gl.Gl.scissor(rect.x, glr.height - (rect.y + rect.h), rect.w, rect.h)
+}
+
+fn scissor_off(mut glr: widgets.gl.GlRenderer) needs { gl.Gl } {
+    glr.flush()
+    gl.Gl.disable(gl.SCISSOR_TEST)
+}
+
+fn clear_offscreen_rect(mut glr: widgets.gl.GlRenderer, rect: DirtyRect) needs { gl.Gl } {
+    gl.Gl.use_context(gl.Context.Ui)
+    gl.Gl.enable(gl.SCISSOR_TEST)
+    gl.Gl.scissor(rect.x, glr.height - (rect.y + rect.h), rect.w, rect.h)
+    gl.Gl.clear_color(0.0, 0.0, 0.0, 0.0)
+    gl.Gl.clear(gl.COLOR_BUFFER_BIT)
+    gl.Gl.scissor(0, 0, glr.width, glr.height)
+}
+
+fn vec_contains_i32(values: Vec<i32>, needle: i32) -> bool {
+    for v in values.view_of() {
+        if v == needle { return true }
+    }
+    false
+}
+
+pub fn WidgetsOverlay.gl_dims(o: WidgetsOverlay) -> (i32, i32) {
+    match o.gl_renderer.clone() {
+        .Some(glr) => (glr.width, glr.height),
+        .None => (o.width, o.height)
+    }
+}
+
+pub fn WidgetsOverlay.compute_overlay_render_size(mut o: WidgetsOverlay) -> (i32, i32) {
+    let css_w: f64 = if o.host_css_width.is_finite() && o.host_css_width > 0.0 { o.host_css_width } else { 0.0 }
+    let css_h: f64 = if o.host_css_height.is_finite() && o.host_css_height > 0.0 { o.host_css_height } else { 0.0 }
+    let safe_w: i32 = {
+        let v: f64 = if css_w > 0.0 { css_w } else if o.width > 0 { o.width.to_f64() } else { 1.0 }
+        let r = v.round().to_i32()
+        if r > 1 { r } else { 1 }
+    }
+    let safe_h: i32 = {
+        let v: f64 = if css_h > 0.0 { css_h } else if o.height > 0 { o.height.to_f64() } else { 1.0 }
+        let r = v.round().to_i32()
+        if r > 1 { r } else { 1 }
+    }
+    let main_scale_x: f64 = {
+        let v = o.width.to_f64() / safe_w.to_f64()
+        if v > 1.0 { v } else { 1.0 }
+    }
+    let main_scale_y: f64 = {
+        let v = o.height.to_f64() / safe_h.to_f64()
+        if v > 1.0 { v } else { 1.0 }
+    }
+    // Desktop overlay matches the main buffer (device pixels) exactly; the widget render scale
+    // is already integer-snapped in the renderer's metrics, so any extra overlay scaling here
+    // would re-introduce resampling blur. Touch targets (within [1, 2]) differ.
+    let target_ui_scale: f64 = if o.is_touch_device {
+        let d: f64 = if o.device_pixel_ratio < 2.0 { o.device_pixel_ratio } else { 2.0 }
+        if d > 1.0 { d } else { 1.0 }
+    } else {
+        main_scale_x
+    }
+    o.overlay_scale_x = {
+        let v = target_ui_scale / main_scale_x
+        if v > 1.0 { v } else { 1.0 }
+    }
+    o.overlay_scale_y = {
+        let v = target_ui_scale / main_scale_y
+        if v > 1.0 { v } else { 1.0 }
+    }
+    let taken_ui = move o.ui_state
+    match move taken_ui {
+        .Some(ui) => {
+            let ui = ui
+            ui.bridge.set_input_scale(o.overlay_scale_x, o.overlay_scale_y)
+            o.ui_state = .Some(move ui)
+        }
+        .None => {
+            o.ui_state = .None
+        }
+    }
+    let out_w: i32 = {
+        let v = (o.width.to_f64() * o.overlay_scale_x).round().to_i32()
+        if v > 1 { v } else { 1 }
+    }
+    let out_h: i32 = {
+        let v = (o.height.to_f64() * o.overlay_scale_y).round().to_i32()
+        if v > 1 { v } else { 1 }
+    }
+    (out_w, out_h)
+}
+
+pub fn WidgetsOverlay.get_overlay_render_size(mut o: WidgetsOverlay, mut app: game.App) -> (i32, i32) needs { host.Clock, host.Dom, host.Storage } {
+    // Low/Medium can cache the measured size: measuring forces layout every frame, and the
+    // host size only changes on resize.
+    let policy = game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, app.device_info.clone())
+    if policy.hud_size_cache_ms > 0 {
+        let now = host.Clock.now_ms()
+        match o.size_cache.clone() {
+            .Some(c) => {
+                if c.w == o.width && c.h == o.height && now - c.at < policy.hud_size_cache_ms.to_f64() {
+                    return (c.size_w, c.size_h)
+                }
+            }
+            .None => {}
+        }
+        let size = o.compute_overlay_render_size()
+        o.size_cache = .Some(SizeCacheEntry { w: o.width, h: o.height, at: now, size_w: size.0, size_h: size.1 })
+        return size
+    }
+    o.compute_overlay_render_size()
+}
+
+pub fn WidgetsOverlay.clear_overlay_canvas(mut o: WidgetsOverlay) needs { gl.Gl, host.Canvas2d } {
+    let taken = move o.gl_renderer
+    match move taken {
+        .Some(glr) => {
+            let glr = glr
+            glr.clear(0.0, 0.0, 0.0, 0.0)
+            o.gl_renderer = .Some(move glr)
+        }
+        .None => {
+            o.gl_renderer = .None
+        }
+    }
+    if o.overlay_canvas != 0 {
+        let w = host.Canvas2d.width(o.overlay_canvas)
+        let h = host.Canvas2d.height(o.overlay_canvas)
+        host.Canvas2d.clear_rect(o.overlay_canvas, 0.0, 0.0, w.to_f64(), h.to_f64())
+    }
+    o.has_presented_frame = false
+}
+
+pub fn WidgetsOverlay.present_overlay_canvas(mut o: WidgetsOverlay, full: bool, rects: Vec<DirtyRect>) needs { gl.Gl, host.Canvas2d } {
+    if o.overlay_canvas == 0 { return }
+    let source: u32 = match o.gl_renderer.clone() {
+        .Some(glr) => glr.canvas,
+        .None => return
+    }
+    let taken_flush = move o.gl_renderer
+    match move taken_flush {
+        .Some(glr) => {
+            let glr = glr
+            glr.flush()
+            o.gl_renderer = .Some(move glr)
+        }
+        .None => {
+            o.gl_renderer = .None
+        }
+    }
+    host.Canvas2d.set_image_smoothing(o.overlay_canvas, 0)
+    let ow = host.Canvas2d.width(o.overlay_canvas)
+    let oh = host.Canvas2d.height(o.overlay_canvas)
+    let sw = host.Canvas2d.width(source)
+    let sh = host.Canvas2d.height(source)
+    if full || !o.has_presented_frame {
+        host.Canvas2d.clear_rect(o.overlay_canvas, 0.0, 0.0, ow.to_f64(), oh.to_f64())
+        host.Canvas2d.draw_image(o.overlay_canvas, source, 0.0, 0.0, sw.to_f64(), sh.to_f64(), 0.0, 0.0, ow.to_f64(), oh.to_f64())
+        o.has_presented_frame = true
+        return
+    }
+    for rect in rects.view_of() {
+        let w: i32 = if rect.w > 0 { rect.w } else { 0 }
+        let h: i32 = if rect.h > 0 { rect.h } else { 0 }
+        if w <= 0 || h <= 0 { continue }
+        host.Canvas2d.clear_rect(o.overlay_canvas, rect.x.to_f64(), rect.y.to_f64(), w.to_f64(), h.to_f64())
+        host.Canvas2d.draw_image(o.overlay_canvas, source, rect.x.to_f64(), rect.y.to_f64(), w.to_f64(), h.to_f64(), rect.x.to_f64(), rect.y.to_f64(), w.to_f64(), h.to_f64())
+    }
+}
+
+pub fn WidgetsOverlay.prepare_widget_entry(o: WidgetsOverlay, root: widgets.WidgetNode, move opts: widgets.gl.widgets_gl.GLRenderOpts) -> WidgetRenderEntry {
+    // Layout is done by the root computation — don't re-layout here; widgets position
+    // themselves via their position modes. Skip the legacy GL hover/tooltip text; CS2
+    // tooltip widgets are canonical. (The gameframe's widget rules/keep-chrome are dropped
+    // with the plugins: stock chrome always shows.)
+    opts.skip_tooltip = true
+    opts.root_offset_x = match root.render_offset_x {
+        .Some(v) => js.to_int32((v.to_f64() * o.overlay_scale_x).round()),
+        .None => 0
+    }
+    opts.root_offset_y = match root.render_offset_y {
+        .Some(v) => js.to_int32((v.to_f64() * o.overlay_scale_y).round()),
+        .None => 0
+    }
+    opts.root_scale = .Some(match root.render_scale {
+        .Some(v) => v * o.overlay_scale_x,
+        .None => 1.0
+    })
+    opts.root_scale_x = match root.render_scale_x {
+        .Some(v) => .Some(v * o.overlay_scale_x),
+        .None => .None
+    }
+    opts.root_scale_y = match root.render_scale_y {
+        .Some(v) => .Some(v * o.overlay_scale_y),
+        .None => .None
+    }
+    WidgetRenderEntry { root_uid: root.uid, root: root.clone(), opts }
+}
+
+fn invalid_sprite_index() -> rs.cache.CacheIndex {
+    rs.cache.CacheIndex.with_table(rs.cache.IDX_DAT2_SPRITES, rs.cache.ref.ReferenceTable.invalid())
+}
+
+pub fn WidgetsOverlay.fallback_roots(o: WidgetsOverlay, mut app: game.App) -> Vec<widgets.WidgetNode> {
+    let nodes: Vec<widgets.WidgetNode> = []
+    let mgr = app.widget_manager.clone()
+    let uids = mgr.get_input_roots()
+    for uid in uids.view_of() {
+        match mgr.widget_cloned(uid) {
+            .Some(node) => nodes.push(node),
+            .None => {}
+        }
+    }
+    nodes
+}
+
+/// The original's `update`: sizes the canvases, resolves the roots and prepares one render
+/// entry per root. Runs at the head of `draw_frame` (the trait update carries no game.App).
+pub fn WidgetsOverlay.update_frame(mut o: WidgetsOverlay, mut app: game.App) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Log, host.Storage, host.Dom, host.Http, host.Net } {
+    if o.gl_renderer.is_none() || o.overlay_canvas == 0 {
+        host.Log.line("WidgetsOverlay: No GL renderer or canvas")
+        return
+    }
+    o.attach_overlay_canvas()
+    let (ow, oh) = o.get_overlay_render_size(mut app)
+    let canvas_w = host.Canvas2d.width(o.overlay_canvas)
+    let canvas_h = host.Canvas2d.height(o.overlay_canvas)
+    let (gl_w, gl_h) = o.gl_dims()
+    if canvas_w != ow || canvas_h != oh || gl_w != ow || gl_h != oh {
+        host.Canvas2d.resize(o.overlay_canvas, ow, oh)
+        let taken_glr = move o.gl_renderer
+        match move taken_glr {
+            .Some(glr) => {
+                glr.resize(ow, oh)
+                o.gl_renderer = .Some(move glr)
+            }
+            .None => { o.gl_renderer = .None }
+        }
+        let taken_ui = move o.ui_state
+        match move taken_ui {
+            .Some(ui) => {
+                ui.full_clip = widgets.gl.ClipRect { x0: 0, y0: 0, x1: ow, y1: oh }
+                o.ui_state = .Some(move ui)
+            }
+            .None => { o.ui_state = .None }
+        }
+        o.has_presented_frame = false
+        o.root_set_changed = true
+        host.Log.line("WidgetsOverlay: Resized to ${ow}x${oh}")
+    }
+    // Roots: the factory's layered computation when the wiring supplied host + metrics,
+    // else the manager's input roots.
+    let roots: Vec<widgets.WidgetNode> = []
+    match move o.host {
+        .Some(host) => {
+            let host = host
+            match o.render_metrics.clone() {
+                .Some(metrics) => {
+                    roots = widgets.gl.compute_widget_roots(mut app, mut host, metrics)
+                    o.host = .Some(host)
+                }
+                .None => {
+                    o.host = .Some(host)
+                    roots = o.fallback_roots(mut app)
+                }
+            }
+        }
+        .None => {
+            o.host = .None
+            roots = o.fallback_roots(mut app)
+        }
+    }
+    let signature: str = ""
+    let root_uids: Vec<i32> = []
+    let i: u64 = 0
+    while i < roots.len() {
+        if i > 0 { signature = "${signature}," }
+        signature = "${signature}${roots[i].uid}"
+        root_uids.push(roots[i].uid)
+        i += 1
+    }
+    if signature != o.last_root_signature {
+        o.last_root_signature = signature
+        o.root_set_changed = true
+    }
+    let taken_ui = move o.ui_state
+    match move taken_ui {
+        .Some(ui) => {
+            ui.widget_roots = root_uids.clone()
+            o.ui_state = .Some(move ui)
+        }
+        .None => { o.ui_state = .None }
+    }
+    let cs = app.cache_system.clone()
+    let sprite_index: rs.cache.CacheIndex = match cs.get_index(rs.cache.IDX_DAT2_SPRITES) {
+        .Some(idx) => idx.to_owned(),
+        .None => invalid_sprite_index()
+    }
+    let taken_opts = move o.cached_base_opts
+    match move taken_opts {
+        .Some(opts) => {
+            let opts = opts
+            opts.sprite_index = sprite_index.clone()
+            opts.host_w = ow
+            opts.host_h = oh
+            opts.host_canvas = 0
+            opts.visible = o.visible.clone()
+            opts.debug = false
+            opts.hide_stock_chrome = false
+            opts.root_group_id = .Some(manager_root_interface(app))
+            o.cached_base_opts = .Some(move opts)
+        }
+        .None => {
+            let opts = widgets.gl.widgets_gl.GLRenderOpts.new(sprite_index.clone(), ow, oh)
+            opts.visible = o.visible.clone()
+            opts.debug = false
+            opts.host_canvas = 0
+            opts.hide_stock_chrome = false
+            opts.root_group_id = .Some(manager_root_interface(app))
+            o.cached_base_opts = .Some(opts)
+        }
+    }
+    o.widget_entries.clear()
+    let base_opts = match o.cached_base_opts.clone() {
+        .Some(opts) => opts,
+        .None => return
+    }
+    let j: u64 = 0
+    while j < roots.len() {
+        let entry = o.prepare_widget_entry(roots[j].clone(), base_opts.clone())
+        o.widget_entries.push(entry)
+        j += 1
+    }
+    // Sprite draws can queue cache icons for later (the minimap after a map load): upload a
+    // small slice each rendered frame instead of all of them in the minimap draw.
+    let taken_ui = move o.ui_state
+    match move taken_ui {
+        .Some(ui) => {
+            let taken_tc = move ui.texture_cache
+            match move taken_tc {
+                .Some(tc) => {
+                    let taken_glr = move o.gl_renderer
+                    match move taken_glr {
+                        .Some(glr) => {
+                            tc.warm_pending_sprites(mut glr, mut app.server_sprites, mut app.sprite_overrides, app.net_conn_id, widgets.gl.sprite_content_conn(app), 2.0)
+                            o.gl_renderer = .Some(move glr)
+                        }
+                        .None => { o.gl_renderer = .None }
+                    }
+                    ui.texture_cache = .Some(move tc)
+                }
+                .None => { ui.texture_cache = .None }
+            }
+            o.ui_state = .Some(move ui)
+        }
+        .None => { o.ui_state = .None }
+    }
+    // Deferred world-map texture evictions (keys are unique per load, so a late drain cannot
+    // delete a re-uploaded texture).
+    let eviction_keys = app.world_map.take_pending_texture_evictions()
+    if !eviction_keys.is_empty() {
+        let taken_glr = move o.gl_renderer
+        match move taken_glr {
+            .Some(glr) => {
+                for key in eviction_keys.view_of() {
+                    glr.delete_texture(key)
+                }
+                o.gl_renderer = .Some(move glr)
+            }
+            .None => { o.gl_renderer = .None }
+        }
+    }
+}
+
+pub fn WidgetsOverlay.get_scene_viewport_clip(o: WidgetsOverlay, canvas_w: i32, canvas_h: i32) -> Option<DirtyRect> {
+    let viewport: Option<SceneViewport> = match o.scene_viewport_clip_rect.clone() {
+        .Some(v) => .Some(v),
+        .None => o.scene_viewport_widget_rect.clone()
+    }
+    scene_viewport_clip(viewport, o.overlay_scale_x, o.overlay_scale_y, canvas_w, canvas_h)
+}
+
+pub fn WidgetsOverlay.update_scene_clip(mut o: WidgetsOverlay, canvas_w: i32, canvas_h: i32) -> bool {
+    let prev = o.scene_clip.clone()
+    let next = o.get_scene_viewport_clip(canvas_w, canvas_h)
+    o.scene_clip = next.clone()
+    match prev {
+        .Some(p) => {
+            match next {
+                .Some(n) => !(p.x == n.x && p.y == n.y && p.w == n.w && p.h == n.h),
+                .None => true
+            }
+        }
+        .None => next.is_some()
+    }
+}
+
+pub fn WidgetsOverlay.get_root_rect(o: WidgetsOverlay, mgr: widgets.WidgetManager, root_index: i32, canvas_w: i32, canvas_h: i32) -> Option<DirtyRect> {
+    if root_index < 0 || root_index >= mgr.root_widget_count { return .None }
+    match mgr.root_rect(root_index) {
+        .Some(r) => clamp_rect_to_canvas(
+            (r.x.to_f64() * o.overlay_scale_x).round().to_i32(),
+            (r.y.to_f64() * o.overlay_scale_y).round().to_i32(),
+            (r.w.to_f64() * o.overlay_scale_x).round().to_i32(),
+            (r.h.to_f64() * o.overlay_scale_y).round().to_i32(),
+            canvas_w,
+            canvas_h
+        ),
+        .None => .None
+    }
+}
+
+pub fn WidgetsOverlay.get_widget_dirty_rect(o: WidgetsOverlay, node: view widgets.WidgetNode, canvas_w: i32, canvas_h: i32) -> Option<DirtyRect> {
+    let x = match node.abs_x {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let y = match node.abs_y {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let w = match node.abs_width {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let h = match node.abs_height {
+        .Some(v) => v,
+        .None => return .None
+    }
+    clamp_rect_to_canvas(x - 1, y - 1, w + 2, h + 2, canvas_w, canvas_h)
+}
+
+fn update_if1_mouse_over_inner(mut mgr: widgets.WidgetManager, mut ui: widgets.gl.ui_input.UiState, input: widgets.gl.ui_input.UiInputSnapshot, client_menu_open: bool, drag_source_widget: bool) needs { host.Clock } {
+    // An open menu keeps what it was opened over; a held component names nothing.
+    if client_menu_open { return }
+    let point: Option<(i32, i32)> = if drag_source_widget {
+        .None
+    } else {
+        .Some(ui.bridge.get_pointer_pos(input.mouse_x, input.mouse_y))
+    }
+    let if1 = mgr.if1_mouse_over.clone()
+    let drawn = if1.drawn_uids()
+    let hidden: std.Set<i32> = std.Set.new()
+    let unclipped: std.Set<i32> = std.Set.new()
+    for uid in drawn.view_of() {
+        if mgr.is_effectively_hidden(uid) {
+            hidden.insert(uid)
+        }
+        match point {
+            .Some(pt) => {
+                if !mgr.is_clipped_at(uid, pt.0, pt.1) {
+                    unclipped.insert(uid)
+                }
+            }
+            .None => {}
+        }
+    }
+    let redrawn = if1.update(mut mgr, point, hidden, unclipped)
+    mgr.if1_mouse_over = if1
+    for uid in redrawn.view_of() {
+        mgr.invalidate_widget_render(uid, "if1-mouse-over")
+    }
+}
+
+fn invalidate_hover_visuals_inner(mut hover_widgets: Vec<i32>, mut mgr: widgets.WidgetManager, ui: widgets.gl.ui_input.UiState) needs { host.Clock } {
+    let hover_uid: Option<i32> = match ui.bridge.clicks.get_hover_target() {
+        .Some(target) => target.widget_uid,
+        .None => .None
+    }
+    let next: Vec<i32> = []
+    match hover_uid {
+        .Some(uid) => {
+            next.push(uid)
+            match mgr.widget_by_uid(uid) {
+                .Some(w) => {
+                    match w.hover_owner_uid {
+                        .Some(owner) => next.push(owner),
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if next.len() == hover_widgets.len() {
+        let same = true
+        let i: u64 = 0
+        while i < next.len() {
+            if next[i] != hover_widgets[i] { same = false }
+            i += 1
+        }
+        if same { return }
+    }
+    let all: Vec<i32> = []
+    for uid in hover_widgets.view_of() {
+        if !vec_contains_i32(all, uid) { all.push(uid) }
+    }
+    for uid in next.view_of() {
+        if !vec_contains_i32(all, uid) { all.push(uid) }
+    }
+    for uid in all.view_of() {
+        let needs_invalidate: bool = match mgr.widget_by_uid(uid) {
+            .Some(w) => w.mouse_over_color.is_some() || w.mouse_over_color2.is_some() || w.text2.is_some(),
+            .None => false
+        }
+        if needs_invalidate {
+            mgr.invalidate_widget_content(uid, "widget-hover")
+        }
+    }
+    hover_widgets = next
+}
+
+pub fn WidgetsOverlay.get_menu_anchor_point(o: WidgetsOverlay, menu: view widgets.gl.ChooseOptionMenu) -> (i32, i32) {
+    if menu.source == "widgets" {
+        (menu.x, menu.y)
+    } else {
+        ((menu.x.to_f64() * o.overlay_scale_x).round().to_i32(), (menu.y.to_f64() * o.overlay_scale_y).round().to_i32())
+    }
+}
+
+pub fn WidgetsOverlay.get_menu_visual_state(mut o: WidgetsOverlay, mut app: game.App, input: widgets.gl.ui_input.UiInputSnapshot) -> MenuVisualState needs { host.Cache, host.Canvas2d, host.Storage } {
+    let menu = match app.choose_option_state.menu.clone() {
+        .Some(m) => m,
+        .None => return closed_menu_visual()
+    }
+    if !menu.open || menu.entries.is_empty() { return closed_menu_visual() }
+    let anchor = o.get_menu_anchor_point(menu)
+    let adjusted = menu.clone()
+    adjusted.x = anchor.0
+    adjusted.y = anchor.1
+    let (glw, glh) = o.gl_dims()
+    let bold_12: i32 = ui.FONT_BOLD_12
+    let font_generation = o.font_generation
+    let font: Option<rs.font.BitmapFont> = match move o.ui_state {
+        .Some(ui) => {
+            let cs = app.cache_system.clone()
+            let loaded = ui.fonts.load(font_generation, cs, bold_12)
+            o.ui_state = .Some(ui)
+            loaded
+        }
+        .None => { o.ui_state = .None; .None }
+    }
+    let rect = widgets.gl.get_choose_option_menu_rect(mut o.menu_measure_cache, font, mut app.text_templates, adjusted, glw, glh, widgets.gl.get_menu_render_scale(app.choose_option_state, mut app.ui_scale), app.choose_option_state.measure_canvas)
+    let sep1: str = std.text.from_scalar(1u32)
+    let sep2: str = std.text.from_scalar(2u32)
+    let entries_sig: str = ""
+    let i: u64 = 0
+    while i < menu.entries.len() {
+        if i > 0 { entries_sig = "${entries_sig}${sep1}" }
+        entries_sig = "${entries_sig}${menu.entries[i].option}${sep2}${menu.entries[i].target}"
+        i += 1
+    }
+    let follow: i32 = if menu.follow { 1 } else { 0 }
+    let signature = "open:${follow}:${menu.x}:${menu.y}:${input.mouse_x}:${input.mouse_y}:${input.click_mode3}:${input.save_click_x}:${input.save_click_y}:${entries_sig}"
+    let dirty: Option<DirtyRect> = match rect {
+        .Some(r) => .Some(DirtyRect { x: r.x, y: r.y, w: r.w, h: r.h }),
+        .None => .None
+    }
+    MenuVisualState { signature, rect: dirty }
+}
+
+pub fn WidgetsOverlay.get_mouse_over_text_visual_state(o: WidgetsOverlay, app: game.App, menu_open: bool, gl_w: i32, gl_h: i32) -> MouseOverTextVisualState {
+    if !o.show_mouse_over_text || menu_open || o.client_menu_open {
+        return hidden_mouse_over_text()
+    }
+    // As the current client (desktop or mobile), the game draws the mouseover text itself
+    // (script 4726); drawing ours too showed it twice. Ours is only for older client types.
+    let root_interface = manager_root_interface(app)
+    if rs.cs2.is_current_client_type(rs.cs2.reported_client_type(.Some(root_interface), o.is_mobile_mode)) {
+        return hidden_mouse_over_text()
+    }
+    if o.mouse_over_text_disabled {
+        return hidden_mouse_over_text()
+    }
+    let top_found = false
+    let top_option: str = ""
+    let top_target: str = ""
+    let option_count: i32 = 0
+    for entry in o.menu_active_entries.view_of() {
+        let option = std.text.trim(entry.option)
+        if option.is_empty() { continue }
+        if std.text.lower(option) == "cancel" { continue }
+        option_count += 1
+        if !top_found {
+            top_found = true
+            top_option = option.clone()
+            top_target = match entry.target.clone() {
+                .Some(t) => std.text.trim(t),
+                .None => ""
+            }
+        }
+    }
+    let text: str = ""
+    if top_found {
+        let shown = ui.menu.menu_option_display_text(std.text.trim(top_option))
+        text = if !top_target.is_empty() { "${shown} ${top_target}" } else { shown }
+        if option_count > 1 {
+            text = "${text}<col=ffffff> / ${option_count - 1} more options"
+        }
+    } else if o.selected_item {
+        let item_name = std.text.trim(o.selected_spell_name.clone())
+        text = if item_name.is_empty() { "Use ->".clone() } else { "Use ${item_name} ->" }
+    } else if o.spell_selected {
+        let action_trim = std.text.trim(o.selected_spell_action_name.clone())
+        let action: str = if action_trim.is_empty() { "Cast".clone() } else { action_trim }
+        let spell_name = std.text.trim(o.selected_spell_name.clone())
+        text = if spell_name.is_empty() { "${action} ->" } else { "${action} ${spell_name} ->" }
+    }
+    if text.is_empty() {
+        return hidden_mouse_over_text()
+    }
+    let (viewport_x, viewport_y, viewport_w): (f64, f64, f64) = match o.scene_viewport_widget_rect.clone() {
+        .Some(vp) => (vp.x, vp.y, vp.width),
+        .None => (0.0, 0.0, o.width.to_f64())
+    }
+    let (scale_x, scale_y) = o.get_overlay_text_scale()
+    let rect_x: i32 = {
+        let v = (viewport_x * o.overlay_scale_x).round().to_i32()
+        if v > 0 { v } else { 0 }
+    }
+    let rect_y: i32 = {
+        let v = (viewport_y * o.overlay_scale_y).round().to_i32()
+        if v > 0 { v } else { 0 }
+    }
+    let viewport_width: i32 = {
+        let v = viewport_w.round().to_i32()
+        if v != 0 { v } else { o.width }
+    }
+    let rect_w_raw: i32 = (viewport_width.to_f64() * o.overlay_scale_x).round().to_i32()
+    let rect_w: i32 = {
+        let a = gl_w - rect_x
+        let b = rect_w_raw
+        let m: i32 = if a < b { a } else { b }
+        if m > 1 { m } else { 1 }
+    }
+    let rect_h: i32 = {
+        let a = gl_h - rect_y
+        let b = (20.0 * scale_y).round().to_i32()
+        let m: i32 = if a < b { a } else { b }
+        if m > 1 { m } else { 1 }
+    }
+    if rect_x >= gl_w || rect_y >= gl_h {
+        return hidden_mouse_over_text()
+    }
+    let x: i32 = rect_x + (4.0 * scale_x).round().to_i32()
+    let y: i32 = rect_y + (3.0 * scale_y).round().to_i32()
+    MouseOverTextVisualState {
+        signature: "visible:${text}:${rect_x}:${rect_y}:${scale_x}:${scale_y}",
+        text: .Some(text),
+        rect: .Some(DirtyRect { x: rect_x, y: rect_y, w: rect_w, h: rect_h }),
+        x: .Some(x),
+        y: .Some(y)
+    }
+}
+
+pub fn WidgetsOverlay.menu_runtime_key(o: WidgetsOverlay, app: game.App) -> str {
+    match app.choose_option_state.runtime.clone() {
+        .Some(rt) => "${rt.open_sub_menu_index}:${rt.menu_scroll}:${rt.submenu_scroll}:${rt.sub_rect_key ?? ""}",
+        .None => ""
+    }
+}
+
+pub fn WidgetsOverlay.update_menu_rects(mut o: WidgetsOverlay, app: game.App, main: Option<DirtyRect>, canvas_w: i32, canvas_h: i32) {
+    let old_sub = o.menu_sub_rect.clone()
+    let runtime = app.choose_option_state.runtime.clone()
+    o.menu_sub_rect = .None
+    match main {
+        .Some(_) => {
+            match runtime {
+                .Some(rt) => {
+                    if rt.open_sub_menu_index >= rt.menu_scroll {
+                        match rt.sub_rect.clone() {
+                            .Some(sr) => {
+                                o.menu_sub_rect = clamp_rect_to_canvas(sr.x, sr.y, sr.w, sr.h, canvas_w, canvas_h)
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let menu_rects: Vec<DirtyRect> = []
+    match main.clone() {
+        .Some(m) => menu_rects.push(m),
+        .None => {}
+    }
+    if main.is_some() {
+        match o.menu_sub_rect.clone() {
+            .Some(s) => menu_rects.push(s),
+            .None => {}
+        }
+    }
+    o.menu_needs_restore = false
+    // What a submenu left behind stays listed until the next pass, which redraws it.
+    if main.is_some() {
+        match old_sub {
+            .Some(old) => {
+                let same: bool = match o.menu_sub_rect.clone() {
+                    .Some(cur) => same_rect(old, cur),
+                    .None => false
+                }
+                if !same {
+                    menu_rects.push(old)
+                    o.menu_needs_restore = true
+                }
+            }
+            .None => {}
+        }
+    }
+    o.menu_rects = menu_rects
+}
+
+fn draw_click_cross(mut cross: ui.ClickCrossOverlay, mut glr: widgets.gl.GlRenderer, mut tc: widgets.gl.TextureCache, input_scale: ui.ClickCrossScale, ui_scale: ui.ClickCrossScale, mut redraw_state: OverlayRedrawState) -> Vec<DirtyRect> needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock } {
+    let rects_in = cross.draw(mut glr, mut tc, input_scale, ui_scale)
+    let out: Vec<DirtyRect> = []
+    for r in rects_in.view_of() {
+        match clamp_rect_to_canvas(r.x, r.y, r.w + 1, r.h + 1, glr.width, glr.height) {
+            .Some(c) => out.push(c),
+            .None => {}
+        }
+    }
+    redraw_state.rects.insert(0, out.clone())
+    out
+}
+
+pub fn WidgetsOverlay.draw_cross(mut o: WidgetsOverlay) -> Vec<DirtyRect> needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock } {
+    let (text_scale_x, text_scale_y) = o.get_overlay_text_scale()
+    let input_scale = ui.ClickCrossScale { x: o.overlay_scale_x, y: o.overlay_scale_y }
+    let ui_scale = ui.ClickCrossScale { x: text_scale_x, y: text_scale_y }
+    let taken_cross = move o.gl_renderer
+    match move taken_cross {
+        .Some(glr) => {
+            let glr = glr
+            match o.ui_state.take() {
+                .Some(ui) => {
+                    let ui = ui
+                    match ui.texture_cache.take() {
+                        .Some(tc) => {
+                            let tc = tc
+                            let rects = draw_click_cross(mut o.click_cross, mut glr, mut tc, input_scale, ui_scale, mut o.redraw_state)
+                            ui.texture_cache = .Some(tc)
+                            o.ui_state = .Some(ui)
+                            o.gl_renderer = .Some(move glr)
+                            rects
+                        }
+                        .None => {
+                            o.ui_state = .Some(ui)
+                            o.gl_renderer = .Some(move glr)
+                            []
+                        }
+                    }
+                }
+                .None => {
+                    o.ui_state = .None
+                    o.gl_renderer = .Some(move glr)
+                    []
+                }
+            }
+        }
+        .None => {
+            o.gl_renderer = .None
+            []
+        }
+    }
+}
+
+/// The before-menu hook the widget tree calls after widget content, just before its menu
+/// (the game.App's `draw_above_widgets` hook delegates here at integration).
+pub fn WidgetsOverlay.draw_widget_overlays_before_menu(mut o: WidgetsOverlay) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock } {
+    if o.menu_overlay_drawn_this_pass { return }
+    o.menu_overlay_drawn_this_pass = true
+    // A partial pass: the tree has turned scissoring off by now, so clip to the cleared rect;
+    // outside it the overlays are still on the canvas from the last pass.
+    match o.before_menu_clip.clone() {
+        .Some(clip) => {
+            let taken_on = move o.gl_renderer
+            match move taken_on {
+                .Some(glr) => {
+                    let glr = glr
+                    scissor_on(mut glr, clip)
+                    o.gl_renderer = .Some(move glr)
+                }
+                .None => {
+                    o.gl_renderer = .None
+                }
+            }
+            o.before_menu_overlay_rects = o.draw_cross()
+            let taken_off = move o.gl_renderer
+            match move taken_off {
+                .Some(glr) => {
+                    let glr = glr
+                    scissor_off(mut glr)
+                    o.gl_renderer = .Some(move glr)
+                }
+                .None => {
+                    o.gl_renderer = .None
+                }
+            }
+        }
+        .None => {
+            o.before_menu_overlay_rects = o.draw_cross()
+        }
+    }
+}
+
+/// The hints box at the mouse (the original's hints overlay draw): the yellow lines box or
+/// the needs box for the custom-interface widget under the mouse, drawn on the overlay
+/// canvas. No box, no rects.
+pub fn WidgetsOverlay.draw_hint_box(mut o: WidgetsOverlay, mut app: game.App) -> Vec<DirtyRect> needs { host.Canvas2d, host.Cache, host.Log, host.Clock } {
+    let mouse = content.pointer(app)
+    let box = match content.box_at(mut app, mouse) {
+        .Some(b) => b,
+        .None => return [],
+    }
+    let (glw, glh) = o.gl_dims()
+    let (scale_x, scale_y) = o.get_overlay_text_scale()
+    let areas: Vec<content.Area> = match box.lines.clone() {
+        .Some(lines) => {
+            let ctx = content.HintDrawContext { canvas: o.overlay_canvas, canvas_width: glw, canvas_height: glh, text_scale_x: scale_x, text_scale_y: scale_y }
+            content.draw_lines(app, ctx, mouse, lines.view_of())
+        },
+        .None => match box.needs.clone() {
+            .Some(needs) => {
+                match app.widget_manager.widget_cloned(box.widget_uid) {
+                    .Some(widget) => {
+                        let item_canvases: std.Map<i32, u32> = std.Map.new()
+                        for (item, _) in needs.items.view_of() {
+                            match widgets.gl.get_item_icon_canvas(mut app, item, .Some(1), .Some(1), .Some(0), .Some(0), .None, .None) {
+                                .Some(canvas) => {
+                                    item_canvases.insert(item, canvas)
+                                },
+                                .None => {},
+                            }
+                        }
+                        let ctx = content.HintDrawContext { canvas: o.overlay_canvas, canvas_width: glw, canvas_height: glh, text_scale_x: scale_x, text_scale_y: scale_y, item_canvases }
+                        content.draw_needs(mut app, ctx, widget, needs)
+                    },
+                    .None => [],
+                }
+            },
+            .None => [],
+        },
+    }
+    let out: Vec<DirtyRect> = []
+    for a in areas.view_of() {
+        out.push(DirtyRect { x: a.x, y: a.y, w: a.w, h: a.h })
+    }
+    out
+}
+
+/// The cursor tooltip box metrics (the original's TooltipOverlay).
+const TIP_OFFSET: f64 = 4.0
+const TIP_UNDER: f64 = 24.0
+const TIP_PADDING: f64 = 2.0
+const TIP_LINE_H: f64 = 14.0
+
+/// This frame's tooltips, in drawing order: the skills tab's experience
+/// tooltip and a custom interface's hover tooltip (the original's
+/// TooltipManager sources).
+pub fn tooltip_sources(mut app: game.App) -> Vec<content.Tooltip> {
+    let out: Vec<content.Tooltip> = []
+    match content.skills_tab_tooltip(app) {
+        .Some(t) => out.push(t),
+        .None => {},
+    }
+    let rt = std.mem.replace(mut app.custom_interfaces, widgets.custom.CustomInterfaceRuntime.new())
+    match widgets.custom.CustomInterfaceRuntime.hover_tooltip(mut app, rt) {
+        .Some(t) => out.push(t),
+        .None => {},
+    }
+    app.custom_interfaces = move rt
+    out
+}
+
+fn split_br(text: str) -> Vec<str> {
+    let normalized: str = std.text.replace(std.text.replace(std.text.replace(std.text.replace(text, "</br>", "\n"), "<br>", "\n"), "</BR>", "\n"), "<BR>", "\n")
+    normalized.split("\n")
+}
+
+/// A line's width for tooltip layout: colour tags take no room, and without
+/// the font a guess of 7 px per character stands in (the original's).
+fn tip_measure(app: game.App, text: str, scale_x: f64) -> f64 needs { host.Cache } {
+    let plain: str = {
+        let out: str = ""
+        let in_tag: bool = false
+        for ch in std.text.chars(text) {
+            let d: u32 = ch
+            if d == 60u32 {
+                in_tag = true
+            } else if d == 62u32 {
+                in_tag = false
+            } else if !in_tag {
+                std.text.push_char(mut out, ch)
+            }
+        }
+        out
+    }
+    match rs.font.BitmapFont.try_load(app.cache_system, ui.FONT_PLAIN_11) {
+        .Some(f) => f.measure_plain(plain).to_f64() * scale_x,
+        .None => plain.len().to_f64() * 7.0 * scale_x,
+    }
+}
+
+fn tip_wrap(app: game.App, text: str, limit_w: f64, scale_x: f64) -> Vec<str> needs { host.Cache } {
+    let lines: Vec<str> = []
+    for para in split_br(text).view_of() {
+        if tip_measure(app, para.clone(), scale_x) <= limit_w {
+            lines.push(para.clone())
+        } else {
+            let current: str = ""
+            for word in para.split(" ").view_of() {
+                let cand: str = if current.is_empty() { word.clone() } else { "${current} ${word}" }
+                if current.is_empty() || tip_measure(app, cand.clone(), scale_x) <= limit_w {
+                    current = cand
+                } else {
+                    lines.push(current.clone())
+                    current = word.clone()
+                }
+            }
+            lines.push(current)
+        }
+    }
+    lines
+}
+
+/// Where each tooltip's box goes: stacked from 24 px under the cursor, all
+/// as wide as the widest (the original's TooltipOverlay layout).
+pub fn tooltip_layout(app: game.App, canvas_w: i32, canvas_h: i32, scale_x: f64, scale_y: f64, tips: Vec<content.Tooltip>) -> Vec<(Vec<str>, DirtyRect)> needs { host.Cache } {
+    let out: Vec<(Vec<str>, DirtyRect)> = []
+    if tips.is_empty() || app.menu_open || app.input_manager.mouse_x < 0.0 || app.input_manager.mouse_y < 0.0 {
+        return out
+    }
+    let boxes: Vec<(Vec<str>, f64, f64)> = []
+    for tip in tips.view_of() {
+        let lines: Vec<str> = match tip.max_width {
+            .Some(mw) => {
+                let limit: f64 = std.num.max(40.0, std.num.min(mw.to_f64() * scale_x, canvas_w.to_f64() - 16.0 * scale_x))
+                tip_wrap(app, tip.text.clone(), limit - 2.0 * TIP_OFFSET * scale_x, scale_x)
+            },
+            .None => split_br(tip.text.clone()),
+        }
+        let widest: f64 = 0.0
+        for line in lines.view_of() {
+            let w: f64 = tip_measure(app, line.clone(), scale_x)
+            if w > widest {
+                widest = w
+            }
+        }
+        let bw: f64 = widest + 2.0 * TIP_OFFSET * scale_x
+        let bh: f64 = lines.len().to_f64() * TIP_LINE_H * scale_y + 2.0 * TIP_OFFSET * scale_y
+        boxes.push((lines, bw, bh))
+    }
+    if boxes.is_empty() {
+        return out
+    }
+    let width: f64 = 0.0
+    let height: f64 = 0.0
+    for (_, bw, bh) in boxes.view_of() {
+        if bw.clone() > width {
+            width = bw.clone()
+        }
+        height += bh.clone()
+    }
+    height += (boxes.len().to_i32() - 1).to_f64() * TIP_PADDING * scale_y
+    let x: f64 = std.num.max(0.0, std.num.min(canvas_w.to_f64() - width, app.input_manager.mouse_x))
+    let y: f64 = std.num.max(0.0, std.num.min(canvas_h.to_f64() - height, app.input_manager.mouse_y + TIP_UNDER * scale_y))
+    for (lines, bw, bh) in boxes.view_of() {
+        let rect = DirtyRect { x: x.round().to_i32(), y: y.round().to_i32(), w: bw.clone().round().to_i32(), h: bh.clone().round().to_i32() }
+        out.push((lines.clone(), rect))
+        y += bh.clone() + TIP_PADDING * scale_y
+    }
+    out
+}
+
+/// Draws this frame's tooltips (the original's TooltipOverlay draw): a
+/// translucent box with a pale outline and white lines under the cursor.
+pub fn draw_tooltips(mut app: game.App, mut glr: widgets.gl.GlRenderer, mut ctx: widgets.components.TextDrawContext, fonts: view std.Map<i32, rs.font.BitmapFont>, inline_images: view std.Map<i32, widgets.components.InlineImage>, scale_x: f64, scale_y: f64, mut templates: rs.font.TextTemplateState) -> Vec<DirtyRect> needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock } {
+    let tips = tooltip_sources(mut app)
+    let laid = tooltip_layout(app, glr.width, glr.height, scale_x, scale_y, tips)
+    let out: Vec<DirtyRect> = []
+    let background: [f64] = [70.0 / 255.0, 61.0 / 255.0, 50.0 / 255.0, 156.0 / 255.0]
+    let outline: [f64] = [56.0 / 255.0, 48.0 / 255.0, 35.0 / 255.0, 1.0]
+    for (lines, r) in laid.view_of() {
+        let fx: f64 = r.x.to_f64()
+        let fy: f64 = r.y.to_f64()
+        let fw: f64 = r.w.to_f64()
+        let fh: f64 = r.h.to_f64()
+        glr.draw_rect(fx, fy, fw, fh, background)
+        glr.draw_rect(fx, fy, fw, scale_y, outline)
+        glr.draw_rect(fx, fy + fh - scale_y, fw, scale_y, outline)
+        glr.draw_rect(fx, fy + scale_y, scale_x, fh - 2.0 * scale_y, outline)
+        glr.draw_rect(fx + fw - scale_x, fy + scale_y, scale_x, fh - 2.0 * scale_y, outline)
+        let line_h: f64 = TIP_LINE_H * scale_y
+        let ly: f64 = fy + TIP_OFFSET * scale_y
+        for line in lines.view_of() {
+            widgets.components.draw_text_gl(mut glr, mut ctx, fonts, inline_images, line.clone(), (fx + TIP_OFFSET * scale_x).round().to_i32(), ly.round().to_i32(), (fw - 2.0 * TIP_OFFSET * scale_x).round().to_i32(), line_h.round().to_i32(), ui.FONT_PLAIN_11, 0xffffff, 0, 0, true, 1.0, scale_x, scale_y, mut templates)
+            ly += line_h
+        }
+        out.push(r.clone())
+    }
+    out
+}
+
+pub fn WidgetsOverlay.draw_overlays_above_tree(mut o: WidgetsOverlay, mut app: game.App) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Http, host.Log, host.Net } {
+    // After the tree: the server-content overlays (the hints box, the orbs
+    // and the tooltips), then the click cross over them all. None of them
+    // is anchored or below-widget, so the above layer is the whole of it.
+    let rects: Vec<DirtyRect> = []
+    for r in o.draw_hint_box(mut app).view_of() {
+        rects.push(r.clone())
+    }
+    let (scale_x, scale_y) = o.get_overlay_text_scale()
+    let templates = std.mem.replace(mut app.text_templates, rs.font.TextTemplateState.new())
+    let taken_glr = move o.gl_renderer
+    match move taken_glr {
+        .Some(glr) => {
+            let glr = glr
+            let taken_ui = move o.ui_state
+            match move taken_ui {
+                .Some(ui) => {
+                    let ui = ui
+                    let taken_tc = move ui.texture_cache
+                    match move taken_tc {
+                        .Some(tc) => {
+                            let tc = tc
+                            let areas = content.draw_plugin_orbs(mut app, mut glr, mut tc, mut o.text_context, mut templates)
+                            ui.texture_cache = .Some(tc)
+                            for a in areas.view_of() {
+                                rects.push(DirtyRect { x: a.x, y: a.y, w: a.w, h: a.h })
+                            }
+                        },
+                        .None => { ui.texture_cache = .None },
+                    }
+                    o.ui_state = .Some(ui)
+                },
+                .None => { o.ui_state = .None },
+            }
+            let tip_rects = draw_tooltips(mut app, mut glr, mut o.text_context, o.fonts, o.inline_images, scale_x, scale_y, mut templates)
+            o.redraw_state.rects.insert(1, tip_rects.clone())
+            for r in tip_rects.view_of() {
+                rects.push(r.clone())
+            }
+            o.gl_renderer = .Some(glr)
+        },
+        .None => { o.gl_renderer = .None },
+    }
+    app.text_templates = move templates
+    o.anchor_overlay_rects = []
+    for r in o.draw_cross().view_of() {
+        rects.push(r.clone())
+    }
+    o.above_overlay_rects = rects
+}
+
+pub fn WidgetsOverlay.commit_widget_overlay_rects(mut o: WidgetsOverlay) {
+    let rects: Vec<DirtyRect> = []
+    for r in o.anchor_overlay_rects.view_of() { rects.push(r.clone()) }
+    for r in o.above_overlay_rects.view_of() { rects.push(r.clone()) }
+    for r in o.before_menu_overlay_rects.view_of() { rects.push(r.clone()) }
+    o.widget_overlay_rects = rects
+}
+
+pub fn WidgetsOverlay.draw_menu_alone(mut o: WidgetsOverlay, mut app: game.App, input: widgets.gl.ui_input.UiInputSnapshot, changed: bool) needs { gl.Gl, host.Cache, host.Canvas2d, host.Log, host.Clock, host.Storage, host.Dom, host.Net, host.Http, host.Jobs, host.Audio, host.Random, host.Timer } {
+    if o.widget_entries.is_empty() { return }
+    // As the widget tree does, the menu's pointer is in this canvas's pixels.
+    match o.ui_state {
+        .Some(ui) => {
+            let (px, py) = ui.bridge.get_pointer_pos(input.mouse_x, input.mouse_y)
+            app.choose_option_state.mouse_x = px
+            app.choose_option_state.mouse_y = py
+        }
+        .None => {}
+    }
+    let before = o.menu_runtime_key(app)
+    match move o.gl_renderer {
+        .Some(glr1) => {
+            match move o.ui_state {
+                .Some(ui1) => {
+                    widgets.gl.draw_context_menu_gl(mut app, mut glr1, mut ui1)
+                    o.ui_state = .Some(ui1)
+                }
+                .None => { o.ui_state = .None }
+            }
+            glr1.flush()
+            o.gl_renderer = .Some(glr1)
+        }
+        .None => { o.gl_renderer = .None }
+    }
+    let changed_here = o.menu_runtime_key(app) != before
+    let (glw, glh) = o.gl_dims()
+    let main_rect: Option<DirtyRect> = if o.menu_rects.is_empty() { .None } else { .Some(o.menu_rects[0].clone()) }
+    o.update_menu_rects(app, main_rect, glw, glh)
+    // Overlays above the tree show over the menu too, which has just covered them.
+    let menu_rects = o.menu_rects.clone()
+    let above_rects = o.above_overlay_rects.clone()
+    for menu in menu_rects.view_of() {
+        let crosses = false
+        for rect in above_rects.view_of() {
+            if rects_intersect(rect.clone(), menu.clone()) { crosses = true }
+        }
+        if crosses {
+            match move o.gl_renderer {
+                .Some(glr) => {
+                    scissor_on(mut glr, menu.clone())
+                    o.gl_renderer = .Some(glr)
+                }
+                .None => { o.gl_renderer = .None }
+            }
+            o.draw_cross()
+            match move o.gl_renderer {
+                .Some(glr) => {
+                    scissor_off(mut glr)
+                    o.gl_renderer = .Some(glr)
+                }
+                .None => { o.gl_renderer = .None }
+            }
+        }
+    }
+    if changed || changed_here {
+        o.present_overlay_canvas(false, o.menu_rects.clone())
+    }
+}
+
+pub fn WidgetsOverlay.redraw_dirty_rects(mut o: WidgetsOverlay, mut app: game.App, dirty_rects: Vec<DirtyRect>, entry_root_rects: Vec<Option<DirtyRect>>, redraw_widget_overlays: bool) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock, host.Log, host.Storage, host.Dom, host.Http, host.Net, host.Jobs, host.Audio, host.Random, host.Timer, host.Images } {
+    o.current_widget_overlays = [o.click_cross.clone()]
+    o.has_current_overlays = true
+    o.anchor_drawn_this_pass = false
+    let anchor_missed_rects: Vec<DirtyRect> = []
+    for dirty in dirty_rects.view_of() {
+        // Once per rect, not once per pass: a pass with separate rects needs each restored.
+        o.before_menu_clip = .Some(dirty.clone())
+        o.overlay_drawn_this_pass = false
+        o.menu_overlay_drawn_this_pass = false
+        let root_clip = widgets.gl.ClipRect { x0: dirty.x, y0: dirty.y, x1: dirty.x + dirty.w, y1: dirty.y + dirty.h }
+        let renderable: Vec<u64> = []
+        let i: u64 = 0
+        while i < o.widget_entries.len() {
+            if i < entry_root_rects.len() {
+                match entry_root_rects[i].clone() {
+                    .Some(root_rect) => {
+                        if rects_intersect(root_rect, dirty.clone()) {
+                            renderable.push(i)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            i += 1
+        }
+        let entries_to_render: Vec<u64> = renderable.clone()
+        if entries_to_render.is_empty() && !o.widget_entries.is_empty() {
+            entries_to_render = [0]
+        }
+        for idx in entries_to_render.view_of() {
+            let entry = o.widget_entries[idx.clone()].clone()
+            entry.opts.root_clip = .Some(root_clip)
+            let taken_glr = move o.gl_renderer
+            match move taken_glr {
+                .Some(glr) => {
+                    let taken_ui = move o.ui_state
+                    match move taken_ui {
+                        .Some(ui) => {
+                            widgets.gl.render_widget_tree_gl(mut app, mut glr, mut ui, mut entry.root, entry.opts)
+                            o.ui_state = .Some(move ui)
+                        }
+                        .None => { o.ui_state = .None }
+                    }
+                    o.gl_renderer = .Some(move glr)
+                }
+                .None => { o.gl_renderer = .None }
+            }
+            o.widget_entries[idx.clone()].root = entry.root
+        }
+        if !o.overlay_drawn_this_pass {
+            anchor_missed_rects.push(dirty.clone())
+        }
+    }
+    o.before_menu_clip = .None
+    // Anchored overlays: none survive the plugin removal, so the missed-anchor restore has
+    // nothing to draw (the anchor callback never fires).
+    let _ = anchor_missed_rects
+    o.overlay_drawn_this_pass = o.anchor_drawn_this_pass
+    // Bar values changed: repaint them even if the panel was not the dirty region (the anchor
+    // callback did not fire for that case). Their rects are inside the cleared rects already.
+    if redraw_widget_overlays {
+        o.draw_overlays_above_tree(mut app)
+    }
+    o.commit_widget_overlay_rects()
+}
+
+pub fn WidgetsOverlay.get_trade_amount_overlay_signature(o: WidgetsOverlay, mut app: game.App) -> str {
+    if !o.trade_input_active { return "hidden" }
+    let bounds: str = ""
+    let mgr = app.widget_manager.clone()
+    let roots = mgr.get_all_group_roots(162)
+    let first = true
+            for uid in roots.view_of() {
+                if !first { bounds = "${bounds};" }
+                first = false
+                let (bx, by): (i32, i32) = match mgr.widget_by_uid(uid) {
+                    .Some(w) => {
+                        let bx: i32 = match w.abs_x {
+                            .Some(v) => v,
+                            .None => w.x
+                        }
+                        let by: i32 = match w.abs_y {
+                            .Some(v) => v,
+                            .None => w.y
+                        }
+                        (bx, by)
+                    }
+                    .None => (0, 0)
+                }
+                bounds = "${bounds}${bx},${by}"
+            }
+    let (scale_x, scale_y) = o.get_overlay_text_scale()
+    "visible:${o.input_dialog_string}:${bounds}:${scale_x}:${scale_y}"
+}
+
+pub fn WidgetsOverlay.draw_trade_amount_overlay(mut o: WidgetsOverlay, mut app: game.App) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock } {
+    if !o.trade_input_active { return }
+    // Roots and their device rects (abs_* in device space, x/width in layout space).
+    let (scale_x, scale_y) = o.get_overlay_text_scale()
+    let device_rects: Vec<(f64, f64, f64, f64)> = []
+    let mgr = app.widget_manager.clone()
+    let roots = mgr.get_all_group_roots(162)
+    for uid in roots.view_of() {
+                match mgr.widget_by_uid(uid) {
+                    .Some(w) => {
+                        let dx: f64 = match w.abs_x {
+                            .Some(v) => v.to_f64(),
+                            .None => w.x.to_f64() * scale_x
+                        }
+                        let dy: f64 = match w.abs_y {
+                            .Some(v) => v.to_f64(),
+                            .None => w.y.to_f64() * scale_y
+                        }
+                        let dw: f64 = match w.abs_width {
+                            .Some(v) => v.to_f64(),
+                            .None => w.width.to_f64() * scale_x
+                        }
+                        let dh: f64 = match w.abs_height {
+                            .Some(v) => v.to_f64(),
+                            .None => w.height.to_f64() * scale_y
+                        }
+                        device_rects.push((dx, dy, dw, dh))
+                    }
+                    .None => {}
+                }
+            }
+    if device_rects.is_empty() { return }
+    let left: f64 = device_rects[0].0
+    let top: f64 = device_rects[0].1
+    let right: f64 = device_rects[0].0 + device_rects[0].2
+    let bottom: f64 = device_rects[0].1 + device_rects[0].3
+    for r in device_rects.view_of() {
+        if r.0 < left { left = r.0 }
+        if r.1 < top { top = r.1 }
+        if r.0 + r.2 > right { right = r.0 + r.2 }
+        if r.1 + r.3 > bottom { bottom = r.1 + r.3 }
+    }
+    let width: f64 = {
+        let v = right - left
+        if v > 1.0 { v } else { 1.0 }
+    }
+    // Preserve the channel tabs along the bottom of the normal chatbox.
+    let height: f64 = {
+        let a = 72.0 * scale_y
+        let b = bottom - top - 25.0 * scale_y
+        if a > b { a } else { b }
+    }
+    let x: f64 = left + 4.0 * scale_x
+    let y: f64 = top + 4.0 * scale_y
+    let inner_w: f64 = {
+        let v = width - 8.0 * scale_x
+        if v > 1.0 { v } else { 1.0 }
+    }
+    let inner_h: f64 = {
+        let v = height - 8.0 * scale_y
+        if v > 1.0 { v } else { 1.0 }
+    }
+    let text_h: i32 = {
+        let v = (20.0 * scale_y).round().to_i32()
+        if v > 1 { v } else { 1 }
+    }
+    let taken_glr = move o.gl_renderer
+    match move taken_glr {
+        .Some(glr) => {
+            // Warm parchment tone approximates the native chatbox panel and masks scrollback
+            // without changing the widget/layout tree beneath it.
+            glr.draw_rect(x, y, inner_w, inner_h, [0.76, 0.71, 0.59, 1.0])
+            widgets.components.draw_text_gl(mut glr, mut o.text_context, o.fonts, o.inline_images, "Enter amount:", js.to_int32(x), js.to_int32(y + (inner_h * 0.35).floor()), js.to_int32(inner_w), text_h, ui.FONT_VERDANA_13, 0x000000, 1, 1, false, 1.0, scale_x, scale_y, mut app.text_templates)
+            widgets.components.draw_text_gl(mut glr, mut o.text_context, o.fonts, o.inline_images, "<col=0000ff>${o.input_dialog_string}*</col>", js.to_int32(x), js.to_int32(y + (inner_h * 0.55).floor()), js.to_int32(inner_w), text_h, ui.FONT_VERDANA_13, 0x0000ff, 1, 1, false, 1.0, scale_x, scale_y, mut app.text_templates)
+            glr.flush()
+            o.gl_renderer = .Some(move glr)
+        }
+        .None => { o.gl_renderer = .None }
+    }
+}
+
+pub fn WidgetsOverlay.draw_mouse_over_text(mut o: WidgetsOverlay, mut templates: rs.font.TextTemplateState, state: MouseOverTextVisualState) needs { gl.Gl, host.Cache, host.Canvas2d, host.Clock } {
+    let text = match state.text.clone() {
+        .Some(t) => t,
+        .None => return
+    }
+    let rect = match state.rect.clone() {
+        .Some(r) => r,
+        .None => return
+    }
+    let (scale_x, scale_y) = o.get_overlay_text_scale()
+    let x: i32 = match state.x {
+        .Some(v) => v,
+        .None => rect.x
+    }
+    let y: i32 = match state.y {
+        .Some(v) => v,
+        .None => rect.y
+    }
+    let h: i32 = {
+        let v = (16.0 * scale_y).round().to_i32()
+        if v > 1 { v } else { 1 }
+    }
+    let taken_text = move o.gl_renderer
+    match move taken_text {
+        .Some(glr) => {
+            let glr = glr
+            widgets.components.draw_text_gl(mut glr, mut o.text_context, o.fonts, o.inline_images, text, x, y, rect.w, h, ui.FONT_BOLD_12, 0xffffff, 0, 0, true, 1.0, scale_x, scale_y, mut templates)
+            glr.flush()
+            o.gl_renderer = .Some(move glr)
+        }
+        .None => {
+            o.gl_renderer = .None
+        }
+    }
+}

@@ -1,0 +1,1462 @@
+namespace game.ecs
+
+// Player movement, server interpolation and movement-debug telemetry: the
+// moving half of PlayerEcs (storage and accessors in player_ecs.blood).
+
+fn abs_i32_p(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+fn min_i32_p(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+fn max_i32_p(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+fn min_f32_p(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+fn max_f32_p(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// JS `Math.round` (half toward +infinity), as the original uses it.
+fn js_round_f64(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+fn js_round_i32(x: f64) -> i32 {
+    js_round_f64(x).to_i32()
+}
+
+fn sign_i32(v: i32) -> i32 {
+    if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+}
+
+fn PlayerEcs.seq_scalars(mut e: PlayerEcs, seq_id: i32) -> Option<SeqScalars> needs { host.Cache, host.Log, host.Clock } {
+    let result: Option<SeqScalars> = .None
+    match move e.seq_type_loader {
+        .Some(loader) => {
+            let loader: rs.config.seqtype.SeqTypeLoader = loader
+            match try loader.load_cloned(seq_id) {
+                .Ok(seq) => {
+                    result = .Some(SeqScalars {
+                        precedence_animating: seq.precedence_animating,
+                        priority: seq.priority,
+                        reply_mode: seq.reply_mode,
+                        forced_priority: seq.forced_priority,
+                    })
+                },
+                .Err(_) => {},
+            }
+            e.seq_type_loader = .Some(move loader)
+        },
+        .None => {
+            e.seq_type_loader = .None
+        },
+    }
+    result
+}
+
+/// The sequence's skeletal flag and frame length at `frame`, when it loads.
+fn PlayerEcs.seq_skeletal_and_frame_length(
+    mut e: PlayerEcs,
+    seq_id: i32,
+    frame: i32,
+) -> Option<(bool, i32)> needs { host.Cache, host.Log, host.Clock } {
+    let result: Option<(bool, i32)> = .None
+    match move e.seq_type_loader {
+        .Some(loader) => {
+            let loader: rs.config.seqtype.SeqTypeLoader = loader
+            match try loader.load_cloned(seq_id) {
+                .Ok(seq) => {
+                    let len: i32 = if frame >= 0 {
+                        match seq.frame_lengths.get_cloned(frame.to_u64()) {
+                            .Some(v) => v,
+                            .None => 0,
+                        }
+                    } else {
+                        0
+                    }
+                    result = .Some((seq.is_skeletal_seq(), len))
+                },
+                .Err(_) => {},
+            }
+            e.seq_type_loader = .Some(move loader)
+        },
+        .None => {
+            e.seq_type_loader = .None
+        },
+    }
+    result
+}
+
+// Movement/rotation config and state
+
+pub fn PlayerEcs.set_target_tile(mut e: PlayerEcs, i: i32, tile_x: i32, tile_y: i32, running: bool) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.target_x[u] = js.shl(tile_x, 7) + 64
+    e.target_y[u] = js.shl(tile_y, 7) + 64
+    e.running[u] = if running { 1 } else { 0 }
+    // Update desired orientation based on tile delta from current tile to new target tile
+    let curr_tile_x: i32 = js.sar(e.x[u], 7)
+    let curr_tile_y: i32 = js.sar(e.y[u], 7)
+    let or: i32 = e.target_rot[u]
+    if curr_tile_x < tile_x {
+        if curr_tile_y < tile_y {
+            or = 1280
+        } else if curr_tile_y > tile_y {
+            or = 1792
+        } else {
+            or = 1536
+        }
+    } else if curr_tile_x > tile_x {
+        if curr_tile_y < tile_y {
+            or = 768
+        } else if curr_tile_y > tile_y {
+            or = 256
+        } else {
+            or = 512
+        }
+    } else if curr_tile_y < tile_y {
+        or = 1024
+    } else if curr_tile_y > tile_y {
+        or = 0
+    }
+    e.target_rot[u] = or & 2047
+}
+
+pub fn PlayerEcs.is_continuous_movement(e: PlayerEcs, i: i32) -> bool {
+    e.continuous_positions.contains(i)
+}
+
+pub fn PlayerEcs.can_continuous_move(mut e: PlayerEcs, i: i32) -> bool needs { host.Cache, host.Log, host.Clock } {
+    !e.is_forced_movement_active(i, e.client_cycle) && !e.is_action_sequence_blocking_movement(i, 1)
+}
+
+pub fn PlayerEcs.set_continuous_position(
+    mut e: PlayerEcs,
+    i: i32,
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    running: bool,
+    moving: bool,
+    rotation: i32,
+) {
+    if !pin_range(e, i) { return }
+    if !e.continuous_positions.contains(i) {
+        e.clear_server_queue(i)
+    }
+    e.continuous_positions.insert(i, ContinuousPosition { x, y, dx, dy, running, moving, rotation })
+    let u: u64 = i.to_u64()
+    e.prev_x[u] = e.x[u]
+    e.prev_y[u] = e.y[u]
+    e.x[u] = js_round_i32(x)
+    e.y[u] = js_round_i32(y)
+    e.update_anim_distance(i, e.x[u] - e.prev_x[u], e.y[u] - e.prev_y[u])
+    e.target_x[u] = js_round_i32(x + if moving { dx * 128.0 } else { 0.0 })
+    e.target_y[u] = js_round_i32(y + if moving { dy * 128.0 } else { 0.0 })
+    e.running[u] = if running { 1 } else { 0 }
+    if e.get_interaction_index(i) == rs.interaction.NO_INTERACTION {
+        let facing: i32 = match e.get_rotation_override(i) {
+            .Some(v) => v,
+            .None => rotation,
+        }
+        e.set_rotation_immediate(i, facing)
+        e.target_rot[u] = rotation & 2047
+    }
+}
+
+pub fn PlayerEcs.clear_continuous_position(mut e: PlayerEcs, i: i32) {
+    let _ = e.continuous_positions.remove(i)
+}
+
+pub fn PlayerEcs.is_moving(mut e: PlayerEcs, i: i32) -> bool needs { host.Cache, host.Log, host.Clock } {
+    if !pin_range(e, i) { return false }
+    let u: u64 = i.to_u64()
+    match e.continuous_positions.get_cloned(i) {
+        .Some(continuous) => return continuous.moving && e.can_continuous_move(i),
+        .None => {},
+    }
+    let t: f32 = e.srv_t[u]
+    if t < 0.999f32 { return true }
+    // Check if we have queued steps (OSRS behavior - no artificial delay)
+    let qlen: i32 = e.queue_len(i)
+    if qlen > 0 { return true }
+    // If we're only settling a tiny residual snap and there are no queued steps,
+    // treat as idle immediately to avoid lingering walk/run for an extra tick.
+    let snapping: bool = e.srv_snap_ticks[u] > 0
+    if snapping && qlen > 0 { return true }
+    false
+}
+
+pub fn PlayerEcs.is_running(e: PlayerEcs, i: i32) -> bool {
+    pin_range(e, i) && e.running[i.to_u64()] == 1
+}
+
+// Visual run flag: prefer strong signals from current server segment over client intent.
+// When server-authoritative, we derive run from segment tile span or segment speed factor.
+// Otherwise, fall back to the running flag.
+
+pub fn PlayerEcs.is_run_visual(mut e: PlayerEcs, i: i32) -> bool needs { host.Cache, host.Log, host.Clock } {
+    match e.continuous_positions.get_cloned(i) {
+        .Some(continuous) => return continuous.running,
+        .None => {},
+    }
+    if !e.server_interp_enabled { return e.is_running(i) }
+    let span: i32 = e.get_server_seg_tile_span(i)
+    if span >= 2 { return true }
+    if pin_range(e, i) {
+        let f0: f32 = e.srv_seg_factor[i.to_u64()]
+        let f: f32 = if f0 != 0.0f32 { f0 } else { 1.0f32 }
+        if f > 1.01f32 { return true }
+    }
+    // Fallback to client-provided running flag (obeys run toggle)
+    e.is_running(i)
+}
+
+pub fn PlayerEcs.set_speeds(mut e: PlayerEcs, i: i32, walk: i32, run: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.walk_speed[u] = max_i32_p(1, walk)
+    e.run_speed[u] = max_i32_p(e.walk_speed[u], run)
+}
+
+pub fn PlayerEcs.set_walk_speed_multiplier(mut e: PlayerEcs, scale: f64) {
+    let s: f64 = if scale.is_finite() { scale } else { 1.0 }
+    e.walk_speed_multiplier = if s < 0.05 { 0.05 } else if s > 8.0 { 8.0 } else { s }
+}
+
+pub fn PlayerEcs.get_walk_speed_multiplier(e: PlayerEcs) -> f64 {
+    e.walk_speed_multiplier
+}
+
+pub fn PlayerEcs.set_run_speed_multiplier(mut e: PlayerEcs, scale: f64) {
+    let s: f64 = if scale.is_finite() { scale } else { 1.0 }
+    e.run_speed_multiplier = if s < 0.05 { 0.05 } else if s > 8.0 { 8.0 } else { s }
+}
+
+pub fn PlayerEcs.get_run_speed_multiplier(e: PlayerEcs) -> f64 {
+    e.run_speed_multiplier
+}
+
+pub fn PlayerEcs.set_running(mut e: PlayerEcs, i: i32, running: bool) {
+    if pin_range(e, i) { e.running[i.to_u64()] = if running { 1 } else { 0 } }
+}
+
+pub fn PlayerEcs.get_rotation_speed(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.rotation_speed[i.to_u64()] }
+}
+
+pub fn PlayerEcs.set_rotation_speed(mut e: PlayerEcs, i: i32, rs: i32) {
+    if pin_range(e, i) { e.rotation_speed[i.to_u64()] = rs & 2047 }
+}
+
+pub fn PlayerEcs.set_rotation_params(mut e: PlayerEcs, i: i32, max_speed: i32, accel: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.rotation_speed[u] = max_speed & 2047
+    e.rotation_accel[u] = max_i32_p(1, accel)
+    e.rotation_vel[u] = 0
+}
+
+pub fn PlayerEcs.set_rotation_immediate(mut e: PlayerEcs, i: i32, rot: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.rotation[u] = rot & 2047
+    e.rotation_vel[u] = 0
+}
+
+pub fn PlayerEcs.set_target_rot(mut e: PlayerEcs, i: i32, rot: i32) {
+    if pin_range(e, i) { e.target_rot[i.to_u64()] = rot & 2047 }
+}
+
+pub fn PlayerEcs.set_rotation_override(mut e: PlayerEcs, index: i32, rotation: Option<i32>) {
+    match rotation {
+        .None => {
+            match e.rotation_override.clone() {
+                .Some(ov) => {
+                    if ov.index == index {
+                        e.rotation_override = .None
+                    }
+                },
+                .None => {},
+            }
+            return
+        },
+        .Some(v) => {
+            e.rotation_override = .Some(RotationOverride { index, rotation: v & 2047 })
+            match e.get_rotation_override(index) {
+                .Some(_) => e.set_rotation_immediate(index, v),
+                .None => {},
+            }
+        },
+    }
+}
+
+pub fn PlayerEcs.set_face_tile_sub(mut e: PlayerEcs, i: i32, sub_x: i32, sub_y: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.face_sub_x[u] = sub_x
+    e.face_sub_y[u] = sub_y
+}
+
+pub fn PlayerEcs.set_face_dir(mut e: PlayerEcs, i: i32, orientation: i32, instant: bool = false) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.face_dir[u] = orientation & 2047
+    e.face_instant[u] = if instant { 1 } else { 0 }
+}
+
+fn PlayerEcs.clear_face_overrides(mut e: PlayerEcs, i: i32) {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.face_instant[u] = 0
+    e.face_dir[u] = -1
+    e.face_sub_x[u] = -1
+    e.face_sub_y[u] = -1
+}
+
+// Configure interpolation rate from server tick duration (ms). Client tick defaults to ~20 ms.
+
+pub fn PlayerEcs.set_server_tick_ms(mut e: PlayerEcs, ms: i32) {
+    let per_tick: i32 = max_i32_p(1, ms)
+    e.server_tick_ms = per_tick
+    let base: i32 = 600
+    let scale: f64 = if base > 0 {
+        let raw: f64 = base.to_f64() / per_tick.to_f64()
+        if raw < 0.25 { 0.25 } else if raw > 4.0 { 4.0 } else { raw }
+    } else {
+        1.0
+    }
+    e.speed_scale = scale
+    e.update_server_step_per_client_tick()
+}
+
+pub fn PlayerEcs.set_client_tick_duration_ms(mut e: PlayerEcs, ms: i32) {
+    e.client_tick_duration_ms = max_i32_p(1, ms)
+    e.update_server_step_per_client_tick()
+}
+
+fn PlayerEcs.update_server_step_per_client_tick(mut e: PlayerEcs) {
+    let per_tick: i32 = max_i32_p(1, e.server_tick_ms)
+    let client_ms: i32 = max_i32_p(1, e.client_tick_duration_ms)
+    // Advance interpolation from 0..1 over (serverTickMs / clientTickMs) client ticks
+    e.srv_step_per_client_tick = client_ms.to_f64() / per_tick.to_f64()
+}
+
+pub fn PlayerEcs.clear_server_queue(mut e: PlayerEcs, i: i32) {
+    e.set_forced_movement_steps(i, 0)
+    if !e.server_interp_enabled { return }
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.srv_queue_len[u] = 0
+    e.srv_queue_head[u] = 0
+    e.srv_queue_tail[u] = 0
+    e.srv_t[u] = 1.0f32
+    e.srv_overrun[u] = 0.0f32
+    e.srv_chain_active[u] = 0
+    e.moving_hold[u] = 0
+    e.srv_snap_dx[u] = 0
+    e.srv_snap_dy[u] = 0
+    e.srv_snap_ticks[u] = 0
+    e.srv_pending_valid[u] = 0
+    let curr_x: i32 = e.x[u]
+    let curr_y: i32 = e.y[u]
+    e.srv_last_x[u] = curr_x
+    e.srv_last_y[u] = curr_y
+    e.srv_next_x[u] = curr_x
+    e.srv_next_y[u] = curr_y
+    e.target_x[u] = curr_x
+    e.target_y[u] = curr_y
+}
+
+/// Drop only the queued (future) steps without aborting the active segment.
+pub fn PlayerEcs.clear_queued_steps(mut e: PlayerEcs, i: i32) {
+    if !e.server_interp_enabled { return }
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    e.srv_queue_len[u] = 0
+    e.srv_queue_head[u] = 0
+    e.srv_queue_tail[u] = 0
+}
+
+pub fn PlayerEcs.get_movement_target(e: PlayerEcs, i: i32) -> (i32, i32) {
+    if !pin_range(e, i) { return (0, 0) }
+    let u: u64 = i.to_u64()
+    (e.srv_next_x[u], e.srv_next_y[u])
+}
+
+pub fn PlayerEcs.trim_queued_steps_after(mut e: PlayerEcs, i: i32, x: i32, y: i32) -> bool {
+    if !e.server_interp_enabled { return true }
+    if !pin_range(e, i) { return false }
+    let u: u64 = i.to_u64()
+    let target_x: i32 = x
+    let target_y: i32 = y
+    let t: f32 = e.srv_t[u]
+    if t < 1.0f32 {
+        let next_x: i32 = e.srv_next_x[u]
+        let next_y: i32 = e.srv_next_y[u]
+        if next_x == target_x && next_y == target_y {
+            e.clear_queued_steps(i)
+            return true
+        }
+    } else if e.srv_next_x[u] == target_x && e.srv_next_y[u] == target_y {
+        e.clear_queued_steps(i)
+        return true
+    }
+    let cap: i32 = MAX_INTERP_QUEUE
+    let off: i64 = i.to_i64() * cap.to_i64()
+    let head: i32 = e.srv_queue_head[u]
+    let len: i32 = e.srv_queue_len[u]
+    let n: i32 = 0
+    while n < len {
+        let slot: i32 = (head + n) % cap
+        let at: u64 = (off + slot.to_i64()).to_u64()
+        if e.srv_queue_x[at] == target_x && e.srv_queue_y[at] == target_y {
+            let keep: i32 = n + 1
+            e.srv_queue_len[u] = keep & 255
+            e.srv_queue_tail[u] = ((head + keep) % cap) & 255
+            return true
+        }
+        n += 1
+    }
+    false
+}
+
+/// Check whether the active interpolation segment's target tile matches
+/// a given subtile coordinate.  Used to decide between smooth append
+/// (target matches → queue new steps) vs snap (target wrong → full clear).
+pub fn PlayerEcs.active_segment_target_matches(e: PlayerEcs, i: i32, sub_x: i32, sub_y: i32) -> bool {
+    if !e.server_interp_enabled { return true }
+    if !pin_range(e, i) { return true }
+    let u: u64 = i.to_u64()
+    let t: f32 = e.srv_t[u]
+    if t >= 1.0f32 { return true }
+    let nx: i32 = e.srv_next_x[u]
+    let ny: i32 = e.srv_next_y[u]
+    // Compare tile-level (within 64 subtile units tolerance for size offsets)
+    abs_i32_p(nx - sub_x) < 64 && abs_i32_p(ny - sub_y) < 64
+}
+
+/// One queued server step (`_queuePop` result).
+pub struct QueuedStep {
+    pub x: i32,
+    pub y: i32,
+    pub factor: f32,
+    pub rotation: Option<i32>
+}
+
+fn PlayerEcs.queue_push(mut e: PlayerEcs, i: i32, x: i32, y: i32, factor: f64, rotation: Option<i32>) -> bool {
+    if !pin_range(e, i) { return false }
+    let u: u64 = i.to_u64()
+    let cap: i32 = MAX_INTERP_QUEUE
+    let off: i64 = i.to_i64() * cap.to_i64()
+    let head: i32 = e.srv_queue_head[u]
+    let tail: i32 = e.srv_queue_tail[u]
+    let len: i32 = e.srv_queue_len[u]
+    if len >= cap { return false }
+    let at: u64 = (off + tail.to_i64()).to_u64()
+    let f0: f64 = if factor == 0.0 || factor.is_nan() { 1.0 } else { factor }
+    let f: f64 = if f0 > 0.5 { f0 } else { 0.5 }
+    e.srv_queue_x[at] = x
+    e.srv_queue_y[at] = y
+    e.srv_queue_factor[at] = f.to_f32()
+    e.srv_queue_rot[at] = match rotation {
+        .Some(r) => r & 2047,
+        .None => -1,
+    }
+    e.srv_queue_tail[u] = ((tail + 1) % cap) & 255
+    e.srv_queue_len[u] = (len + 1) & 255
+    e.srv_queue_head[u] = head & 255
+    true
+}
+
+fn PlayerEcs.queue_len(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { 0 } else { e.srv_queue_len[i.to_u64()] }
+}
+
+fn PlayerEcs.queue_pop(mut e: PlayerEcs, i: i32) -> Option<QueuedStep> {
+    if !pin_range(e, i) { return .None }
+    let u: u64 = i.to_u64()
+    let cap: i32 = MAX_INTERP_QUEUE
+    let off: i64 = i.to_i64() * cap.to_i64()
+    let head: i32 = e.srv_queue_head[u]
+    let len: i32 = e.srv_queue_len[u]
+    if len <= 0 { return .None }
+    let at: u64 = (off + head.to_i64()).to_u64()
+    let x: i32 = e.srv_queue_x[at]
+    let y: i32 = e.srv_queue_y[at]
+    let f0: f32 = e.srv_queue_factor[at]
+    let factor: f32 = if f0 != 0.0f32 { f0 } else { 1.0f32 }
+    let rot: i32 = e.srv_queue_rot[at]
+    let rotation: Option<i32> = if rot >= 0 { .Some(rot & 2047) } else { .None }
+    e.srv_queue_head[u] = ((head + 1) % cap) & 255
+    e.srv_queue_len[u] = (len - 1) & 255
+    .Some(QueuedStep { x, y, factor, rotation })
+}
+
+fn PlayerEcs.queue_peek(e: PlayerEcs, i: i32) -> Option<(i32, i32)> {
+    if !pin_range(e, i) { return .None }
+    let u: u64 = i.to_u64()
+    let off: i64 = i.to_i64() * 32
+    let head: i32 = e.srv_queue_head[u] & 255
+    let len: i32 = e.srv_queue_len[u] & 255
+    if len <= 0 { return .None }
+    let at: u64 = (off + head.to_i64()).to_u64()
+    .Some((e.srv_queue_x[at], e.srv_queue_y[at]))
+}
+
+// Try to start a new interpolation segment if queued steps are available
+
+fn PlayerEcs.try_start_next_segment(mut e: PlayerEcs, i: i32) -> bool {
+    if !pin_range(e, i) { return false }
+    let u: u64 = i.to_u64()
+    let qlen: i32 = e.queue_len(i)
+    if qlen == 0 { return false }
+    let next: QueuedStep = match e.queue_pop(i) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    // Promote: last becomes previous next if available, else current position
+    let has_t: bool = !e.srv_t[u].is_nan()
+    let last_x: i32 = 0
+    let last_y: i32 = 0
+    if has_t {
+        last_x = if e.srv_next_x[u] != 0 { e.srv_next_x[u] } else { e.x[u] }
+        last_y = if e.srv_next_y[u] != 0 { e.srv_next_y[u] } else { e.y[u] }
+    } else {
+        last_x = e.x[u]
+        last_y = e.y[u]
+    }
+    // Trust server pathfinding - use segment as-is
+    e.srv_last_x[u] = last_x
+    e.srv_last_y[u] = last_y
+    e.srv_next_x[u] = next.x
+    e.srv_next_y[u] = next.y
+    let f0: f32 = next.factor
+    let f: f32 = if f0 > 0.5f32 { f0 } else { 0.5f32 }
+    e.srv_seg_factor[u] = f
+    e.srv_t[u] = 0.0f32
+    e.srv_overrun[u] = 0.0f32
+    e.moving_hold[u] = 2
+    e.step_parity[u] = e.step_parity[u] ^ 1
+    e.srv_snap_dx[u] = 0
+    e.srv_snap_dy[u] = 0
+    e.srv_snap_ticks[u] = 0
+    // Keep non-interp fallbacks coherent
+    e.target_x[u] = next.x
+    e.target_y[u] = next.y
+    e.srv_chain_active[u] = 1
+    true
+}
+
+fn PlayerEcs.is_action_sequence_blocking_movement(
+    mut e: PlayerEcs,
+    i: i32,
+    path_length_like: i32,
+) -> bool needs { host.Cache, host.Log, host.Clock } {
+    if !(path_length_like > 0) { return false }
+    if !pin_range(e, i) { return false }
+    let u: u64 = i.to_u64()
+    let current_seq: i32 = e.anim_seq_id[u]
+    if current_seq < 0 { return false }
+    let seq_delay: i32 = e.anim_seq_delay[u]
+    if seq_delay != 0 { return false }
+    let scalars: SeqScalars = match e.seq_scalars(current_seq) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let moving_snapshot: i32 = e.forced_movement_steps[u]
+    (moving_snapshot > 0 && scalars.precedence_animating == 0) || (moving_snapshot <= 0 && scalars.priority == 0)
+}
+
+// Promote exactly one queued server step per tick for each player when not mid-segment.
+// OSRS behavior: process movement immediately when queued steps are available.
+
+pub fn PlayerEcs.on_server_tick(e: PlayerEcs) {
+    let _ = e
+    // No-op: interpolation segments are promoted in `update_client()` so client-cycle logic
+    // (including sequence-based movement blocking) is applied consistently.
+}
+
+pub fn PlayerEcs.update_client(mut e: PlayerEcs, ticks: i32 = 1) needs { host.Cache, host.Log, host.Clock } {
+    let t: i32 = 0
+    while t < ticks {
+        // Increment game cycle counter (matches OSRS Client.cycle)
+        e.client_cycle += 1
+        // Overhead chat duration matches official client: decrement each client tick
+        for idx in e.index_to_server_id.keys() {
+            if !pin_range(e, idx) { continue }
+            let remaining: i32 = e.overhead_cycle[idx.to_u64()]
+            if remaining <= 0 { continue }
+            let next: i32 = remaining - 1
+            e.overhead_cycle[idx.to_u64()] = next
+            if next <= 0 {
+                e.clear_overhead_chat(idx)
+            }
+        }
+        let i: i32 = 0
+        while i < e.count {
+            let u: u64 = i.to_u64()
+            let rotation_override: Option<i32> = e.get_rotation_override(i)
+            match rotation_override {
+                .Some(r) => e.set_rotation_immediate(i, r),
+                .None => {},
+            }
+            // movementSequence resets to idleSequence each client cycle before
+            // the movement update selects walk/run/turn.
+            let idle0: i32 = e.anim_idle_seq[u]
+            if idle0 >= 0 {
+                e.anim_movement_seq_id[u] = idle0
+            }
+            let skip_rest: bool = false
+            match e.continuous_positions.get_cloned(i) {
+                .Some(continuous) => {
+                    if !e.is_forced_movement_active(i, e.client_cycle) {
+                        if continuous.moving && e.can_continuous_move(i) {
+                            let movement_rotation: i32 = rs.utils.face_angle_rs(
+                                0.0,
+                                0.0,
+                                js_round_f64(continuous.dx * 32767.0),
+                                js_round_f64(continuous.dy * 32767.0),
+                            )
+                            let delta: i32 = 0
+                            delta = (movement_rotation - e.get_rotation(i)) & 2047
+                            if delta > 1024 { delta -= 2048 }
+                            // Int16 input and integer yaw can differ by one angle unit.
+                            // Keep diagonal input on the same animation boundary while turning.
+                            delta = js_round_i32(delta.to_f64() / 4.0) * 4
+                            let walk_key: PlayerAnimKey = if abs_i32_p(delta) <= 256 {
+                                .Walk
+                            } else if delta >= 256 && delta < 768 {
+                                .WalkRight
+                            } else if delta <= -256 && delta >= -768 {
+                                .WalkLeft
+                            } else {
+                                .WalkBack
+                            }
+                            let run_key: PlayerAnimKey = if abs_i32_p(delta) <= 256 {
+                                .Run
+                            } else if delta >= 256 && delta < 768 {
+                                .RunRight
+                            } else if delta <= -256 && delta >= -768 {
+                                .RunLeft
+                            } else {
+                                .RunBack
+                            }
+                            let walk: i32 = e.get_anim_seq(i, walk_key)
+                            let run: i32 = e.get_anim_seq(i, run_key)
+                            let sequence: i32 = if continuous.running && run >= 0 { run } else { walk }
+                            if sequence >= 0 {
+                                e.anim_movement_seq_id[u] = sequence
+                            }
+                        }
+                        if e.get_interaction_index(i) == rs.interaction.NO_INTERACTION {
+                            e.anim_tick[u] = (e.anim_tick[u] + 1) & 65535
+                            skip_rest = true
+                        }
+                    }
+                },
+                .None => {},
+            }
+            if skip_rest {
+                i += 1
+                continue
+            }
+            // `sequenceDelay` is decremented by the action-sequence controller
+            // after sequence stepping (see `PlayerAnimController.tick`).
+
+            // OSRS Forced Movement Interpolation (teleports, knockback).
+            // This BYPASSES normal pathfinding and directly sets position via interpolation.
+            let forced_handled: bool = false
+            if e.is_forced_movement_active(i, e.client_cycle) {
+                let start_cycle: i32 = e.forced_move_start_cycle[u]
+                let end_cycle: i32 = e.forced_move_end_cycle[u]
+                let current_cycle: i32 = e.client_cycle
+                if current_cycle <= end_cycle {
+                    forced_handled = true
+                    let start_x: i32 = e.forced_move_start_x[u]
+                    let start_y: i32 = e.forced_move_start_y[u]
+                    let end_x: i32 = e.forced_move_end_x[u]
+                    let end_y: i32 = e.forced_move_end_y[u]
+                    // forced movement resets movement delay counter.
+                    e.movement_delay_counter[u] = 0
+                    // forced movement sets orientation to forcedMoveTargetRot.
+                    let target_rot_f: i32 = e.forced_move_target_rot[u]
+                    e.target_rot[u] = target_rot_f & 2047
+                    if start_cycle >= current_cycle {
+                        // Stage 1: ease from current position to start tile by `startCycle`.
+                        let denom: i32 = max_i32_p(1, start_cycle - current_cycle)
+                        let cx: i32 = e.x[u]
+                        let cy: i32 = e.y[u]
+                        let dx: i32 = start_x - cx
+                        let dy: i32 = start_y - cy
+                        e.x[u] = cx + dx / denom
+                        e.y[u] = cy + dy / denom
+                    } else {
+                        // Stage 2: interpolate from start→end over (endCycle-startCycle).
+                        let seq_now: i32 = e.anim_seq_id[u]
+                        let should_update: bool = current_cycle == end_cycle || seq_now == -1 || e.anim_seq_delay[u] != 0
+                        if !should_update {
+                            match e.seq_skeletal_and_frame_length(seq_now, e.anim_seq_frame[u]) {
+                                .Some((skeletal, frame_len)) => {
+                                    if !skeletal {
+                                        let frame_cycle: i32 = e.anim_seq_frame_cycle[u]
+                                        // sequenceFrameCycle + 1 > frameLengths[sequenceFrame]
+                                        should_update = (frame_cycle + 1) > frame_len
+                                    } else {
+                                        // Cached sequences (or missing) update every tick.
+                                        should_update = true
+                                    }
+                                },
+                                .None => {
+                                    should_update = true
+                                },
+                            }
+                        }
+                        if should_update {
+                            let total: i32 = end_cycle - start_cycle
+                            let elapsed: i32 = current_cycle - start_cycle
+                            if total > 0 {
+                                // OSRS: x = (elapsed * endX + startX * (total - elapsed)) / total
+                                e.x[u] = ((elapsed.to_i64() * end_x.to_i64() + start_x.to_i64() * (total - elapsed).to_i64()) / total.to_i64()).to_i32()
+                                e.y[u] = ((elapsed.to_i64() * end_y.to_i64() + start_y.to_i64() * (total - elapsed).to_i64()) / total.to_i64()).to_i32()
+                            }
+                        }
+                        // Stage 2 snaps `rotation = orientation`.
+                        e.rotation[u] = target_rot_f & 2047
+                    }
+                } else {
+                    // Forced movement expired.
+                    e.clear_forced_movement(i)
+                }
+            }
+            // Normal movement processing (only if NOT in forced movement)
+            if !forced_handled && e.server_interp_enabled {
+                let snap_ticks: i32 = e.srv_snap_ticks[u]
+                if snap_ticks > 0 {
+                    let dx: i32 = e.srv_snap_dx[u]
+                    let dy: i32 = e.srv_snap_dy[u]
+                    let ticks_left: i32 = snap_ticks
+                    let step_x: i32 = snap_step(dx, ticks_left)
+                    let step_y: i32 = snap_step(dy, ticks_left)
+                    e.x[u] = e.x[u] + step_x
+                    e.y[u] = e.y[u] + step_y
+                    let ndx: i32 = dx - step_x
+                    let ndy: i32 = dy - step_y
+                    e.srv_snap_dx[u] = ndx
+                    e.srv_snap_dy[u] = ndy
+                    let next_ticks: i32 = ticks_left - 1
+                    e.srv_snap_ticks[u] = if next_ticks > 0 && (ndx != 0 || ndy != 0) { next_ticks } else { 0 }
+                    if e.srv_snap_ticks[u] == 0 {
+                        e.srv_snap_dx[u] = 0
+                        e.srv_snap_dy[u] = 0
+                    }
+                }
+            }
+            // Promote the next queued segment at the start of the client cycle so rotation updates
+            // can follow the movement update (movement-facing) unless blocked by an action seq.
+            if !forced_handled && !(e.srv_t[u] < 1.0f32) {
+                let queued: i32 = e.queue_len(i)
+                if queued > 0 {
+                    let _ = e.try_start_next_segment(i)
+                }
+            }
+            // When there is no remaining path, movement delay counter resets to 0.
+            // Keep this in sync with our derived "pathLength" (active segment + queued steps).
+            let path_length_like0: i32 = (if e.srv_t[u] < 1.0f32 { 1 } else { 0 }) + e.queue_len(i)
+            if path_length_like0 == 0 {
+                e.movement_delay_counter[u] = 0
+            }
+            let cx0: i32 = e.x[u]
+            let cy0: i32 = e.y[u]
+            // store prev for interpolation
+            e.prev_x[u] = cx0
+            e.prev_y[u] = cy0
+            // move towards target
+            if !forced_handled && e.server_interp_enabled {
+                // Final-stop guard: if fully arrived with no queued steps or snap,
+                // drop any residual moving hold so idle can engage immediately.
+                let t_val: f32 = e.srv_t[u]
+                let qlen0: i32 = e.queue_len(i)
+                let snapping0: bool = e.srv_snap_ticks[u] > 0
+                if !(t_val < 1.0f32) && qlen0 == 0 && !snapping0 {
+                    e.moving_hold[u] = 0
+                }
+                // If still no active segment and not enough buffered steps, hold position
+                let t_val2: f32 = e.srv_t[u]
+                let queued2: i32 = e.queue_len(i)
+                if !(t_val2 < 1.0f32) && queued2 == 0 {
+                    // accumulate overrun for animation phase continuity
+                    e.srv_overrun[u] = min_f32_p(4.0f32, e.srv_overrun[u] + e.srv_step_per_client_tick.to_f32())
+                    // when pathLength==0, movement delay counter resets to 0.
+                    e.movement_delay_counter[u] = 0
+                    // If there are no pending steps, drop the moving hold immediately so
+                    // idle can engage as soon as we land on the final tile.
+                    e.moving_hold[u] = 0
+                }
+                let seg_t: f32 = e.srv_t[u]
+                let has_segment: bool = seg_t < 1.0f32
+                if has_segment {
+                    // Per-cycle movement stepping
+                    // Decay overrun slower to smooth out jitter
+                    e.srv_overrun[u] = max_f32_p(0.0f32, e.srv_overrun[u] - 0.1f32)
+                    let seg_factor0: f32 = e.srv_seg_factor[u]
+                    let seg_factor: f32 = max_f32_p(0.5f32, if seg_factor0 != 0.0f32 { seg_factor0 } else { 1.0f32 })
+                    let nx: i32 = e.srv_next_x[u]
+                    let ny: i32 = e.srv_next_y[u]
+                    // action sequences can block movement.
+                    let path_length_like: i32 = (if seg_t < 1.0f32 { 1 } else { 0 }) + e.queue_len(i)
+                    let movement_blocked: bool = e.is_action_sequence_blocking_movement(i, path_length_like)
+                    if movement_blocked {
+                        e.increment_movement_delay(i)
+                    } else {
+                        // Strict speed and movementSequence selection.
+                        let curr_x0: i32 = e.x[u]
+                        let curr_y0: i32 = e.y[u]
+                        // If the actor is more than 2 tiles away from the destination, the client
+                        // snaps instantly to the target step
+                        // and does NOT switch movementSequence away from idleSequence.
+                        let delta_x0: i32 = nx - curr_x0
+                        let delta_y0: i32 = ny - curr_y0
+                        let within256: bool = delta_x0 <= 256 && delta_x0 >= -256 && delta_y0 <= 256 && delta_y0 >= -256
+                        if !within256 {
+                            // Snap instantly and avoid gliding by aligning prev as well.
+                            e.prev_x[u] = nx
+                            e.prev_y[u] = ny
+                            e.x[u] = nx
+                            e.y[u] = ny
+                        }
+                        let movement_orientation: i32 = 0
+                        // OSRS: orientation is updated only when the destination differs.
+                        // When already at the destination, leave orientation unchanged (we fall back to targetRot).
+                        if curr_x0 == nx && curr_y0 == ny {
+                            movement_orientation = e.target_rot[u] & 2047
+                        } else if curr_x0 < nx {
+                            if curr_y0 < ny {
+                                movement_orientation = 1280
+                            } else if curr_y0 > ny {
+                                movement_orientation = 1792
+                            } else {
+                                movement_orientation = 1536
+                            }
+                        } else if curr_x0 > nx {
+                            if curr_y0 < ny {
+                                movement_orientation = 768
+                            } else if curr_y0 > ny {
+                                movement_orientation = 256
+                            } else {
+                                movement_orientation = 512
+                            }
+                        } else if curr_y0 < ny {
+                            movement_orientation = 1024
+                        } else if curr_y0 > ny {
+                            movement_orientation = 0
+                        }
+                        let movement_orientation: i32 = movement_orientation & 2047
+                        let rot: i32 = e.rotation[u] & 2047
+                        let is_interacting: bool = e.get_interaction_index(i) != rs.interaction.NO_INTERACTION
+                        // OSRS: writes `orientation` from movement when within256; later
+                        // may override it to face `targetIndex` (interactions).
+                        if within256 && !is_interacting && (curr_x0 != nx || curr_y0 != ny) {
+                            e.target_rot[u] = movement_orientation
+                        }
+                        // Axis-wise stepping: increment X and Y independently.
+                        let cx2: i32 = e.x[u]
+                        let cy2: i32 = e.y[u]
+                        if within256 {
+                            // movementSequence base selection (walk/back/left/right) only when within 2 tiles.
+                            let yaw: i32 = 0
+                            yaw = (movement_orientation - rot) & 2047
+                            if yaw > 1024 { yaw -= 2048 }
+                            let walk_seq: i32 = e.anim_walk_seq[u]
+                            let walk_back_seq: i32 = e.anim_walk_back_seq[u]
+                            let walk_left_seq: i32 = e.anim_walk_left_seq[u]
+                            let walk_right_seq: i32 = e.anim_walk_right_seq[u]
+                            let run_seq: i32 = e.anim_run_seq[u]
+                            let run_back_seq: i32 = e.anim_run_back_seq[u]
+                            let run_left_seq: i32 = e.anim_run_left_seq[u]
+                            let run_right_seq: i32 = e.anim_run_right_seq[u]
+                            let crawl_seq: i32 = e.anim_crawl_seq[u]
+                            let crawl_back_seq: i32 = e.anim_crawl_back_seq[u]
+                            let crawl_left_seq: i32 = e.anim_crawl_left_seq[u]
+                            let crawl_right_seq: i32 = e.anim_crawl_right_seq[u]
+                            let movement_seq: i32 = walk_back_seq
+                            // Exact boundary parity for movement sequence selection:
+                            // - right strafe when 256 <= yaw < 768
+                            // - left  strafe when -768 <= yaw <= -256
+                            // (yaw==768 falls back to walkBack)
+                            if yaw >= -256 && yaw <= 256 {
+                                movement_seq = walk_seq
+                            } else if yaw >= 256 && yaw < 768 {
+                                movement_seq = walk_right_seq
+                            } else if yaw >= -768 && yaw <= -256 {
+                                movement_seq = walk_left_seq
+                            }
+                            if movement_seq == -1 { movement_seq = walk_seq }
+                            // pathLength: total remaining steps (including current), derived from the queue.
+                            let path_length: i32 = (if e.srv_t[u] < 1.0f32 { 1 } else { 0 }) + e.queue_len(i)
+                            // Base speed (var8)
+                            let var8: i32 = 4
+                            let turn_penalty: bool = rotation_override.is_none() && rot != movement_orientation && !is_interacting && e.rotation_speed[u] != 0
+                            if turn_penalty { var8 = 2 }
+                            if path_length > 2 { var8 = 6 }
+                            if path_length > 3 { var8 = 8 }
+                            if e.movement_delay_counter[u] > 0 && path_length > 1 {
+                                var8 = 8
+                                e.decrement_movement_delay(i)
+                            }
+                            // Apply traversal: 2 doubles, 0 halves (post base selection).
+                            let traversal: i32 = if seg_factor >= 1.5f32 { 2 } else if seg_factor <= 0.5f32 { 0 } else { 1 }
+                            if traversal == 2 {
+                                var8 = var8 << 1
+                            } else if traversal == 0 {
+                                var8 = var8 >> 1
+                            }
+                            // Upgrade/downgrade movementSequence based on var8 thresholds
+                            if var8 >= 8 {
+                                if movement_seq == walk_seq && run_seq != -1 {
+                                    movement_seq = run_seq
+                                } else if movement_seq == walk_back_seq && run_back_seq != -1 {
+                                    movement_seq = run_back_seq
+                                } else if movement_seq == walk_left_seq && run_left_seq != -1 {
+                                    movement_seq = run_left_seq
+                                } else if movement_seq == walk_right_seq && run_right_seq != -1 {
+                                    movement_seq = run_right_seq
+                                }
+                            } else if var8 <= 2 {
+                                if movement_seq == walk_seq && crawl_seq != -1 {
+                                    movement_seq = crawl_seq
+                                } else if movement_seq == walk_back_seq && crawl_back_seq != -1 {
+                                    movement_seq = crawl_back_seq
+                                } else if movement_seq == walk_left_seq && crawl_left_seq != -1 {
+                                    movement_seq = crawl_left_seq
+                                } else if movement_seq == walk_right_seq && crawl_right_seq != -1 {
+                                    movement_seq = crawl_right_seq
+                                }
+                            }
+                            // movementSequence is separate from the action `sequence` and can change
+                            // even while an action animation is playing.
+                            if movement_seq >= 0 {
+                                e.anim_movement_seq_id[u] = movement_seq
+                            }
+                            // Fixed per-cycle steps (var8).
+                            let pixel_step: i32 = max_i32_p(1, var8)
+                            if cx2 != nx || cy2 != ny {
+                                if cx2 < nx {
+                                    cx2 = min_i32_p(nx, cx2 + pixel_step)
+                                } else if cx2 > nx {
+                                    cx2 = max_i32_p(nx, cx2 - pixel_step)
+                                }
+                                if cy2 < ny {
+                                    cy2 = min_i32_p(ny, cy2 + pixel_step)
+                                } else if cy2 > ny {
+                                    cy2 = max_i32_p(ny, cy2 - pixel_step)
+                                }
+                            }
+                        }
+                        // Update animation distance based on actual movement
+                        let moved_x: i32 = cx2 - e.prev_x[u]
+                        let moved_y: i32 = cy2 - e.prev_y[u]
+                        // Only update anim distance if we actually moved (avoid drift during idle)
+                        if moved_x != 0 || moved_y != 0 {
+                            e.update_anim_distance(i, moved_x, moved_y)
+                        }
+                        e.x[u] = cx2
+                        e.y[u] = cy2
+                        let reached: bool = e.x[u] == nx && e.y[u] == ny
+                        // Keep `srvT` as a simple in-flight flag (0..1) to avoid floating point hysteresis.
+                        // Consumers only use `t < 1` vs `t >= 1`.
+                        e.srv_t[u] = if reached { 1.0f32 } else { 0.0f32 }
+                        // Update phase bias for smooth foot planting
+                        e.anim_phase_bias[u] = e.get_anim_phase_from_distance(i).to_f32()
+                        // Handle post-arrival. Avoid freezing the animation by accumulating overrun when
+                        // no pending next segment has arrived yet.
+                        if reached {
+                            // decrement forcedMovementSteps when a path step completes.
+                            if e.forced_movement_steps[u] > 0 {
+                                e.forced_movement_steps[u] = (e.forced_movement_steps[u] - 1) & 255
+                            }
+                            let remain_x: i32 = nx - e.x[u]
+                            let remain_y: i32 = ny - e.y[u]
+                            if remain_x != 0 || remain_y != 0 {
+                                e.srv_snap_dx[u] = clamp_i32(remain_x, -32768, 32767)
+                                e.srv_snap_dy[u] = clamp_i32(remain_y, -32768, 32767)
+                                let span: i32 = max_i32_p(abs_i32_p(remain_x), abs_i32_p(remain_y))
+                                let settle: i32 = clamp_i32((span + 7) / 8, 1, 8)
+                                e.srv_snap_ticks[u] = settle
+                            } else {
+                                e.srv_snap_dx[u] = 0
+                                e.srv_snap_dy[u] = 0
+                                e.srv_snap_ticks[u] = 0
+                                // Defensive clamp: ensure exact arrival on tile center when no residual remains.
+                                if e.x[u] != nx || e.y[u] != ny {
+                                    e.x[u] = nx
+                                    e.y[u] = ny
+                                }
+                            }
+                            // Promote next step immediately during chaining to avoid per-tile pauses
+                            let started_next_segment: bool = false
+                            let qlen_now0: i32 = e.queue_len(i)
+                            if qlen_now0 > 0 && e.srv_chain_active[u] == 1 {
+                                started_next_segment = e.try_start_next_segment(i)
+                            }
+                            if !started_next_segment && e.srv_pending_valid[u] == 1 {
+                                // Backward-compat: pending slot support (non-buffered path)
+                                e.srv_last_x[u] = e.srv_next_x[u]
+                                e.srv_last_y[u] = e.srv_next_y[u]
+                                e.srv_next_x[u] = e.srv_pending_x[u]
+                                e.srv_next_y[u] = e.srv_pending_y[u]
+                                let pf0: f32 = e.srv_pending_factor[u]
+                                let pf: f32 = max_f32_p(0.5f32, if pf0 != 0.0f32 { pf0 } else { 1.0f32 })
+                                e.srv_seg_factor[u] = pf
+                                e.srv_pending_valid[u] = 0
+                                e.srv_t[u] = 0.0f32
+                                e.srv_overrun[u] = 0.0f32
+                                e.step_parity[u] = e.step_parity[u] ^ 1
+                            } else if !started_next_segment {
+                                // If no further steps are queued, clear the moving hold immediately
+                                // so we can transition to idle on arrival without extra frames.
+                                let qlen_now: i32 = e.queue_len(i)
+                                if qlen_now == 0 {
+                                    e.moving_hold[u] = 0
+                                } else if e.moving_hold[u] > 0 {
+                                    e.moving_hold[u] -= 1
+                                }
+                                // Mark chain as inactive when no queued steps
+                                if qlen_now == 0 {
+                                    e.srv_chain_active[u] = 0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Apply face tile/direction, update rotation,
+            // and optionally swap movementSequence to turn-left/right.
+            let path_length_like2: i32 = (if e.srv_t[u] < 1.0f32 { 1 } else { 0 }) + e.queue_len(i)
+            if e.get_interaction_index(i) != rs.interaction.NO_INTERACTION {
+                match e.interaction_orientations.get_cloned(i) {
+                    .Some(v) => {
+                        e.target_rot[u] = v & 2047
+                    },
+                    .None => {},
+                }
+            }
+            // When idle or movement-delayed, apply face tile/direction once and clear.
+            if path_length_like2 == 0 || e.movement_delay_counter[u] > 0 {
+                let face_orientation: i32 = -1
+                let fsx: i32 = e.face_sub_x[u]
+                let fsy: i32 = e.face_sub_y[u]
+                if fsx >= 0 && fsy >= 0 {
+                    let self_x: i32 = e.x[u]
+                    let self_y: i32 = e.y[u]
+                    if self_x != fsx || self_y != fsy {
+                        face_orientation = rs.utils.face_angle_rs(self_x.to_f64(), self_y.to_f64(), fsx.to_f64(), fsy.to_f64()) & 2047
+                    }
+                } else {
+                    let dir: i32 = e.face_dir[u]
+                    if dir >= 0 {
+                        face_orientation = dir & 2047
+                    }
+                }
+                if face_orientation != -1 {
+                    e.target_rot[u] = face_orientation & 2047
+                    if e.face_instant[u] == 1 {
+                        e.rotation[u] = face_orientation & 2047
+                    }
+                }
+                e.clear_face_overrides(i)
+            }
+            let orientation: i32 = match rotation_override.clone() {
+                .Some(v) => v,
+                .None => e.target_rot[u] & 2047,
+            }
+            let rot0: i32 = e.rotation[u] & 2047
+            let diff: i32 = (orientation - rot0) & 2047
+            if diff != 0 {
+                e.increment_rotation_counter(i)
+                let dir: i32 = if diff > 1024 { -1 } else { 1 }
+                let turn_step: i32 = e.rotation_speed[u] & 2047
+                let rot: i32 = rot0
+                if turn_step != 0 {
+                    rot = (rot + dir * turn_step + 2048) & 2047
+                }
+                let still_turning: bool = true
+                if turn_step != 0 && (diff < turn_step || diff > 2048 - turn_step) {
+                    rot = orientation
+                    still_turning = false
+                }
+                e.rotation[u] = rot & 2047
+                e.rotation_vel[u] = turn_step & 65535
+                if turn_step > 0 && e.anim_idle_seq[u] == e.anim_movement_seq_id[u] && (e.rotation_counter[u] > 25 || still_turning) {
+                    let turn_left: i32 = e.anim_turn_left_seq[u]
+                    let turn_right: i32 = e.anim_turn_right_seq[u]
+                    let seq: i32 = -1
+                    if dir == -1 && turn_left != -1 {
+                        seq = turn_left
+                    } else if dir == 1 && turn_right != -1 {
+                        seq = turn_right
+                    } else {
+                        seq = e.anim_walk_seq[u]
+                    }
+                    if seq >= 0 {
+                        e.anim_movement_seq_id[u] = seq
+                    }
+                }
+            } else {
+                e.reset_rotation_counter(i)
+                if e.rotation_vel[u] != 0 {
+                    e.rotation_vel[u] = 0
+                }
+            }
+            // advance animation accumulator (for parity/debug)
+            e.anim_tick[u] = (e.anim_tick[u] + 1) & 65535
+            // Update dwell ticks (for telemetry)
+            let cx3: i32 = e.x[u]
+            let cy3: i32 = e.y[u]
+            let txc: i32 = js.sar(cx3, 7)
+            let tyc: i32 = js.sar(cy3, 7)
+            let centered: bool = (cx3 & 127) == 64 && (cy3 & 127) == 64
+            if centered {
+                if e.dwell_tile_x[u] != txc || e.dwell_tile_y[u] != tyc {
+                    e.dwell_tile_x[u] = txc
+                    e.dwell_tile_y[u] = tyc
+                    e.dwell_ticks[u] = 0
+                } else if e.dwell_ticks[u] < 4294967295u64 {
+                    e.dwell_ticks[u] += 1
+                }
+            } else if e.dwell_ticks[u] < 4294967295u64 {
+                e.dwell_ticks[u] += 1
+            }
+            // Emit movement debug telemetry if enabled
+            if e.movement_debug_enabled {
+                e.emit_movement_debug(i)
+            }
+            i += 1
+        }
+        let gi: i32 = 0
+        while gi < e.count {
+            let gu: u64 = gi.to_u64()
+            e.glide_from_x[gu] = e.cycle_end_x[gu]
+            e.glide_from_y[gu] = e.cycle_end_y[gu]
+            e.cycle_end_x[gu] = e.x[gu]
+            e.cycle_end_y[gu] = e.y[gu]
+            gi += 1
+        }
+        t += 1
+    }
+}
+
+fn snap_step(delta: i32, ticks_left: i32) -> i32 {
+    if delta == 0 { return 0 }
+    let magnitude: i32 = (abs_i32_p(delta) + ticks_left - 1) / ticks_left
+    sign_i32(delta) * max_i32_p(1, magnitude)
+}
+
+pub fn PlayerEcs.set_server_authoritative(e: PlayerEcs, enabled: bool) {
+    let _ = enabled
+    let _ = e
+    // No-op: movement is always server-authoritative
+}
+
+// Called when a server position arrives: enqueue it for interpolation
+
+pub fn PlayerEcs.set_server_pos(mut e: PlayerEcs, i: i32, x: i32, y: i32, factor: f64 = 1.0, rotation: Option<i32> = .None) -> bool {
+    // Segment promotion is handled in `update_client` so movement blocking can suppress
+    // target-rotation updates exactly like the OSRS movement update early returns.
+    e.queue_push(i, x, y, factor, rotation)
+}
+
+// Toggle movement debug telemetry. When enabled, a row is recorded per entity per client tick
+// (the original's optional sink closure is the pending queue; see player_ecs.blood).
+
+pub fn PlayerEcs.enable_movement_debug(mut e: PlayerEcs, enabled: bool) {
+    e.movement_debug_enabled = enabled
+}
+
+/// Every debug row recorded since the last drain.
+pub fn PlayerEcs.drain_movement_debug_rows(mut e: PlayerEcs) -> Vec<MovementDebugRow> {
+    let out: Vec<MovementDebugRow> = e.pending_debug_rows.clone()
+    e.pending_debug_rows.clear()
+    out
+}
+
+// Optional: provide real-time server clock so telemetry rows include tick/phase
+// (the original's provider closure is this pushed value).
+
+pub fn PlayerEcs.set_telemetry_server_clock(mut e: PlayerEcs, clock: Option<(i32, f64)>) {
+    e.telemetry_clock = clock
+}
+
+// Optional: tag telemetry rows with a source identifier for downstream analysis
+
+pub fn PlayerEcs.set_telemetry_sample_source(mut e: PlayerEcs, source: TelemetrySampleSource) {
+    e.telemetry_sample_source = source
+}
+
+fn dir_from_delta(dx: i32, dy: i32) -> Option<i32> {
+    let sx: i32 = if dx > 0 { 1 } else if dx < 0 { -1 } else { 0 }
+    let sy: i32 = if dy > 0 { 1 } else if dy < 0 { -1 } else { 0 }
+    // Mapping: 0=SW,1=S,2=SE,3=W,4=E,5=NW,6=N,7=NE
+    // OSRS coordinate system: North = +Y, South = -Y
+    if sx == -1 && sy == -1 { return .Some(0) }
+    if sx == 0 && sy == -1 { return .Some(1) }
+    if sx == 1 && sy == -1 { return .Some(2) }
+    if sx == -1 && sy == 0 { return .Some(3) }
+    if sx == 1 && sy == 0 { return .Some(4) }
+    if sx == -1 && sy == 1 { return .Some(5) }
+    if sx == 0 && sy == 1 { return .Some(6) }
+    if sx == 1 && sy == 1 { return .Some(7) }
+    .None
+}
+
+fn PlayerEcs.emit_movement_debug(mut e: PlayerEcs, i: i32) needs { host.Cache, host.Log, host.Clock } {
+    if !pin_range(e, i) { return }
+    let u: u64 = i.to_u64()
+    let x: i32 = e.x[u]
+    let y: i32 = e.y[u]
+    let tile_x: i32 = js.sar(x, 7)
+    let tile_y: i32 = js.sar(y, 7)
+    let world_x: f64 = x.to_f64() / 128.0
+    let world_y: f64 = y.to_f64() / 128.0
+    let rot: i32 = e.rotation[u] & 2047
+    let targ: i32 = e.target_rot[u] & 2047
+    let t: f32 = e.get_server_step_t(i)
+    let seg_tiles: i32 = e.get_server_seg_tile_span(i)
+    let over: f32 = e.get_server_overrun(i)
+    let running: bool = e.is_running(i)
+    let run_visual: bool = e.is_run_visual(i)
+    let moving: bool = e.is_moving(i)
+    let rotation_deg: f64 = rot.to_f64() * (360.0 / 2048.0)
+    let last_x: i32 = e.srv_last_x[u]
+    let last_y: i32 = e.srv_last_y[u]
+    let next_x: i32 = e.srv_next_x[u]
+    let next_y: i32 = e.srv_next_y[u]
+    let dx: i32 = next_x - last_x
+    let dy: i32 = next_y - last_y
+    let move_dir: Option<i32> = dir_from_delta(dx, dy)
+    let d_yaw: i32 = ((targ - rot + 1024) & 2047) - 1024
+    let turn_dir: str = if d_yaw > 0 { "right" } else if d_yaw < 0 { "left" } else { "none" }
+    let turn_ticks: i32 = e.rotation_counter[u]
+    let dwell_ms: i64 = (e.dwell_ticks[u] * e.client_tick_duration_ms.to_u64()).to_i64()
+    let q_peek: Option<(i32, i32)> = e.queue_peek(i)
+    let dest_tile_x: Option<i32> = match q_peek {
+        .Some(p) => .Some(js.sar(p.0, 7)),
+        .None => .None,
+    }
+    let dest_tile_y: Option<i32> = match q_peek {
+        .Some(p) => .Some(js.sar(p.1, 7)),
+        .None => .None,
+    }
+    let cheb: Option<i32> = match dest_tile_x {
+        .Some(dtx) => match dest_tile_y {
+            .Some(dty) => .Some(max_i32_p(abs_i32_p(dtx - tile_x), abs_i32_p(dty - tile_y))),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let path_queue_length: i32 = e.queue_len(i)
+    // Interaction snapshot (matches RuneLite dump shape loosely)
+    let interacting_type: str = "none"
+    let interacting_index: i32 = -1
+    let interacting_npc_id: i32 = -1
+    let interacting_name: str = ""
+    let raw_idx: i32 = e.get_interaction_index(i)
+    if raw_idx >= 0 {
+        match rs.interaction.decode_interaction_index(raw_idx) {
+            .Some(info) => {
+                interacting_type = info.target_type.as_str()
+                interacting_index = info.id
+                if info.target_type == .Npc {
+                    interacting_npc_id = info.id
+                }
+                if info.target_type == .Player {
+                    match e.get_index_for_server_id(info.id) {
+                        .Some(target_ecs) => {
+                            match e.get_name(target_ecs) {
+                                .Some(n) => interacting_name = n,
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    // Current animation identifiers (best-effort)
+    let pose_seq: i32 = e.get_anim_seq_id(i)
+    let action_seq: i32 = e.get_anim_action_seq_id(i)
+    let movement_seq0: i32 = e.get_anim_movement_seq_id(i)
+    let movement_seq: i32 = if movement_seq0 < 0 { pose_seq } else { movement_seq0 }
+    let animation_seq: i32 = if action_seq >= 0 { action_seq } else { -1 }
+    // Frame indices are not tracked precisely yet; expose placeholders for diffing
+    let pose_frame: i32 = -1
+    let movement_frame: i32 = -1
+    let clock_tick: Option<i32> = .None
+    let clock_phase: f64 = t.to_f64()
+    match e.telemetry_clock.clone() {
+        .Some((tick, phase)) => {
+            clock_tick = .Some(tick)
+            clock_phase = if phase.is_finite() { phase } else { t.to_f64() }
+        },
+        .None => {},
+    }
+    let row: MovementDebugRow = MovementDebugRow {
+        id: e.index_to_server_id.get_cloned(i),
+        epoch_ms: host.Clock.now_ms(),
+        render_time_ms: e.client_cycle * e.client_tick_duration_ms,
+        frame: e.client_cycle,
+        server_tick: clock_tick,
+        server_phase: clock_phase,
+        world_x,
+        world_y,
+        sub_x: x,
+        sub_y: y,
+        tile_x,
+        tile_y,
+        plane: e.level[u],
+        rotation: rot,
+        target_rotation: targ,
+        rotation_deg,
+        orientation: targ,
+        is_moving: moving,
+        is_running: running,
+        is_run_visual: run_visual,
+        step_t: t,
+        seg_tiles,
+        overrun: over,
+        move_dir,
+        direction: move_dir,
+        turn_ticks,
+        turn_dir,
+        tile_dwell_ms: dwell_ms,
+        dest_tile_x,
+        dest_tile_y,
+        dest_dist_cheb: cheb,
+        path_len_hint: -1,
+        path_queue_length,
+        interacting_type,
+        interacting_name,
+        interacting_index,
+        interacting_npc_id,
+        animation: animation_seq,
+        movement_seq,
+        pose: pose_seq,
+        movement_frame,
+        pose_frame,
+        ms_between_pose_frame_increments: -1.0,
+        ms_since_pose_frame_change: -1.0,
+        ms_between_movement_frame_increments: -1.0,
+        ms_since_movement_frame_change: -1.0,
+        graphic: -1,
+        sample_source: e.telemetry_sample_source,
+    }
+    e.pending_debug_rows.push(move row)
+}
+
+// Expose current interpolation progress for player i (0..1). Returns 1 when disabled.
+
+pub fn PlayerEcs.get_server_step_t(e: PlayerEcs, i: i32) -> f32 {
+    if !e.server_interp_enabled { return 1.0 }
+    if !pin_range(e, i) { return 1.0 }
+    let t: f32 = e.srv_t[i.to_u64()]
+    if t.is_nan() { return 1.0 }
+    if t < 0.0f32 { 0.0 } else if t > 1.0f32 { 1.0 } else { t }
+}
+
+// Extra local progress while waiting for the next server step.
+// Measured in step units (1.0 ~ one tile step). 0 when a next step is active.
+
+pub fn PlayerEcs.get_server_overrun(e: PlayerEcs, i: i32) -> f32 {
+    if !e.server_interp_enabled { return 0.0 }
+    if !pin_range(e, i) { return 0.0 }
+    let v: f32 = e.srv_overrun[i.to_u64()]
+    if v.is_nan() { return 0.0 }
+    if v < 0.0f32 { 0.0 } else if v > 4.0f32 { 4.0 } else { v }
+}
+
+// Rough tile span of the current server interpolation segment for player i.
+// Returns 1 for single-tile segments and 2 for double-tile (run-collapsed) segments.
+// Computed using Chebyshev distance in sub-tile units to be robust for diagonals.
+
+pub fn PlayerEcs.get_server_path_length_like(e: PlayerEcs, i: i32) -> i32 {
+    if !pin_range(e, i) { return 0 }
+    if !e.server_interp_enabled { return 0 }
+    let has_active_segment: i32 = if e.srv_t[i.to_u64()] < 1.0f32 { 1 } else { 0 }
+    has_active_segment + e.queue_len(i)
+}
+
+pub fn PlayerEcs.get_server_seg_tile_span(e: PlayerEcs, i: i32) -> i32 {
+    if !e.server_interp_enabled { return 1 }
+    if !pin_range(e, i) { return 1 }
+    let u: u64 = i.to_u64()
+    let lx: i32 = e.srv_last_x[u]
+    let ly: i32 = e.srv_last_y[u]
+    let nx: i32 = e.srv_next_x[u]
+    let ny: i32 = e.srv_next_y[u]
+    let dx: i32 = abs_i32_p(nx - lx)
+    let dy: i32 = abs_i32_p(ny - ly)
+    let cheb: i32 = max_i32_p(dx, dy)
+    // Number of tile steps spanned by this segment (rounded to nearest 1 or 2)
+    let steps0: i32 = js_round_i32(cheb.to_f64() / 128.0)
+    let steps1: i32 = clamp_i32(steps0, 1, 2)
+    // Some servers collapse double-step runs but keep endpoints within one-tile chebyshev
+    // (e.g., diagonal compression). Treat explicit run-speed factors as a 2-tile span so
+    // gait phase advances by half a cycle like the live client.
+    let f0: f32 = e.srv_seg_factor[u]
+    let f: f32 = if f0 != 0.0f32 { f0 } else { 1.0f32 }
+    if steps1 == 1 && f > 1.01f32 { 2 } else { steps1 }
+}
+
+pub fn PlayerEcs.get_client_cycle(e: PlayerEcs) -> i32 {
+    e.client_cycle
+}
+
+// Instantly move the player to a destination tile (teleport).
+// Updates current, previous, and target positions, clears path, and refreshes occupancy.
+
+pub fn PlayerEcs.teleport(mut e: PlayerEcs, i: i32, tile_x: i32, tile_y: i32, plane: Option<i32> = .None) {
+    if !pin_range(e, i) { return }
+    e.clear_continuous_position(i)
+    let u: u64 = i.to_u64()
+    let sx: i32 = js.shl(tile_x, 7) + 64
+    let sy: i32 = js.shl(tile_y, 7) + 64
+    e.prev_x[u] = sx
+    e.prev_y[u] = sy
+    e.x[u] = sx
+    e.y[u] = sy
+    e.target_x[u] = sx
+    e.target_y[u] = sy
+    e.running[u] = 0
+    e.rotation_vel[u] = 0
+    // Reset animation distance to prevent phase drift after teleport
+    e.anim_dist_traveled[u] = 0.0f32
+    e.anim_phase_bias[u] = 0.0f32
+    e.clear_server_queue(i)
+    e.clear_forced_movement(i)
+    e.reset_movement_delay(i)
+    match plane {
+        .Some(p) => e.set_level(i, p),
+        .None => {},
+    }
+    // Update occupancy immediately
+    let map_x: i32 = js.sar(tile_x, 6)
+    let map_y: i32 = js.sar(tile_y, 6)
+    let local_x: i32 = tile_x & 63
+    let local_y: i32 = tile_y & 63
+    let occ_plane_v: i32 = match plane {
+        .Some(p) => p,
+        .None => e.level[u],
+    }
+    e.set_occ_tile_with_map(i, map_x, map_y, local_x, local_y, occ_plane_v)
+}

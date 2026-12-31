@@ -1,0 +1,427 @@
+namespace render
+
+/// Buffer-size wagons for the per-frame NPC/player/gfx data texture offsets.
+const NPC_DATA_TEXTURE_BUFFER_SIZE: i32 = 5
+
+/// Frames a loaded square waits before it may render (0: immediately).
+const FRAME_RENDER_DELAY: i32 = 0
+
+// CollisionFlag values (common/CollisionFlag.ts, owned by 4.movement-actors-a
+// as common.collision_flag): swap these for that unit's consts when landed.
+const BLOCK_NPCS_FLAG: i32 = 0x80000
+const BLOCK_PLAYERS_FLAG: i32 = 0x100000
+
+/// A prepared draw call and the ranges it draws (`DrawCallRange` in the TS).
+/// The Blood picogl draw call stores only program/vertex-array ids (see
+/// DrawBackend), so drawing passes the program and vertex array explicitly.
+pub struct DrawCallRange {
+    pub draw_call: picogl.DrawCall,
+    pub draw_ranges: Vec<DrawRange> = [],
+}
+
+/// Per-pass draw-range planes for one geometry group.
+pub struct DrawRangePlanes {
+    pub main: Vec<u8> = [],
+    pub alpha: Vec<u8> = [],
+    pub lod: Vec<u8> = [],
+    pub lod_alpha: Vec<u8> = [],
+    pub interact: Vec<u8> = [],
+    pub interact_alpha: Vec<u8> = [],
+    pub interact_lod: Vec<u8> = [],
+    pub interact_lod_alpha: Vec<u8> = [],
+}
+
+/// Which pass's planes `slot` 0-7 names, in TS field order.
+pub fn plane_slot(is_alpha: bool, is_interact: bool, is_lod: bool) -> i32 {
+    if is_interact {
+        if is_lod { return if is_alpha { 7 } else { 6 } }
+        return if is_alpha { 5 } else { 4 }
+    }
+    if is_lod { return if is_alpha { 3 } else { 2 } }
+    if is_alpha { 1 } else { 0 }
+}
+
+pub fn DrawRangePlanes.at(p: DrawRangePlanes, slot: i32) -> [u8] from { p } {
+    match slot {
+        1 => p.alpha[0u64..p.alpha.len()],
+        2 => p.lod[0u64..p.lod.len()],
+        3 => p.lod_alpha[0u64..p.lod_alpha.len()],
+        4 => p.interact[0u64..p.interact.len()],
+        5 => p.interact_alpha[0u64..p.interact_alpha.len()],
+        6 => p.interact_lod[0u64..p.interact_lod.len()],
+        7 => p.interact_lod_alpha[0u64..p.interact_lod_alpha.len()],
+        _ => p.main[0u64..p.main.len()],
+    }
+}
+
+/// GPU resources for one mutable geometry group: locs, doors and ground
+/// items share this shape (`DoorGeometryResources` /
+/// `GroundItemGeometryResources` in the TS).
+pub struct GeometryResources {
+    pub interleaved_buffer: picogl.VertexBuffer,
+    pub index_buffer: picogl.VertexBuffer,
+    pub vertex_array: picogl.VertexArray,
+    pub model_info_texture: picogl.Texture,
+    pub model_info_texture_alpha: picogl.Texture,
+    pub model_info_texture_lod: picogl.Texture,
+    pub model_info_texture_lod_alpha: picogl.Texture,
+    pub model_info_texture_interact: picogl.Texture,
+    pub model_info_texture_interact_alpha: picogl.Texture,
+    pub model_info_texture_interact_lod: picogl.Texture,
+    pub model_info_texture_interact_lod_alpha: picogl.Texture,
+    pub draw_call: DrawCallRange,
+    pub draw_call_alpha: DrawCallRange,
+    pub draw_call_lod: DrawCallRange,
+    pub draw_call_lod_alpha: DrawCallRange,
+    pub draw_call_interact: DrawCallRange,
+    pub draw_call_interact_alpha: DrawCallRange,
+    pub draw_call_interact_lod: DrawCallRange,
+    pub draw_call_interact_lod_alpha: DrawCallRange,
+    pub planes: Option<DrawRangePlanes> = .None,
+    /// Ground items only: gear textures by model offset (empty otherwise).
+    pub gear_textures_by_offset: Vec<(i32, Vec<i32>)> = [],
+}
+
+/// A geometry upload in flight (`pendingGeometry` in the TS, keyed by the
+/// retained blob instead of the data object).
+pub struct PendingGeometry {
+    pub blob_id: i32 = 0,
+    pub upload: MapGeometryUpload,
+}
+
+/// The identity matrix as 16 f32s, for `u_worldEntityTransform`
+/// (`WebGLMapSquare.IDENTITY_MAT4` in the TS).
+pub fn identity_mat4() -> Vec<f32> {
+    let m = js.Mat4.identity().m
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < 16u64 {
+        out.push(m[i])
+        i += 1
+    }
+    out
+}
+
+fn stride_or(stride: i32, fallback: i32) -> i32 { if stride == 0 { fallback } else { stride } }
+
+/// Wraps an uploaded GL buffer id in the picogl VertexBuffer record,
+/// reproducing `VertexBuffer.new`'s derived fields without the upload.
+fn gpu_buffer(buffer: u32, byte_length: i32, is_index: bool, stride: i32) -> picogl.VertexBuffer {
+    if is_index {
+        picogl.VertexBuffer {
+            buffer,
+            type_: gl.UNSIGNED_INT,
+            item_size: 3,
+            num_items: (byte_length / 4).to_f64(),
+            num_columns: 1,
+            byte_length,
+            usage: gl.STATIC_DRAW,
+            index_array: true,
+            integer: true,
+            binding: gl.ELEMENT_ARRAY_BUFFER,
+        }
+    } else {
+        picogl.VertexBuffer {
+            buffer,
+            type_: 0,
+            item_size: stride,
+            num_items: if stride == 0 { 0.0 } else { byte_length.to_f64() / stride.to_f64() },
+            num_columns: 1,
+            byte_length,
+            usage: gl.STATIC_DRAW,
+            index_array: false,
+            integer: false,
+            binding: gl.ARRAY_BUFFER,
+        }
+    }
+}
+
+/// Creates a buffer and fills it straight from a retained worker blob
+/// (`buffer_data_blob`): no section bytes pass through Blood.
+fn blob_vertex_buffer(mut state: picogl.State, blob_id: u32, section: render.loader.Section, is_index: bool, stride: i32) -> picogl.VertexBuffer needs { gl.Gl } {
+    // PicoGL unbinds the vertex array first so the element binding cannot be
+    // captured by a bound array.
+    if state.current_vertex_array_token != 0 {
+        gl.Gl.bind_vertex_array(0)
+        state.current_vertex_array_token = 0
+    }
+    let target: u32 = if is_index { gl.ELEMENT_ARRAY_BUFFER } else { gl.ARRAY_BUFFER }
+    let buffer: u32 = gl.Gl.create_buffer()
+    gl.Gl.bind_buffer(target, buffer)
+    gl.Gl.buffer_data_blob(target, blob_id, section.offset, section.len, gl.STATIC_DRAW)
+    gl.Gl.bind_buffer(target, 0)
+    gpu_buffer(buffer, section.len, is_index, stride)
+}
+
+fn model_info_options() -> picogl.TextureOptions {
+    picogl.TextureOptions {
+        internal_format: .Some(gl.RGBA16UI),
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST),
+    }
+}
+
+/// One model-info texture from a blob section (16 texels per row).
+fn blob_model_info_texture(mut app: picogl.App, blob_id: u32, section: render.loader.Section) -> picogl.Texture needs { gl.Gl } {
+    let height: i32 = model_info_height(section.len / 2)
+    let tex = app.create_texture_2d_empty(16, height, model_info_options())
+    if section.len > 0 {
+        tex.bind(mut app.state, 0)
+        gl.Gl.tex_image_blob(gl.TEXTURE_2D, 0, gl.RGBA16UI, 16, height, 0, gl.RGBA_INTEGER, gl.UNSIGNED_SHORT, blob_id, section.offset, section.len)
+    }
+    tex
+}
+
+fn model_info_height(u16_count: i32) -> i32 {
+    let rows: i32 = (u16_count + 15) / 16 / 4
+    if rows < 1 { 1 } else { rows }
+}
+
+/// One model-info texture from CPU words (ground-item geometry, built on the
+/// main thread): u16 words become little-endian bytes for the u8 upload.
+fn cpu_model_info_texture(mut app: picogl.App, data: Vec<u16>) -> picogl.Texture needs { gl.Gl } {
+    let height: i32 = model_info_height(data.len().to_i32())
+    let bytes: Vec<u8> = []
+    bytes.reserve(data.len() * 2)
+    for word in data.view_of() {
+        bytes.push_u16_le(word)
+    }
+    app.create_texture_2d(.U8(move bytes), 16, height, model_info_options())
+}
+
+/// Creates a texture array and fills every layer straight from the blob.
+fn blob_texture_array(mut app: picogl.App, blob_id: u32, section: render.loader.Section, size: i32, layers: i32,
+    internal_format: u32, format: u32, type_: u32, layer_bytes: i32) -> picogl.Texture needs { gl.Gl } {
+    let tex = app.create_texture_array_pico(.None, size, size, layers, picogl.TextureOptions {
+        internal_format: .Some(internal_format),
+        type_: .Some(type_),
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST),
+        wrap_s: .Some(gl.CLAMP_TO_EDGE),
+        wrap_t: .Some(gl.CLAMP_TO_EDGE),
+    })
+    upload_texture_layers(mut tex, mut app.state, blob_id, section, layers, format, type_, layer_bytes)
+    tex
+}
+
+fn upload_texture_layers(mut tex: picogl.Texture, mut state: picogl.State, blob_id: u32, section: render.loader.Section, layers: i32, format: u32, type_: u32, layer_bytes: i32) needs { gl.Gl } {
+    if section.len == 0 { return }
+    tex.bind(mut state, 0)
+    let layer: i32 = 0
+    while layer < layers {
+        let offset_in_section: i32 = layer * layer_bytes
+        if offset_in_section >= section.len { break }
+        let len: i32 = layer_bytes
+        let left: i32 = section.len - offset_in_section
+        if left < len { len = left }
+        gl.Gl.tex_sub_image_3d_blob(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, tex.width, tex.height, 1, format, type_, blob_id, section.offset + offset_in_section, len)
+        layer += 1
+    }
+}
+
+fn create_world_vertex_array(mut app: picogl.App, vertices: picogl.VertexBuffer, indices: picogl.VertexBuffer, stride: i32) -> picogl.VertexArray needs { gl.Gl } {
+    let array = app.create_vertex_array()
+    array.vertex_attribute_buffer(mut app.state, 0, vertices.clone(), picogl.AttribOptions {
+        type_: .Some(gl.UNSIGNED_INT),
+        size: .Some(3),
+        stride,
+        integer: .Some(true),
+    })
+    if stride == render.buffer.HD_STRIDE {
+        array.vertex_attribute_buffer(mut app.state, 4, vertices.clone(), picogl.AttribOptions {
+            type_: .Some(gl.UNSIGNED_INT),
+            size: .Some(1),
+            stride,
+            offset: 12,
+            integer: .Some(true),
+        })
+    }
+    // Otherwise the TS sets a constant attribute 4 for the HD program; HD is
+    // dropped, and a missing service op (vertex_attrib_i4ui) is reported.
+    array.index_buffer(mut app.state, indices)
+    array
+}
+
+fn create_npc_vertex_array(mut app: picogl.App, vertices: picogl.VertexBuffer, indices: picogl.VertexBuffer) -> picogl.VertexArray needs { gl.Gl } {
+    let stride: i32 = render.buffer.ACTOR_VERTEX_STRIDE
+    let array = app.create_vertex_array()
+    array.vertex_attribute_buffer(mut app.state, 0, vertices.clone(), picogl.AttribOptions {
+        type_: .Some(gl.UNSIGNED_INT),
+        size: .Some(4),
+        stride,
+        integer: .Some(true),
+    })
+    array.vertex_attribute_buffer(mut app.state, 3, vertices.clone(), picogl.AttribOptions {
+        type_: .Some(gl.UNSIGNED_INT),
+        size: .Some(1),
+        stride,
+        offset: 16,
+        integer: .Some(true),
+    })
+    array.vertex_attribute_buffer(mut app.state, 4, vertices.clone(), picogl.AttribOptions {
+        type_: .Some(gl.UNSIGNED_INT),
+        size: .Some(1),
+        stride,
+        offset: render.buffer.ACTOR_AUTHORED_MATERIAL_OFFSET,
+        integer: .Some(true),
+    })
+    array.index_buffer(mut app.state, indices)
+    array
+}
+
+fn to_picogl_ranges(ranges: Vec<DrawRange>) -> Vec<picogl.DrawRange> {
+    let out: Vec<picogl.DrawRange> = []
+    for range in ranges.view_of() {
+        out.push(picogl.DrawRange { offset: range.offset, count: range.elements, instances: range.instances })
+    }
+    out
+}
+
+/// Builds one prepared draw call with the shared scene uniforms.
+fn make_draw_call(mut app: picogl.App, program: picogl.Program, va: picogl.VertexArray, scene_uniform_buffer: picogl.UniformBuffer,
+    time_loaded: f32, map_pos: Vec<f32>, border_size: i32, roof_plane_limit: bool,
+    texture_array: picogl.Texture, texture_materials: picogl.Texture, water_textures: picogl.Texture,
+    height_map_texture: picogl.Texture, water_mask_texture: picogl.Texture,
+    model_info_texture: Option<picogl.Texture>, move ranges: Vec<DrawRange>) -> DrawCallRange {
+    let draw_call = app.create_draw_call(program.clone(), va, true)
+    draw_call.uniform_block(program.clone(), "SceneUniforms", scene_uniform_buffer.clone())
+    draw_call.uniform_f32("u_timeLoaded", time_loaded)
+    draw_call.uniform_f32s("u_mapPos", map_pos.clone())
+    if roof_plane_limit { draw_call.uniform_f32("u_roofPlaneLimit", 3.0) }
+    draw_call.uniform_f32s("u_worldEntityTransform", identity_mat4())
+    draw_call.uniform_f32("u_worldEntityOpacity", 1.0)
+    draw_call.texture(program.clone(), "u_textures", texture_array.clone())
+    draw_call.texture(program.clone(), "u_textureMaterials", texture_materials.clone())
+    draw_call.texture(program.clone(), "u_waterTextures", water_textures.clone())
+    draw_call.texture(program.clone(), "u_heightMap", height_map_texture.clone())
+    draw_call.texture(program.clone(), "u_waterMask", water_mask_texture.clone())
+    draw_call.uniform_i32("u_sceneBorderSize", border_size)
+    match model_info_texture.clone() {
+        .Some(tex) => draw_call.texture(program.clone(), "u_modelInfoTexture", tex),
+        .None => {}
+    }
+    draw_call.draw_ranges(to_picogl_ranges(ranges.clone()))
+    DrawCallRange { draw_call, draw_ranges: ranges }
+}
+
+fn read_section_bytes(blob_id: i32, section: render.loader.Section) -> Vec<u8> needs { host.Jobs } fails { std.Malformed } {
+    render.loader.read_blob_section(blob_id, section)?
+}
+
+fn section_to_i32s(bytes: Vec<u8>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        out.push(std.bytes.load_u32_le(bytes.view_of(), at).to_i32())
+        at += 4
+    }
+    out
+}
+
+fn section_to_i16s(bytes: Vec<u8>) -> Vec<i16> {
+    let out: Vec<i16> = []
+    let at: u64 = 0
+    while at + 2 <= bytes.len() {
+        out.push(std.bytes.load_u16_le(bytes.view_of(), at).to_i16())
+        at += 2
+    }
+    out
+}
+
+fn section_to_u32s(bytes: Vec<u8>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        out.push(std.bytes.load_u32_le(bytes.view_of(), at))
+        at += 4
+    }
+    out
+}
+
+fn section_to_f32s(bytes: Vec<u8>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(), at)))
+        at += 4
+    }
+    out
+}
+
+/// Flat `[level][x][y]` u8 grid section to nested rows; missing texels read 0.
+fn read_u8_grid(blob_id: i32, section: render.loader.Section, levels: i32, size: i32) -> Vec<Vec<Vec<u8>>> needs { host.Jobs } fails { std.Malformed } {
+    let bytes: Vec<u8> = read_section_bytes(blob_id, section)?
+    let grid: Vec<Vec<Vec<u8>>> = []
+    let level: i32 = 0
+    while level < levels {
+        let columns: Vec<Vec<u8>> = []
+        let x: i32 = 0
+        while x < size {
+            let column: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+            let y: i32 = 0
+            while y < size {
+                let at: i32 = ((level * size) + x) * size + y
+                if at >= 0 && at.to_u64() < bytes.len() { column[y.to_u64()] = bytes[at.to_u64()] }
+                y += 1
+            }
+            columns.push(move column)
+            x += 1
+        }
+        grid.push(move columns)
+        level += 1
+    }
+    grid
+}
+
+/// Flat `[level][x][y]` i16 grid section to nested rows.
+fn read_i16_grid(blob_id: i32, section: render.loader.Section, levels: i32, size: i32) -> Vec<Vec<Vec<i16>>> needs { host.Jobs } fails { std.Malformed } {
+    let values: Vec<i16> = section_to_i16s(read_section_bytes(blob_id, section)?)
+    let grid: Vec<Vec<Vec<i16>>> = []
+    let level: i32 = 0
+    while level < levels {
+        let columns: Vec<Vec<i16>> = []
+        let x: i32 = 0
+        while x < size {
+            let column: Vec<i16> = Vec.filled(size.to_u64(), 0i16)
+            let y: i32 = 0
+            while y < size {
+                let at: i32 = ((level * size) + x) * size + y
+                if at >= 0 && at.to_u64() < values.len() { column[y.to_u64()] = values[at.to_u64()] }
+                y += 1
+            }
+            columns.push(move column)
+            x += 1
+        }
+        grid.push(move columns)
+        level += 1
+    }
+    grid
+}
+
+fn planes_from_geometry(geometry: render.loader.LocGeometryData, blob_id: i32) -> Option<DrawRangePlanes> needs { host.Jobs } fails { std.Malformed } {
+    if geometry.draw_ranges_planes.len == 0 { return .None }
+    .Some(DrawRangePlanes {
+        main: read_section_bytes(blob_id, geometry.draw_ranges_planes)?,
+        alpha: read_section_bytes(blob_id, geometry.draw_ranges_alpha_planes)?,
+        lod: read_section_bytes(blob_id, geometry.draw_ranges_lod_planes)?,
+        lod_alpha: read_section_bytes(blob_id, geometry.draw_ranges_lod_alpha_planes)?,
+        interact: read_section_bytes(blob_id, geometry.draw_ranges_interact_planes)?,
+        interact_alpha: read_section_bytes(blob_id, geometry.draw_ranges_interact_alpha_planes)?,
+        interact_lod: read_section_bytes(blob_id, geometry.draw_ranges_interact_lod_planes)?,
+        interact_lod_alpha: read_section_bytes(blob_id, geometry.draw_ranges_interact_lod_alpha_planes)?,
+    })
+}
+
+/// Finds a prepared buffer for one source section in the pending upload.
+fn prepared_for(sources: [GeometrySource], buffers: [u32], section: render.loader.Section, is_index: bool) -> Option<u32> {
+    let i: u64 = 0
+    while i < sources.len() && i < buffers.len() {
+        let source = sources[i].clone()
+        if source.index == is_index && source.section.offset == section.offset && source.section.len == section.len {
+            let buffer: u32 = buffers[i]
+            if buffer != 0 { return .Some(buffer) }
+        }
+        i += 1
+    }
+    .None
+}

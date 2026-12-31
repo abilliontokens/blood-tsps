@@ -1,0 +1,409 @@
+// Port of ui/devoverlay/ObjectIdOverlay.ts: draws each loc's id over its tile
+// for the tiles around the player. The original's cache-system and
+// loc-id-at-tile callbacks become context fields and an OverlayHelpers query.
+namespace ui.devoverlay
+
+/// How the overlay reaches the cache (the original's ObjectIdOverlayContext
+/// cache getter as a plain field; the loc-id query lives in OverlayHelpers,
+/// and the declared-but-unused isLocInteractable hook is dropped).
+pub struct ObjectIdOverlayContext {
+    pub cache_system: Option<rs.cache.CacheSystem> = .None
+}
+
+priv struct ObjectIdGlyphMeta {
+    pub ch: i32,
+    pub u0: f64,
+    pub v0: f64,
+    pub u1: f64,
+    pub v1: f64,
+    pub w: i32,
+    pub h: i32,
+    pub lb: i32,
+    pub tb: i32,
+    pub adv: i32
+}
+
+priv struct ObjectIdPlayerWorld {
+    pub x: f64,
+    pub y: f64,
+    pub plane: i32
+}
+
+const OBJECT_ID_MAX_GLYPHS_PER_ENTRY: i32 = 16
+const OBJECT_ID_VERTS_PER_GLYPH: i32 = 12
+
+fn object_id_texture_options() -> picogl.TextureOptions {
+    picogl.TextureOptions {
+        internal_format: .Some(gl.RGBA8),
+        type_: .Some(gl.UNSIGNED_BYTE),
+        min_filter: .Some(gl.NEAREST),
+        mag_filter: .Some(gl.NEAREST),
+        wrap_s: .Some(gl.CLAMP_TO_EDGE),
+        wrap_t: .Some(gl.CLAMP_TO_EDGE),
+    }
+}
+
+/// `bmp.widths[ch] | 0 || fallback`: the metric at `ch`, or the fallback when
+/// it is missing or zero.
+fn object_id_metric(values: [i32], ch: i32, fallback: i32) -> i32 {
+    if ch < 0 { return fallback }
+    let u = ch.to_u64()
+    if u >= values.len() { return fallback }
+    let v = values[u]
+    if v != 0 { v } else { fallback }
+}
+
+fn object_id_metric_plain(values: [i32], ch: i32) -> i32 {
+    if ch < 0 { return 0 }
+    let u = ch.to_u64()
+    if u >= values.len() { return 0 }
+    values[u]
+}
+
+/// The object id overlay. Toggle with `enabled` (the DevTools switch).
+pub struct ObjectIdOverlay {
+    pub program: picogl.Program,
+    pub ctx: ObjectIdOverlayContext,
+    priv positions: Option<picogl.VertexBuffer> = .None,
+    priv uvs: Option<picogl.VertexBuffer> = .None,
+    priv array: Option<picogl.VertexArray> = .None,
+    priv draw_call: Option<picogl.DrawCall> = .None,
+    priv screen_size: Vec<f32> = [0.0, 0.0],
+    priv tint: Vec<f32> = [1.0, 1.0, 1.0, 1.0],
+    priv center_world: Vec<f32> = [0.0, 0.0, 0.0],
+    // Object IDs can be up to 5-6 digits, so 16 glyphs is plenty.
+    priv batched_verts: Vec<f32> = [],
+    priv batched_uvs: Vec<f32> = [],
+    priv tex: Option<picogl.Texture> = .None,
+    priv glyphs: std.Map<i32, ObjectIdGlyphMeta> = std.Map.new(),
+    priv ascent: i32 = 12,
+    pub font_id: i32 = ui.FONT_BOLD_12,
+    pub scale: f64 = 1.0,
+    pub color: i32 = 0xffffff,
+    /// Tiles around the player.
+    pub radius: i32 = 24,
+    /// World Y gap between stacked labels.
+    pub line_gap: f64 = 0.5,
+    priv last_player_world: Option<ObjectIdPlayerWorld> = .None,
+    /// Toggle from DevTools.
+    pub enabled: bool = true
+}
+
+pub fn ObjectIdOverlay.new(program: picogl.Program, ctx: ObjectIdOverlayContext) -> ObjectIdOverlay {
+    let floats = (OBJECT_ID_MAX_GLYPHS_PER_ENTRY * OBJECT_ID_VERTS_PER_GLYPH).to_u64()
+    let batched_verts: Vec<f32> = Vec.filled(floats, 0.0)
+    let batched_uvs: Vec<f32> = Vec.filled(floats, 0.0)
+    ObjectIdOverlay { program: program.clone(), ctx: ctx.clone(), batched_verts, batched_uvs }
+}
+
+fn object_id_build_atlas(mut o: ObjectIdOverlay, mut app: picogl.App, charset: str) needs { gl.Gl, host.Cache } {
+    let .Some(cache_system) = o.ctx.cache_system.clone() else { return }
+    let .Some(bmp) = rs.font.BitmapFont.try_load(cache_system, o.font_id) else { return }
+    o.ascent = bmp.ascent
+    // Deduped charset codepoints, in order.
+    let chars: Vec<i32> = []
+    let ci: u64 = 0
+    while ci < charset.len() {
+        let ch = charset.byte(ci).to_i32()
+        let seen: bool = false
+        for existing in chars.view_of() {
+            if existing == ch { seen = true }
+        }
+        if !seen { chars.push(ch) }
+        ci += 1
+    }
+    let metas: Vec<ObjectIdGlyphMeta> = []
+    let width_total: i32 = 2
+    let height_max: i32 = 1
+    for ch in chars.view_of() {
+        let w = object_id_metric(bmp.widths, ch, 1)
+        let h = object_id_metric(bmp.heights, ch, 1)
+        let lb = object_id_metric_plain(bmp.left_bearings, ch)
+        let tb = object_id_metric_plain(bmp.top_bearings, ch)
+        let adv = object_id_metric(bmp.advances, ch, w)
+        metas.push(ObjectIdGlyphMeta { ch, u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0, w, h, lb, tb, adv })
+        width_total += w + 1
+        if h > height_max { height_max = h }
+    }
+    let atlas_w = if width_total < 0 { 0 } else { width_total }
+    let atlas_h = if height_max < 1 { 1 } else { height_max }
+    let pixels: Vec<u8> = Vec.filled((atlas_w.to_i64() * atlas_h.to_i64() * 4).to_u64(), 0u8)
+    let pen_x: i32 = 1
+    for m in metas.view_of() {
+        let meta: ObjectIdGlyphMeta = m.clone()
+        let w = meta.w
+        let h = meta.h
+        // The glyph plane for this char, when the font carries one.
+        let glyph_pixels: Option<Vec<u8>> = .None
+        if meta.ch >= 0 && meta.ch.to_u64() < bmp.glyph_pixels.len() {
+            glyph_pixels = bmp.glyph_pixels[meta.ch.to_u64()].clone()
+        }
+        match glyph_pixels {
+            .Some(gp) => {
+                let y: i32 = 0
+                while y < h {
+                    let x: i32 = 0
+                    while x < w {
+                        let src_i = (y * w + x).to_u64()
+                        let idx: u64 = if src_i < gp.len() { gp[src_i].to_u64() } else { 0u64 }
+                        if idx != 0u64 {
+                            let di = ((pen_x + x + y * atlas_w) * 4).to_u64()
+                            if di + 3u64 < pixels.len() {
+                                pixels[di] = 255u8
+                                pixels[di + 1u64] = 255u8
+                                pixels[di + 2u64] = 255u8
+                                pixels[di + 3u64] = 255u8
+                            }
+                        }
+                        x += 1
+                    }
+                    y += 1
+                }
+            },
+            .None => {},
+        }
+        meta.u0 = pen_x.to_f64() / atlas_w.to_f64()
+        meta.v0 = 0.0
+        meta.u1 = (pen_x + w).to_f64() / atlas_w.to_f64()
+        meta.v1 = h.to_f64() / atlas_h.to_f64()
+        o.glyphs.insert(meta.ch, meta.clone())
+        pen_x += w + 1
+    }
+    let tex = app.create_texture_2d(.U8(pixels), atlas_w, atlas_h, object_id_texture_options())
+    o.tex = .Some(tex)
+}
+
+fn object_id_draw_text(mut o: ObjectIdOverlay, mut app: picogl.App, positions: picogl.VertexBuffer, uvs: picogl.VertexBuffer, array0: picogl.VertexArray, draw_call0: picogl.DrawCall, text: str, scale: f64) needs { gl.Gl } {
+    let adv_total: f64 = 0.0
+    let ci: u64 = 0
+    while ci < text.len() {
+        let ch = text.byte(ci).to_i32()
+        let adv: i32 = match o.glyphs.get_view(ch) {
+            .Some(g) => g.adv,
+            .None => 0,
+        }
+        adv_total += adv.to_f64() + (if ci > 0u64 { 0.75 } else { 0.0 })
+        ci += 1
+    }
+    let pen_x_start = -((adv_total * scale) / 2.0)
+    let pen_y_start = -((o.ascent.to_f64() * scale) / 2.0)
+    let pen_x: f64 = pen_x_start
+    let pen_y: f64 = pen_y_start
+    let glyph_count: i32 = 0
+    let ci2: u64 = 0
+    while ci2 < text.len() && glyph_count < OBJECT_ID_MAX_GLYPHS_PER_ENTRY {
+        let ch = text.byte(ci2).to_i32()
+        match o.glyphs.get_view(ch).clone() {
+            .Some(g) => {
+                let gw = js.to_int32(g.w.to_f64() * scale)
+                let gh = js.to_int32(g.h.to_f64() * scale)
+                let gx = js.to_int32(pen_x + g.lb.to_f64() * scale)
+                let gy = js.to_int32(pen_y + g.tb.to_f64() * scale)
+                let vi = (glyph_count * OBJECT_ID_VERTS_PER_GLYPH).to_u64()
+                let v: Vec<f32> = [
+                    gx.to_f32(), gy.to_f32(),
+                    gx.to_f32(), (gy + gh).to_f32(),
+                    (gx + gw).to_f32(), (gy + gh).to_f32(),
+                    gx.to_f32(), gy.to_f32(),
+                    (gx + gw).to_f32(), (gy + gh).to_f32(),
+                    (gx + gw).to_f32(), gy.to_f32(),
+                ]
+                let uv: Vec<f32> = [
+                    g.u0.to_f32(), g.v0.to_f32(),
+                    g.u0.to_f32(), g.v1.to_f32(),
+                    g.u1.to_f32(), g.v1.to_f32(),
+                    g.u0.to_f32(), g.v0.to_f32(),
+                    g.u1.to_f32(), g.v1.to_f32(),
+                    g.u1.to_f32(), g.v0.to_f32(),
+                ]
+                let k: u64 = 0
+                while k < 12u64 {
+                    o.batched_verts[vi + k] = v[k]
+                    o.batched_uvs[vi + k] = uv[k]
+                    k += 1
+                }
+                pen_x += g.adv.to_f64() * scale + 0.75 * scale
+                glyph_count += 1
+            },
+            .None => {},
+        }
+        ci2 += 1
+    }
+    if glyph_count > 0 {
+        let vert_count = (glyph_count * OBJECT_ID_VERTS_PER_GLYPH).to_u64()
+        let verts: Vec<f32> = o.batched_verts[0u64..vert_count].to_vec()
+        let uvs_data: Vec<f32> = o.batched_uvs[0u64..vert_count].to_vec()
+        let positions2 = positions.clone()
+        let uvs2 = uvs.clone()
+        positions2.data(mut app.state, 0, .F32(verts))
+        uvs2.data(mut app.state, 0, .F32(uvs_data))
+        let tex: picogl.Texture = match o.tex.clone() {
+            .Some(t) => t,
+            .None => return,
+        }
+        let dc = draw_call0.clone()
+        dc.uniform_f32s("u_screenSize", o.screen_size.clone())
+        dc.uniform_f32s("u_centerWorld", o.center_world.clone())
+        dc.uniform_f32s("u_tint", o.tint.clone())
+        dc.texture(o.program.clone(), "u_sprite", tex.clone())
+        let prog = o.program.clone()
+        dc.draw(mut app.state, mut prog, array0.clone(), true)
+    }
+}
+
+/// Create the GL buffers and build the digit atlas. Inherent, not a trait
+/// method: Blood 0.0.28 trait methods cannot carry `needs`; AnyOverlay.init dispatches here.
+pub fn ObjectIdOverlay.init(mut o: ObjectIdOverlay, mut app: picogl.App, scene_uniforms: picogl.UniformBuffer) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        let floats = (OBJECT_ID_MAX_GLYPHS_PER_ENTRY * OBJECT_ID_VERTS_PER_GLYPH).to_u64()
+        let zeros: Vec<f32> = Vec.filled(floats, 0.0)
+        o.positions = .Some(app.create_vertex_buffer(gl.FLOAT, 2, .F32(zeros.clone()), gl.STATIC_DRAW))
+        o.uvs = .Some(app.create_vertex_buffer(gl.FLOAT, 2, .F32(zeros), gl.STATIC_DRAW))
+        let va: picogl.VertexArray = app.create_vertex_array()
+        match o.positions.clone() {
+            .Some(positions) => {
+                let va2 = va.clone()
+                va2.vertex_attribute_buffer(mut app.state, 0, positions, picogl.AttribOptions {})
+                o.array = .Some(va2)
+            },
+            .None => { o.array = .Some(va) },
+        }
+        match o.uvs.clone() {
+            .Some(uvs) => {
+                let va3 = match o.array.clone() {
+                    .Some(existing) => existing,
+                    .None => app.create_vertex_array(),
+                }
+                va3.vertex_attribute_buffer(mut app.state, 1, uvs, picogl.AttribOptions {})
+                o.array = .Some(va3)
+            },
+            .None => {},
+        }
+        let array_for_call: picogl.VertexArray = match o.array.clone() {
+            .Some(existing) => existing,
+            .None => app.create_vertex_array(),
+        }
+        let dc = app.create_draw_call(o.program.clone(), array_for_call.clone(), true)
+        dc.uniform_block(o.program.clone(), "SceneUniforms", scene_uniforms.clone())
+        dc.uniform_f32s("u_screenSize", o.screen_size.clone())
+        dc.uniform_f32s("u_tint", o.tint.clone())
+        dc.set_primitive(gl.TRIANGLES)
+        o.draw_call = .Some(dc)
+        object_id_build_atlas(mut o, mut app, "0123456789")
+    }
+
+impl ui.devoverlay.Overlay for ObjectIdOverlay {
+    fn update(mut o: ObjectIdOverlay, args: OverlayUpdateArgs) {
+        match args.state.player_world_x {
+            .Some(px) => {
+                match args.state.player_world_z {
+                    .Some(pz) => {
+                        o.last_player_world = .Some(ObjectIdPlayerWorld { x: px, y: pz, plane: args.state.player_level })
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+
+}
+
+/// Draw the id labels for the post-present phase (inherent: trait methods cannot carry `needs`).
+pub fn ObjectIdOverlay.draw(mut o: ObjectIdOverlay, mut app: picogl.App, mut game_app: game.App, mut renderer: render.WebGLOsrsRenderer, phase: RenderPhase, _clip: Option<ClipRect>) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        if phase != .PostPresent { return }
+        if !o.enabled { return }
+        let .Some(positions) = o.positions.clone() else { return }
+        let .Some(uvs) = o.uvs.clone() else { return }
+        let .Some(array0) = o.array.clone() else { return }
+        let .Some(draw_call0) = o.draw_call.clone() else { return }
+        match o.tex.clone() {
+            .Some(_) => {},
+            .None => return,
+        }
+        let .Some(player) = o.last_player_world.clone() else { return }
+        let helpers = renderer.get_overlay_helpers(mut game_app)
+        let get_tile_height = helpers.get_tile_height_at_plane
+
+        o.screen_size[0] = app.width.to_f32()
+        o.screen_size[1] = app.height.to_f32()
+        app.enable(gl.BLEND)
+        app.disable(gl.DEPTH_TEST)
+
+        let scale: f64 = if o.scale == 0.0 || o.scale.is_nan() { 1.0 } else { o.scale }
+        let base_plane = player.plane
+        let cx = js.to_int32((player.x + 0.5).floor())
+        let cy = js.to_int32((player.y + 0.5).floor())
+        let r = if o.radius > 1 { o.radius } else { 1 }
+        let r2 = r.to_i64() * r.to_i64()
+
+        let dy: i32 = -r
+        while dy <= r {
+            let dx: i32 = -r
+            while dx <= r {
+                let tx = cx + dx
+                let ty = cy + dy
+                if dx.to_i64() * dx.to_i64() + dy.to_i64() * dy.to_i64() <= r2 {
+                    let pairs: Vec<LocIdLevel> = match helpers.get_loc_ids_at_tile_all_levels {
+                        .Some(query) => query(mut game_app, mut renderer, tx, ty),
+                        .None => [],
+                    }
+                    if !pairs.is_empty() {
+                        // Deduplicate by id, prefer smallest level (closest to base).
+                        let id_to_level: std.OrderedMap<i32, i32> = std.OrderedMap.new()
+                        for pair in pairs.view_of() {
+                            match id_to_level.get_view(pair.id) {
+                                .Some(prev) => {
+                                    if pair.level < prev.clone() {
+                                        id_to_level.insert(pair.id, pair.level)
+                                    }
+                                },
+                                .None => { id_to_level.insert(pair.id, pair.level) },
+                            }
+                        }
+                        let line: i32 = 0
+                        for (id, _level) in id_to_level.entries().view_of() {
+                            let h = get_tile_height(mut game_app, mut renderer, tx.to_f64() + 0.5, ty.to_f64() + 0.5, base_plane)
+                            let center_y = h - (0.5 + line.to_f64() * o.line_gap)
+                            o.center_world[0] = (tx.to_f64() + 0.5).to_f32()
+                            o.center_world[1] = center_y.to_f32()
+                            o.center_world[2] = (ty.to_f64() + 0.5).to_f32()
+                            o.tint[0] = (((o.color >> 16) & 0xff).to_f64() / 255.0).to_f32()
+                            o.tint[1] = (((o.color >> 8) & 0xff).to_f64() / 255.0).to_f32()
+                            o.tint[2] = ((o.color & 0xff).to_f64() / 255.0).to_f32()
+                            o.tint[3] = 1.0
+                            let text = "$id"
+                            object_id_draw_text(mut o, mut app, positions.clone(), uvs.clone(), array0.clone(), draw_call0.clone(), text, scale)
+                            line += 1
+                        }
+                    }
+                }
+                dx += 1
+            }
+            dy += 1
+        }
+    }
+
+/// Delete the GL objects and atlas texture (inherent, as draw).
+pub fn ObjectIdOverlay.dispose(mut o: ObjectIdOverlay, mut app: picogl.App) needs { gl.Gl, host.Cache, host.Canvas2d } {
+        match o.positions.clone() {
+            .Some(vb) => vb.delete(),
+            .None => {},
+        }
+        match o.uvs.clone() {
+            .Some(vb) => vb.delete(),
+            .None => {},
+        }
+        match o.array.clone() {
+            .Some(va) => va.delete(mut app.state),
+            .None => {},
+        }
+        match o.tex.clone() {
+            .Some(tex) => tex.delete(mut app.state),
+            .None => {},
+        }
+        o.positions = .None
+        o.uvs = .None
+        o.array = .None
+        o.tex = .None
+        o.glyphs.clear()
+}

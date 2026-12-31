@@ -1,0 +1,225 @@
+namespace game.worker
+
+/// One nonblocking pose attempt's input, as the main thread posts it
+/// (`NpcPoseInput`). `request` is the normalized request from
+/// `DynamicNpcAnimLoader.get_async_pose_request`; `textures` are the
+/// (texture id, index) pairs the loader maps through.
+@derive(bind.Pack)
+pub struct NpcPoseInput {
+    pub context: str,
+    pub key: str,
+    pub appearance: str,
+    pub request: render.npc.NpcFrameRequest,
+    pub textures: Vec<(i32, i32)>,
+    pub remove_vertex_snapping: bool,
+    pub preserve_vanilla_normals: bool,
+    pub collect_snow_contact: bool,
+}
+
+/// The outcome of one pose attempt: a built geometry, a busy worker (the
+/// caller retries shortly), or nothing yet.
+pub enum NpcPoseOutcome {
+    Geometry(render.npc.DynamicNpcFrameGeometry),
+    Busy,
+    Absent,
+}
+
+priv fn request_matches(a: render.npc.NpcFrameRequest, b: render.npc.NpcFrameRequest) -> bool {
+    a.npc_type_id == b.npc_type_id
+        && a.seq_id == b.seq_id
+        && a.frame_id == b.frame_id
+        && a.overlay_seq_id == b.overlay_seq_id
+        && a.overlay_frame_id == b.overlay_frame_id
+        && a.face_profile == b.face_profile
+        && rs.model.seq.interpolation_key(a.interpolation.clone())
+            == rs.model.seq.interpolation_key(b.interpolation.clone())
+}
+
+/// One attempt at a time on the worker's dynamic loader
+/// (`NpcPoseJob`). The loader is built from the worker state's loaders
+/// when the context changes and reused until then; a missing cache group
+/// fails `CacheError.GroupMissing` to the caller (the shell requests the
+/// group and reports the job absent, as the original's catch does).
+pub struct NpcPoseJob {
+    priv loader: Option<render.npc.DynamicNpcAnimLoader>,
+    priv context: Option<str>,
+    priv disposed: bool = false,
+    priv appearances: std.OrderedMap<i32, str>,
+}
+
+pub fn NpcPoseJob.new() -> NpcPoseJob {
+    NpcPoseJob {
+        loader: .None,
+        context: .None,
+        appearances: std.OrderedMap.new(),
+    }
+}
+
+pub fn WorkerState.load_npc_pose(mut state: WorkerState, input: NpcPoseInput) -> NpcPoseOutcome needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let job: NpcPoseJob = match move state.npc_poses {
+        .Some(j) => j,
+        .None => NpcPoseJob.new(),
+    }
+    // A synchronous job cannot be preempted by queued RPCs, and the caller
+    // never posts a pose while a scene pass runs (the pool checks its own
+    // reservation), but the busy contract is kept for parity.
+    if job.disposed {
+        state.npc_poses = .Some(job)
+        return .Absent
+    }
+    if state.scene_passes > 0 {
+        state.npc_poses = .Some(job)
+        return .Busy
+    }
+    let context_changed: bool = match job.context.clone() {
+        .Some(c) => c != input.context,
+        .None => true,
+    }
+    if context_changed {
+        match move job.loader {
+            .Some(old) => {
+                let old = old
+                old.clear()
+                render.npc.DynamicNpcAnimLoader.release(move old)
+            }
+            .None => {}
+        }
+        state.npc_model_loader.clear_cache()
+        let loader: render.npc.DynamicNpcAnimLoader = render.npc.DynamicNpcAnimLoader.new(
+            custom.npcs.CustomNpcTypeLoader.new(.Standard(state.npc_type_loader.clone()), state.npc_model_overrides.share()),
+            state.npc_model_loader,
+            state.texture_loader,
+            custom.animations.CustomSeqTypeLoader.new(custom.animations.CustomTypesSeqLoader.new(state.seq_type_loader.clone(), state.cache_info.clone()), state.cache_info.clone()),
+            state.seq_frame_loader,
+            state.skeletal_seq_loader,
+            state.var_manager,
+            state.custom_models,
+            state.sampled_animations,
+            custom.animations.CustomAnimationRegistry.new(),
+        )
+        loader.remove_vertex_snapping = input.remove_vertex_snapping
+        loader.preserve_vanilla_normals = input.preserve_vanilla_normals
+        loader.collect_snow_contact = input.collect_snow_contact
+        let textures: std.Map<i32, i32> = std.Map.new()
+        for pair in input.textures.view_of() {
+            textures.insert(pair.0, pair.1)
+        }
+        loader.set_texture_id_index_map(textures)
+        job.loader = .Some(loader)
+        job.context = .Some(input.context.clone())
+    }
+    let loader: render.npc.DynamicNpcAnimLoader = match move job.loader {
+        .Some(l) => l,
+        .None => {
+            job.loader = .None
+            state.npc_poses = .Some(job)
+            return .Absent
+        }
+    }
+    let outcome: NpcPoseOutcome = match try load_with_loader(mut job.appearances, mut loader, input.clone()) {
+        .Ok(o) => o,
+        .Err(e) => {
+            job.loader = .Some(loader)
+            state.npc_poses = .Some(job)
+            fail e
+        }
+    }
+    loader.bound_model_cache(32)
+    job.loader = .Some(loader)
+    state.npc_poses = .Some(job)
+    outcome
+}
+
+priv fn load_with_loader(mut appearances: std.OrderedMap<i32, str>, mut loader: render.npc.DynamicNpcAnimLoader, input: NpcPoseInput) -> NpcPoseOutcome needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let npc_type: rs.config.npctype.NpcType = match loader.get_resolved_npc_type(input.request.npc_type_id)? {
+        .Some(t) => t,
+        .None => return .Absent,
+    }
+    // A var/appearance update received while a request was queued cannot
+    // publish a different NPC.
+    let face_profile: i32 = input.request.face_profile ?? render.npc.HD_AUTHORED_FACE_PROFILE_NONE
+    if render.npc.npc_appearance_key(npc_type.clone(), face_profile) != input.appearance {
+        return .Absent
+    }
+    let base_appearance: str = render.npc.npc_appearance_key(npc_type.clone(), render.npc.HD_AUTHORED_FACE_PROFILE_NONE)
+    match appearances.get_cloned(npc_type.id) {
+        .Some(known) => {
+            if known == base_appearance {
+                // unchanged
+            } else {
+                loader.remove_cached_base_model(npc_type.id)
+                appearances.insert(npc_type.id, base_appearance.clone())
+                evict_oldest_appearance(mut appearances)
+            }
+        }
+        .None => {
+            appearances.insert(npc_type.id, base_appearance.clone())
+            evict_oldest_appearance(mut appearances)
+        }
+    }
+    let geometry: render.npc.DynamicNpcFrameGeometry = match (if input.request.seq_id < 0 {
+        loader.get_base_geometry(input.request.npc_type_id, input.request.face_profile.clone())?
+    } else {
+        loader.get_frame_geometry(input.request.clone())?
+    }) {
+        .Some(g) => g,
+        .None => return .Absent,
+    }
+    // Transfer ownership out of the worker cache (the buffers go to the
+    // page; a detached entry must not stay cached).
+    loader.take_geometry(geometry.key.clone())
+    if (geometry.opaque_vertices.len() == 0u64 || geometry.opaque_indices.len() == 0u64)
+        && (geometry.alpha_vertices.len() == 0u64 || geometry.alpha_indices.len() == 0u64) {
+        return .Absent
+    }
+    let normalized: render.npc.AsyncPoseRequest = match loader.get_async_pose_request(input.request.clone())? {
+        .Some(n) => n,
+        .None => return .Absent,
+    }
+    if normalized.key != geometry.key || !request_matches(normalized.request.clone(), input.request.clone()) {
+        return .Absent
+    }
+    let out: render.npc.DynamicNpcFrameGeometry = geometry
+    out.key = input.key.clone()
+    .Geometry(out)
+}
+
+priv fn evict_oldest_appearance(mut appearances: std.OrderedMap<i32, str>) {
+    if appearances.len() <= 128u64 { return }
+    match try appearances.key_at(0u64) {
+        .Ok(oldest) => {
+            let _removed: Option<str> = appearances.remove(oldest)
+        }
+        .Err(_) => {}
+    }
+}
+
+pub fn NpcPoseJob.invalidate(mut job: NpcPoseJob) {
+    match move job.loader {
+        .Some(old) => {
+            let old = old
+            old.clear()
+            render.npc.DynamicNpcAnimLoader.release(move old)
+            job.loader = .None
+        }
+        .None => {
+            job.loader = .None
+        }
+    }
+    job.context = .None
+    job.appearances.clear()
+}
+
+pub fn NpcPoseJob.dispose(mut job: NpcPoseJob) {
+    job.disposed = true
+    job.invalidate()
+}
+
+/// Consumes the job at worker shutdown: releases its loader; the rest
+/// drops.
+pub fn NpcPoseJob.release(move job: NpcPoseJob) {
+    match move job.loader {
+        .Some(old) => render.npc.DynamicNpcAnimLoader.release(move old),
+        .None => {}
+    }
+}

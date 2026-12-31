@@ -1,0 +1,1304 @@
+namespace game.movement
+
+// Server-authoritative player movement bridge: translates per-tick server
+// movement updates (directions / traversals / snap) into ECS interpolation
+// commands, with bounded local anticipation for WASD. There is no
+// intermediate waypoint queue; steps are pushed directly to the ECS ring
+// buffer, matching the OSRS client's appendPathStep model.
+//
+// The original's constructor dependencies (ECS stores, plane resolver,
+// collision lookup, deck projection, animation controller) arrive per call
+// as closure parameters, straight into each call: Blood cannot store
+// capturing closures, so there is no deps struct. Absent collaborators are
+// marked by their `has_*` flag parameter and their function is never called.
+
+/// Bounded WASD anticipation: checked steps taken before the server replies.
+pub struct KeyboardPrediction {
+    pub server_id: i32
+    pub steps: Vec<TileCoord>
+    pub expires_at: f64
+    pub expired: bool
+    pub stopped: bool
+}
+
+/// Per-player movement sync state: authoritative states by server id, the
+/// shared route finder, the server tick length, and the keyboard prediction.
+pub struct PlayerMovementSync {
+    pub states: std.Map<i32, MovementState> = std.Map.new()
+    pub route_finder: OsrsRouteFinder32 = OsrsRouteFinder32.new()
+    pub server_tick_ms: i32 = 600
+    pub keyboard_prediction: Option<KeyboardPrediction> = .None
+}
+
+pub fn PlayerMovementSync.new() -> PlayerMovementSync {
+    PlayerMovementSync {}
+}
+
+@overflow(wrap)
+pub fn PlayerMovementSync.get_state(s: PlayerMovementSync, server_id: i32) -> Option<MovementState> {
+    s.states.get_cloned(server_id)
+}
+
+pub fn PlayerMovementSync.get_all_server_ids(s: PlayerMovementSync) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    for id in s.states.keys() {
+        ids.push(id)
+    }
+    ids
+}
+
+pub fn PlayerMovementSync.get_last_steps(s: PlayerMovementSync, server_id: i32) -> Vec<MovementStep> {
+    match s.states.get_cloned(server_id) {
+        .Some(state) => state.get_last_steps(),
+        .None => [],
+    }
+}
+
+/// Set the server tick length (also forwarded to the ECS).
+pub fn PlayerMovementSync.set_server_tick_ms(mut s: PlayerMovementSync, mut player_ecs: game.ecs.PlayerEcs, ms: i32) {
+    s.server_tick_ms = std.num.max(1, ms)
+    player_ecs.set_server_tick_ms(ms)
+}
+
+/// Register (or replace) the movement state for an entity. The tile comes
+/// from the sub-tile position; the level goes through the plane resolver
+/// when one is supplied.
+pub fn PlayerMovementSync.register_entity(
+    mut s: PlayerMovementSync,
+    server_id: i32,
+    ecs_index: i32,
+    tile: TileCoord,
+    level: i32,
+    sub_x: i32,
+    sub_y: i32,
+) -> MovementState {
+    let state = MovementState.new(MovementStateInit {
+        server_id,
+        ecs_index,
+        tile,
+        level,
+        sub_x,
+        sub_y,
+    })
+    s.states.insert(server_id, state.clone())
+    state
+}
+
+/// Drop a player's movement state and its animation state.
+pub fn PlayerMovementSync.unregister(mut s: PlayerMovementSync, server_id: i32) {
+    match s.keyboard_prediction.clone() {
+        .Some(prediction) => {
+            if prediction.server_id == server_id {
+                s.keyboard_prediction = .None
+            }
+        }
+        .None => {}
+    }
+    let _ = s.states.remove(server_id)
+}
+
+/// Clear all pending movement for a player (e.g. spell casts stop the player).
+pub fn PlayerMovementSync.clear_movement_for(mut s: PlayerMovementSync, mut player_ecs: game.ecs.PlayerEcs, server_id: i32) {
+    match s.keyboard_prediction.clone() {
+        .Some(prediction) => {
+            if prediction.server_id == server_id {
+                s.keyboard_prediction = .None
+            }
+        }
+        .None => {}
+    }
+    match s.states.get_cloned(server_id) {
+        .Some(state) => {
+            if state.ecs_index >= 0 {
+                player_ecs.clear_server_queue(state.ecs_index)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Anticipate at most one tick of checked WASD steps, without changing the
+/// server tile.
+@overflow(wrap)
+pub fn PlayerMovementSync.predict_keyboard_movement(
+    mut s: PlayerMovementSync,
+    mut player_ecs: game.ecs.PlayerEcs,
+    server_id: i32,
+    tiles: Vec<TileCoord>,
+    running: bool,
+    collision_flag_at: (i32, i32, i32) -> i32,
+    has_collision_flag_at: bool,
+) needs { host.Clock } {
+    let state = match s.states.get_cloned(server_id) {
+        .Some(st) => st,
+        .None => return,
+    }
+    if tiles.is_empty() {
+        return
+    }
+    match s.keyboard_prediction.clone() {
+        .Some(prediction) => {
+            if prediction.server_id == server_id {
+                let updated = KeyboardPrediction {
+                    server_id: prediction.server_id,
+                    steps: prediction.steps.clone(),
+                    expires_at: prediction.expires_at,
+                    expired: prediction.expired,
+                    stopped: false,
+                }
+                s.keyboard_prediction = .Some(updated)
+            }
+            return
+        }
+        .None => {}
+    }
+    let index = state.ecs_index
+    if player_ecs.is_forced_movement_active(index, player_ecs.get_client_cycle()) {
+        return
+    }
+    // Use the route finder's tile order, as server movement reconstruction does.
+    let last_tile = tiles[tiles.len() - 1]
+    let route = get_keyboard_path(
+        mut s,
+        TileCoord { x: state.tile_x, y: state.tile_y },
+        last_tile,
+        state.level,
+        running,
+        collision_flag_at,
+        has_collision_flag_at,
+    )
+    let route_steps = match route {
+        .Some(steps) => steps,
+        .None => return,
+    }
+    let limit = if running { 2 } else { 1 }
+    let predicted: Vec<TileCoord> = []
+    for step in route_steps.view_of() {
+        if predicted.len().to_i32() >= limit {
+            break
+        }
+        predicted.push(step.tile)
+    }
+    if predicted.is_empty() {
+        return
+    }
+    if !player_ecs.trim_queued_steps_after(index, state.sub_x, state.sub_y) {
+        return
+    }
+    let previous = TileCoord { x: state.tile_x, y: state.tile_y }
+    for tile in predicted.view_of() {
+        let direction = match common.delta_to_direction(tile.x - previous.x, tile.y - previous.y) {
+            .Some(d) => d,
+            .None => return,
+        }
+        let queued = player_ecs.set_server_pos(
+            index,
+            js.shl(tile.x, 7) + 64,
+            js.shl(tile.y, 7) + 64,
+            if running { 2.0 } else { 1.0 },
+            .Some(common.direction_to_orientation(direction)),
+        )
+        if !queued {
+            return
+        }
+        previous = tile
+    }
+    player_ecs.set_running(index, running)
+    s.keyboard_prediction = .Some(KeyboardPrediction {
+        server_id,
+        steps: predicted,
+        expires_at: host.Clock.now_ms() + s.server_tick_ms.to_f64() * 2.0,
+        expired: false,
+        stopped: false,
+    })
+}
+
+/// Stop anticipating keyboard movement: finish the active tile, discard
+/// speculative steps that have not started.
+@overflow(wrap)
+pub fn PlayerMovementSync.stop_keyboard_movement(
+    mut s: PlayerMovementSync,
+    mut player_ecs: game.ecs.PlayerEcs,
+    server_id: i32,
+) {
+    let state = match s.states.get_cloned(server_id) {
+        .Some(st) => st,
+        .None => return,
+    }
+    let prediction = match s.keyboard_prediction.clone() {
+        .Some(p) => {
+            if p.server_id != server_id {
+                return
+            }
+            p
+        }
+        .None => return,
+    }
+    let stopped_prediction = KeyboardPrediction {
+        server_id: prediction.server_id,
+        steps: prediction.steps.clone(),
+        expires_at: prediction.expires_at,
+        expired: prediction.expired,
+        stopped: true,
+    }
+    s.keyboard_prediction = .Some(stopped_prediction.clone())
+    if prediction.expired {
+        rewind_keyboard_prediction(mut s, mut player_ecs, state.clone())
+        s.keyboard_prediction = .None
+        return
+    }
+    if player_ecs.trim_queued_steps_after(state.ecs_index, state.sub_x, state.sub_y) {
+        s.keyboard_prediction = .None
+        return
+    }
+    // Finish the active tile, but discard speculative steps that haven't started.
+    let target = player_ecs.get_movement_target(state.ecs_index)
+    let active = find_tile_index(prediction.steps.view_of(), target)
+    let kept: Vec<TileCoord> = []
+    let n: u64 = 0
+    while n < prediction.steps.len() && n.to_i32() <= active {
+        kept.push(prediction.steps[n])
+        n += 1
+    }
+    if active < 0 {
+        player_ecs.trim_queued_steps_after(state.ecs_index, state.sub_x, state.sub_y)
+        s.keyboard_prediction = .None
+    } else {
+        s.keyboard_prediction = .Some(KeyboardPrediction {
+            server_id: prediction.server_id,
+            steps: kept,
+            expires_at: prediction.expires_at,
+            expired: prediction.expired,
+            stopped: true,
+        })
+        player_ecs.clear_queued_steps(state.ecs_index)
+    }
+}
+
+@overflow(wrap)
+fn rewind_keyboard_prediction(mut s: PlayerMovementSync, mut player_ecs: game.ecs.PlayerEcs, state: MovementState) {
+    let prediction = match s.keyboard_prediction.clone() {
+        .Some(p) => p,
+        .None => return,
+    }
+    let index = state.ecs_index
+    let target = player_ecs.get_movement_target(index)
+    let active = find_tile_index(prediction.steps.view_of(), target)
+    player_ecs.clear_server_queue(index)
+    // Retrace the checked tiles when the server rejects a step; don't cut a corner.
+    let count = if active > 0 { active } else { 0 }
+    let back = count - 1
+    while back >= 0 {
+        let tile = prediction.steps[back.to_u64()]
+        player_ecs.set_server_pos(index, js.shl(tile.x, 7) + 64, js.shl(tile.y, 7) + 64, 1.0, .None)
+        back -= 1
+    }
+    if player_ecs.get_x(index) != state.sub_x || player_ecs.get_y(index) != state.sub_y {
+        player_ecs.set_server_pos(index, state.sub_x, state.sub_y, 1.0, .None)
+    }
+    match s.keyboard_prediction.clone() {
+        .Some(current) => {
+            s.keyboard_prediction = .Some(KeyboardPrediction {
+                server_id: current.server_id,
+                steps: current.steps.clone(),
+                expires_at: current.expires_at,
+                expired: true,
+                stopped: current.stopped,
+            })
+        }
+        .None => {}
+    }
+}
+
+@overflow(wrap)
+fn get_keyboard_path(
+    mut s: PlayerMovementSync,
+    from: TileCoord,
+    to: TileCoord,
+    plane: i32,
+    running: bool,
+    collision_flag_at: (i32, i32, i32) -> i32,
+    has_collision_flag_at: bool,
+) -> Option<Vec<MovementStep>> {
+    let count: i32 = 1
+    if has_collision_flag_at {
+        count = s.route_finder.find_route_size1(from.x, from.y, to.x, to.y, plane, collision_flag_at, false)
+        if count < 0 {
+            return .None
+        }
+    }
+    let steps: Vec<MovementStep> = []
+    let curr_x = from.x
+    let curr_y = from.y
+    let n: i32 = 0
+    while n < count {
+        let target_x = if has_collision_flag_at {
+            s.route_finder.out_x[n.to_u64()]
+        } else {
+            to.x
+        }
+        let target_y = if has_collision_flag_at {
+            s.route_finder.out_y[n.to_u64()]
+        } else {
+            to.y
+        }
+        while curr_x != target_x || curr_y != target_y {
+            let dx = player_sign_i32(target_x - curr_x)
+            let dy = player_sign_i32(target_y - curr_y)
+            curr_x += dx
+            curr_y += dy
+            match common.delta_to_direction(dx, dy) {
+                .Some(direction) => {
+                    steps.push(MovementStep {
+                        tile: TileCoord { x: curr_x, y: curr_y },
+                        direction,
+                        run: running,
+                        traversal: .Some(if running { 2 } else { 1 }),
+                        turn: false,
+                    })
+                }
+                .None => {}
+            }
+        }
+        n += 1
+    }
+    .Some(steps)
+}
+
+/// Apply one server movement update. Returns the built path and whether the
+/// player teleported.
+@overflow(wrap)
+pub fn PlayerMovementSync.receive_update(
+    mut s: PlayerMovementSync,
+    mut player_ecs: game.ecs.PlayerEcs,
+    mut npc_ecs: game.ecs.NpcEcs,
+    has_npc_ecs: bool,
+    mut update: MovementUpdate,
+    resolve_tile_plane: (i32, i32, i32) -> i32,
+    has_resolve_tile_plane: bool,
+    collision_flag_at: (i32, i32, i32) -> i32,
+    has_collision_flag_at: bool,
+    project_deck_to_world: (i32, i32, i32) -> Option<(i32, i32)>,
+    orientation_of: (i32) -> Option<i32>,
+    has_world_entities: bool,
+    cancel_sequence_on_move: (i32) -> (),
+) -> (MovementPath, bool) needs { host.Cache, host.Log, host.Clock } {
+    let directions: Vec<i32> = match update.directions.clone() {
+        .Some(ds) => {
+            let mapped: Vec<i32> = []
+            for d in ds.view_of() {
+                mapped.push(d & 7)
+            }
+            mapped
+        }
+        .None => [],
+    }
+    let traversals: Vec<i32> = match update.traversals.clone() {
+        .Some(ts) => {
+            let mapped: Vec<i32> = []
+            for t in ts.view_of() {
+                mapped.push(t & 3)
+            }
+            mapped
+        }
+        .None => [],
+    }
+    let server_sub_x: Option<i32> = match update.x {
+        .Some(v) => .Some(v),
+        .None => update.sub_x,
+    }
+    let server_sub_y: Option<i32> = match update.y {
+        .Some(v) => .Some(v),
+        .None => update.sub_y,
+    }
+    let existing_state = s.states.get_cloned(update.server_id)
+    let is_first_appearance = existing_state.is_none()
+
+    let initial_tile = match (server_sub_x, server_sub_y) {
+        (.Some(sx), .Some(sy)) => TileCoord { x: player_to_tile_coord(sx), y: player_to_tile_coord(sy) },
+        _ => match existing_state {
+            .Some(st) => TileCoord { x: st.tile_x, y: st.tile_y },
+            .None => TileCoord { x: 0, y: 0 },
+        },
+    }
+
+    let effective_level = if has_resolve_tile_plane {
+        resolve_tile_plane(initial_tile.x, initial_tile.y, update.level)
+    } else {
+        update.level
+    }
+    update.level = effective_level
+
+    let default_sub_x = js.shl(initial_tile.x, 7) + 64
+    let default_sub_y = js.shl(initial_tile.y, 7) + 64
+    let state = match existing_state {
+        .Some(st) => st,
+        .None => {
+            s.register_entity(
+                update.server_id,
+                update.ecs_index,
+                initial_tile,
+                effective_level,
+                match server_sub_x {
+                    .Some(v) => v,
+                    .None => default_sub_x,
+                },
+                match server_sub_y {
+                    .Some(v) => v,
+                    .None => default_sub_y,
+                },
+            )
+        }
+    }
+    let state = match state.ecs_index != update.ecs_index {
+        true => {
+            let updated = state.clone()
+            updated.set_ecs_index(update.ecs_index)
+            updated
+        }
+        false => state.clone(),
+    }
+
+    if player_ecs.is_continuous_movement(update.ecs_index) {
+        // Native tile sync still supplies interactions/appearance, but precise
+        // snapshots own movement while the actor is between tile centres.
+        let settled = state.clone()
+        settled.set_tile(initial_tile, default_sub_x, default_sub_y, effective_level)
+        s.states.insert(update.server_id, move settled)
+        return (MovementPath.new(initial_tile, initial_tile, [], false), false)
+    }
+
+    let running = update.running ?? false
+    let forced_teleport = is_first_appearance || (update.snap ?? false)
+    let from_tile = TileCoord { x: state.tile_x, y: state.tile_y }
+    let from_tile = if !forced_teleport && !directions.is_empty() {
+        let start_x = initial_tile.x
+        let start_y = initial_tile.y
+        for d in directions.view_of() {
+            match common.MovementDirection.from_value(d) {
+                .Some(dir) => {
+                    let delta = common.direction_to_delta(dir)
+                    start_x -= delta.dx
+                    start_y -= delta.dy
+                }
+                .None => {}
+            }
+        }
+        TileCoord { x: start_x, y: start_y }
+    } else {
+        from_tile
+    }
+
+    let tile = initial_tile
+    let final_sub_x = match server_sub_x {
+        .Some(v) => v,
+        .None => js.shl(tile.x, 7) + 64,
+    }
+    let final_sub_y = match server_sub_y {
+        .Some(v) => v,
+        .None => js.shl(tile.y, 7) + 64,
+    }
+
+    let dest_tile = initial_tile
+    let dx_to_dest = dest_tile.x - from_tile.x
+    let dy_to_dest = dest_tile.y - from_tile.y
+    let chebyshev_dist = std.num.max(
+        if dx_to_dest < 0 { -dx_to_dest } else { dx_to_dest },
+        if dy_to_dest < 0 { -dy_to_dest } else { dy_to_dest },
+    )
+    let is_run_displacement = running
+    for t in traversals.view_of() {
+        if t == 2 {
+            is_run_displacement = true
+        }
+    }
+
+    let path = MovementPath.new(from_tile, tile, [], false)
+    if !forced_teleport && is_run_displacement && chebyshev_dist > 0 && chebyshev_dist <= 2 && has_collision_flag_at {
+        // OSRS reconstructs every run-speed update through its local route
+        // finder; a server run can be encoded as a single +1,+1 endpoint.
+        path = build_run_target_path(mut s, from_tile, dest_tile, update.level, collision_flag_at)
+        tile = dest_tile
+        final_sub_x = match server_sub_x {
+            .Some(v) => v,
+            .None => js.shl(dest_tile.x, 7) + 64,
+        }
+        final_sub_y = match server_sub_y {
+            .Some(v) => v,
+            .None => js.shl(dest_tile.y, 7) + 64,
+        }
+    } else if !directions.is_empty() && !forced_teleport {
+        // Standard step-by-step movement from server directions.
+        let steps: Vec<MovementStep> = []
+        let curr_x = from_tile.x
+        let curr_y = from_tile.y
+        let i: u64 = 0
+        while i < directions.len() {
+            let dir_index = i
+            let dir_value = directions[i]
+            i += 1
+            let direction = match common.MovementDirection.from_value(dir_value) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let delta = common.direction_to_delta(direction)
+            curr_x += delta.dx
+            curr_y += delta.dy
+            let traversal: Option<i32> = if dir_index < traversals.len() {
+                .Some(traversals[dir_index])
+            } else {
+                .None
+            }
+            steps.push(MovementStep {
+                tile: TileCoord { x: curr_x, y: curr_y },
+                direction,
+                run: traversal == .Some(2),
+                traversal,
+                turn: false,
+            })
+        }
+        tile = TileCoord { x: curr_x, y: curr_y }
+        final_sub_x = js.shl(curr_x, 7) + 64
+        final_sub_y = js.shl(curr_y, 7) + 64
+        path = MovementPath.new(from_tile, tile, steps, false)
+    } else if !forced_teleport && chebyshev_dist > 0 && chebyshev_dist <= 2 && !traversals.is_empty() && traversals[0] == 1 {
+        // Compact movement supplies an endpoint, not explicit directions.
+        // WALK appends that destination directly; only RUN uses the finder.
+        let direction = match common.delta_to_direction(player_sign_i32(dx_to_dest), player_sign_i32(dy_to_dest)) {
+            .Some(d) => d,
+            .None => common.MovementDirection.South,
+        }
+        path = MovementPath.new(
+            from_tile,
+            dest_tile,
+            [MovementStep {
+                tile: dest_tile,
+                direction,
+                run: false,
+                traversal: .Some(1),
+                turn: false,
+            }],
+            false,
+        )
+    } else if !forced_teleport && chebyshev_dist > 0 {
+        tile = dest_tile
+        final_sub_x = match server_sub_x {
+            .Some(v) => v,
+            .None => js.shl(dest_tile.x, 7) + 64,
+        }
+        final_sub_y = match server_sub_y {
+            .Some(v) => v,
+            .None => js.shl(dest_tile.y, 7) + 64,
+        }
+        path = MovementPath.new(from_tile, tile, [], true)
+    } else {
+        // No movement or teleport.
+        match (server_sub_x, server_sub_y) {
+            (.Some(sx), .Some(sy)) => {
+                final_sub_x = sx
+                final_sub_y = sy
+            }
+            _ => {
+                final_sub_x = js.shl(state.tile_x, 7) + 64
+                final_sub_y = js.shl(state.tile_y, 7) + 64
+            }
+        }
+        tile = TileCoord { x: player_to_tile_coord(final_sub_x), y: player_to_tile_coord(final_sub_y) }
+        path = MovementPath.new(from_tile, tile, [], forced_teleport)
+    }
+
+    let resolved_level = if has_resolve_tile_plane {
+        resolve_tile_plane(tile.x, tile.y, update.level)
+    } else {
+        update.level
+    }
+    update.level = resolved_level
+    let teleported = forced_teleport || path.is_teleport
+
+    let updated_state = state.clone()
+    apply_path(
+        mut s,
+        mut player_ecs,
+        mut npc_ecs,
+        has_npc_ecs,
+        mut updated_state,
+        path.clone(),
+        MovementStateOptions {
+            sub_x: final_sub_x,
+            sub_y: final_sub_y,
+            level: resolved_level,
+            running,
+            rotation: update.rotation,
+            orientation: update.orientation,
+            turned: update.turned ?? false,
+            moved: update.moved ?? false,
+        },
+        teleported,
+        resolve_tile_plane,
+        has_resolve_tile_plane,
+        collision_flag_at,
+        has_collision_flag_at,
+        project_deck_to_world,
+        orientation_of,
+        has_world_entities,
+        cancel_sequence_on_move,
+    )
+    s.states.insert(update.server_id, move updated_state)
+    (path, teleported)
+}
+
+@overflow(wrap)
+fn apply_path(
+    mut s: PlayerMovementSync,
+    mut player_ecs: game.ecs.PlayerEcs,
+    mut npc_ecs: game.ecs.NpcEcs,
+    has_npc_ecs: bool,
+    mut state: MovementState,
+    path: MovementPath,
+    opts: MovementStateOptions,
+    teleport: bool,
+    resolve_tile_plane: (i32, i32, i32) -> i32,
+    has_resolve_tile_plane: bool,
+    collision_flag_at: (i32, i32, i32) -> i32,
+    has_collision_flag_at: bool,
+    project_deck_to_world: (i32, i32, i32) -> Option<(i32, i32)>,
+    orientation_of: (i32) -> Option<i32>,
+    has_world_entities: bool,
+    cancel_sequence_on_move: (i32) -> (),
+) needs { host.Cache, host.Log, host.Clock } {
+    let ecs_index = state.ecs_index
+    if !(ecs_index >= 0) {
+        return
+    }
+    state.set_last_steps(path.steps.clone())
+    let resolved_level = if has_resolve_tile_plane {
+        resolve_tile_plane(path.to.x, path.to.y, opts.level)
+    } else {
+        opts.level
+    }
+
+    if teleport {
+        match s.keyboard_prediction.clone() {
+            .Some(prediction) => {
+                if prediction.server_id == state.server_id {
+                    s.keyboard_prediction = .None
+                }
+            }
+            .None => {}
+        }
+        player_ecs.teleport(ecs_index, path.to.x, path.to.y, std.Option.Some(resolved_level))
+        player_ecs.set_running(ecs_index, false)
+        state.set_tile(path.to, opts.sub_x, opts.sub_y, resolved_level)
+        state.last_running = false
+        match opts.orientation {
+            .Some(v) => {
+                player_ecs.set_target_rot(ecs_index, v & 2047)
+                state.last_orientation = v & 2047
+            }
+            .None => match opts.rotation {
+                .Some(v) => {
+                    player_ecs.set_rotation_immediate(ecs_index, v & 2047)
+                    state.last_orientation = v & 2047
+                }
+                .None => {}
+            },
+        }
+        return
+    }
+
+    if path.step_count() == 0 {
+        apply_orientation_only(mut player_ecs, mut npc_ecs, has_npc_ecs, mut state, opts.clone(), resolve_tile_plane, has_resolve_tile_plane, project_deck_to_world, orientation_of, has_world_entities)
+        return
+    }
+
+    // New server steps extend from the last authoritative tile. Keep any
+    // queued visual steps needed to reach that tile, then drop stale future
+    // steps before appending the updated path.
+    let from_sub_x = js.shl(path.from.x, 7) + 64
+    let from_sub_y = js.shl(path.from.y, 7) + 64
+    let prediction = match s.keyboard_prediction.clone() {
+        .Some(p) => {
+            if p.server_id == state.server_id {
+                std.Option.Some(p)
+            } else {
+                Option<KeyboardPrediction>.None
+            }
+        }
+        .None => Option<KeyboardPrediction>.None,
+    }
+    match prediction {
+        .Some(p) => {
+            if p.server_id == state.server_id
+                && player_ecs.is_forced_movement_active(ecs_index, player_ecs.get_client_cycle())
+            {
+                s.keyboard_prediction = .None
+            }
+        }
+        .None => {}
+    }
+
+    let acknowledged = match prediction {
+        .Some(p) => find_tile_coord_index(p.steps.view_of(), path.to) + 1,
+        .None => 0,
+    }
+    let matched = match prediction {
+        .Some(p) => {
+            if acknowledged > 0 {
+                true
+            } else if !p.steps.is_empty() {
+                // Every queued predicted tile the server path covers matches.
+                let all_match = true
+                let n: u64 = 0
+                while n < p.steps.len() && n < path.steps.len() {
+                    if path.steps[n].tile != p.steps[n] {
+                        all_match = false
+                    }
+                    n += 1
+                }
+                all_match
+            } else {
+                false
+            }
+        }
+        .None => false,
+    }
+
+    let steps_to_queue: Vec<MovementStep> = path.steps.clone()
+    match prediction {
+        .Some(p) => {
+            if matched {
+                // Matching server steps acknowledge prediction, rather than
+                // replaying it backwards.
+                if acknowledged > 0 {
+                    steps_to_queue = []
+                } else {
+                    let queued: Vec<MovementStep> = []
+                    let n = p.steps.len()
+                    while n < path.steps.len() {
+                        queued.push(path.steps[n].clone())
+                        n += 1
+                    }
+                    steps_to_queue = queued
+                }
+                let from_index = if acknowledged > 0 {
+                    acknowledged.to_u64()
+                } else {
+                    path.steps.len()
+                }
+                let remaining: Vec<TileCoord> = []
+                let n = from_index
+                while n < p.steps.len() {
+                    remaining.push(p.steps[n])
+                    n += 1
+                }
+                if remaining.is_empty() {
+                    s.keyboard_prediction = .None
+                } else {
+                    s.keyboard_prediction = std.Option.Some(KeyboardPrediction {
+                        server_id: p.server_id,
+                        steps: remaining,
+                        expires_at: p.expires_at,
+                        expired: p.expired,
+                        stopped: p.stopped,
+                    })
+                }
+            } else {
+                // Rebase from the active visual tile to the newest server
+                // destination; replaying the old origin runs backwards.
+                let target = player_ecs.get_movement_target(ecs_index)
+                let corrected = get_keyboard_path(
+                    mut s,
+                    TileCoord { x: js.sar(target.0, 7), y: js.sar(target.1, 7) },
+                    path.to,
+                    resolved_level,
+                    opts.running,
+                    collision_flag_at,
+                    has_collision_flag_at,
+                )
+                player_ecs.clear_queued_steps(ecs_index)
+                match corrected {
+                    .Some(steps) => {
+                        steps_to_queue = steps
+                    }
+                    .None => {
+                        player_ecs.teleport(ecs_index, path.to.x, path.to.y, std.Option.Some(resolved_level))
+                        steps_to_queue = []
+                    }
+                }
+                s.keyboard_prediction = .None
+            }
+        }
+        .None => {}
+    }
+    let aligned = if prediction.is_some() {
+        true
+    } else {
+        player_ecs.trim_queued_steps_after(ecs_index, from_sub_x, from_sub_y)
+    }
+    if !aligned {
+        let same_origin_tile = js.sar(player_ecs.get_x(ecs_index), 7) == path.from.x
+            && js.sar(player_ecs.get_y(ecs_index), 7) == path.from.y
+        // A route can start anywhere within its first tile after free movement.
+        if same_origin_tile {
+            player_ecs.clear_server_queue(ecs_index)
+        } else {
+            player_ecs.teleport(ecs_index, path.from.x, path.from.y, std.Option.Some(resolved_level))
+        }
+    }
+
+    let any_run = false
+    for step in path.steps.view_of() {
+        if step.run {
+            any_run = true
+        }
+    }
+    let final_step = path.steps[path.steps.len() - 1].clone()
+    let last_orientation = common.direction_to_orientation(final_step.direction) & 2047
+
+    let queue_overflowed = false
+    for step in steps_to_queue.view_of() {
+        let step_sub_x = js.shl(step.tile.x, 7) + 64
+        let step_sub_y = js.shl(step.tile.y, 7) + 64
+        let traversal = match step.traversal {
+            .Some(t) => t,
+            .None => {
+                if step.run { 2 } else { 1 }
+            }
+        }
+        let factor = if traversal == 0 { 0.5 } else if traversal == 2 { 2.0 } else { 1.0 }
+        let dir_orientation = common.direction_to_orientation(step.direction) & 2047
+        last_orientation = dir_orientation
+        let queued = player_ecs.set_server_pos(ecs_index, step_sub_x, step_sub_y, factor, std.Option.Some(dir_orientation))
+        if !queued {
+            queue_overflowed = true
+            break
+        }
+    }
+
+    if queue_overflowed {
+        last_orientation = common.direction_to_orientation(final_step.direction) & 2047
+        player_ecs.clear_server_queue(ecs_index)
+        player_ecs.teleport(ecs_index, final_step.tile.x, final_step.tile.y, std.Option.Some(resolved_level))
+        player_ecs.set_target_rot(ecs_index, last_orientation)
+    }
+
+    let final_sub_x = js.shl(final_step.tile.x, 7) + 64
+    let final_sub_y = js.shl(final_step.tile.y, 7) + 64
+    state.set_tile(final_step.tile, final_sub_x, final_sub_y, resolved_level)
+
+    player_ecs.set_running(ecs_index, opts.running)
+    state.last_running = any_run
+    state.last_orientation = last_orientation
+
+    // Apply interaction-facing once the steps are queued.
+    let interaction_orientation = compute_interaction_orientation(
+        mut player_ecs,
+        mut npc_ecs,
+        has_npc_ecs,
+        ecs_index,
+        project_deck_to_world,
+        orientation_of,
+        has_world_entities,
+    )
+    player_ecs.set_interaction_orientation(ecs_index, interaction_orientation)
+    match interaction_orientation {
+        .Some(v) => {
+            player_ecs.set_target_rot(ecs_index, v & 2047)
+            state.last_orientation = v & 2047
+        }
+        .None => {}
+    }
+
+    if opts.moved {
+        cancel_sequence_on_move(state.server_id)
+    }
+}
+
+@overflow(wrap)
+fn apply_orientation_only(
+    mut player_ecs: game.ecs.PlayerEcs,
+    mut npc_ecs: game.ecs.NpcEcs,
+    has_npc_ecs: bool,
+    mut state: MovementState,
+    opts: MovementStateOptions,
+    resolve_tile_plane: (i32, i32, i32) -> i32,
+    has_resolve_tile_plane: bool,
+    project_deck_to_world: (i32, i32, i32) -> Option<(i32, i32)>,
+    orientation_of: (i32) -> Option<i32>,
+    has_world_entities: bool,
+) needs { host.Cache, host.Log, host.Clock } {
+    let ecs_index = state.ecs_index
+    if !(ecs_index >= 0) {
+        return
+    }
+    let resolved_level = if has_resolve_tile_plane {
+        resolve_tile_plane(state.tile_x, state.tile_y, opts.level)
+    } else {
+        opts.level
+    }
+    state.set_tile(TileCoord { x: state.tile_x, y: state.tile_y }, opts.sub_x, opts.sub_y, resolved_level)
+    player_ecs.set_running(ecs_index, opts.running)
+
+    if !player_ecs.is_moving(ecs_index) {
+        state.last_running = opts.running
+        let interaction_orientation = compute_interaction_orientation(
+            mut player_ecs,
+            mut npc_ecs,
+            has_npc_ecs,
+            ecs_index,
+            project_deck_to_world,
+            orientation_of,
+            has_world_entities,
+        )
+        player_ecs.set_interaction_orientation(ecs_index, interaction_orientation)
+        let orientation = match interaction_orientation {
+            .Some(v) => std.Option.Some(v),
+            .None => match opts.orientation {
+                .Some(v) => std.Option.Some(v & 2047),
+                .None => match opts.rotation {
+                    .Some(v) => std.Option.Some(v & 2047),
+                    .None => Option<i32>.None,
+                },
+            },
+        }
+        match orientation {
+            .Some(rot) => {
+                player_ecs.set_target_rot(ecs_index, rot)
+                state.last_orientation = rot
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Per-client-tick update: interaction-facing orientation, idle animation
+/// transitions, and keyboard prediction expiry.
+pub fn PlayerMovementSync.update_interaction_rotations(
+    mut s: PlayerMovementSync,
+    mut player_ecs: game.ecs.PlayerEcs,
+    mut npc_ecs: game.ecs.NpcEcs,
+    has_npc_ecs: bool,
+    project_deck_to_world: (i32, i32, i32) -> Option<(i32, i32)>,
+    orientation_of: (i32) -> Option<i32>,
+    has_world_entities: bool,
+) needs { host.Cache, host.Log, host.Clock } {
+    let prediction_snapshot = s.keyboard_prediction.clone()
+    match prediction_snapshot {
+        .Some(p) => {
+            if !p.expired && host.Clock.now_ms() >= p.expires_at {
+                match s.states.get_cloned(p.server_id) {
+                    .Some(state) => {
+                        if player_ecs.is_forced_movement_active(state.ecs_index, player_ecs.get_client_cycle()) {
+                            match s.keyboard_prediction.clone() {
+                                .Some(current) => {
+                                    if current.server_id == p.server_id {
+                                        s.keyboard_prediction = .None
+                                    }
+                                }
+                                .None => {}
+                            }
+                        } else if p.stopped {
+                            rewind_keyboard_prediction(mut s, mut player_ecs, state.clone())
+                            match s.keyboard_prediction.clone() {
+                                .Some(current) => {
+                                    if current.server_id == p.server_id {
+                                        s.keyboard_prediction = .None
+                                    }
+                                }
+                                .None => {}
+                            }
+                        } else {
+                            // A late reply isn't a rejection. Freeze further
+                            // anticipation and let the next authoritative
+                            // update reconcile the active tile.
+                            s.stop_keyboard_movement(mut player_ecs, p.server_id)
+                            s.keyboard_prediction = std.Option.Some(KeyboardPrediction {
+                                server_id: p.server_id,
+                                steps: p.steps.clone(),
+                                expires_at: p.expires_at,
+                                expired: true,
+                                stopped: false,
+                            })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+
+    for (server_id, state) in s.states.entries() {
+        let ecs_index = state.ecs_index
+        if !(ecs_index >= 0) {
+            continue
+        }
+        let interaction_orientation = compute_interaction_orientation(
+            mut player_ecs,
+            mut npc_ecs,
+            has_npc_ecs,
+            ecs_index,
+            project_deck_to_world,
+            orientation_of,
+            has_world_entities,
+        )
+        player_ecs.set_interaction_orientation(ecs_index, interaction_orientation)
+        let updated_state = state.clone()
+        match interaction_orientation {
+            .Some(v) => {
+                let rot = v & 2047
+                player_ecs.set_target_rot(ecs_index, rot)
+                updated_state.last_orientation = rot
+                s.states.insert(server_id, move updated_state)
+            }
+            .None => {}
+        }
+        if !player_ecs.is_moving(ecs_index) {
+            player_ecs.reset_movement_delay(ecs_index)
+        }
+    }
+}
+
+fn compute_interaction_orientation(
+    mut player_ecs: game.ecs.PlayerEcs,
+    mut npc_ecs: game.ecs.NpcEcs,
+    has_npc_ecs: bool,
+    ecs_index: i32,
+    project_deck_to_world: (i32, i32, i32) -> Option<(i32, i32)>,
+    orientation_of: (i32) -> Option<i32>,
+    has_world_entities: bool,
+) -> Option<i32> {
+    let raw_index = player_ecs.get_interaction_index(ecs_index)
+    if raw_index < 0 {
+        return .None
+    }
+    let decoded = match rs.interaction.decode_interaction_index(raw_index) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let self_x = player_ecs.get_x(ecs_index)
+    let self_y = player_ecs.get_y(ecs_index)
+    let target_x: Option<i32> = .None
+    let target_y: Option<i32> = .None
+    if decoded.target_type == rs.interaction.InteractionTargetType.Player {
+        target_x = .None
+        target_y = .None
+        match player_ecs.get_index_for_server_id(decoded.id) {
+            .Some(target_idx) => {
+                target_x = .Some(player_ecs.get_x(target_idx))
+                target_y = .Some(player_ecs.get_y(target_idx))
+            }
+            .None => {}
+        }
+    } else if has_npc_ecs {
+        target_x = .None
+        target_y = .None
+        match npc_ecs.get_ecs_id_for_server(decoded.id) {
+            .Some(npc_idx) => {
+                let map_id = npc_ecs.get_map_id(npc_idx)
+                let map_x = js.sar(map_id, 8) & 255
+                let map_y = map_id & 255
+                target_x = .Some(js.shl(map_x, 13) + npc_ecs.get_x(npc_idx))
+                target_y = .Some(js.shl(map_y, 13) + npc_ecs.get_y(npc_idx))
+            }
+            .None => {}
+        }
+    } else {
+        target_x = .None
+        target_y = .None
+    }
+    let target_x = match target_x {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let target_y = match target_y {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let across = across_deck_orientation(
+        mut player_ecs,
+        mut npc_ecs,
+        has_npc_ecs,
+        ecs_index,
+        decoded.target_type,
+        decoded.id,
+        self_x,
+        self_y,
+        target_x,
+        target_y,
+        project_deck_to_world,
+        orientation_of,
+        has_world_entities,
+    )
+    match across {
+        .Some(v) => return v,
+        .None => {}
+    }
+    if self_x == target_x && self_y == target_y {
+        return .None
+    }
+    .Some(rs.utils.face_angle_rs(self_x.to_f64(), self_y.to_f64(), target_x.to_f64(), target_y.to_f64()))
+}
+
+/// Facing a target in another world view from a boat's deck: angle from the
+/// world-projected position, relative to the deck. Outer None = same view
+/// (fall through); .Some(None) = cannot be placed; .Some(.Some(v)) = angle.
+fn across_deck_orientation(
+    mut player_ecs: game.ecs.PlayerEcs,
+    mut npc_ecs: game.ecs.NpcEcs,
+    has_npc_ecs: bool,
+    ecs_index: i32,
+    decoded_type: rs.interaction.InteractionTargetType,
+    decoded_id: i32,
+    self_x: i32,
+    self_y: i32,
+    target_x: i32,
+    target_y: i32,
+    project_deck_to_world: (i32, i32, i32) -> Option<(i32, i32)>,
+    orientation_of: (i32) -> Option<i32>,
+    has_world_entities: bool,
+) -> Option<Option<i32>> {
+    let world_view = player_ecs.get_world_view_id(ecs_index)
+    if world_view < 0 || !has_world_entities {
+        return .None
+    }
+    let target_world_view: i32 = -1
+    if decoded_type == rs.interaction.InteractionTargetType.Npc && has_npc_ecs {
+        match npc_ecs.get_ecs_id_for_server(decoded_id) {
+            .Some(npc_idx) => {
+                target_world_view = npc_ecs.get_world_view_id(npc_idx)
+            }
+            .None => {}
+        }
+    } else if decoded_type == rs.interaction.InteractionTargetType.Player {
+        match player_ecs.get_index_for_server_id(decoded_id) {
+            .Some(target_idx) => {
+                target_world_view = player_ecs.get_world_view_id(target_idx)
+            }
+            .None => {}
+        }
+    }
+    if target_world_view == world_view {
+        return .None
+    }
+    let projected = project_deck_to_world(world_view, self_x, self_y)
+    let orientation = orientation_of(world_view)
+    let projected = match projected {
+        .Some(p) => p,
+        .None => return .Some(.None),
+    }
+    let orientation = match orientation {
+        .Some(v) => v,
+        .None => return .Some(.None),
+    }
+    if projected.0 == target_x && projected.1 == target_y {
+        return .Some(.None)
+    }
+    let angle = rs.utils.face_angle_rs(
+        projected.0.to_f64(),
+        projected.1.to_f64(),
+        target_x.to_f64(),
+        target_y.to_f64(),
+    )
+    .Some(.Some((angle - orientation) & 2047))
+}
+
+@overflow(wrap)
+fn build_run_target_path(
+    mut s: PlayerMovementSync,
+    from: TileCoord,
+    dest: TileCoord,
+    plane: i32,
+    collision_flag_at: (i32, i32, i32) -> i32,
+) -> MovementPath {
+    let steps: Vec<MovementStep> = []
+    let curr_x = from.x
+    let curr_y = from.y
+    let count = s.route_finder.find_route_size1(from.x, from.y, dest.x, dest.y, plane, collision_flag_at, true)
+    let intermediate_count = if count > 0 {
+        std.num.max(0, count - 1)
+    } else {
+        0
+    }
+    let i: i32 = 0
+    while i < intermediate_count {
+        let next_x = s.route_finder.out_x[i.to_u64()]
+        let next_y = s.route_finder.out_y[i.to_u64()]
+        let direction = common.delta_to_direction(
+            player_sign_i32(next_x - curr_x),
+            player_sign_i32(next_y - curr_y),
+        )
+        match direction {
+            .Some(dir) => {
+                curr_x = next_x
+                curr_y = next_y
+                steps.push(MovementStep {
+                    tile: TileCoord { x: curr_x, y: curr_y },
+                    direction: dir,
+                    run: true,
+                    traversal: .Some(2),
+                    turn: false,
+                })
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let final_direction = common.delta_to_direction(
+        player_sign_i32(dest.x - curr_x),
+        player_sign_i32(dest.y - curr_y),
+    )
+    match final_direction {
+        .Some(dir) => {
+            steps.push(MovementStep {
+                tile: dest,
+                direction: dir,
+                run: true,
+                traversal: .Some(2),
+                turn: false,
+            })
+        }
+        .None => {}
+    }
+    MovementPath.new(from, dest, steps, false)
+}
+
+fn player_to_tile_coord(sub_coord: i32) -> i32 {
+    js.sar(sub_coord, 7)
+}
+
+fn player_sign_i32(x: i32) -> i32 {
+    if x > 0 {
+        1
+    } else if x < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Index of the tile whose centre equals the movement target, or -1.
+@overflow(wrap)
+fn find_tile_index(tiles: [TileCoord], target: (i32, i32)) -> i32 {
+    let i: u64 = 0
+    while i < tiles.len() {
+        let tile = tiles[i]
+        if js.shl(tile.x, 7) + 64 == target.0 && js.shl(tile.y, 7) + 64 == target.1 {
+            return i.to_i32()
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Index of a tile coordinate in a step list, or -1.
+fn find_tile_coord_index(tiles: [TileCoord], wanted: TileCoord) -> i32 {
+    let i: u64 = 0
+    while i < tiles.len() {
+        if tiles[i] == wanted {
+            return i.to_i32()
+        }
+        i += 1
+    }
+    -1
+}

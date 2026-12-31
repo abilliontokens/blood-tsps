@@ -1,0 +1,151 @@
+namespace game
+
+// The handshake and bitstream decoder both normalize their fields into this shape.
+pub struct PlayerAppearancePayload {
+    pub gender: i32 = 0
+    pub pronouns: Option<i32> = .None
+    pub colors: Option<Vec<i32>> = .None
+    pub kits: Option<Vec<i32>> = .None
+    pub equip: Option<Vec<i32>> = .None
+    pub equip_qty: Option<Vec<i32>> = .None
+    pub prayer_icon: i32 = -1
+    pub skull_icon: i32 = -1
+    pub npc_transformation_id: i32 = -1
+    pub color_texture_overrides: Vec<Option<rs.config.player.ColorTextureOverride>> = []
+    pub jaw_item: i32 = -1
+}
+
+pub struct BitstreamAppearance {
+    pub name: str = ""
+    pub combat_level: Option<i32> = .None
+    pub is_hidden: bool = false
+    pub appearance: Option<PlayerAppearancePayload> = .None
+    pub anim: Option<ecs.PlayerAnimSet> = .None
+}
+
+pub fn App.apply_bitstream_appearance(mut app: game.App, server_id: i32, data: BitstreamAppearance) needs { host.Cache, host.Clock, host.Log } {
+    let .Some(index) = app.player_ecs.get_index_for_server_id(server_id) else { return }
+    let local = server_id == app.controlled_player_server_id
+    if !data.name.is_empty() { app.player_ecs.set_name(index, .Some(data.name.clone())) }
+    if data.combat_level is .Some(level) {
+        app.player_ecs.set_combat_level(index, level)
+        if local {
+            if !content.combat_skill_rows(app).is_empty() { app.set_own_combat_level(level) }
+            else { app.client_state.local_player_combat_level = app.player_ecs.get_combat_level(index) }
+        }
+    }
+    app.player_ecs.set_is_hidden(index, data.is_hidden)
+
+    if data.appearance is .Some(payload) {
+        let appearance = app.build_player_appearance_from_payload(payload, local)
+        if local && app.widget_manager.get_interface_parent_container_uid(679).is_some() {
+            app.player_design.preserve_draft_appearance(mut appearance)
+        }
+        app.player_ecs.set_head_icon_prayer(index, appearance.prayer_head_icon)
+        app.player_ecs.set_head_icon_pk(index, appearance.skull_head_icon)
+        let team = appearance_item_team(mut app, appearance)
+        app.player_ecs.set_team(index, team)
+        if local { update_local_design_preview(mut app, mut appearance) }
+        app.player_ecs.set_appearance(index, .Some(move appearance))
+        match app.build_player_base_deps() {
+            .Some(deps) => {
+                // The bitstream path passes no NPC type loader (the
+                // original's `npcTypeLoader: undefined` deps bag).
+                deps.npc_type_loader = .None
+                let _ = ecs.PlayerEcs.ensure_base_for_index(mut app.player_ecs, index, mut deps)
+                game.ecs.PlayerBaseDeps.release(move deps)
+            },
+            .None => {}
+        }
+    }
+    // Per-player animation sets change with appearance (weapons, death, etc.).
+    if data.anim is .Some(anim) { app.player_ecs.set_anim_set(index, .Some(anim)) }
+}
+
+fn appearance_item_team(mut app: game.App, appearance: rs.config.player.PlayerAppearance) -> i32 needs { host.Cache, host.Clock, host.Log } {
+    let team: i32 = 0
+    for item in appearance.equip.view_of() {
+        if item < 0 { continue }
+        let typ = app.obj_type_loader.load_cloned(item) catch { _ => return team }
+        if typ.team != 0 { team = typ.team }
+    }
+    // The beard's composition slot can wear a Clan Wars cape; it is later than equip.
+    for (_, item) in appearance.composition_items.entries() {
+        if item < 0 { continue }
+        let typ = app.obj_type_loader.load_cloned(item) catch { _ => return team }
+        if typ.team != 0 { team = typ.team }
+    }
+    team
+}
+
+fn update_local_design_preview(mut app: game.App, mut appearance: rs.config.player.PlayerAppearance) needs { host.Cache, host.Clock, host.Log } {
+    app.var_manager.set_varbit(14021, if appearance.gender == 1 { 1 } else { 0 })
+    let key = appearance.get_cache_key(app.gear_visuals)
+    if app.last_local_appearance_key == .Some(key.clone()) { return }
+    app.last_local_appearance_key = .Some(key.clone())
+    let .Some(uid) = app.widget_manager.find_loaded_widget(679, 73) else { return }
+    let .Some(widget) = app.widget_manager.widget_cloned(uid) else { return }
+    if widget.content_type != 328 && (widget.model_type ?? 0) != 7 && !widget.is_player_model { return }
+    let equip = if widget.player_model_keep_equipment ?? true { appearance.equip.clone() } else { Vec.filled(14, -1) }
+    // The original assigns a plain {gender, colors, kits, equip} object here:
+    // no head icons, so the design preview never draws the prayer icon.
+    widget.player_appearance = .Some(rs.config.player.PlayerAppearance.new(appearance.gender, appearance.colors.clone(), appearance.kits.clone(), move equip, -1))
+    app.widget_manager.replace_widget(move widget)
+    app.widget_manager.invalidate_widget_render(uid, "local-appearance")
+}
+
+pub fn App.build_player_appearance_from_payload(mut app: game.App, payload: PlayerAppearancePayload, sync_equipment: bool = false) -> rs.config.player.PlayerAppearance {
+    let colors = match payload.colors {
+        .Some(values) => {
+            let out: Vec<i32> = Vec.with_capacity(std.num.min(5u64, values.len()))
+            for i in 0..std.num.min(5u64, values.len()) { out.push(values[i] & 255) }
+            out
+        },
+        .None => Vec.filled(5, 0),
+    }
+    let kits = if payload.kits is .Some(values) {
+        values[0..std.num.min(7u64, values.len())].to_vec()
+    } else { Vec.filled(7, -1) }
+    let equip = if payload.equip is .Some(values) {
+        values[0..std.num.min(14u64, values.len())].to_vec()
+    } else { Vec.filled(14, -1) }
+    if sync_equipment && payload.npc_transformation_id < 0 {
+        // NPC transformations carry the NPC, not the items; inventory 94 comes separately.
+        if payload.equip_qty is .Some(quantities) {
+            app.sync_equipment_inventory(equip.view_of(), quantities.view_of())
+        } else {
+            app.sync_equipment_inventory(equip.view_of(), [])
+        }
+    }
+    // No registry fields to set (the TS appearance has none; the gear and
+    // custom-item registries are the App's module-singleton handles, passed
+    // explicitly by the renderer paths). Previously this built fresh empty
+    // registries, so custom gear never reached appearance cache keys.
+    let appearance = rs.config.player.PlayerAppearance.new(payload.gender, move colors, move kits, move equip, payload.prayer_icon)
+    // The original's per-appearance `visualClockKey` object: each payload-built
+    // appearance samples one-shot gear visuals on its own clock identity, so a
+    // fresh token per build makes one-shot gear restart with the appearance.
+    app.appearance_clock_seq += 1
+    appearance.visual_clock_key = app.appearance_clock_seq
+    appearance.pronouns = payload.pronouns ?? payload.gender
+    appearance.npc_transformation_id = payload.npc_transformation_id
+    appearance.skull_head_icon = payload.skull_icon
+    appearance.color_texture_overrides = payload.color_texture_overrides.clone()
+    if payload.jaw_item >= 0 { appearance.composition_items.insert(11, payload.jaw_item) }
+    appearance
+}
+
+// CS2 INV_GETOBJ/INV_GETNUM(94, slot) use display slots, not appearance slot ordinals.
+pub fn App.sync_equipment_inventory(mut app: game.App, equip: [i32], equip_qty: [i32]) {
+    let slots: Vec<rs.inventory.InventorySlotInput> = []
+    for i in 0..std.num.min(equip.len(), 14u64) {
+        if equip[i] <= 0 { continue }
+        let .Some(equip_slot) = rs.config.player.EquipmentSlot.from_value(i.to_i32()) else { continue }
+        let .Some(slot) = rs.config.player.equip_to_display_slot(equip_slot) else { continue }
+        let quantity = if i < equip_qty.len() { std.num.max(1, equip_qty[i]) } else { 1 }
+        slots.push(rs.inventory.InventorySlotInput { slot: rs.config.player.EquipmentDisplaySlot.value(slot), item_id: equip[i], quantity: .Some(quantity) })
+    }
+    let selected = app.equipment.get_selected_slot()
+    app.equipment.set_snapshot(slots.view_of(), selected)
+    app.transmit_cycles.mark_inv_transmit(.Some(94))
+}

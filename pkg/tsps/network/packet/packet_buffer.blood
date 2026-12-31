@@ -1,0 +1,959 @@
+namespace network.packet
+
+/// Bad packet-buffer input: a read past the end, a bad string prefix or an
+/// out-of-range length/smart write. Packet bytes are server input in the
+/// read direction, so every malformed case is one of these fails, never a
+/// trap (the TS original reads `undefined` there; the port fails instead).
+@derive(Copy, Eq, Show)
+pub enum PacketError { Truncated, BadFormat, OutOfRange }
+
+/// `BITMASKS[n] = (1 << n) - 1` for n < 31; entries 31/32 keep the JS `<<`
+/// wrap (`(1 << 31) - 1` is 2147483647, `(1 << 32) - 1` wraps to -1).
+pub const BITMASKS: [i32; 33] = [
+    0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 4095, 8191, 16383, 32767, 65535, 131071,
+    262143, 524287, 1048575, 2097151, 4194303, 8388607, 16777215, 33554431, 67108863, 134217727,
+    268435455, 536870911, 1073741823, 2147483647, -1
+]
+
+/// A fixed-capacity byte buffer with a cursor, ported from
+/// `network/packet/PacketBuffer.ts`. Writes past the end are dropped (the
+/// typed array did the same) but still advance the cursor; reads past the
+/// end fail with `.Truncated`.
+///
+/// The TS `IIsaacCipher` interface collapses to the concrete `IsaacCipher`
+/// (packet_writer.blood): it is the only implementation the client ever
+/// assigns, and nothing in the client assigns one to a `PacketBuffer`.
+pub struct PacketBuffer {
+    pub data: Vec<u8>,
+    pub offset: u64 = 0,
+    pub bit_index: i32 = 0,
+    pub isaac_cipher: Option<IsaacCipher> = .None
+}
+
+/// A zero-filled buffer of `size` bytes, cursor at 0 (the `new PacketBuffer(n)` form).
+pub fn PacketBuffer.with_size(size: u64) -> PacketBuffer {
+    PacketBuffer { data: Vec.filled(size, 0u8) }
+}
+
+/// A buffer over a copy of `bytes`, cursor at 0 (the `new PacketBuffer(data)` form).
+pub fn PacketBuffer.of(data: [u8]) -> PacketBuffer {
+    PacketBuffer { data: data.to_vec() }
+}
+
+/// Total capacity in bytes (the TS `length` getter).
+pub fn PacketBuffer.length(b: PacketBuffer) -> u64 {
+    b.data.len()
+}
+
+/// Bytes from the cursor to the end; negative when the cursor was set past it.
+pub fn PacketBuffer.available(b: PacketBuffer) -> i64 {
+    b.data.len().to_i64() - b.offset.to_i64()
+}
+
+/// The UTF-16 code units of `s`: the unit TS `charCodeAt` walks. Astral
+/// scalars expand to their surrogate pair, exactly as JS strings store them.
+pub fn utf16_code_units(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch: u32 in s.chars() {
+        if ch > 65535 {
+            let v = ch - 65536
+            out.push(55296 + (v >> 10u32))
+            out.push(56320 + (v & 1023u32))
+        } else {
+            out.push(ch)
+        }
+    }
+    out
+}
+
+/// The low byte of each UTF-16 code unit: what the TS CP1252 writers emit
+/// (`str.charCodeAt(i) & 0xff` per code unit).
+pub fn cp1252_bytes(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for unit in utf16_code_units(s) {
+        out.push(unit & 255u32)
+    }
+    out
+}
+
+/// String from UTF-16 code units: surrogate pairs combine into one scalar,
+/// lone surrogates become U+FFFD (a Blood `str` cannot hold them; the TS
+/// `String.fromCharCode` could, but well-formed CESU-8 never produces one).
+fn string_of_code_units(units: [u32]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < units.len() {
+        let cu = units[i]
+        if cu >= 55296 && cu <= 56319 && i + 1 < units.len() {
+            let lo = units[i + 1]
+            if lo >= 56320 && lo <= 57343 {
+                let _ = out.push_scalar(65536 + ((cu - 55296) << 10u32) + (lo - 56320))
+                i += 2
+                continue
+            }
+        }
+        if cu >= 55296 && cu <= 57343 {
+            let _ = out.push_scalar(65533)
+        } else {
+            let _ = out.push_scalar(cu)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Bytes as a string, one scalar per byte (the CP1252 read direction).
+fn string_of_bytes(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..bytes.len() {
+        let _ = out.push_scalar(bytes[i].to_u32())
+    }
+    out.into_str_lossy()
+}
+
+fn put_byte(mut b: PacketBuffer, value: u8) {
+    if b.offset < b.data.len() {
+        b.data[b.offset] = value
+    }
+    b.offset += 1
+}
+
+fn put_at(mut b: PacketBuffer, pos: i64, value: u8) {
+    if pos >= 0 {
+        let at = pos.to_u64()
+        if at < b.data.len() {
+            b.data[at] = value
+        }
+    }
+}
+
+fn byte_at(b: PacketBuffer, at: u64) -> i32 fails { PacketError } {
+    if at >= b.data.len() { fail .Truncated }
+    b.data[at].to_i32()
+}
+
+fn need_at(b: PacketBuffer, at: u64, count: u64) -> bool {
+    at + count <= b.data.len() && at + count >= at
+}
+
+// ========================================
+// BYTE WRITE METHODS
+// ========================================
+
+pub fn PacketBuffer.write_byte(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, (value & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_byte_add(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, (((value & 255) + 128) & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_byte_neg(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, ((0 - (value & 255)) & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_byte_sub(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, ((128 - (value & 255)) & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_boolean(mut b: PacketBuffer, value: bool) {
+    b.write_byte(if value { 1 } else { 0 })
+}
+
+// ========================================
+// SHORT WRITE METHODS (2 bytes)
+// ========================================
+
+pub fn PacketBuffer.write_short(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, ((value >> 8) & 255).to_u8())
+    put_byte(mut b, (value & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_short_le(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, (value & 255).to_u8())
+    put_byte(mut b, ((value >> 8) & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_short_add(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, (((value & 255) + 128) & 255).to_u8())
+    put_byte(mut b, ((value >> 8) & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_short_add_le(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, ((value >> 8) & 255).to_u8())
+    put_byte(mut b, (((value & 255) + 128) & 255).to_u8())
+}
+
+// ========================================
+// MEDIUM WRITE METHODS (3 bytes)
+// ========================================
+
+pub fn PacketBuffer.write_medium(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, ((value >> 16) & 255).to_u8())
+    put_byte(mut b, ((value >> 8) & 255).to_u8())
+    put_byte(mut b, (value & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_medium_le(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, (value & 255).to_u8())
+    put_byte(mut b, ((value >> 8) & 255).to_u8())
+    put_byte(mut b, ((value >> 16) & 255).to_u8())
+}
+
+// ========================================
+// INT WRITE METHODS (4 bytes)
+// ========================================
+
+pub fn PacketBuffer.write_int(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, ((value >> 24) & 255).to_u8())
+    put_byte(mut b, ((value >> 16) & 255).to_u8())
+    put_byte(mut b, ((value >> 8) & 255).to_u8())
+    put_byte(mut b, (value & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_int_le(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, (value & 255).to_u8())
+    put_byte(mut b, ((value >> 8) & 255).to_u8())
+    put_byte(mut b, ((value >> 16) & 255).to_u8())
+    put_byte(mut b, ((value >> 24) & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_int_me(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, ((value >> 8) & 255).to_u8())
+    put_byte(mut b, (value & 255).to_u8())
+    put_byte(mut b, ((value >> 24) & 255).to_u8())
+    put_byte(mut b, ((value >> 16) & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_int_ime(mut b: PacketBuffer, value: i32) {
+    put_byte(mut b, ((value >> 16) & 255).to_u8())
+    put_byte(mut b, ((value >> 24) & 255).to_u8())
+    put_byte(mut b, (value & 255).to_u8())
+    put_byte(mut b, ((value >> 8) & 255).to_u8())
+}
+
+// ========================================
+// LONG WRITE METHODS (8 bytes)
+// ========================================
+
+/// The 6-byte form: the top three bytes are shifts 40/32/24 of the full
+/// 64-bit value, the rest shifts of its low 32 bits, i.e. bits 47..0 BE.
+pub fn PacketBuffer.write_long_medium(mut b: PacketBuffer, value: i64) {
+    put_byte(mut b, ((value >> 40) & 255).to_u8())
+    put_byte(mut b, ((value >> 32) & 255).to_u8())
+    put_byte(mut b, ((value >> 24) & 255).to_u8())
+    put_byte(mut b, ((value >> 16) & 255).to_u8())
+    put_byte(mut b, ((value >> 8) & 255).to_u8())
+    put_byte(mut b, (value & 255).to_u8())
+}
+
+/// 8-byte big-endian long (TS `DataView.setBigInt64`).
+pub fn PacketBuffer.write_long(mut b: PacketBuffer, value: i64) {
+    let u = value.to_u64()
+    put_byte(mut b, ((u >> 56u64) & 255u64).to_u8())
+    put_byte(mut b, ((u >> 48u64) & 255u64).to_u8())
+    put_byte(mut b, ((u >> 40u64) & 255u64).to_u8())
+    put_byte(mut b, ((u >> 32u64) & 255u64).to_u8())
+    put_byte(mut b, ((u >> 24u64) & 255u64).to_u8())
+    put_byte(mut b, ((u >> 16u64) & 255u64).to_u8())
+    put_byte(mut b, ((u >> 8u64) & 255u64).to_u8())
+    put_byte(mut b, (u & 255u64).to_u8())
+}
+
+// ========================================
+// STRING WRITE METHODS
+// ========================================
+
+pub fn PacketBuffer.write_string_cp1252_null_terminated(mut b: PacketBuffer, s: str) {
+    for unit in cp1252_bytes(s) {
+        put_byte(mut b, unit.to_u8())
+    }
+    put_byte(mut b, 0u8)
+}
+
+pub fn PacketBuffer.write_string_cp1252_null_circumfixed(mut b: PacketBuffer, s: str) {
+    put_byte(mut b, 0u8)
+    for unit in cp1252_bytes(s) {
+        put_byte(mut b, unit.to_u8())
+    }
+    put_byte(mut b, 0u8)
+}
+
+/// CESU-8 with a null prefix and a varint byte length, exactly as the
+/// original: one 1/2/3-byte sequence per UTF-16 code unit.
+pub fn PacketBuffer.write_cesu8(mut b: PacketBuffer, s: str) {
+    let units = utf16_code_units(s)
+    let byte_length: i32 = 0
+    for unit in units.view_of() {
+        if unit <= 127 {
+            byte_length += 1
+        } else if unit <= 2047 {
+            byte_length += 2
+        } else {
+            byte_length += 3
+        }
+    }
+    put_byte(mut b, 0u8)
+    b.write_var_int(byte_length)
+    for unit in units.view_of() {
+        if unit <= 127 {
+            put_byte(mut b, unit.to_u8())
+        } else if unit <= 2047 {
+            put_byte(mut b, (192 | (unit >> 6u32)).to_u8())
+            put_byte(mut b, (128 | (unit & 63u32)).to_u8())
+        } else {
+            put_byte(mut b, (224 | (unit >> 12u32)).to_u8())
+            put_byte(mut b, (128 | ((unit >> 6u32) & 63u32)).to_u8())
+            put_byte(mut b, (128 | (unit & 63u32)).to_u8())
+        }
+    }
+}
+
+/// Read CESU-8. Invalid sequences become U+FFFD with the original's exact
+/// consumption rules (including the 3-byte end check `offset + 1 < end`).
+pub fn PacketBuffer.read_cesu8(mut b: PacketBuffer) -> str fails { PacketError } {
+    let prefix = b.read_unsigned_byte()?
+    if prefix != 0 { fail .BadFormat }
+    let byte_length = b.read_var_int()?
+    let end = b.offset.to_i64() + byte_length.to_i64()
+    if end > b.data.len().to_i64() { fail .Truncated }
+    let units: Vec<u32> = []
+    while b.offset.to_i64() < end {
+        let b0 = b.read_unsigned_byte()?
+        if b0 < 128 {
+            units.push(if b0 == 0 { 65533 } else { b0.to_u32() })
+        } else if b0 < 192 {
+            units.push(65533)
+        } else if b0 < 224 {
+            let cont_ok = b.offset.to_i64() < end && (b.data[b.offset] & 192) == 128
+            if cont_ok {
+                let c = (((b0 & 31) << 6) | (b.data[b.offset].to_i32() & 63)).to_u32()
+                b.offset += 1
+                units.push(if c < 128 { 65533 } else { c })
+            } else {
+                units.push(65533)
+            }
+        } else if b0 < 240 {
+            let cont_ok = b.offset.to_i64() + 1 < end && (b.data[b.offset] & 192) == 128 && (b.data[b.offset + 1] & 192) == 128
+            if cont_ok {
+                let c = (((b0 & 15) << 12) | ((b.data[b.offset].to_i32() & 63) << 6) | (b.data[b.offset + 1].to_i32() & 63)).to_u32()
+                b.offset += 2
+                units.push(if c < 2048 { 65533 } else { c })
+            } else {
+                units.push(65533)
+            }
+        } else {
+            units.push(65533)
+            while b.offset.to_i64() < end && (b.data[b.offset] & 192) == 128 {
+                b.offset += 1
+            }
+        }
+    }
+    string_of_code_units(units.view_of())
+}
+
+// ========================================
+// BYTES/BUFFER WRITE METHODS
+// ========================================
+
+/// Writes `src[src_offset..src_offset + length]`; out-of-range source bytes
+/// become 0, as the typed-array assignment of `undefined` did.
+pub fn PacketBuffer.write_bytes(mut b: PacketBuffer, src: [u8], src_offset: u64, length: u64) {
+    let i: u64 = 0
+    while i < length {
+        let at = src_offset + i
+        put_byte(mut b, if at < src.len() { src[at] } else { 0u8 })
+        i += 1
+    }
+}
+
+/// Writes another buffer's `data[0..offset]` (its written region).
+pub fn PacketBuffer.write_buffer(mut b: PacketBuffer, other: PacketBuffer) {
+    let i: u64 = 0
+    while i < other.offset {
+        put_byte(mut b, if i < other.data.len() { other.data[i] } else { 0u8 })
+        i += 1
+    }
+}
+
+// ========================================
+// SMART WRITE METHODS
+// ========================================
+
+pub fn PacketBuffer.write_smart_byte_short(mut b: PacketBuffer, value: i32) -> () fails { PacketError } {
+    if value >= 0 && value < 128 {
+        b.write_byte(value)
+    } else if value >= 0 && value < 32768 {
+        b.write_short(value + 32768)
+    } else {
+        fail .OutOfRange
+    }
+}
+
+pub fn PacketBuffer.write_var_int(mut b: PacketBuffer, value: i32) {
+    if (value & -128) != 0 {
+        if (value & -16384) != 0 {
+            if (value & -2097152) != 0 {
+                if (value & -268435456) != 0 {
+                    b.write_byte(js.ushr(value, 28) | 128)
+                }
+                b.write_byte(js.ushr(value, 21) | 128)
+            }
+            b.write_byte(js.ushr(value, 14) | 128)
+        }
+        b.write_byte(js.ushr(value, 7) | 128)
+    }
+    b.write_byte(value & 127)
+}
+
+// ========================================
+// LENGTH PREFIX METHODS
+// ========================================
+
+pub fn PacketBuffer.write_length_int(mut b: PacketBuffer, length: i32) -> () fails { PacketError } {
+    if length < 0 { fail .OutOfRange }
+    let pos = b.offset.to_i64() - length.to_i64() - 4
+    put_at(mut b, pos, ((length >> 24) & 255).to_u8())
+    put_at(mut b, pos + 1, ((length >> 16) & 255).to_u8())
+    put_at(mut b, pos + 2, ((length >> 8) & 255).to_u8())
+    put_at(mut b, pos + 3, (length & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_length_short(mut b: PacketBuffer, length: i32) -> () fails { PacketError } {
+    if length < 0 || length > 65535 { fail .OutOfRange }
+    let pos = b.offset.to_i64() - length.to_i64() - 2
+    put_at(mut b, pos, ((length >> 8) & 255).to_u8())
+    put_at(mut b, pos + 1, (length & 255).to_u8())
+}
+
+pub fn PacketBuffer.write_length_byte(mut b: PacketBuffer, length: i32) -> () fails { PacketError } {
+    if length < 0 || length > 255 { fail .OutOfRange }
+    put_at(mut b, b.offset.to_i64() - length.to_i64() - 1, (length & 255).to_u8())
+}
+
+// ========================================
+// BYTE READ METHODS
+// ========================================
+
+pub fn PacketBuffer.read_unsigned_byte(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let v = byte_at(b, b.offset)?
+    b.offset += 1
+    v
+}
+
+pub fn PacketBuffer.read_byte(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let v = byte_at(b, b.offset)?
+    b.offset += 1
+    if v > 127 { v - 256 } else { v }
+}
+
+pub fn PacketBuffer.read_unsigned_byte_add(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    (b.read_unsigned_byte()? - 128) & 255
+}
+
+pub fn PacketBuffer.read_unsigned_byte_neg(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    (0 - b.read_unsigned_byte()?) & 255
+}
+
+pub fn PacketBuffer.read_unsigned_byte_sub(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    (128 - b.read_unsigned_byte()?) & 255
+}
+
+pub fn PacketBuffer.read_byte_add(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    js.sar(js.shl(b.read_unsigned_byte()? - 128, 24), 24)
+}
+
+pub fn PacketBuffer.read_byte_neg(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    js.sar(js.shl(0 - b.read_unsigned_byte()?, 24), 24)
+}
+
+pub fn PacketBuffer.read_byte_sub(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    js.sar(js.shl(128 - b.read_unsigned_byte()?, 24), 24)
+}
+
+// ========================================
+// SHORT READ METHODS
+// ========================================
+
+pub fn PacketBuffer.read_unsigned_short(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let hi = b.read_unsigned_byte()?
+    let lo = b.read_unsigned_byte()?
+    (hi << 8) | lo
+}
+
+pub fn PacketBuffer.read_short(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let v = b.read_unsigned_short()?
+    if v > 32767 { v - 65536 } else { v }
+}
+
+pub fn PacketBuffer.read_unsigned_short_le(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let lo = b.read_unsigned_byte()?
+    let hi = b.read_unsigned_byte()?
+    lo | (hi << 8)
+}
+
+pub fn PacketBuffer.read_short_le(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let v = b.read_unsigned_short_le()?
+    if v > 32767 { v - 65536 } else { v }
+}
+
+pub fn PacketBuffer.read_unsigned_short_add(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let hi = b.read_unsigned_byte()?
+    let lo = b.read_unsigned_byte()?
+    (hi << 8) + ((lo - 128) & 255)
+}
+
+pub fn PacketBuffer.read_unsigned_short_add_le(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let lo = b.read_unsigned_byte()?
+    let hi = b.read_unsigned_byte()?
+    (hi << 8) + ((lo - 128) & 255)
+}
+
+// ========================================
+// MEDIUM READ METHODS (3 bytes)
+// ========================================
+
+pub fn PacketBuffer.read_medium(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let a = b.read_unsigned_byte()?
+    let c = b.read_unsigned_byte()?
+    let d = b.read_unsigned_byte()?
+    (a << 16) | (c << 8) | d
+}
+
+// ========================================
+// INT READ METHODS
+// ========================================
+
+pub fn PacketBuffer.read_int(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    if !need_at(b, b.offset, 4) { fail .Truncated }
+    let v = std.bytes.load_u32_be(b.data, b.offset)
+    b.offset += 4
+    v.to_i32()
+}
+
+/// Unsigned 32-bit read; the value rides in a `u32` (the TS double carried
+/// 0..2^32-1, which an `i32` cannot).
+pub fn PacketBuffer.read_unsigned_int_le(mut b: PacketBuffer) -> u32 fails { PacketError } {
+    if !need_at(b, b.offset, 4) { fail .Truncated }
+    let v = std.bytes.load_u32_le(b.data, b.offset)
+    b.offset += 4
+    v
+}
+
+fn read_unsigned_int_me_bytes(mut b: PacketBuffer) -> u32 fails { PacketError } {
+    let b0 = b.read_unsigned_byte()?.to_u32()
+    let b1 = b.read_unsigned_byte()?.to_u32()
+    let b2 = b.read_unsigned_byte()?.to_u32()
+    let b3 = b.read_unsigned_byte()?.to_u32()
+    (b2 << 24u32) | (b3 << 16u32) | (b0 << 8u32) | b1
+}
+
+/// Unsigned middle-endian read.
+pub fn PacketBuffer.read_unsigned_int_me(mut b: PacketBuffer) -> u32 fails { PacketError } {
+    read_unsigned_int_me_bytes(mut b)?
+}
+
+/// Unsigned inverse-middle-endian read. The TS original computes the exact
+/// same byte order as the middle-endian read (a copy-paste bug); preserved.
+pub fn PacketBuffer.read_unsigned_int_ime(mut b: PacketBuffer) -> u32 fails { PacketError } {
+    read_unsigned_int_me_bytes(mut b)?
+}
+
+// ========================================
+// LONG READ METHODS
+// ========================================
+
+/// 8-byte big-endian long. The TS `bigint` is unsigned 64-bit; the value
+/// rides in an `i64` as its bit pattern.
+pub fn PacketBuffer.read_long(mut b: PacketBuffer) -> i64 fails { PacketError } {
+    let hi = b.read_int()?.to_u64()
+    let lo = b.read_int()?.to_u64()
+    ((hi & 4294967295u64) << 32u64 | (lo & 4294967295u64)).to_i64()
+}
+
+// ========================================
+// STRING READ METHODS
+// ========================================
+
+pub fn PacketBuffer.read_string_cp1252_null_terminated(mut b: PacketBuffer) -> str fails { PacketError } {
+    let bytes: Vec<u8> = []
+    loop () {
+        let byte = b.read_unsigned_byte()?
+        if byte == 0 { break }
+        bytes.push(byte.to_u8())
+    }
+    string_of_bytes(bytes.view_of())
+}
+
+// ========================================
+// BYTES READ METHODS
+// ========================================
+
+/// Copies `length` bytes into `dest[dest_offset..]`; destination slots past
+/// its end are dropped, as the typed array did. Fails when the source runs out.
+pub fn PacketBuffer.read_bytes(mut b: PacketBuffer, mut dest: Vec<u8>, dest_offset: u64, length: u64) -> () fails { PacketError } {
+    if !need_at(b, b.offset, length) { fail .Truncated }
+    let i: u64 = 0
+    while i < length {
+        let at = dest_offset + i
+        if at < dest.len() {
+            dest[at] = b.data[b.offset]
+        }
+        b.offset += 1
+        i += 1
+    }
+}
+
+// ========================================
+// SMART READ METHODS
+// ========================================
+
+pub fn PacketBuffer.read_u_short_smart(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let peek = byte_at(b, b.offset)?
+    if peek < 128 {
+        b.read_unsigned_byte()?
+    } else {
+        b.read_unsigned_short()? - 32768
+    }
+}
+
+pub fn PacketBuffer.read_short_smart(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let peek = byte_at(b, b.offset)?
+    if peek < 128 {
+        b.read_unsigned_byte()? - 64
+    } else {
+        b.read_unsigned_short()? - 49152
+    }
+}
+
+/// The original's varint read, bug included: it tests a `Uint8Array` byte
+/// for `< 0`, which never holds, so the loop never runs and the result is
+/// the first byte alone. Golden-tested against that behaviour.
+pub fn PacketBuffer.read_var_int(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    b.read_unsigned_byte()?
+}
+
+// ========================================
+// UTILITY METHODS
+// ========================================
+
+/// A copy of the written region `data[0..offset]` (clamped to the capacity).
+pub fn PacketBuffer.to_array(b: PacketBuffer) -> Vec<u8> {
+    let n = if b.offset < b.data.len() { b.offset } else { b.data.len() }
+    std.slice.to_vec(b.data[0..n])
+}
+
+pub fn PacketBuffer.reset(mut b: PacketBuffer) {
+    b.offset = 0
+}
+
+/// Offset and bit cursor back to zero, for pool reuse.
+pub fn PacketBuffer.release_array(mut b: PacketBuffer) {
+    b.offset = 0
+    b.bit_index = 0
+}
+
+// ========================================
+// BIT-LEVEL OPERATIONS
+// ========================================
+
+pub fn PacketBuffer.import_index(mut b: PacketBuffer) {
+    b.bit_index = (b.offset * 8).to_i32()
+}
+
+@overflow(wrap)
+pub fn PacketBuffer.read_bits(mut b: PacketBuffer, count: i32) -> i32 fails { PacketError } {
+    if count < 0 { fail .BadFormat }
+    let byte_index: i32 = (b.bit_index >> 3)
+    let bits_in_byte: i32 = 8 - (b.bit_index & 7)
+    let result: i32 = 0
+    b.bit_index += count
+    let remaining = count
+    while remaining > bits_in_byte {
+        let byte = byte_at(b, byte_index.to_u64())?
+        result += js.shl(byte & BITMASKS[bits_in_byte.to_u64()], remaining - bits_in_byte)
+        remaining -= bits_in_byte
+        bits_in_byte = 8
+        byte_index += 1
+    }
+    let last_at = if byte_index < 0 { 0u64 } else { byte_index.to_u64() }
+    if byte_index < 0 { fail .Truncated }
+    if bits_in_byte == remaining {
+        result += byte_at(b, last_at)? & BITMASKS[bits_in_byte.to_u64()]
+    } else if remaining <= 32 {
+        result += (byte_at(b, last_at)? >> (bits_in_byte - remaining)) & BITMASKS[remaining.to_u64()]
+    }
+    result
+}
+
+pub fn PacketBuffer.export_index(mut b: PacketBuffer) -> () fails { PacketError } {
+    if b.bit_index < 0 { fail .BadFormat }
+    b.offset = ((b.bit_index + 7) / 8).to_u64()
+}
+
+/// Bits remaining until byte position `max_offset`.
+pub fn PacketBuffer.bits_remaining(b: PacketBuffer, max_offset: u64) -> i32 {
+    (max_offset * 8).to_i32() - b.bit_index
+}
+
+// ========================================
+// ADDITIONAL READ METHODS
+// ========================================
+
+pub fn PacketBuffer.read_boolean(mut b: PacketBuffer) -> bool fails { PacketError } {
+    (b.read_unsigned_byte()? & 1) == 1
+}
+
+pub fn PacketBuffer.read_float(mut b: PacketBuffer) -> f32 fails { PacketError } {
+    std.f32.from_bits(b.read_int()?.to_u32())
+}
+
+/// Null-terminated string, or `None` when the first byte is 0 (consumed).
+pub fn PacketBuffer.read_string_cp1252_null_terminated_or_null(mut b: PacketBuffer) -> Option<str> fails { PacketError } {
+    if byte_at(b, b.offset)? == 0 {
+        b.offset += 1
+        .None
+    } else {
+        .Some(b.read_string_cp1252_null_terminated()?)
+    }
+}
+
+pub fn PacketBuffer.read_string_cp1252_null_circumfixed(mut b: PacketBuffer) -> str fails { PacketError } {
+    let prefix = b.read_unsigned_byte()?
+    if prefix != 0 { fail .BadFormat }
+    b.read_string_cp1252_null_terminated()?
+}
+
+pub fn PacketBuffer.read_short_smart_sub(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let peek = byte_at(b, b.offset)?
+    if peek < 128 {
+        b.read_unsigned_byte()? - 1
+    } else {
+        b.read_unsigned_short()? - 32769
+    }
+}
+
+pub fn PacketBuffer.read_incr_small_smart(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let result: i32 = 0
+    let smart = b.read_u_short_smart()?
+    while smart == 32767 {
+        result += 32767
+        smart = b.read_u_short_smart()?
+    }
+    result + smart
+}
+
+/// Large smart read. The original tests `data[offset] < 0` on a `Uint8Array`,
+/// which never holds, so the 4-byte form is unreachable and this always
+/// reads an unsigned short. Preserved.
+pub fn PacketBuffer.read_large_smart(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    b.read_unsigned_short()?
+}
+
+/// Nullable large smart: -1 for 32767. Same unreachable 4-byte branch as
+/// `read_large_smart` in the original.
+pub fn PacketBuffer.read_nullable_large_smart(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let v = b.read_unsigned_short()?
+    if v == 32767 { -1 } else { v }
+}
+
+@overflow(wrap)
+fn pack_step(result: i32, byte: i32, shift: i32) -> i32 {
+    result | js.shl(byte & 127, shift)
+}
+
+/// Variable-length int, low groups first (`packBytesToInt`).
+pub fn PacketBuffer.pack_bytes_to_int(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let result: i32 = 0
+    let shift: i32 = 0
+    loop () {
+        let byte = b.read_unsigned_byte()?
+        result = pack_step(result, byte, shift)
+        shift += 7
+        if byte <= 127 { break }
+    }
+    result
+}
+
+pub fn PacketBuffer.read_short_add_le(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let v = b.read_unsigned_short_add_le()?
+    if v > 32767 { v - 65536 } else { v }
+}
+
+/// Reads `length` bytes into `dest` from its last slot backwards (the first
+/// byte read lands at `dest_offset + length - 1`).
+pub fn PacketBuffer.read_bytes_reverse(mut b: PacketBuffer, mut dest: Vec<u8>, dest_offset: u64, length: u64) -> () fails { PacketError } {
+    if !need_at(b, b.offset, length) { fail .Truncated }
+    let i: u64 = 0
+    while i < length {
+        let at = dest_offset + length - 1 - i
+        if at < dest.len() {
+            dest[at] = b.data[b.offset]
+        }
+        b.offset += 1
+        i += 1
+    }
+}
+
+// ========================================
+// XTEA ENCRYPTION/DECRYPTION
+//
+// The rounds mirror `rs/crypto/Xtea.ts` / the TS PacketBuffer copies.
+// A key that is not four words fails (the TS read `undefined` keys there).
+// Blocks that would run past the data are skipped; the cursor still
+// advances over them, as the original's offset arithmetic did.
+// ========================================
+
+const XTEA_DELTA: i32 = -1640531527
+const XTEA_SUM0: i32 = -957401312
+
+@overflow(wrap)
+fn xtea_encrypt_v0(v1: i32, sum: i32, key_word: i32) -> i32 {
+    (((v1 << 4) ^ js.ushr(v1, 5)) + v1) ^ (sum + key_word)
+}
+
+@overflow(wrap)
+fn xtea_encrypt_v1(v0: i32, sum: i32, key_word: i32) -> i32 {
+    (((v0 << 4) ^ js.ushr(v0, 5)) + v0) ^ (sum + key_word)
+}
+
+fn int_or_zero(data: [u8], at: u64) -> i32 {
+    let b0: u32 = if at < data.len() { data[at].to_u32() } else { 0u32 }
+    let b1: u32 = if at + 1 < data.len() { data[at + 1].to_u32() } else { 0u32 }
+    let b2: u32 = if at + 2 < data.len() { data[at + 2].to_u32() } else { 0u32 }
+    let b3: u32 = if at + 3 < data.len() { data[at + 3].to_u32() } else { 0u32 }
+    ((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3).to_i32()
+}
+
+fn set_int_or_drop(mut data: Vec<u8>, at: u64, v: i32) {
+    let u = v.to_u32()
+    if at < data.len() { data[at] = (u >> 24u32).to_u8() }
+    if at + 1 < data.len() { data[at + 1] = (u >> 16u32).to_u8() }
+    if at + 2 < data.len() { data[at + 2] = (u >> 8u32).to_u8() }
+    if at + 3 < data.len() { data[at + 3] = u.to_u8() }
+}
+
+fn xtea_range(mut b: PacketBuffer, key: [i32], start: u64, end: u64, encrypt: bool, restore_offset: bool) -> () fails { PacketError } {
+    if key.len() != 4 { fail .BadFormat }
+    let saved = b.offset
+    b.offset = start
+    let blocks: u64 = if end >= start { (end - start) / 8 } else { 0 }
+    let i: u64 = 0
+    while i < blocks {
+        let at = b.offset
+        let v0 = int_or_zero(b.data, at)
+        let v1 = int_or_zero(b.data, at + 4)
+        let sum: i32 = if encrypt { 0 } else { XTEA_SUM0 }
+        let r: i32 = 0
+        while r < 32 {
+            if encrypt {
+                v0 += xtea_encrypt_v0(v1, sum, key[(sum & 3).to_u64()])
+                sum += XTEA_DELTA
+                v1 += xtea_encrypt_v1(v0, sum, key[js.ushr(sum, 11).to_u64() & 3u64])
+            } else {
+                v1 -= xtea_encrypt_v1(v0, sum, key[js.ushr(sum, 11).to_u64() & 3u64])
+                sum -= XTEA_DELTA
+                v0 -= xtea_encrypt_v0(v1, sum, key[(sum & 3).to_u64()])
+            }
+            r += 1
+        }
+        b.offset += 8
+        set_int_or_drop(mut b.data, at, v0)
+        set_int_or_drop(mut b.data, at + 4, v1)
+        i += 1
+    }
+    if restore_offset {
+        b.offset = saved
+    }
+}
+
+/// Decrypts whole 8-byte blocks over the written region `[0, offset)`.
+pub fn PacketBuffer.xtea_decrypt_all(mut b: PacketBuffer, key: [i32]) -> () fails { PacketError } {
+    xtea_range(mut b, key, 0, b.offset, false, false)?
+}
+
+/// Encrypts whole 8-byte blocks over the written region `[0, offset)`.
+pub fn PacketBuffer.xtea_encrypt_all(mut b: PacketBuffer, key: [i32]) -> () fails { PacketError } {
+    xtea_range(mut b, key, 0, b.offset, true, false)?
+}
+
+/// Decrypts whole 8-byte blocks in `[start, end)`; the cursor is restored.
+pub fn PacketBuffer.xtea_decrypt(mut b: PacketBuffer, key: [i32], start: u64, end: u64) -> () fails { PacketError } {
+    xtea_range(mut b, key, start, end, false, true)?
+}
+
+/// Encrypts whole 8-byte blocks in `[start, end)`; the cursor is restored.
+pub fn PacketBuffer.xtea_encrypt(mut b: PacketBuffer, key: [i32], start: u64, end: u64) -> () fails { PacketError } {
+    xtea_range(mut b, key, start, end, true, true)?
+}
+
+// ========================================
+// ISAAC CIPHER METHODS
+// ========================================
+
+pub fn PacketBuffer.set_isaac_cipher(mut b: PacketBuffer, move cipher: Option<IsaacCipher>) {
+    b.isaac_cipher = cipher
+}
+
+fn take_cipher(mut b: PacketBuffer) -> IsaacCipher fails { PacketError } {
+    match move b.isaac_cipher {
+        .Some(c) => {
+            b.isaac_cipher = .None
+            c
+        },
+        .None => {
+            b.isaac_cipher = .None
+            fail .BadFormat
+        },
+    }
+}
+
+/// Write a byte encrypted with the ISAAC cipher: `(value + next) & 0xff`.
+pub fn PacketBuffer.write_byte_isaac(mut b: PacketBuffer, value: i32) -> () fails { PacketError } {
+    let cipher = take_cipher(mut b)?
+    let k = cipher.next_int()
+    b.isaac_cipher = .Some(move cipher)
+    put_byte(mut b, (((value & 255) + (k & 255)) & 255).to_u8())
+}
+
+/// Read a byte decrypted with the ISAAC cipher: `(byte - next) & 0xff`.
+pub fn PacketBuffer.read_byte_isaac(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let byte = b.read_unsigned_byte()?
+    let cipher = take_cipher(mut b)?
+    let k = cipher.next_int()
+    b.isaac_cipher = .Some(move cipher)
+    ((byte - k) & 255)
+}
+
+/// True when the next ISAAC-decrypted byte is >= 128 (a short smart follows).
+pub fn PacketBuffer.peek_isaac_smart_is_short(mut b: PacketBuffer) -> bool fails { PacketError } {
+    let byte = byte_at(b, b.offset)?
+    let cipher = take_cipher(mut b)?
+    let peeked = cipher.peek_int()
+    b.isaac_cipher = .Some(move cipher)
+    ((byte - peeked) & 255) >= 128
+}
+
+/// Read a smart byte/short decrypted with the ISAAC cipher.
+pub fn PacketBuffer.read_smart_byte_short_isaac(mut b: PacketBuffer) -> i32 fails { PacketError } {
+    let first = b.read_byte_isaac()?
+    if first < 128 {
+        return first
+    }
+    let second = b.read_byte_isaac()?
+    ((first - 128) << 8) + second
+}
+
+/// Read `length` bytes decrypted with the ISAAC cipher into
+/// `dest[dest_offset..]`; slots past its end are dropped.
+pub fn PacketBuffer.read_bytes_isaac(mut b: PacketBuffer, mut dest: Vec<u8>, dest_offset: u64, length: u64) -> () fails { PacketError } {
+    let i: u64 = 0
+    while i < length {
+        let byte = b.read_byte_isaac()?
+        let at = dest_offset + i
+        if at < dest.len() {
+            dest[at] = byte.to_u8()
+        }
+        i += 1
+    }
+}

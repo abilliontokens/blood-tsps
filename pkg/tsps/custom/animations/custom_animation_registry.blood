@@ -1,0 +1,745 @@
+namespace custom.animations
+
+@derive(Eq, Show)
+pub enum CustomAnimationError {
+    Message(str)
+}
+
+/// A custom animation's frame files plus, for skeletal animations, the
+/// pieces of its one keyframe file.
+pub struct CustomAnimationSeqRow {
+    pub id: i32,
+    pub name: str,
+    pub data: str,
+    pub group: i32,
+    pub frames: std.OrderedMap<i32, str>,
+    pub framemaps: Option<std.OrderedMap<i32, str>> = .None,
+    pub skeletal: bool = false,
+    pub parts: Option<i32> = .None
+}
+
+/// More frames of a split animation: part `part` of its seq row's `parts`.
+pub struct CustomAnimationFramesRow {
+    pub id: i32,
+    pub group: i32,
+    pub part: i32,
+    pub frames: std.OrderedMap<i32, str>
+}
+
+/// A custom graphic's spare model.
+@derive(bind.Pack)
+pub struct CustomAnimationModel {
+    pub id: i32,
+    pub data: str
+}
+
+/// A custom graphic (spot animation definition plus its model).
+@derive(bind.Pack)
+pub struct CustomAnimationSpotAnimRow {
+    pub id: i32,
+    pub name: str,
+    pub data: str,
+    pub model: Option<CustomAnimationModel> = .None
+}
+
+/// One row of a `customAnimations` dataset.
+@derive(bind.Pack)
+pub enum CustomAnimationRow {
+    Seq(CustomAnimationSeqRow),
+    Frames(CustomAnimationFramesRow),
+    SpotAnim(CustomAnimationSpotAnimRow),
+    Reset
+}
+
+/// `frames`/`framemaps` are `std.OrderedMap`s, which have no `bind.Pack`
+/// impl, so the derive cannot carry the two frame rows: pack them by
+/// hand as entry counts followed by `(part, data)` pairs in insertion
+/// order. The `CustomAnimationRow` derive rides on these impls.
+fn pack_frames(m: std.OrderedMap<i32, str>, mut out: buf<u8>) {
+    bind.Pack.pack(m.len(), mut out)
+    let entries = m.entries()
+    for e in entries.view_of() {
+        bind.Pack.pack(e.0, mut out)
+        bind.Pack.pack(e.1.clone(), mut out)
+    }
+}
+
+fn unpack_frames(bytes: [u8], mut r: bind.Reader) -> std.OrderedMap<i32, str> fails { std.Malformed } {
+    let n: u64 = bind.Pack.unpack(bytes, mut r)?
+    let m: std.OrderedMap<i32, str> = std.OrderedMap.new()
+    let i: u64 = 0
+    while i < n {
+        let k: i32 = bind.Pack.unpack(bytes, mut r)?
+        let v: str = bind.Pack.unpack(bytes, mut r)?
+        m.insert(k, move v)
+        i += 1
+    }
+    m
+}
+
+impl bind.Pack for CustomAnimationSeqRow {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x.id, mut out)
+        bind.Pack.pack(x.name, mut out)
+        bind.Pack.pack(x.data, mut out)
+        bind.Pack.pack(x.group, mut out)
+        pack_frames(x.frames, mut out)
+        match x.framemaps {
+            .Some(m) => {
+                out.push(1u8)
+                pack_frames(m, mut out)
+            },
+            .None => out.push(0u8),
+        }
+        bind.Pack.pack(x.skeletal, mut out)
+        bind.Pack.pack(x.parts, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> CustomAnimationSeqRow fails { std.Malformed } {
+        let id: i32 = bind.Pack.unpack(bytes, mut r)?
+        let name: str = bind.Pack.unpack(bytes, mut r)?
+        let data: str = bind.Pack.unpack(bytes, mut r)?
+        let group: i32 = bind.Pack.unpack(bytes, mut r)?
+        let frames: std.OrderedMap<i32, str> = unpack_frames(bytes, mut r)?
+        let tag: u8 = bind.byte(bytes, mut r)?
+        let framemaps: Option<std.OrderedMap<i32, str>> = if tag == 1u8 {
+            .Some(unpack_frames(bytes, mut r)?)
+        } else if tag == 0u8 {
+            .None
+        } else {
+            fail std.Malformed { at: r.at }
+        }
+        let skeletal: bool = bind.Pack.unpack(bytes, mut r)?
+        let parts: Option<i32> = bind.Pack.unpack(bytes, mut r)?
+        CustomAnimationSeqRow { id, name, data, group, frames, framemaps, skeletal, parts }
+    }
+}
+
+impl bind.Pack for CustomAnimationFramesRow {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x.id, mut out)
+        bind.Pack.pack(x.group, mut out)
+        bind.Pack.pack(x.part, mut out)
+        pack_frames(x.frames, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> CustomAnimationFramesRow fails { std.Malformed } {
+        let id: i32 = bind.Pack.unpack(bytes, mut r)?
+        let group: i32 = bind.Pack.unpack(bytes, mut r)?
+        let part: i32 = bind.Pack.unpack(bytes, mut r)?
+        let frames: std.OrderedMap<i32, str> = unpack_frames(bytes, mut r)?
+        CustomAnimationFramesRow { id, group, part, frames }
+    }
+}
+
+priv struct PendingAnim {
+    priv row: CustomAnimationSeqRow,
+    priv parts_seen: Vec<i32>
+}
+
+priv struct CustomAnimationState {
+    priv seqs: std.OrderedMap<i32, str>,
+    priv spotanims: std.OrderedMap<i32, str>,
+    priv frame_groups: std.OrderedMap<i32, std.OrderedMap<i32, Vec<u8>>>,
+    priv frame_maps: std.OrderedMap<i32, Vec<u8>>,
+    priv keyframes: std.OrderedMap<i32, Vec<u8>>,
+    priv models: std.OrderedMap<i32, Vec<u8>>,
+    priv registered: std.OrderedMap<str, CustomAnimationRow>,
+    priv pending: std.OrderedMap<i32, PendingAnim>,
+    priv revision: i32
+}
+
+/// Custom animations and graphics from the server, from
+/// `custom/animations/CustomAnimationRegistry.ts`: a shared-handle
+/// registry (see `NpcModelOverrideRegistry` for the pattern). Definitions
+/// stay as base64 strings (`data`); frames are decoded to bytes on
+/// register, as in the original.
+pub struct CustomAnimationRegistry {
+    priv inner: Shared<Mutex<CustomAnimationState>>
+}
+
+/// The most rows one animation is split into (the server's MAX_PARTS).
+pub const MAX_PARTS: i32 = 64
+
+pub fn CustomAnimationRegistry.new() -> CustomAnimationRegistry {
+    CustomAnimationRegistry {
+        inner: Shared.new_mutex(CustomAnimationState {
+            seqs: std.OrderedMap.new(),
+            spotanims: std.OrderedMap.new(),
+            frame_groups: std.OrderedMap.new(),
+            frame_maps: std.OrderedMap.new(),
+            keyframes: std.OrderedMap.new(),
+            models: std.OrderedMap.new(),
+            registered: std.OrderedMap.new(),
+            pending: std.OrderedMap.new(),
+            revision: 0,
+        }),
+    }
+}
+
+/// Another handle on the same registry state.
+pub fn CustomAnimationRegistry.share(r: CustomAnimationRegistry) -> CustomAnimationRegistry {
+    CustomAnimationRegistry { inner: r.inner.share() }
+}
+
+/// Gives one handle back. The last one frees the state.
+pub fn CustomAnimationRegistry.release(move r: CustomAnimationRegistry) {
+    let CustomAnimationRegistry { inner } = move r
+    Shared.release_mutex(move inner)
+}
+
+pub fn CustomAnimationRegistry.revision(r: CustomAnimationRegistry) -> i32 {
+    r.inner.with_mutex() { mut st => st.revision }
+}
+
+fn anim_fail(message: str) -> CustomAnimationError {
+    .Message(message.clone())
+}
+
+fn decode_b64(text: str, message: str) -> Vec<u8> fails { CustomAnimationError } {
+    match try std.enc.base64_decode_vec(text, std.enc.Base64.Standard) {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail anim_fail(message),
+    }
+}
+
+fn valid_id(id: i32, max: i32) -> bool {
+    id >= 0 && id <= max
+}
+
+fn join_pieces(pieces: std.OrderedMap<i32, Vec<u8>>) -> Vec<u8> fails { CustomAnimationError } {
+    if pieces.is_empty() {
+        fail anim_fail("Invalid custom animation keyframes")
+    }
+    let size: u64 = 0
+    let i: u64 = 0
+    while i < pieces.len() {
+        match pieces.get_view(i.to_i32()) {
+            .Some(part) => size += part.len(),
+            .None => fail anim_fail("Invalid custom animation keyframes"),
+        }
+        i += 1
+    }
+    let whole: Vec<u8> = Vec.filled(size, 0u8)
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < pieces.len() {
+        match pieces.get_view(i.to_i32()) {
+            .Some(part) => {
+                let j: u64 = 0
+                while j < part.len() {
+                    whole[at + j] = part[j]
+                    j += 1
+                }
+                at += part.len()
+            },
+            .None => fail anim_fail("Invalid custom animation keyframes"),
+        }
+        i += 1
+    }
+    whole
+}
+
+fn register_seq_row(r: CustomAnimationRegistry, row: CustomAnimationSeqRow) -> () fails { CustomAnimationError } {
+    if !valid_id(row.id, 65534) {
+        fail anim_fail("Invalid custom animation")
+    }
+    // Frame ids are group << 16 | file in a signed int: groups stay below 32768.
+    if !valid_id(row.group, 32767) {
+        fail anim_fail("Invalid custom animation frames")
+    }
+    match row.parts {
+        .Some(parts) => {
+            if parts != 1 {
+                if parts < 1 || parts > MAX_PARTS {
+                    fail anim_fail("Invalid custom animation parts")
+                }
+                // Nothing is installed (or invalidated) until the last part arrives.
+                let pending = PendingAnim { row: row.clone(), parts_seen: [0] }
+                let pending_id = pending.row.id
+                r.inner.with_mutex() { mut st => {
+                    st.pending.insert(pending_id, move pending)
+                } }
+                return
+            }
+        },
+        .None => {},
+    }
+    let files: std.OrderedMap<i32, Vec<u8>> = std.OrderedMap.new()
+    for (file_id, data) in row.frames.entries() {
+        files.insert(file_id, decode_b64(data, "Invalid custom animation frames")?)
+    }
+    let maps: std.OrderedMap<i32, Vec<u8>> = std.OrderedMap.new()
+    match row.framemaps.clone() {
+        .Some(framemaps) => {
+            for (map_id, data) in framemaps.entries() {
+                if !valid_id(map_id, 65535) {
+                    fail anim_fail("Invalid custom frame map")
+                }
+                maps.insert(map_id, decode_b64(data, "Invalid custom frame map")?)
+            }
+        },
+        .None => {},
+    }
+    let joined: Option<Vec<u8>> = if row.skeletal { .Some(join_pieces(files.clone())?) } else { .None }
+    r.inner.with_mutex() { mut st => {
+        st.seqs.insert(row.id, row.data.clone())
+        match joined {
+            .Some(bytes) => {
+                st.keyframes.insert(row.group, bytes)
+            },
+            .None => {
+                st.frame_groups.insert(row.group, files.clone())
+            },
+        }
+        for (map_id, data) in maps.entries() {
+            st.frame_maps.insert(map_id, data.clone())
+        }
+        st.registered.insert("seq:${row.id}", .Seq(row.clone()))
+        st.revision += 1
+    } }
+}
+
+fn register_spotanim_row(r: CustomAnimationRegistry, row: CustomAnimationSpotAnimRow) -> () fails { CustomAnimationError } {
+    if !valid_id(row.id, 65534) {
+        fail anim_fail("Invalid custom animation")
+    }
+    let model_entry: Option<(i32, Vec<u8>)> = match row.model.clone() {
+        .Some(model) => {
+            if !valid_id(model.id, 2147483647) || model.id < 1000000 {
+                fail anim_fail("Invalid custom graphic model")
+            }
+            .Some((model.id, decode_b64(model.data.clone(), "Invalid custom graphic model")?))
+        },
+        .None => .None,
+    }
+    r.inner.with_mutex() { mut st => {
+        match model_entry.clone() {
+            .Some((model_id, bytes)) => {
+                st.models.insert(model_id, bytes)
+            },
+            .None => {},
+        }
+        st.spotanims.insert(row.id, row.data.clone())
+        st.registered.insert("spotanim:${row.id}", .SpotAnim(row.clone()))
+        st.revision += 1
+    } }
+}
+
+/// One more part of a split animation; the last one installs it as one
+/// whole seq row.
+pub fn CustomAnimationRegistry.add_frames(r: CustomAnimationRegistry, row: CustomAnimationFramesRow) -> () fails { CustomAnimationError } {
+    let outcome: Result<Option<CustomAnimationSeqRow>, CustomAnimationError> = r.inner.with_mutex() { mut st => {
+        match st.pending.remove(row.id) {
+            .Some(pending) => {
+                let parts_total = pending.row.parts ?? 0
+                let valid = row.group == pending.row.group
+                    && row.part >= 1
+                    && row.part < parts_total
+                    && !pending.parts_seen.contains(row.part)
+                if !valid {
+                    st.pending.insert(row.id, pending)
+                    .Err(anim_fail("Invalid custom animation part"))
+                } else {
+                    let pending = pending
+                    for (file_id, data) in row.frames.entries() {
+                        pending.row.frames.insert(file_id, data.clone())
+                    }
+                    pending.parts_seen.push(row.part)
+                    if pending.parts_seen.len().to_i32() == parts_total {
+                        let whole_row = pending.row.clone()
+                        whole_row.parts = .None
+                        .Ok(.Some(whole_row))
+                    } else {
+                        st.pending.insert(row.id, pending)
+                        .Ok(.None)
+                    }
+                }
+            },
+            .None => .Err(anim_fail("Invalid custom animation part")),
+        }
+    } }
+    match outcome {
+        .Ok(.Some(whole_row)) => register_seq_row(r, whole_row)?,
+        .Ok(.None) => {},
+        .Err(e) => fail e,
+    }
+}
+
+/// Registers one animation or graphic row. A reset row clears the set.
+pub fn CustomAnimationRegistry.register(r: CustomAnimationRegistry, row: CustomAnimationRow) -> () fails { CustomAnimationError } {
+    match row {
+        .Reset => {
+            r.clear()
+        },
+        .Frames(frames) => r.add_frames(frames)?,
+        .Seq(seq) => register_seq_row(r, seq)?,
+        .SpotAnim(spotanim) => register_spotanim_row(r, spotanim)?,
+    }
+}
+
+pub fn CustomAnimationRegistry.clear(r: CustomAnimationRegistry) {
+    r.inner.with_mutex() { mut st => {
+        st.pending.clear()
+        st.seqs.clear()
+        st.spotanims.clear()
+        st.frame_groups.clear()
+        st.frame_maps.clear()
+        st.keyframes.clear()
+        st.models.clear()
+        st.registered.clear()
+        st.revision += 1
+    } }
+}
+
+/// The whole set as rows (a reset first), as the server sends it: for the
+/// render workers.
+pub fn CustomAnimationRegistry.rows(r: CustomAnimationRegistry) -> Vec<CustomAnimationRow> {
+    r.inner.with_mutex() { mut st => {
+        let out: Vec<CustomAnimationRow> = [.Reset]
+        for row in st.registered.values() {
+            out.push(row.clone())
+        }
+        out
+    } }
+}
+
+pub fn CustomAnimationRegistry.seq(r: CustomAnimationRegistry, id: i32) -> Option<str> {
+    r.inner.with_mutex() { mut st => st.seqs.get_cloned(id) }
+}
+
+pub fn CustomAnimationRegistry.spotanim(r: CustomAnimationRegistry, id: i32) -> Option<str> {
+    r.inner.with_mutex() { mut st => st.spotanims.get_cloned(id) }
+}
+
+/// A custom animation's frame files (file id -> frame bytes), by group.
+pub fn CustomAnimationRegistry.frame_group(r: CustomAnimationRegistry, group: i32) -> Option<Vec<(i32, Vec<u8>)>> {
+    r.inner.with_mutex() { mut st => match st.frame_groups.get_view(group) {
+        .Some(files) => .Some(files.entries()),
+        .None => .None,
+    } }
+}
+
+/// A custom skeletal animation's keyframe file, by group.
+pub fn CustomAnimationRegistry.keyframes(r: CustomAnimationRegistry, group: i32) -> Option<Vec<u8>> {
+    r.inner.with_mutex() { mut st => st.keyframes.get_cloned(group) }
+}
+
+/// A custom animation's own frame map (skeleton) bytes, by frame map id.
+pub fn CustomAnimationRegistry.frame_map(r: CustomAnimationRegistry, id: i32) -> Option<Vec<u8>> {
+    r.inner.with_mutex() { mut st => st.frame_maps.get_cloned(id) }
+}
+
+/// A custom graphic's model bytes, by model id.
+pub fn CustomAnimationRegistry.model(r: CustomAnimationRegistry, id: i32) -> Option<Vec<u8>> {
+    r.inner.with_mutex() { mut st => st.models.get_cloned(id) }
+}
+
+fn jo_i32(v: std.json.Value, key: str) -> Option<i32> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => {
+                let value = n.to_i32()
+                if n == value.to_i64() { .Some(value) } else { .None }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn jo_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn parse_frame_record(v: std.json.Value, message: str) -> std.OrderedMap<i32, str> fails { CustomAnimationError } {
+    if !v.is_object() {
+        fail anim_fail(message)
+    }
+    // Entries are read from the encoded text: std.json.Value has no key
+    // iteration, and Cursor walks the object in order.
+    let text = v.encode()
+    let cursor: std.json.Cursor = std.json.Cursor.new(text)
+    let out: std.OrderedMap<i32, str> = std.OrderedMap.new()
+    let done: bool = false
+    while !done {
+        match try cursor.next_field() {
+            .Ok(.Some(field)) => {
+                let key = match try field.key_str() {
+                    .Ok(key) => key,
+                    .Err(_) => fail anim_fail(message),
+                }
+                let file_id: i32 = match parse_decimal_key(key.clone()) {
+                    .Some(id) => id,
+                    .None => fail anim_fail(message),
+                }
+                match try cursor.as_str() {
+                    .Ok(data) => {
+                        out.insert(file_id, data)
+                    },
+                    .Err(_) => fail anim_fail(message),
+                }
+            },
+            .Ok(.None) => done = true,
+            .Err(_) => fail anim_fail(message),
+        }
+    }
+    out
+}
+
+fn parse_decimal_key(key: str) -> Option<i32> {
+    if key.is_empty() {
+        return .None
+    }
+    let bytes: [u8] = key
+    let value: i64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        value = value * 10 + (b - 48u8).to_i64()
+        if value > 2147483647 {
+            return .None
+        }
+        i += 1
+    }
+    .Some(value.to_i32())
+}
+
+/// Parses one `customAnimations` dataset row (JSON object).
+pub fn parse_custom_animation_row(v: std.json.Value) -> CustomAnimationRow fails { CustomAnimationError } {
+    let kind: str = match jo_str(v.clone(), "kind") {
+        .Some(kind) => kind,
+        .None => fail anim_fail("Invalid custom animation"),
+    }
+    if kind == "reset" {
+        return .Reset
+    }
+    if kind == "frames" {
+        let frames_v: std.json.Value = match v.get_view("frames") {
+            .Some(x) => x.to_owned(),
+            .None => fail anim_fail("Invalid custom animation part"),
+        }
+        return .Frames(CustomAnimationFramesRow {
+            id: jo_i32(v.clone(), "id") ?? -2,
+            group: jo_i32(v.clone(), "group") ?? -2,
+            part: jo_i32(v.clone(), "part") ?? -2,
+            frames: parse_frame_record(frames_v, "Invalid custom animation part")?,
+        })
+    }
+    if kind == "seq" {
+        let frames_v: std.json.Value = match v.get_view("frames") {
+            .Some(x) => x.to_owned(),
+            .None => fail anim_fail("Invalid custom animation frames"),
+        }
+        let framemaps: Option<std.OrderedMap<i32, str>> = match v.get_view("framemaps") {
+            .Some(x) => .Some(parse_frame_record(x.clone(), "Invalid custom frame map")?),
+            .None => .None,
+        }
+        return .Seq(CustomAnimationSeqRow {
+            id: jo_i32(v.clone(), "id") ?? -2,
+            name: jo_str(v.clone(), "name") ?? "",
+            data: jo_str(v.clone(), "data") ?? "",
+            group: jo_i32(v.clone(), "group") ?? -2,
+            frames: parse_frame_record(frames_v, "Invalid custom animation frames")?,
+            framemaps,
+            skeletal: match v.get_view("skeletal") {
+                .Some(x) => x.as_bool() ?? false,
+                .None => false,
+            },
+            parts: jo_i32(v.clone(), "parts"),
+        })
+    }
+    if kind == "spotanim" {
+        let model: Option<CustomAnimationModel> = match v.get_view("model") {
+            .Some(m) => .Some(CustomAnimationModel {
+                id: jo_i32(m.clone(), "id") ?? -2,
+                data: jo_str(m.clone(), "data") ?? "",
+            }),
+            .None => .None,
+        }
+        return .SpotAnim(CustomAnimationSpotAnimRow {
+            id: jo_i32(v.clone(), "id") ?? -2,
+            name: jo_str(v.clone(), "name") ?? "",
+            data: jo_str(v.clone(), "data") ?? "",
+            model,
+        })
+    }
+    fail anim_fail("Unknown custom animation kind")
+}
+
+/// `register` from the dataset's JSON row.
+pub fn CustomAnimationRegistry.register_value(r: CustomAnimationRegistry, v: std.json.Value) -> () fails { CustomAnimationError } {
+    let row = parse_custom_animation_row(v)?
+    r.register(row)?
+}
+
+/// Archived seq loader: bundle sources (appended ids) before the native
+/// archive loader. The 1.config-entity unit ships per-kind archived
+/// loaders for npc/loc/obj only; seq archived support lives here with
+/// the loader that composes it (seqs have no reference fields to rebind).
+pub struct ArchivedSeqTypeLoader {
+    pub base: rs.config.seqtype.ArchiveSeqTypeLoader,
+    priv sources: std.OrderedMap<i32, rs.config.ArchivedTypeSource>,
+    priv cache: std.OrderedMap<i32, rs.config.seqtype.SeqType>,
+    priv last_generation: i32 = -1,
+    priv archived_count: i32 = 0
+}
+
+pub fn ArchivedSeqTypeLoader.new(move base: rs.config.seqtype.ArchiveSeqTypeLoader) -> ArchivedSeqTypeLoader {
+    ArchivedSeqTypeLoader { base, sources: std.OrderedMap.new(), cache: std.OrderedMap.new() }
+}
+
+pub fn ArchivedSeqTypeLoader.sync_from(mut l: ArchivedSeqTypeLoader, registry: rs.config.ArchivedDefinitionRegistry) {
+    let generation: i32 = registry.generation()
+    if l.last_generation == generation {
+        return
+    }
+    l.sources.clear()
+    l.cache.clear()
+    for id in registry.get_source_ids(.Seq) {
+        match registry.get_source(.Seq, id) {
+            .Some(source) => {
+                l.sources.insert(id, source)
+            },
+            .None => {},
+        }
+    }
+    l.archived_count = registry.get_count(.Seq)
+    l.last_generation = generation
+}
+
+pub fn ArchivedSeqTypeLoader.load_cloned(mut l: ArchivedSeqTypeLoader, id: i32) -> rs.config.seqtype.SeqType needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match l.sources.get_view(id) {
+        .Some(source) => {
+            match l.cache.get_view(id) {
+                .Some(cached) => return cached.to_owned(),
+                .None => {},
+            }
+            let source = source.clone()
+            let buf = rs.io.ByteBuffer.of(source.data.view_of())
+            let value: rs.config.seqtype.SeqType = match try rs.config.decode_definition<rs.config.seqtype.SeqType>(id, source.cache_info.clone(), mut buf) {
+                .Ok(value) => value,
+                .Err(e) => fail .Data(e),
+            }
+            l.cache.insert(id, value.clone())
+            value
+        },
+        .None => l.base.load_cloned(id)?,
+    }
+}
+
+pub fn ArchivedSeqTypeLoader.get_count(l: ArchivedSeqTypeLoader) -> i32 {
+    let base_count: i32 = l.base.get_count()
+    if l.archived_count > base_count { l.archived_count } else { base_count }
+}
+
+pub fn ArchivedSeqTypeLoader.clear_cache(mut l: ArchivedSeqTypeLoader) {
+    l.cache.clear()
+    l.base.clear_cache()
+}
+
+// The base is the unified `rs.config.seqtype.SeqTypeLoader` enum
+// (archive/index/archived), whose Archived case carries the
+// ArchivedSeqTypeLoader above.
+
+fn decode_custom_definition<T: rs.config.Definition + std.Storable>(id: i32, info: rs.cache.CacheInfo, data: str) -> T needs { host.Log } fails { rs.cache.CacheError } {
+    let bytes: Vec<u8> =     match try std.enc.base64_decode_vec(data, std.enc.Base64.Standard) {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            host.Log.line("Invalid custom definition base64 for id $id")
+            fail .Data(.BadFormat)
+        },
+    }
+    let buf = rs.io.ByteBuffer.of(bytes.view_of())
+    match try rs.config.decode_definition<T>(id, info, mut buf) {
+        .Ok(value) => value,
+        .Err(e) => fail .Data(e),
+    }
+}
+
+/// A seq loader answering custom ids (the registry's base64 definition
+/// bytes) before the cache — the original's `withCustomTypes` for seqs.
+pub struct CustomTypesSeqLoader {
+    pub base: rs.config.seqtype.SeqTypeLoader,
+    pub cache_info: rs.cache.CacheInfo,
+    priv decoded: std.OrderedMap<i32, (str, rs.config.seqtype.SeqType)>
+}
+
+pub fn CustomTypesSeqLoader.new(move base: rs.config.seqtype.SeqTypeLoader, move cache_info: rs.cache.CacheInfo) -> CustomTypesSeqLoader {
+    CustomTypesSeqLoader { base, cache_info, decoded: std.OrderedMap.new() }
+}
+
+pub fn CustomTypesSeqLoader.load_cloned(mut l: CustomTypesSeqLoader, anims: CustomAnimationRegistry, id: i32) -> rs.config.seqtype.SeqType needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match anims.seq(id) {
+        .Some(data) => {
+            match l.decoded.get_view(id) {
+                .Some(cached) => {
+                    if cached.0 == data {
+                        return cached.1.clone()
+                    }
+                },
+                .None => {},
+            }
+            let value: rs.config.seqtype.SeqType = decode_custom_definition(id, l.cache_info.clone(), data.clone())?
+            l.decoded.insert(id, (data, value.clone()))
+            value
+        },
+        .None => l.base.load_cloned(id)?,
+    }
+}
+
+pub fn CustomTypesSeqLoader.get_count(l: CustomTypesSeqLoader) -> i32 {
+    l.base.get_count()
+}
+
+pub fn CustomTypesSeqLoader.clear_cache(mut l: CustomTypesSeqLoader) {
+    l.decoded.clear()
+    l.base.clear_cache()
+}
+
+/// A spotanim loader answering custom ids before the cache — the
+/// original's `withCustomTypes` for spotanims (archive path only).
+pub struct CustomTypesSpotAnimLoader {
+    pub base: rs.config.spotanimtype.ArchiveSpotAnimTypeLoader,
+    pub cache_info: rs.cache.CacheInfo,
+    priv decoded: std.OrderedMap<i32, (str, rs.config.spotanimtype.SpotAnimType)>
+}
+
+pub fn CustomTypesSpotAnimLoader.new(move base: rs.config.spotanimtype.ArchiveSpotAnimTypeLoader, move cache_info: rs.cache.CacheInfo) -> CustomTypesSpotAnimLoader {
+    CustomTypesSpotAnimLoader { base, cache_info, decoded: std.OrderedMap.new() }
+}
+
+pub fn CustomTypesSpotAnimLoader.load_cloned(mut l: CustomTypesSpotAnimLoader, anims: CustomAnimationRegistry, id: i32) -> rs.config.spotanimtype.SpotAnimType needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match anims.spotanim(id) {
+        .Some(data) => {
+            match l.decoded.get_view(id) {
+                .Some(cached) => {
+                    if cached.0 == data {
+                        return cached.1.clone()
+                    }
+                },
+                .None => {},
+            }
+            let value: rs.config.spotanimtype.SpotAnimType = decode_custom_definition(id, l.cache_info.clone(), data.clone())?
+            l.decoded.insert(id, (data, value.clone()))
+            value
+        },
+        .None => l.base.load_cloned(id)?,
+    }
+}
+
+pub fn CustomTypesSpotAnimLoader.get_count(l: CustomTypesSpotAnimLoader) -> i32 {
+    l.base.get_count()
+}
+
+pub fn CustomTypesSpotAnimLoader.clear_cache(mut l: CustomTypesSpotAnimLoader) {
+    l.decoded.clear()
+    l.base.clear_cache()
+}

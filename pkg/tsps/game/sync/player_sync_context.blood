@@ -1,0 +1,284 @@
+// Per-index player sync state (`game/sync/PlayerSyncContext.ts`): slot
+// states, the 4-pass update flags, and the active/empty index lists the
+// player decoder walks.
+namespace game.sync
+
+/// A movement deferred until update blocks are decoded.
+@derive(Eq, Show)
+pub struct PendingMove {
+    pub tile_x: i32,
+    pub tile_y: i32,
+    pub directions: Vec<i32>,
+    /// True when the movement stream encoded a 2-tile displacement.
+    pub moved_two_tiles: bool,
+    /// A teleport (possibly onto another plane), not a walk or run step.
+    pub teleport: bool = false,
+    /// The plane the player was on before this teleport.
+    pub from_level: Option<i32> = .None,
+}
+
+/// Sync state for one player slot.
+@derive(Eq, Show)
+pub struct PlayerSyncState {
+    pub index: i32,
+    pub active: bool = false,
+    pub tile_x: i32 = 0,
+    pub tile_y: i32 = 0,
+    pub level: i32 = 0,
+    pub running: bool = false,
+    pub orientation: i32 = 0,
+    pub rotation: i32 = 0,
+    pub has_known_position: bool = false,
+    /// Per-player traversal / movement type: -1, 0, 1, 2 (default 1 = walk).
+    pub movement_type: i32 = 1,
+    /// Deferred movement application when update blocks are present.
+    pub pending_move: Option<PendingMove> = .None,
+    /// Cached orientation for when player is removed from view.
+    pub cached_orientation: Option<i32> = .None,
+    /// Target index for interactions.
+    pub target_index: Option<i32> = .None,
+    /// Packed region data: (plane << 28) | (chunkX << 14) | chunkY.
+    pub region_packed: Option<i32> = .None,
+}
+
+/// Unpacked region data (see `pack_region`).
+@derive(Copy, Eq, Show)
+pub struct RegionCoords {
+    pub plane: i32,
+    pub chunk_x: i32,
+    pub chunk_y: i32,
+}
+
+/// The decoder's slot table: states, pass flags and index lists.
+pub struct PlayerSyncContext {
+    pub max_players: i32,
+    pub states: Vec<PlayerSyncState>,
+    /// Per-index bitset used to drive the 4-pass update loop and skip counts.
+    pub flags: Vec<u8>,
+    /// Active and empty player index lists, rebuilt after every decode pass.
+    pub players_indices: Vec<i32> = [],
+    pub empty_indices: Vec<i32> = [],
+    /// Legacy lists used by older decoder sections.
+    pub active_indices: Vec<i32> = [],
+    pub pending_update_indices: Vec<i32> = [],
+    pub pending_removal_indices: Vec<i32> = [],
+    pub local_index: i32 = -1,
+    pub base_x: i32 = 0,
+    pub base_y: i32 = 0,
+}
+
+pub fn PlayerSyncContext.new() -> PlayerSyncContext {
+    PlayerSyncContext.with_max_players(2048)
+}
+
+pub fn PlayerSyncContext.with_max_players(max_players: i32) -> PlayerSyncContext {
+    let states: Vec<PlayerSyncState> = []
+    let i: i32 = 0
+    while i < max_players {
+        states.push(PlayerSyncState { index: i })
+        i += 1
+    }
+    PlayerSyncContext {
+        max_players,
+        states,
+        flags: std.Vec.filled(if max_players < 0 { 0 } else { max_players }.to_u64(), 0u8),
+    }
+}
+
+/// The slot index for a player index (masked into the table).
+pub fn PlayerSyncContext.clamped_index(ctx: PlayerSyncContext, index: i32) -> i32 {
+    index & (ctx.max_players - 1)
+}
+
+pub fn PlayerSyncContext.set_base(mut ctx: PlayerSyncContext, base_x: i32, base_y: i32) {
+    ctx.base_x = base_x
+    ctx.base_y = base_y
+}
+
+pub fn PlayerSyncContext.set_local_index(mut ctx: PlayerSyncContext, index: i32) {
+    ctx.local_index = index
+    ctx.ensure_initial_index_lists()
+}
+
+/// Clear the per-cycle pending lists (the TS `beginCycle`).
+pub fn PlayerSyncContext.begin_cycle(mut ctx: PlayerSyncContext) {
+    ctx.pending_update_indices.clear()
+    ctx.pending_removal_indices.clear()
+}
+
+/// The state for a player index (masked into the table), borrowed.
+pub fn PlayerSyncContext.state_for(ctx: PlayerSyncContext, index: i32) -> Option<view PlayerSyncState> from { ctx } {
+    ctx.states.get_view(ctx.clamped_index(index).to_u64())
+}
+
+/// Whether the slot currently holds a player.
+pub fn PlayerSyncContext.is_active(ctx: PlayerSyncContext, index: i32) -> bool {
+    match ctx.state_for(index) {
+        .Some(state) => state.active,
+        .None => false,
+    }
+}
+
+/// Mark a slot active at a tile.
+pub fn PlayerSyncContext.activate(mut ctx: PlayerSyncContext, index: i32, tile: PlayerTile, running: bool) -> Option<view PlayerSyncState> from { ctx } {
+    let clamped = ctx.clamped_index(index)
+    let slot: u64 = clamped.to_u64()
+    if clamped < 0 || slot >= ctx.states.len() {
+        return .None
+    }
+    if !ctx.states[slot].active {
+        ctx.states[slot].active = true
+        ctx.active_indices.push(index)
+    }
+    ctx.states[slot].tile_x = tile.x
+    ctx.states[slot].tile_y = tile.y
+    ctx.states[slot].level = tile.level
+    ctx.states[slot].running = running
+    ctx.states[slot].has_known_position = true
+    ctx.states.get_view(slot)
+}
+
+/// Mark a slot inactive and queue its removal event.
+pub fn PlayerSyncContext.deactivate(mut ctx: PlayerSyncContext, index: i32) {
+    let clamped = ctx.clamped_index(index)
+    let slot: u64 = clamped.to_u64()
+    if clamped < 0 || slot >= ctx.states.len() {
+        return
+    }
+    if !ctx.states[slot].active {
+        return
+    }
+    ctx.states[slot].active = false
+    ctx.states[slot].running = false
+    ctx.pending_removal_indices.push(index)
+}
+
+/// Remove inactive entries from `active_indices`.
+pub fn PlayerSyncContext.compact_active_list(mut ctx: PlayerSyncContext) {
+    let write: u64 = 0
+    let read: u64 = 0
+    while read < ctx.active_indices.len() {
+        let idx = ctx.active_indices[read]
+        let keep = idx >= 0 && idx.to_u64() < ctx.states.len() && ctx.states[idx.to_u64()].active
+        if keep {
+            if write != read {
+                ctx.active_indices[write] = idx
+            }
+            write += 1
+        }
+        read += 1
+    }
+    ctx.active_indices.truncate(write)
+}
+
+/// Queue a player index for its update block.
+pub fn PlayerSyncContext.mark_for_update(mut ctx: PlayerSyncContext, index: i32) {
+    if index < 0 || index.to_u64() >= ctx.states.len() {
+        return
+    }
+    if !ctx.states[index.to_u64()].active {
+        return
+    }
+    for pending in ctx.pending_update_indices.view_of() {
+        if pending == index {
+            return
+        }
+    }
+    ctx.pending_update_indices.push(index)
+}
+
+/// The state's tile as a `PlayerTile`.
+pub fn PlayerSyncContext.to_local_tile(ctx: PlayerSyncContext, state: PlayerSyncState) -> PlayerTile {
+    PlayerTile { x: state.tile_x, y: state.tile_y, level: state.level }
+}
+
+/// Packs region data into a 30-bit integer:
+/// (plane << 28) | (chunkX << 14) | chunkY, plane 2 bits, chunks 8 bits.
+@overflow(wrap)
+pub fn PlayerSyncContext.pack_region(ctx: PlayerSyncContext, plane: i32, chunk_x: i32, chunk_y: i32) -> i32 {
+    let p = plane & 0x3
+    let cx = chunk_x & 0xff
+    let cy = chunk_y & 0xff
+    (p << 28) | (cx << 14) | cy
+}
+
+/// Unpacks region data from a 30-bit integer.
+pub fn PlayerSyncContext.unpack_region(ctx: PlayerSyncContext, packed: i32) -> RegionCoords {
+    RegionCoords {
+        plane: (packed >> 28) & 0x3,
+        chunk_x: (packed >> 14) & 0xff,
+        chunk_y: packed & 0xff,
+    }
+}
+
+/// Cache the orientation for a player removed from view.
+pub fn PlayerSyncContext.cache_orientation(mut ctx: PlayerSyncContext, index: i32, orientation: i32) {
+    let clamped = ctx.clamped_index(index)
+    if clamped < 0 || clamped.to_u64() >= ctx.states.len() {
+        return
+    }
+    ctx.states[clamped.to_u64()].cached_orientation = .Some(orientation & 2047)
+}
+
+/// The cached orientation, or the current one when nothing is cached.
+pub fn PlayerSyncContext.get_cached_orientation(ctx: PlayerSyncContext, index: i32) -> i32 {
+    match ctx.states.get_cloned(ctx.clamped_index(index).to_u64()) {
+        .Some(state) => {
+            match state.cached_orientation {
+                .Some(cached) => cached,
+                .None => state.orientation,
+            }
+        }
+        .None => 0,
+    }
+}
+
+/// Seed the initial active/empty lists from `local_index` (slots 1..max).
+pub fn PlayerSyncContext.ensure_initial_index_lists(mut ctx: PlayerSyncContext) {
+    if !ctx.players_indices.is_empty() || !ctx.empty_indices.is_empty() {
+        return
+    }
+    let local = ctx.local_index
+    if local >= 0 && local < ctx.max_players {
+        let clamped = ctx.clamped_index(local)
+        if clamped >= 0 && clamped.to_u64() < ctx.states.len() {
+            ctx.states[clamped.to_u64()].active = true
+        }
+    }
+    let i: i32 = 1
+    while i < ctx.max_players {
+        if i == local {
+            ctx.players_indices.push(i)
+        } else {
+            ctx.empty_indices.push(i)
+        }
+        i += 1
+    }
+}
+
+/// Shift flags and rebuild the index lists from slot activity.
+pub fn PlayerSyncContext.end_update_players_cycle(mut ctx: PlayerSyncContext) {
+    let i: i32 = 1
+    while i < ctx.max_players {
+        let slot = i.to_u64()
+        if slot < ctx.flags.len() {
+            ctx.flags[slot] = (ctx.flags[slot] >> 1) & 0xff
+        }
+        i += 1
+    }
+    ctx.players_indices.clear()
+    ctx.empty_indices.clear()
+    ctx.active_indices.clear()
+    let j: i32 = 1
+    while j < ctx.max_players {
+        let slot = j.to_u64()
+        let active = slot < ctx.states.len() && ctx.states[slot].active
+        if active {
+            ctx.players_indices.push(j)
+            ctx.active_indices.push(j)
+        } else {
+            ctx.empty_indices.push(j)
+        }
+        j += 1
+    }
+}

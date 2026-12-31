@@ -1,0 +1,274 @@
+// Port of render/render/instance.ts: instance-scene loading, whole-scene
+// rebuilds, and the geometry-only shortcut for loc changes inside an
+// instance. The TS `await setTimeout(0)` defer and the worker
+// `queueLoad` await become host.Timer / host.Jobs completions: the shell
+// routes timer kind TIMER_INSTANCE_SCENE_BUILD to
+// instance_scene_build_timer_fired, and a finished instance build job to
+// instance_build_done (build number recovered from the pending map).
+
+namespace render
+
+/// host.Timer kind for the defer load_instance_scene uses before building.
+pub const TIMER_INSTANCE_SCENE_BUILD: i32 = 3001
+/// host.Timer kind for the 100 ms instance loc-rebuild debounce.
+pub const TIMER_INSTANCE_LOC_REBUILD: i32 = 3002
+
+/// One in-flight instance build, keyed by job id in the renderer's
+/// `instance_pending_builds` map (field owned by 3.renderer).
+pub struct InstanceBuildPending {
+    pub build: i32
+    pub template_chunks: Vec<Vec<Vec<i32>>>
+    pub region_x: i32
+    pub region_y: i32
+    pub player_map_x: i32
+    pub player_map_y: i32
+    pub extra_loc_count: i32
+}
+
+/// TS loadInstanceScene.
+pub fn WebGLOsrsRenderer.load_instance_scene(mut r: render.WebGLOsrsRenderer, mut app: game.App, template_chunks: Vec<Vec<Vec<i32>>>, region_x: i32, region_y: i32) needs { host.Log, host.Timer } {
+    match app.loaded_cache.clone() {
+        .Some(_) => {},
+        .None => return,
+    }
+
+    // The server replays its spawned locs after every rebuild.
+    r.added_locs.clear()
+    r.loc_overrides.clear()
+    r.loc_spawns.clear()
+
+    // Suppress normal map streaming while the instance is active.
+    r.instance_active = true
+    // The workers are needed for the instance now.
+    r.early_scene.clear()
+    r.instance_template_chunks = .Some(template_chunks.clone())
+    r.instance_region_x = region_x
+    r.instance_region_y = region_y
+
+    // regionX/Y are chunk coordinates from the REBUILD_REGION packet.
+    // The player tile = regionX*8, regionY*8. Map square = tile / 64.
+    let player_map_x = (region_x * 8) / rs.scene.MAP_SQUARE_SIZE
+    let player_map_y = (region_y * 8) / rs.scene.MAP_SQUARE_SIZE
+
+    host.Log.line("[render.WebGLOsrsRenderer] Loading instance scene at map (${player_map_x}, ${player_map_y}) from region (${region_x}, ${region_y})...")
+
+    // The current scene stays drawn while the new one builds; it is swapped out in the
+    // same frame the new one is loaded (replaceSceneWithInstance), so nothing flashes.
+    // LOC_ADD_CHANGE packets arrive right after REBUILD_REGION in the same batch: start
+    // once they are in, so the scene is built once, with them.
+    let _ = host.Timer.set_timeout(TIMER_INSTANCE_SCENE_BUILD, 0)
+}
+
+/// The TIMER_INSTANCE_SCENE_BUILD completion: the TS post-await half of
+/// loadInstanceScene.
+pub fn WebGLOsrsRenderer.instance_scene_build_timer_fired(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Log, host.Timer, host.Jobs } {
+    let .Some(template_chunks) = r.instance_template_chunks.clone() else { return }
+    if !r.instance_active {
+        return
+    }
+    if r.instance_loc_rebuild_timer != 0 {
+        host.Timer.clear_timeout(r.instance_loc_rebuild_timer)
+        r.instance_loc_rebuild_timer = 0
+    }
+    let region_x = r.instance_region_x
+    let region_y = r.instance_region_y
+    let player_map_x = (region_x * 8) / rs.scene.MAP_SQUARE_SIZE
+    let player_map_y = (region_y * 8) / rs.scene.MAP_SQUARE_SIZE
+    r.do_instance_scene_build(mut app, template_chunks, region_x, region_y, player_map_x, player_map_y)
+}
+
+/// TS doInstanceSceneBuild (the synchronous half: post the worker job).
+pub fn WebGLOsrsRenderer.do_instance_scene_build(mut r: render.WebGLOsrsRenderer, mut app: game.App, template_chunks: Vec<Vec<Vec<i32>>>, region_x: i32, region_y: i32, player_map_x: i32, player_map_y: i32) needs { host.Log, host.Jobs } {
+    // A build is applied unless a newer one already was, or the instance it was built for
+    // is gone. Waiting for the latest instead starved the scene: a loc change every tick
+    // (Tempoross' cannons, crates and fires) started a newer build before each one finished,
+    // so none was drawn until the changes stopped.
+    r.instance_build_seq += 1
+    let build = r.instance_build_seq
+    let extra_locs = r.get_instance_extra_locs(player_map_x, player_map_y)
+    let extra_loc_count: i32 = extra_locs.len().to_i32()
+
+    let input = render.loader.SdMapLoaderInput {
+        map_x: player_map_x,
+        map_y: player_map_y,
+        // Plugins (real weather / HD materials / roof cutaway) are dropped:
+        // those input fields no longer exist; the loader reads their off values.
+        max_level: clamp_level(r.max_level),
+        load_npcs: r.load_npcs,
+        smooth_terrain: r.smooth_terrain,
+        minimize_draw_calls: !r.has_multi_draw,
+        loaded_texture_ids: r.loaded_texture_ids.clone(),
+        instance: .Some(render.loader.InstanceInput { template_chunks: template_chunks.clone(), region_x, region_y }),
+        loc_overrides: r.loc_overrides.clone(),
+        loc_spawns: r.loc_spawns.clone(),
+        terrain_overrides: r.terrain_overrides.clone(),
+        map_region_replacements: r.map_region_replacements.clone(),
+        extra_locs,
+    }
+
+    match move app.worker_pool {
+        .Some(pool) => {
+            let pool = pool
+            let job = pool.queue_load(input)
+            app.worker_pool = .Some(move pool)
+            r.instance_builds_in_flight += 1
+            r.instance_pending_builds.insert(job, InstanceBuildPending {
+                build,
+                template_chunks: template_chunks.clone(),
+                region_x,
+                region_y,
+                player_map_x,
+                player_map_y,
+                extra_loc_count,
+            })
+        },
+        .None => {
+            app.worker_pool = .None
+            host.Log.line("[render.WebGLOsrsRenderer] Instance scene load returned no data")
+        },
+    }
+}
+
+/// The worker-job completion for doInstanceSceneBuild (the TS post-await half).
+pub fn WebGLOsrsRenderer.instance_build_done(mut r: render.WebGLOsrsRenderer, mut app: game.App, job: i32, map_data: Option<render.loader.SdMapData>) needs { gl.Gl, host.Log } {
+    let .Some(pending) = r.instance_pending_builds.get_cloned(job) else { return }
+    r.instance_pending_builds.remove(job)
+    r.instance_builds_in_flight -= 1
+
+    let chunks_current: bool = match r.instance_template_chunks.clone() {
+        .Some(chunks) => chunks == pending.template_chunks,
+        .None => false,
+    }
+    if pending.build <= r.instance_applied_build || !r.instance_active || !chunks_current || r.instance_region_x != pending.region_x || r.instance_region_y != pending.region_y {
+        return
+    }
+
+    match map_data {
+        .Some(data) => {
+            host.Log.line("[render.WebGLOsrsRenderer] Instance scene loaded: vertices=${data.terrain.vertices.len} indices=${data.terrain.indices.len} mapX=${data.map_x} mapY=${data.map_y} border=${data.border_size} extraLocs=${pending.extra_loc_count}")
+            // Clear any in-flight normal map loads that arrived during the async instance build
+            render.WebGLMapSquare.cancel_prepared_loads(mut r.pending_geometry)
+            r.maps_to_load.clear()
+            r.pending_stream_maps_by_generation.clear()
+            // Bypass grid/generation checks — instance scenes are always valid
+            r.pending_instance_scene = .Some(data.clone())
+            r.instance_applied_build = pending.build
+            r.maps_to_load.push_back(data.clone())
+            // Register the map in MapManager so it isn't pruned
+            let _ = r.map_manager.loading_map_ids.insert(rs.map.get_map_square_id(pending.player_map_x, pending.player_map_y))
+        },
+        .None => {
+            host.Log.line("[render.WebGLOsrsRenderer] Instance scene load returned no data")
+        },
+    }
+}
+
+fn clamp_level(max_level: i32) -> i32 {
+    let clamped = if max_level < 0 { 0 } else if max_level > rs.scene.MAX_LEVELS - 1 { rs.scene.MAX_LEVELS - 1 } else { max_level }
+    clamped
+}
+
+/// TS replaceSceneWithInstance.
+pub fn WebGLOsrsRenderer.replace_scene_with_instance(mut r: render.WebGLOsrsRenderer, mut app: game.App, map_data: render.loader.SdMapData) needs { host.Log, host.Timer, gl.Gl } {
+    r.pending_instance_scene = .None
+    app.clear_minimap_image_urls()
+    // The scene's loc animations go on in the new one (LocAnimated.carryOver), as a square
+    // rebuilt in place keeps them: a held animation (a collapsed floor) would replay otherwise.
+    let carried: Vec<render.loc.LocAnimated> = []
+    for square in r.map_manager.map_squares.values() {
+        for animated in square.locs_animated.view_of() {
+            carried.push(animated.clone())
+        }
+    }
+    r.carried_loc_animations = .Some(carried)
+    r.clear_maps()
+    r.map_manager.loading_map_ids.insert(rs.map.get_map_square_id(map_data.map_x, map_data.map_y))
+    // Its NPCs belong to this one square now, wherever in the scene they stand.
+    r.instance_scene_map = .Some(render.InstanceSceneMap { map_x: map_data.map_x, map_y: map_data.map_y })
+    app.rehome_npcs(.Some(rs.map.get_map_square_id(map_data.map_x, map_data.map_y)))
+}
+
+/// TS getInstanceExtraLocs.
+pub fn WebGLOsrsRenderer.get_instance_extra_locs(r: render.WebGLOsrsRenderer, player_map_x: i32, player_map_y: i32) -> Vec<render.loader.SdMapExtraLoc> {
+    let locs: Vec<render.loader.SdMapExtraLoc> = []
+    if r.added_locs.is_empty() {
+        return locs
+    }
+
+    // Instance scene is built as a single map square at (playerMapX, playerMapY).
+    // Collect all addedLocs — the scene builder will filter by bounds.
+    for loc in r.added_locs.values() {
+        locs.push(render.loader.SdMapExtraLoc {
+            id: loc.loc_id,
+            x: loc.x,
+            y: loc.y,
+            level: loc.level,
+            shape: loc.shape,
+            rotation: loc.rotation,
+        })
+    }
+    locs
+}
+
+/// TS scheduleInstanceLocRebuild (100 ms debounce via host.Timer).
+pub fn WebGLOsrsRenderer.schedule_instance_loc_rebuild(mut r: render.WebGLOsrsRenderer) needs { host.Timer } {
+    if r.instance_loc_rebuild_timer != 0 {
+        host.Timer.clear_timeout(r.instance_loc_rebuild_timer)
+    }
+    r.instance_loc_rebuild_timer = host.Timer.set_timeout(TIMER_INSTANCE_LOC_REBUILD, 100)
+}
+
+/// The TIMER_INSTANCE_LOC_REBUILD completion.
+pub fn WebGLOsrsRenderer.instance_loc_rebuild_timer_fired(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Log, host.Jobs } {
+    r.instance_loc_rebuild_timer = 0
+    let .Some(template_chunks) = r.instance_template_chunks.clone() else { return }
+    if !r.instance_active {
+        return
+    }
+    let player_map_x = (r.instance_region_x * 8) / rs.scene.MAP_SQUARE_SIZE
+    let player_map_y = (r.instance_region_y * 8) / rs.scene.MAP_SQUARE_SIZE
+    host.Log.line("[render.WebGLOsrsRenderer] Rebuilding instance scene with ${r.added_locs.len()} extra locs")
+    r.do_instance_scene_build(mut app, template_chunks, r.instance_region_x, r.instance_region_y, player_map_x, player_map_y)
+}
+
+/// TS scheduleInstanceLocUpdate.
+pub fn WebGLOsrsRenderer.schedule_instance_loc_update(mut r: render.WebGLOsrsRenderer, mut app: game.App, group: render.LocGeometryGroup) needs { host.Log, host.Timer, host.Jobs, host.Dom, host.Clock, gl.Gl } {
+    let scene = r.instance_scene_map.clone()
+    let rebuild_scene: bool = match group {
+        .Full => true,
+        _ => match scene {
+            .None => true,
+            .Some(scene_map) => {
+                match r.map_manager.get_map(scene_map.map_x, scene_map.map_y) {
+                    .None => true,
+                    .Some(_) => r.instance_loc_rebuild_timer != 0 || r.pending_instance_scene.is_some() || r.instance_builds_in_flight > 0,
+                }
+            },
+        },
+    }
+    if rebuild_scene {
+        r.schedule_instance_loc_rebuild()
+        return
+    }
+    let .Some(scene_map) = scene else { return }
+    r.schedule_loc_geometry_update(mut app, scene_map.map_x, scene_map.map_y, group)
+}
+
+/// TS clearInstance.
+pub fn WebGLOsrsRenderer.clear_instance(mut r: render.WebGLOsrsRenderer, mut app: game.App) needs { host.Log, host.Timer, gl.Gl } {
+    r.instance_active = false
+    r.pending_instance_scene = .None
+    r.instance_scene_map = .None
+    app.clear_minimap_image_urls()
+    r.instance_template_chunks = .None
+    if r.instance_loc_rebuild_timer != 0 {
+        host.Timer.clear_timeout(r.instance_loc_rebuild_timer)
+        r.instance_loc_rebuild_timer = 0
+    }
+    r.added_locs.clear()
+    r.loc_overrides.clear()
+    r.loc_spawns.clear()
+    r.clear_maps()
+    app.rehome_npcs(.None)
+    host.Log.line("[render.WebGLOsrsRenderer] Instance cleared, normal map streaming resumed")
+}

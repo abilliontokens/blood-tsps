@@ -1,0 +1,176 @@
+namespace game
+
+/// Hold a screen wake lock while the handheld client is visible, matching
+/// the official mobile client (`ScreenWakeLock.ts`): Android keeps the
+/// display awake for the whole resumed activity and lets it dim once the
+/// game leaves the foreground. The browser equivalent is a wake lock held
+/// while this page is visible on a handheld device, released when hidden,
+/// frozen, or left.
+///
+/// The TS hook managed promises and DOM listeners; here the shell routes
+/// page events (visibilitychange, pagehide/pageshow, freeze/resume, and
+/// pointer/touch/key gestures) and wake-lock settlements into these methods,
+/// and `host.WakeLock` performs the requests. One instance lives in game.App.
+pub struct ScreenWakeLock {
+    /// Installed (a second install is a no-op, as in the original).
+    pub installed: bool = false
+    /// Still wants the lock (false after dispose).
+    pub wanting: bool = false
+    /// A lock is currently held.
+    pub held: bool = false
+    /// Serial of the newest drop; settlements from older serials are stale.
+    pub request_serial: i32 = 0
+    /// Serial of the in-flight request, -1 when none.
+    pub pending_serial: i32 = -1
+    /// The page left and came back before the request settled: ask again.
+    pub retry_after_pending: bool = false
+    /// A gesture retry is armed (next tap/key retries a failed request).
+    pub gesture_armed: bool = false
+    /// Our own release is in flight (its release event must not reacquire).
+    pub releasing: bool = false
+    next_req: i32 = 1
+}
+
+pub fn ScreenWakeLock.new() -> ScreenWakeLock {
+    ScreenWakeLock {}
+}
+
+/// Whether a lock should be acquired now (wanting, visible, not held).
+fn wake_should_acquire(lock: ScreenWakeLock, page_visible: bool) -> bool {
+    lock.wanting && page_visible && !lock.held
+}
+
+fn wake_acquire(mut lock: ScreenWakeLock, page_visible: bool) -> bool needs { host.WakeLock } {
+    if !wake_should_acquire(lock, page_visible) {
+        return false
+    }
+    if lock.pending_serial >= 0 {
+        // The page left and came back before this request settled. Its
+        // result will be discarded, so ask again once it settles.
+        if lock.pending_serial != lock.request_serial {
+            lock.retry_after_pending = true
+        }
+        return true
+    }
+    lock.pending_serial = lock.request_serial
+    let req = lock.next_req
+    lock.next_req += 1
+    host.WakeLock.request(req)
+    true
+}
+
+fn wake_release_held(mut lock: ScreenWakeLock) needs { host.WakeLock } {
+    if !lock.held {
+        return
+    }
+    lock.held = false
+    lock.releasing = true
+    host.WakeLock.release()
+    lock.releasing = false
+}
+
+fn wake_drop(mut lock: ScreenWakeLock) needs { host.WakeLock } {
+    lock.request_serial += 1
+    lock.retry_after_pending = false
+    wake_release_held(mut lock)
+}
+
+fn wake_sync(mut lock: ScreenWakeLock, page_visible: bool) needs { host.WakeLock } {
+    if wake_should_acquire(lock, page_visible) {
+        let _ = wake_acquire(mut lock, page_visible)
+        return
+    }
+    if !page_visible {
+        wake_drop(mut lock)
+    }
+}
+
+/// Install the wake lock: acquire now if the page is visible. Returns false
+/// (and does nothing) when disabled, unsupported, or already installed.
+pub fn ScreenWakeLock.install(mut lock: ScreenWakeLock, enabled: bool, page_visible: bool) -> bool needs { host.WakeLock } {
+    if !enabled || lock.installed || !host.WakeLock.supported() {
+        return false
+    }
+    lock.installed = true
+    lock.wanting = true
+    wake_sync(mut lock, page_visible)
+    true
+}
+
+/// Remove the wake lock: stop wanting it and release any held lock.
+pub fn ScreenWakeLock.dispose(mut lock: ScreenWakeLock) needs { host.WakeLock } {
+    lock.wanting = false
+    lock.request_serial += 1
+    lock.retry_after_pending = false
+    wake_release_held(mut lock)
+    lock.installed = false
+}
+
+/// visibilitychange.
+pub fn ScreenWakeLock.on_visibility_change(mut lock: ScreenWakeLock, page_visible: bool) needs { host.WakeLock } {
+    wake_sync(mut lock, page_visible)
+}
+
+/// pagehide / freeze: drop the lock.
+pub fn ScreenWakeLock.on_page_hide(mut lock: ScreenWakeLock) needs { host.WakeLock } {
+    wake_drop(mut lock)
+}
+
+/// pageshow / resume: reacquire if visible.
+pub fn ScreenWakeLock.on_page_show(mut lock: ScreenWakeLock, page_visible: bool) needs { host.WakeLock } {
+    wake_sync(mut lock, page_visible)
+}
+
+/// A pointer/touch/key gesture: retries a failed request once (the original
+/// arms a one-shot listener after a rejection).
+pub fn ScreenWakeLock.on_gesture(mut lock: ScreenWakeLock, page_visible: bool) needs { host.WakeLock } {
+    if !lock.gesture_armed {
+        return
+    }
+    lock.gesture_armed = false
+    if wake_should_acquire(lock, page_visible) {
+        let _ = wake_acquire(mut lock, page_visible)
+    }
+}
+
+/// A wake-lock request settled. `ok` true means the page granted a lock
+/// (which it then holds); a stale or unwanted grant is released at once.
+/// A rejection arms the gesture retry, as the original does.
+pub fn ScreenWakeLock.wake_lock_settled(mut lock: ScreenWakeLock, serial: i32, ok: bool, page_visible: bool) needs { host.WakeLock } {
+    let was_pending = lock.pending_serial == serial
+    if was_pending {
+        lock.pending_serial = -1
+    }
+    if ok {
+        if serial != lock.request_serial || !lock.wanting || !page_visible || lock.held {
+            // The page can no longer use this lock: hand it straight back.
+            lock.releasing = true
+            host.WakeLock.release()
+            lock.releasing = false
+        } else {
+            lock.held = true
+        }
+    } else if was_pending && !lock.retry_after_pending && lock.wanting && page_visible {
+        // Some browsers require a user gesture; retry on the next tap.
+        lock.gesture_armed = true
+    }
+    if lock.retry_after_pending {
+        lock.retry_after_pending = false
+        if wake_should_acquire(lock, page_visible) {
+            let _ = wake_acquire(mut lock, page_visible)
+        }
+    }
+}
+
+/// The platform released the held lock (its `release` event).
+pub fn ScreenWakeLock.wake_lock_released(mut lock: ScreenWakeLock, page_visible: bool) needs { host.WakeLock } {
+    if !lock.held {
+        return
+    }
+    lock.held = false
+    // Reacquire only when the platform dropped a lock we still want; our own
+    // release, a hidden page, or pagehide must stay released.
+    if !lock.releasing && lock.wanting && page_visible {
+        let _ = wake_acquire(mut lock, page_visible)
+    }
+}

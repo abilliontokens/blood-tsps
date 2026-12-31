@@ -1,0 +1,2227 @@
+namespace game.worker
+
+/// Worker job kinds. 1 is the stage-0 checksum (`game.JOB_CHECKSUM`),
+/// answered by the shell itself; the rest dispatch here.
+pub const JOB_SQUARE: i32 = 2
+pub const JOB_MINIMAP: i32 = 3
+pub const JOB_WORLD_MAP_TILE: i32 = 4
+pub const JOB_NPC_POSE: i32 = 5
+pub const JOB_NPC_GEOMETRY: i32 = 6
+pub const JOB_TEXTURE: i32 = 7
+pub const JOB_PRELOAD_TEXTURES: i32 = 8
+pub const JOB_INIT_CACHE: i32 = 9
+pub const JOB_SET_VARS: i32 = 10
+pub const JOB_SET_NPC_INSTANCES: i32 = 11
+pub const JOB_SET_CUSTOM_CONTENT: i32 = 12
+pub const JOB_SET_PALETTE: i32 = 13
+pub const JOB_CANCEL_WORLD_MAP: i32 = 14
+pub const JOB_CANCEL_LOAD: i32 = 15
+pub const JOB_SET_PERFORMANCE: i32 = 16
+
+/// Job posting priorities (the host pool queues by them; the Blood pool
+/// also orders its own queue square-first).
+pub const JOB_PRIORITY_BACKGROUND: i32 = 0
+pub const JOB_PRIORITY_POSE: i32 = 5
+pub const JOB_PRIORITY_SQUARE: i32 = 10
+
+/// The outcome of one job attempt. `Missing`/`Incomplete` are the sparse
+/// retry signals: the shell stashes the job and reruns it when the page
+/// reports a group arrived.
+pub enum JobOutcome {
+    Done(WorkerResult),
+    Missing(i32, i32),
+    Incomplete,
+    Failed(str),
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct FailureHead {
+    pub message: str,
+}
+
+pub fn failure_result(message: str) -> WorkerResult {
+    let header: Vec<u8> = []
+    bind.Pack.pack(FailureHead { message: message.clone() }, mut header.items)
+    WorkerResult { header, sections: [] }
+}
+
+pub fn empty_result() -> WorkerResult {
+    WorkerResult { header: [], sections: [] }
+}
+
+/// `JOB_INIT_CACHE` payload: primitive cache identity, XTEA keys,
+/// instances and archived definition bundles.
+pub struct InitCachePayload {
+    pub cache_name: str,
+    pub cache_game: str,
+    pub cache_environment: str,
+    pub cache_revision: i32,
+    pub cache_timestamp: str,
+    pub cache_size: i64,
+    pub xteas: Vec<Vec<i32>>,
+    pub npc_instances: Vec<render.npc.NpcInstance>,
+    pub archives: Vec<rs.config.ArchivedDefinitionBundle>,
+    pub raster_supported: bool,
+}
+
+// Manual Pack: `ArchivedDefinitionBundle` (rs.config) has no Pack derive
+// (its kind enums and cache target are plain data), so each bundle is
+// encoded field by field below. `CacheInfo` and `GameType` do derive
+// Pack and go through the derived codecs.
+impl bind.Pack for InitCachePayload {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x.cache_name, mut out)
+        bind.Pack.pack(x.cache_game, mut out)
+        bind.Pack.pack(x.cache_environment, mut out)
+        bind.Pack.pack(x.cache_revision, mut out)
+        bind.Pack.pack(x.cache_timestamp, mut out)
+        bind.Pack.pack(x.cache_size, mut out)
+        bind.Pack.pack(x.xteas, mut out)
+        bind.Pack.pack(x.npc_instances, mut out)
+        bind.Pack.pack(x.archives.len(), mut out)
+        for bundle in x.archives.view_of() {
+            pack_archived_bundle(bundle.clone(), mut out)
+        }
+        bind.Pack.pack(x.raster_supported, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> InitCachePayload fails { std.Malformed } {
+        bind.enter(mut r)?
+        defer bind.leave(mut r)
+        let cache_name: str = bind.Pack.unpack(bytes, mut r)?
+        let cache_game: str = bind.Pack.unpack(bytes, mut r)?
+        let cache_environment: str = bind.Pack.unpack(bytes, mut r)?
+        let cache_revision: i32 = bind.Pack.unpack(bytes, mut r)?
+        let cache_timestamp: str = bind.Pack.unpack(bytes, mut r)?
+        let cache_size: i64 = bind.Pack.unpack(bytes, mut r)?
+        let xteas: Vec<Vec<i32>> = bind.Pack.unpack(bytes, mut r)?
+        let npc_instances: Vec<render.npc.NpcInstance> = bind.Pack.unpack(bytes, mut r)?
+        let archive_count: u64 = bind.Pack.unpack(bytes, mut r)?
+        let archives: Vec<rs.config.ArchivedDefinitionBundle> = []
+        let i: u64 = 0
+        while i < archive_count {
+            archives.push(unpack_archived_bundle(bytes, mut r)?)
+            i += 1
+        }
+        let raster_supported: bool = bind.Pack.unpack(bytes, mut r)?
+        InitCachePayload { cache_name, cache_game, cache_environment, cache_revision, cache_timestamp, cache_size, xteas, npc_instances, archives, raster_supported }
+    }
+}
+
+priv fn pack_archived_bundle(bundle: rs.config.ArchivedDefinitionBundle, mut out: buf<u8>) {
+    bind.Pack.pack(bundle.id, mut out)
+    bind.Pack.pack(bundle.target.name, mut out)
+    bind.Pack.pack(bundle.target.game, mut out)
+    bind.Pack.pack(bundle.target.revision, mut out)
+    bind.Pack.pack(bundle.source_cache, mut out)
+    bind.Pack.pack(bundle.definitions.len(), mut out)
+    for row in bundle.definitions.view_of() {
+        bind.Pack.pack(archived_definition_kind_tag(row.kind), mut out)
+        bind.Pack.pack(row.symbol.clone(), mut out)
+        bind.Pack.pack(row.source_id, mut out)
+        bind.Pack.pack(row.id, mut out)
+        bind.Pack.pack(row.data.clone(), mut out)
+        bind.Pack.pack(row.crc, mut out)
+        bind.Pack.pack(row.expected_current_crc, mut out)
+    }
+    bind.Pack.pack(bundle.files.len(), mut out)
+    for row in bundle.files.view_of() {
+        bind.Pack.pack(archived_file_kind_tag(row.kind), mut out)
+        bind.Pack.pack(row.id, mut out)
+        bind.Pack.pack(row.symbol.clone(), mut out)
+        bind.Pack.pack(row.data.clone(), mut out)
+        bind.Pack.pack(row.crc, mut out)
+        bind.Pack.pack(row.expected_current_crc, mut out)
+    }
+    bind.Pack.pack(bundle.natives.len(), mut out)
+    for row in bundle.natives.view_of() {
+        bind.Pack.pack(archived_definition_kind_tag(row.kind), mut out)
+        bind.Pack.pack(row.id, mut out)
+        bind.Pack.pack(row.crc, mut out)
+    }
+}
+
+priv fn unpack_archived_bundle(bytes: [u8], mut r: bind.Reader) -> rs.config.ArchivedDefinitionBundle fails { std.Malformed } {
+    let id: str = bind.Pack.unpack(bytes, mut r)?
+    let target_name: str = bind.Pack.unpack(bytes, mut r)?
+    let target_game: rs.cache.GameType = bind.Pack.unpack(bytes, mut r)?
+    let target_revision: i32 = bind.Pack.unpack(bytes, mut r)?
+    let source_cache: rs.cache.CacheInfo = bind.Pack.unpack(bytes, mut r)?
+    let definition_count: u64 = bind.Pack.unpack(bytes, mut r)?
+    let definitions: Vec<rs.config.ArchivedDefinitionRow> = []
+    let i: u64 = 0
+    while i < definition_count {
+        let kind_tag: u64 = bind.Pack.unpack(bytes, mut r)?
+        let symbol: str = bind.Pack.unpack(bytes, mut r)?
+        let source_id: i32 = bind.Pack.unpack(bytes, mut r)?
+        let row_id: i32 = bind.Pack.unpack(bytes, mut r)?
+        let data: Vec<u8> = bind.Pack.unpack(bytes, mut r)?
+        let crc: i32 = bind.Pack.unpack(bytes, mut r)?
+        let expected_current_crc: Option<i32> = bind.Pack.unpack(bytes, mut r)?
+        definitions.push(rs.config.ArchivedDefinitionRow { kind: archived_definition_kind(kind_tag, r.at)?, symbol, source_id, id: row_id, data, crc, expected_current_crc })
+        i += 1
+    }
+    let file_count: u64 = bind.Pack.unpack(bytes, mut r)?
+    let files: Vec<rs.config.ArchivedFileRow> = []
+    let j: u64 = 0
+    while j < file_count {
+        let kind_tag: u64 = bind.Pack.unpack(bytes, mut r)?
+        let row_id: i32 = bind.Pack.unpack(bytes, mut r)?
+        let symbol: Option<str> = bind.Pack.unpack(bytes, mut r)?
+        let data: Vec<u8> = bind.Pack.unpack(bytes, mut r)?
+        let crc: i32 = bind.Pack.unpack(bytes, mut r)?
+        let expected_current_crc: Option<i32> = bind.Pack.unpack(bytes, mut r)?
+        files.push(rs.config.ArchivedFileRow { kind: archived_file_kind(kind_tag, r.at)?, id: row_id, symbol, data, crc, expected_current_crc })
+        j += 1
+    }
+    let native_count: u64 = bind.Pack.unpack(bytes, mut r)?
+    let natives: Vec<rs.config.ArchivedNativeRow> = []
+    let k: u64 = 0
+    while k < native_count {
+        let kind_tag: u64 = bind.Pack.unpack(bytes, mut r)?
+        let row_id: i32 = bind.Pack.unpack(bytes, mut r)?
+        let crc: i32 = bind.Pack.unpack(bytes, mut r)?
+        natives.push(rs.config.ArchivedNativeRow { kind: archived_definition_kind(kind_tag, r.at)?, id: row_id, crc })
+        k += 1
+    }
+    rs.config.ArchivedDefinitionBundle {
+        id,
+        target: rs.config.ArchivedCacheTarget { name: target_name, game: target_game, revision: target_revision },
+        source_cache,
+        definitions,
+        files,
+        natives,
+    }
+}
+
+priv fn archived_definition_kind_tag(kind: rs.config.ArchivedDefinitionKind) -> u64 {
+    match kind {
+        .Npc => 0u64,
+        .Loc => 1u64,
+        .Obj => 2u64,
+        .Seq => 3u64,
+    }
+}
+
+priv fn archived_definition_kind(tag: u64, at: u64) -> rs.config.ArchivedDefinitionKind fails { std.Malformed } {
+    match tag {
+        0u64 => .Npc,
+        1u64 => .Loc,
+        2u64 => .Obj,
+        3u64 => .Seq,
+        _ => fail std.Malformed { at },
+    }
+}
+
+priv fn archived_file_kind_tag(kind: rs.config.ArchivedFileKind) -> u64 {
+    match kind {
+        .Model => 0u64,
+        .Varbit => 1u64,
+        .Enum => 2u64,
+        .Dbrow => 3u64,
+        .Script => 4u64,
+    }
+}
+
+priv fn archived_file_kind(tag: u64, at: u64) -> rs.config.ArchivedFileKind fails { std.Malformed } {
+    match tag {
+        0u64 => .Model,
+        1u64 => .Varbit,
+        2u64 => .Enum,
+        3u64 => .Dbrow,
+        4u64 => .Script,
+        _ => fail std.Malformed { at },
+    }
+}
+
+@derive(bind.Pack)
+pub struct SquareJobPayload {
+    pub request_id: i32,
+    pub input: render.loader.SdMapLoaderInput,
+}
+
+@derive(bind.Pack)
+pub struct MinimapJobPayload {
+    pub request_id: i32,
+    pub input: render.loader.SdMapLoaderInput,
+    pub level: i32,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct NpcGeometryJobPayload {
+    pub map_x: i32,
+    pub map_y: i32,
+    pub max_level: i32,
+    pub loaded_texture_ids: Vec<i32>,
+    pub render_base_tile: Option<(i32, i32)>,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct TextureJobPayload {
+    pub id: i32,
+    pub size: i32,
+    pub flip_h: bool,
+    pub brightness: f64,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct PreloadTexturesPayload {
+    pub ids: Vec<i32>,
+    pub size: i32,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct SetVarsPayload {
+    pub values: Vec<i32>,
+}
+
+@derive(bind.Pack)
+pub struct SetNpcInstancesPayload {
+    pub instances: Vec<render.npc.NpcInstance>,
+}
+
+/// One custom-content dataset: its key plus its rows packed as bytes by
+/// the sender (`bind.Pack` of the row type that dataset carries).
+@derive(bind.Pack, Eq, Show)
+pub struct CustomDatasetEntry {
+    pub key: str,
+    pub rows: Vec<u8>,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct CustomContentPayload {
+    pub gamemode_id: str,
+    pub datasets: Vec<CustomDatasetEntry>,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct SetPalettePayload {
+    pub gamma: f64,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct CancelWorldMapPayload {
+    pub epoch: i32,
+    pub clear_cache: bool,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct CancelLoadPayload {
+    pub request_id: i32,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct SetPerformancePayload {
+    pub map_square_cache_limit: i32,
+    pub scene_chunk_max_squares: i32,
+    pub scene_chunk_max_bytes: i32,
+    pub deferred_save_bytes: i64,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct TextureHead {
+    pub pixels: Section,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct PreloadEntry {
+    pub id: i32,
+    pub pixels: Section,
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct PreloadTexturesHead {
+    pub entries: Vec<PreloadEntry>,
+}
+
+pub struct NpcPoseHead {
+    pub status: i32,
+    pub key: str,
+    pub npc_type_id: i32,
+    pub seq_id: i32,
+    pub frame_id: i32,
+    pub overlay_seq_id: Option<i32>,
+    pub overlay_frame_id: Option<i32>,
+    pub opaque_vertices: Section,
+    pub opaque_indices: Section,
+    pub alpha_vertices: Section,
+    pub alpha_indices: Section,
+    pub approx_bytes: i32,
+    pub bounds: Option<render.ActorBounds>,
+    pub snow_contact: Option<render.npc.NpcGroundContact>,
+}
+
+// Manual Pack: `ActorBounds` (render) has no Pack/Eq/Show derives, so the
+// bounds ride as three f64s behind an Option tag. Eq/Show are dropped
+// with the derive (nothing compares heads).
+impl bind.Pack for NpcPoseHead {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x.status, mut out)
+        bind.Pack.pack(x.key, mut out)
+        bind.Pack.pack(x.npc_type_id, mut out)
+        bind.Pack.pack(x.seq_id, mut out)
+        bind.Pack.pack(x.frame_id, mut out)
+        bind.Pack.pack(x.overlay_seq_id, mut out)
+        bind.Pack.pack(x.overlay_frame_id, mut out)
+        bind.Pack.pack(x.opaque_vertices, mut out)
+        bind.Pack.pack(x.opaque_indices, mut out)
+        bind.Pack.pack(x.alpha_vertices, mut out)
+        bind.Pack.pack(x.alpha_indices, mut out)
+        bind.Pack.pack(x.approx_bytes, mut out)
+        match x.bounds.clone() {
+            .Some(b) => {
+                bind.Pack.pack(true, mut out)
+                bind.Pack.pack(b.radius, mut out)
+                bind.Pack.pack(b.min_y, mut out)
+                bind.Pack.pack(b.max_y, mut out)
+            }
+            .None => bind.Pack.pack(false, mut out),
+        }
+        bind.Pack.pack(x.snow_contact, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> NpcPoseHead fails { std.Malformed } {
+        bind.enter(mut r)?
+        defer bind.leave(mut r)
+        let status: i32 = bind.Pack.unpack(bytes, mut r)?
+        let key: str = bind.Pack.unpack(bytes, mut r)?
+        let npc_type_id: i32 = bind.Pack.unpack(bytes, mut r)?
+        let seq_id: i32 = bind.Pack.unpack(bytes, mut r)?
+        let frame_id: i32 = bind.Pack.unpack(bytes, mut r)?
+        let overlay_seq_id: Option<i32> = bind.Pack.unpack(bytes, mut r)?
+        let overlay_frame_id: Option<i32> = bind.Pack.unpack(bytes, mut r)?
+        let opaque_vertices: Section = bind.Pack.unpack(bytes, mut r)?
+        let opaque_indices: Section = bind.Pack.unpack(bytes, mut r)?
+        let alpha_vertices: Section = bind.Pack.unpack(bytes, mut r)?
+        let alpha_indices: Section = bind.Pack.unpack(bytes, mut r)?
+        let approx_bytes: i32 = bind.Pack.unpack(bytes, mut r)?
+        let has_bounds: bool = bind.Pack.unpack(bytes, mut r)?
+        let bounds: Option<render.ActorBounds> = if has_bounds {
+            let radius: f64 = bind.Pack.unpack(bytes, mut r)?
+            let min_y: f64 = bind.Pack.unpack(bytes, mut r)?
+            let max_y: f64 = bind.Pack.unpack(bytes, mut r)?
+            .Some(render.ActorBounds { radius, min_y, max_y })
+        } else { .None }
+        let snow_contact: Option<render.npc.NpcGroundContact> = bind.Pack.unpack(bytes, mut r)?
+        NpcPoseHead { status, key, npc_type_id, seq_id, frame_id, overlay_seq_id, overlay_frame_id, opaque_vertices, opaque_indices, alpha_vertices, alpha_indices, approx_bytes, bounds, snow_contact }
+    }
+}
+
+/// The worker's whole view of a cache: loaders, registries, palette and
+/// job bookkeeping (`WorkerState`). Flat loader fields as the original;
+/// the scene builder and map loader borrow them at call time.
+pub struct WorkerState {
+    pub cache_info: rs.cache.CacheInfo,
+    pub cache_system: rs.cache.CacheSystem,
+    pub cache_loader_factory: rs.cache.loader.CacheLoaderFactory,
+    pub loc_type_loader: rs.config.loctype.LocTypeLoader,
+    pub obj_type_loader: rs.config.objtype.ObjTypeLoader,
+    pub npc_type_loader: rs.config.npctype.NpcTypeLoader,
+    pub idk_type_loader: rs.config.idktype.IdkTypeLoader,
+    pub seq_type_loader: rs.config.seqtype.SeqTypeLoader,
+    pub bas_type_loader: rs.config.bastype.BasTypeLoader,
+    pub texture_loader: rs.texture.TextureLoader,
+    pub seq_frame_loader: rs.model.seq.SeqFrameLoader,
+    pub skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader>,
+    pub loc_model_loader: rs.config.loctype.LocModelLoader,
+    pub npc_model_loader: rs.config.npctype.NpcModelLoader,
+    pub player_model_loader: rs.config.player.PlayerModelLoader,
+    pub scene_builder: rs.scene.SceneBuilder,
+    pub var_manager: rs.config.vartype.VarManager,
+    pub minimap_image_renderer: rs.map.MinimapImageRenderer,
+    pub palette: rs.util.Palette,
+    pub custom_models: custom.items.CustomModelRegistry,
+    pub sampled_animations: custom.animations.SampledAnimationRegistry,
+    pub npc_model_overrides: custom.npcs.NpcModelOverrideRegistry,
+    pub custom_definitions: custom.definitions.CustomDefinitionStore,
+    pub definition_archives: custom.archives.ArchivedDefinitionStore,
+    pub sd_loader: render.loader.SdMapDataLoader,
+    pub npc_instances: Vec<render.npc.NpcInstance>,
+    pub scene_jobs: i32 = 0,
+    pub scene_passes: i32 = 0,
+    pub world_map_tiles: Option<game.worker.WorldMapTileJob>,
+    pub npc_poses: Option<NpcPoseJob>,
+    pub input_updates: WorkerInputUpdates,
+    pub square_saves: SquareSaves,
+    pub raster_supported: bool = true,
+    priv cancelled_builds: std.Set<i32>,
+}
+
+pub fn WorkerState.new(cache_info: rs.cache.CacheInfo, cache_system: rs.cache.CacheSystem, move cache_loader_factory: rs.cache.loader.CacheLoaderFactory, loc_type_loader: rs.config.loctype.LocTypeLoader, obj_type_loader: rs.config.objtype.ObjTypeLoader, npc_type_loader: rs.config.npctype.NpcTypeLoader, idk_type_loader: rs.config.idktype.IdkTypeLoader, seq_type_loader: rs.config.seqtype.SeqTypeLoader, bas_type_loader: rs.config.bastype.BasTypeLoader, texture_loader: rs.texture.TextureLoader, seq_frame_loader: rs.model.seq.SeqFrameLoader, skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader>, loc_model_loader: rs.config.loctype.LocModelLoader, npc_model_loader: rs.config.npctype.NpcModelLoader, player_model_loader: rs.config.player.PlayerModelLoader, scene_builder: rs.scene.SceneBuilder, var_manager: rs.config.vartype.VarManager, minimap_image_renderer: rs.map.MinimapImageRenderer, palette: rs.util.Palette, custom_models: custom.items.CustomModelRegistry, sampled_animations: custom.animations.SampledAnimationRegistry, npc_model_overrides: custom.npcs.NpcModelOverrideRegistry, custom_definitions: custom.definitions.CustomDefinitionStore, definition_archives: custom.archives.ArchivedDefinitionStore, sd_loader: render.loader.SdMapDataLoader, npc_instances: Vec<render.npc.NpcInstance>, raster_supported: bool) -> WorkerState {
+    WorkerState {
+        cache_info: cache_info.clone(),
+        cache_system: cache_system.clone(),
+        cache_loader_factory,
+        loc_type_loader: loc_type_loader.clone(),
+        obj_type_loader: obj_type_loader.clone(),
+        npc_type_loader: npc_type_loader.clone(),
+        idk_type_loader: idk_type_loader.clone(),
+        seq_type_loader: seq_type_loader.clone(),
+        bas_type_loader: bas_type_loader.clone(),
+        texture_loader: custom.items.clone_texture_loader(texture_loader),
+        seq_frame_loader: rs.model.seq.SeqFrameLoader.duplicate(seq_frame_loader),
+        skeletal_seq_loader: rs.model.skeletal.SkeletalSeqLoader.duplicate_opt(skeletal_seq_loader),
+        loc_model_loader: rs.config.loctype.LocModelLoader.duplicate(loc_model_loader),
+        npc_model_loader: npc_model_loader.duplicate(),
+        player_model_loader: rs.config.player.PlayerModelLoader.duplicate(player_model_loader),
+        scene_builder: rs.scene.SceneBuilder.duplicate(scene_builder),
+        var_manager: var_manager.duplicate(),
+        minimap_image_renderer: rs.map.MinimapImageRenderer.duplicate(minimap_image_renderer),
+        palette: palette.clone(),
+        custom_models: custom_models.share(),
+        sampled_animations: sampled_animations.share(),
+        npc_model_overrides: npc_model_overrides.share(),
+        custom_definitions: custom_definitions.share(),
+        definition_archives: definition_archives.share(),
+        sd_loader: sd_loader.clone(),
+        npc_instances: npc_instances.clone(),
+        world_map_tiles: .None,
+        npc_poses: .None,
+        input_updates: WorkerInputUpdates.new(),
+        square_saves: SquareSaves.new(),
+        raster_supported,
+        cancelled_builds: std.Set.new(),
+    }
+}
+
+/// Swallowed cache misses across every loader copy that counts them
+/// (model loaders return "no model" instead of failing). The sparse
+/// retry compares this around a build: a change means the build saw
+/// absent groups and must not be published complete.
+pub fn WorkerState.miss_count(s: WorkerState) -> i32 {
+    s.loc_model_loader.model_loader.miss_count
+        + s.npc_model_loader.model_loader.miss_count
+        + s.player_model_loader.model_loader.miss_count
+        + s.scene_builder.loc_model_loader.model_loader.miss_count
+}
+
+pub fn WorkerState.is_cancelled(mut s: WorkerState, request_id: i32) -> bool {
+    if s.cancelled_builds.contains(request_id) {
+        s.cancelled_builds.remove(request_id)
+        return true
+    }
+    false
+}
+
+pub fn WorkerState.cancel_build(mut s: WorkerState, request_id: i32) {
+    let _inserted: bool = s.cancelled_builds.insert(request_id)
+}
+
+/// Indexes every worker needs before its first load. RS2 content tables
+/// are dropped with the pre-OSRS loaders.
+pub fn required_index_ids(info: rs.cache.CacheInfo) -> Vec<i32> {
+    let ids: Vec<i32> = [
+        rs.cache.IDX_DAT2_CONFIGS,
+        rs.cache.IDX_DAT2_SPRITES,
+        rs.cache.IDX_DAT2_TEXTURES,
+        rs.cache.IDX_DAT2_MODELS,
+        rs.cache.IDX_DAT2_MAPS,
+        rs.cache.IDX_DAT2_ANIMATIONS,
+        rs.cache.IDX_DAT2_SKELETONS,
+    ]
+    if info.game == .Oldschool && info.revision >= 229 {
+        ids.push(rs.cache.IDX_OSRS_ANIM_KEY_FRAMES)
+    }
+    ids
+}
+
+/// The worker is its own thread with its own copy of the override
+/// registry: the synthetic ids the main thread minted ride on the
+/// instances and are re-registered before any square resolves them.
+pub fn register_instance_model_overrides(registry: custom.npcs.NpcModelOverrideRegistry, instances: [render.npc.NpcInstance]) {
+    for instance in instances {
+        match instance.model_override.clone() {
+            .Some(override_entry) => {
+                registry.register_npc_model_override_with_id(
+                    instance.type_id,
+                    override_entry.base_id,
+                    override_entry.models.clone(),
+                    override_entry.type_.clone(),
+                )
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Unwraps a factory result for the worker's `CacheError` surface: the
+/// wrapped cache failure keeps its identity (a missing group still
+/// retries through the shell); any other factory failure means the
+/// cache shape is unsupported here, reported as a missing configs index.
+priv fn unwrap_factory_error<T: ?Discard>(move result: Result<T, rs.cache.loader.FactoryError>) -> T fails { rs.cache.CacheError } {
+    match move result {
+        .Ok(value) => value,
+        .Err(.Cache(e)) => fail e,
+        .Err(_) => fail rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS },
+    }
+}
+
+/// `initWorker`: opens the required indexes through the page cache and
+/// builds the loader set. A missing index group fails `GroupMissing`
+/// (the shell retries the init job when it lands).
+/// The five registry locals `init_worker` shares with its factory,
+/// released together on the init failure paths.
+priv fn release_init_registries(move definition_archives: custom.archives.ArchivedDefinitionStore, move sampled_animations: custom.animations.SampledAnimationRegistry, move custom_models: custom.items.CustomModelRegistry, move npc_model_overrides: custom.npcs.NpcModelOverrideRegistry, move custom_definitions: custom.definitions.CustomDefinitionStore) {
+    custom.archives.ArchivedDefinitionStore.release(move definition_archives)
+    custom.animations.SampledAnimationRegistry.release(move sampled_animations)
+    custom.items.CustomModelRegistry.release(move custom_models)
+    custom.npcs.NpcModelOverrideRegistry.release(move npc_model_overrides)
+    custom.definitions.CustomDefinitionStore.release(move custom_definitions)
+}
+
+/// The loader set `init_worker` extracts from the factory, gathered in
+/// one fallible helper so the caller holds no linear locals across its
+/// failure exits.
+priv struct InitLoaders {
+    priv loc_type_loader: rs.cache.loader.FactoryLocTypeLoader,
+    priv loc_plain: rs.config.loctype.LocTypeLoader,
+    priv obj_type_loader: rs.config.objtype.ObjTypeLoader,
+    priv npc_type_loader: rs.config.npctype.NpcTypeLoader,
+    priv idk_archive: rs.config.idktype.ArchiveIdkTypeLoader,
+    priv seq_type_loader: rs.config.seqtype.SeqTypeLoader,
+    priv seq_archive_loader: rs.config.seqtype.ArchiveSeqTypeLoader,
+    priv bas_type_loader: rs.config.bastype.BasTypeLoader,
+    priv model_loader: rs.model.ModelLoader,
+    priv texture_loader: rs.texture.TextureLoader,
+    priv seq_frame_loader: rs.model.seq.SeqFrameLoader,
+    priv skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader>,
+    priv map_file_loader: rs.map.MapFileLoader,
+    priv obj_archive: rs.cache.Archive,
+    priv underlay_type_loader: rs.config.floortype.ArchiveUnderlayFloorTypeLoader,
+    priv overlay_type_loader: rs.config.floortype.ArchiveOverlayFloorTypeLoader,
+    priv map_scenes: Vec<Option<rs.sprite.IndexedSprite>>,
+}
+
+priv fn init_loaders(mut factory: rs.cache.loader.CacheLoaderFactory, cache_system: rs.cache.CacheSystem) -> Result<InitLoaders, rs.cache.CacheError> needs { host.Cache, host.Log, host.Clock } {
+    let loc_type_loader: rs.cache.loader.FactoryLocTypeLoader = match try factory.get_loc_type_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => return .Err(e),
+        .Err(_) => return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS }),
+    }
+    let loc_plain: rs.config.loctype.LocTypeLoader = match rs.cache.loader.FactoryLocTypeLoader.duplicate(loc_type_loader) {
+        .Standard(l) => l,
+        .Custom(c) => {
+            let c = c
+            custom.definitions.CustomDefinitionStore.release(move c.store)
+            .Archived(c.base)
+        }
+    }
+    let obj_custom: custom.items.CustomObjTypeLoader = match try factory.get_obj_type_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let obj_type_loader: rs.config.objtype.ObjTypeLoader = match move obj_custom.base {
+        .PostProcessed(p) => {
+            let p = p
+            p.base
+        }
+        .CustomDefinition(c) => {
+            let c = c
+            custom.definitions.CustomDefinitionStore.release(move c.store)
+            c.base.base
+        }
+    }
+    custom.items.CustomItemRegistry.release(move obj_custom.items)
+    let npc_custom: custom.npcs.CustomNpcTypeLoader = match try factory.get_npc_type_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let npc_type_loader: rs.config.npctype.NpcTypeLoader = match move npc_custom.base {
+        .Standard(l) => l,
+        .CustomDefinition(c) => {
+            let c = c
+            custom.definitions.CustomDefinitionStore.release(move c.store)
+            .Archived(c.base)
+        }
+    }
+    custom.npcs.NpcModelOverrideRegistry.release(move npc_custom.overrides)
+    let idk_archive: rs.config.idktype.ArchiveIdkTypeLoader = match try factory.get_idk_type_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let idk_archive: rs.config.idktype.ArchiveIdkTypeLoader = idk_archive.clone()
+    let seq_custom: custom.animations.CustomSeqTypeLoader = match try factory.get_seq_type_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let seq_custom_owned: custom.animations.CustomSeqTypeLoader = seq_custom.clone()
+    let seq_type_loader: rs.config.seqtype.SeqTypeLoader = move seq_custom_owned.base.base
+    let seq_archive_loader: rs.config.seqtype.ArchiveSeqTypeLoader = match seq_type_loader.clone() {
+        .Archive(a) => a,
+        .Archived(c) => c.base.clone(),
+        .Index(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let bas_type_loader: rs.config.bastype.BasTypeLoader = match try factory.get_bas_type_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let bas_type_loader: rs.config.bastype.BasTypeLoader = bas_type_loader.clone()
+    let model_loader: rs.model.ModelLoader = match try factory.get_model_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let model_loader: rs.model.ModelLoader = model_loader.clone()
+    let texture_loader: rs.texture.TextureLoader = match try factory.get_texture_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let seq_frame_loader: rs.model.seq.SeqFrameLoader = match try factory.get_seq_frame_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader> = match try factory.get_skeletal_seq_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let map_file_loader: rs.map.MapFileLoader = match try factory.get_map_file_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            match move skeletal_seq_loader {
+                .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+                .None => {}
+            }
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            match move skeletal_seq_loader {
+                .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+                .None => {}
+            }
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let map_file_loader: rs.map.MapFileLoader = map_file_loader.clone()
+    let underlay_type_loader: rs.config.floortype.ArchiveUnderlayFloorTypeLoader = match try factory.get_underlay_type_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            match move skeletal_seq_loader {
+                .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+                .None => {}
+            }
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            match move skeletal_seq_loader {
+                .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+                .None => {}
+            }
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let underlay_type_loader: rs.config.floortype.ArchiveUnderlayFloorTypeLoader = underlay_type_loader.clone()
+    let overlay_type_loader: rs.config.floortype.ArchiveOverlayFloorTypeLoader = match try factory.get_overlay_type_loader() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            match move skeletal_seq_loader {
+                .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+                .None => {}
+            }
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            match move skeletal_seq_loader {
+                .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+                .None => {}
+            }
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let overlay_type_loader: rs.config.floortype.ArchiveOverlayFloorTypeLoader = overlay_type_loader.clone()
+    let map_scenes: Vec<Option<rs.sprite.IndexedSprite>> = match try factory.get_map_scenes() {
+        .Ok(v) => v,
+        .Err(.Cache(e)) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            match move skeletal_seq_loader {
+                .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+                .None => {}
+            }
+            return .Err(e)
+        }
+        .Err(_) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            match move skeletal_seq_loader {
+                .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+                .None => {}
+            }
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let map_scenes: Vec<Option<rs.sprite.IndexedSprite>> = map_scenes.clone()
+    let configs_index: rs.cache.CacheIndex = match cache_system.get_index(rs.cache.IDX_DAT2_CONFIGS) {
+        .Some(index) => index.to_owned(),
+        .None => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            match move skeletal_seq_loader {
+                .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+                .None => {}
+            }
+            return .Err(rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS })
+        }
+    }
+    let obj_archive: rs.cache.Archive = match try configs_index.get_archive(rs.cache.CFG_DAT2_OBJS, []) {
+        .Ok(v) => v,
+        .Err(e) => {
+            rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+            rs.texture.TextureLoader.release(move texture_loader)
+            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+            match move skeletal_seq_loader {
+                .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+                .None => {}
+            }
+            return .Err(e)
+        }
+    }
+    .Ok(InitLoaders {
+        loc_type_loader,
+        loc_plain,
+        obj_type_loader,
+        npc_type_loader,
+        idk_archive,
+        seq_type_loader,
+        seq_archive_loader,
+        bas_type_loader,
+        model_loader,
+        texture_loader,
+        seq_frame_loader,
+        skeletal_seq_loader,
+        map_file_loader,
+        obj_archive,
+        underlay_type_loader,
+        overlay_type_loader,
+        map_scenes,
+    })
+}
+
+pub fn init_worker(payload: InitCachePayload) -> WorkerState needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let game: rs.cache.GameType = rs.cache.GameType.from_value(payload.cache_game.clone()) ?? .Oldschool
+    let info = rs.cache.CacheInfo {
+        name: payload.cache_name.clone(),
+        game,
+        environment: payload.cache_environment.clone(),
+        revision: payload.cache_revision,
+        timestamp: payload.cache_timestamp.clone(),
+        size: payload.cache_size,
+    }
+    let cache_system: rs.cache.CacheSystem = rs.cache.CacheSystem.new([], .Some(info.clone()))
+    for id in required_index_ids(info.clone()) {
+        cache_system.open_index(id)?
+    }
+    // One registry instance per worker, shared with the factory (the
+    // original's module singletons): loaders the factory builds wrap
+    // shares of these handles, so custom content applied through the
+    // WorkerState handles is visible to every loader.
+    let definition_archives: custom.archives.ArchivedDefinitionStore = custom.archives.ArchivedDefinitionStore.new()
+    definition_archives.replace_definition_archives(payload.archives.clone())
+    let sampled_animations: custom.animations.SampledAnimationRegistry = custom.animations.SampledAnimationRegistry.new()
+    let custom_models: custom.items.CustomModelRegistry = custom.items.CustomModelRegistry.new()
+    let npc_model_overrides: custom.npcs.NpcModelOverrideRegistry = custom.npcs.NpcModelOverrideRegistry.new()
+    let custom_definitions: custom.definitions.CustomDefinitionStore = custom.definitions.CustomDefinitionStore.new()
+    let factory: rs.cache.loader.CacheLoaderFactory = rs.cache.loader.CacheLoaderFactory.new()
+    let old_archives: custom.archives.ArchivedDefinitionStore = move factory.definition_archives
+    factory.definition_archives = definition_archives.share()
+    custom.archives.ArchivedDefinitionStore.release(move old_archives)
+    let old_defs: custom.definitions.CustomDefinitionStore = move factory.custom_definitions
+    factory.custom_definitions = custom_definitions.share()
+    custom.definitions.CustomDefinitionStore.release(move old_defs)
+    let old_models: custom.items.CustomModelRegistry = move factory.custom_models
+    factory.custom_models = custom_models.share()
+    custom.items.CustomModelRegistry.release(move old_models)
+    let old_sampled: custom.animations.SampledAnimationRegistry = move factory.sampled_animations
+    factory.sampled_animations = sampled_animations.share()
+    custom.animations.SampledAnimationRegistry.release(move old_sampled)
+    let old_overrides: custom.npcs.NpcModelOverrideRegistry = move factory.npc_overrides
+    factory.npc_overrides = npc_model_overrides.share()
+    custom.npcs.NpcModelOverrideRegistry.release(move old_overrides)
+    match try factory.init(info.clone(), cache_system.clone()) {
+        .Ok(()) => {}
+        .Err(.Cache(e)) => {
+            rs.cache.loader.CacheLoaderFactory.release(move factory)
+            release_init_registries(move definition_archives, move sampled_animations, move custom_models, move npc_model_overrides, move custom_definitions)
+            fail e
+        }
+        .Err(_) => {
+            rs.cache.loader.CacheLoaderFactory.release(move factory)
+            release_init_registries(move definition_archives, move sampled_animations, move custom_models, move npc_model_overrides, move custom_definitions)
+            fail rs.cache.CacheError.IndexNotFound { index: rs.cache.IDX_DAT2_CONFIGS }
+        }
+    }
+    let extracted: InitLoaders = match init_loaders(mut factory, cache_system.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            rs.cache.loader.CacheLoaderFactory.release(move factory)
+            release_init_registries(move definition_archives, move sampled_animations, move custom_models, move npc_model_overrides, move custom_definitions)
+            fail e
+        }
+    }
+    let InitLoaders {
+        loc_type_loader,
+        loc_plain,
+        obj_type_loader,
+        npc_type_loader,
+        idk_archive,
+        seq_type_loader,
+        seq_archive_loader,
+        bas_type_loader,
+        model_loader,
+        texture_loader,
+        seq_frame_loader,
+        skeletal_seq_loader,
+        map_file_loader,
+        obj_archive,
+        underlay_type_loader,
+        overlay_type_loader,
+        map_scenes,
+    } = move extracted
+    let idk_type_loader: rs.config.idktype.IdkTypeLoader = rs.config.idktype.IdkTypeLoader { loader: idk_archive.loader.clone() }
+    let var_manager: rs.config.vartype.VarManager = rs.config.vartype.VarManager.new()
+    let loc_model_loader: rs.config.loctype.LocModelLoader = rs.config.loctype.LocModelLoader.new(
+        loc_plain,
+        model_loader,
+        texture_loader,
+        seq_archive_loader,
+        rs.model.seq.SeqFrameLoader.duplicate(seq_frame_loader),
+        skeletal_seq_loader,
+        rs.MathTables.new(),
+    )
+    let npc_model_loader: rs.config.npctype.NpcModelLoader = rs.config.npctype.NpcModelLoader.new(
+        npc_type_loader,
+        model_loader,
+        texture_loader,
+        seq_archive_loader,
+        seq_frame_loader,
+        skeletal_seq_loader,
+        var_manager,
+        sampled_animations,
+        32,
+    )
+    let player_model_loader: rs.config.player.PlayerModelLoader = rs.config.player.PlayerModelLoader.new(
+        idk_archive.loader.clone(),
+        rs.config.ArchiveTypeLoader.new(info.clone(), obj_archive),
+        model_loader.clone(),
+        custom.items.clone_texture_loader(texture_loader),
+    )
+    let xteas_map: std.OrderedMap<i32, Vec<i32>> = std.OrderedMap.new()
+    for entry in payload.xteas.view_of() {
+        if entry.len() > 0u64 {
+            let region_id: i32 = entry[0u64]
+            let keys: Vec<i32> = []
+            let k: u64 = 1
+            while k < entry.len() {
+                keys.push(entry[k])
+                k += 1
+            }
+            xteas_map.insert(region_id, keys)
+        }
+    }
+    let scene_builder: rs.scene.SceneBuilder = rs.scene.SceneBuilder.new(
+        info.clone(),
+        map_file_loader,
+        underlay_type_loader,
+        overlay_type_loader,
+        loc_plain.clone(),
+        rs.config.loctype.LocModelLoader.duplicate(loc_model_loader),
+        xteas_map,
+    )
+    let minimap_image_renderer: rs.map.MinimapImageRenderer = rs.map.MinimapImageRenderer.new(
+        rs.cache.loader.FactoryLocTypeLoader.duplicate(loc_type_loader),
+        map_scenes,
+    )
+    rs.cache.loader.FactoryLocTypeLoader.release(move loc_type_loader)
+    let sd_loader: render.loader.SdMapDataLoader = render.loader.SdMapDataLoader.new()
+    let state: WorkerState = WorkerState.new(
+        info,
+        cache_system,
+        factory,
+        loc_plain,
+        obj_type_loader,
+        npc_type_loader,
+        idk_type_loader,
+        seq_type_loader,
+        bas_type_loader,
+        texture_loader,
+        seq_frame_loader,
+        skeletal_seq_loader,
+        loc_model_loader,
+        npc_model_loader,
+        player_model_loader,
+        scene_builder,
+        var_manager,
+        minimap_image_renderer,
+        rs.util.Palette.new(),
+        custom_models,
+        sampled_animations,
+        npc_model_overrides,
+        custom_definitions,
+        definition_archives,
+        sd_loader,
+        payload.npc_instances.clone(),
+        payload.raster_supported,
+    )
+    let init_overrides: custom.npcs.NpcModelOverrideRegistry = state.npc_model_overrides.share()
+    register_instance_model_overrides(init_overrides, payload.npc_instances.view_of())
+    custom.npcs.NpcModelOverrideRegistry.release(move init_overrides)
+    // The factory and the state hold shares of these; give the locals back.
+    rs.config.loctype.LocModelLoader.release(move loc_model_loader)
+    rs.config.npctype.NpcModelLoader.release(move npc_model_loader)
+    rs.config.loctype.LocModelLoader.release(move scene_builder.loc_model_loader)
+    rs.cache.loader.FactoryLocTypeLoader.release(move minimap_image_renderer.loc_type_loader)
+    custom.items.GearVisualRegistry.release(move player_model_loader.gear_visuals)
+    rs.texture.TextureLoader.release(move player_model_loader.texture_loader)
+    rs.config.vartype.VarManager.release(move var_manager)
+    rs.texture.TextureLoader.release(move texture_loader)
+    rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+    match move skeletal_seq_loader {
+        .Some(s) => rs.model.skeletal.SkeletalSeqLoader.release(move s),
+        .None => {}
+    }
+    custom.archives.ArchivedDefinitionStore.release(move definition_archives)
+    custom.animations.SampledAnimationRegistry.release(move sampled_animations)
+    custom.items.CustomModelRegistry.release(move custom_models)
+    custom.npcs.NpcModelOverrideRegistry.release(move npc_model_overrides)
+    custom.definitions.CustomDefinitionStore.release(move custom_definitions)
+    state
+}
+
+/// Clears the per-build decoded caches (the original's `clearCache`):
+/// repeated loc-only rebuilds keep theirs (see the square handler).
+pub fn clear_worker_cache(mut state: WorkerState) {
+    state.loc_model_loader.clear_cache()
+    state.npc_model_loader.clear_cache()
+    state.seq_frame_loader.clear_cache()
+    match move state.skeletal_seq_loader {
+        .Some(loader) => {
+            let loader = loader
+            loader.clear_cache()
+            state.skeletal_seq_loader = .Some(loader)
+        }
+        .None => {
+            state.skeletal_seq_loader = .None
+        }
+    }
+    state.loc_type_loader.clear_cache()
+    state.obj_type_loader.clear_cache()
+    state.npc_type_loader.clear_cache()
+    state.idk_type_loader.clear_cache()
+}
+
+pub fn any_decode_failure(state: WorkerState) -> bool {
+    let loc_failed: bool = match state.loc_type_loader.clone() {
+        .Archive(a) => a.failure_summary().len() > 0u64,
+        .Index(i) => i.failure_summary().len() > 0u64,
+        .Archived(a) => a.base.failure_summary().len() > 0u64,
+    }
+    let obj_failed: bool = match state.obj_type_loader.clone() {
+        .Archive(a) => a.failure_summary().len() > 0u64,
+        .Index(i) => i.failure_summary().len() > 0u64,
+        .Archived(a) => a.base.failure_summary().len() > 0u64,
+    }
+    let npc_failed: bool = match state.npc_type_loader.clone() {
+        .Archive(a) => a.failure_summary().len() > 0u64,
+        .Index(i) => i.failure_summary().len() > 0u64,
+        .Archived(a) => a.base.failure_summary().len() > 0u64,
+    }
+    loc_failed
+        || obj_failed
+        || npc_failed
+        || state.idk_type_loader.loader.failure_summary().len() > 0u64
+}
+
+/// The NPC instances standing in one square now (level-capped; world-view
+/// overlays count at their overlay square). Mirrors
+/// `squareNpcInstances` in the map loader.
+pub fn square_npc_instances(instances: [render.npc.NpcInstance], map_x: i32, map_y: i32, max_level: i32) -> Vec<render.npc.NpcInstance> {
+    let max_plane: i32 = std.num.max(max_level, 0)
+    let current_map_id: i32 = rs.map.get_map_square_id(map_x, map_y)
+    let out: Vec<render.npc.NpcInstance> = []
+    for instance in instances {
+        if instance.level > max_plane { continue }
+        match instance.world_view_id {
+            .Some(world_view) => {
+                if world_view >= 0 {
+                    let overlay: i32 = 200 + world_view
+                    if rs.map.get_map_square_id(overlay, overlay) == current_map_id {
+                        out.push(instance.clone())
+                    }
+                    continue
+                }
+            }
+            .None => {}
+        }
+        if render.npc.npc_owner_map_id(instance.clone()) == current_map_id {
+            out.push(instance.clone())
+        }
+    }
+    out
+}
+
+/// A stored square's NPCs are replaced by the ones in it now, with the
+/// stored per-type animations. No template: that type has no model, and a
+/// fresh build skips it too.
+pub fn refresh_npcs(data: render.loader.SdMapData, npcs: [render.npc.NpcInstance], map_x: i32, map_y: i32) -> render.loader.SdMapData {
+    let out: render.loader.SdMapData = data.clone()
+    let templates: std.OrderedMap<i32, render.npc.NpcData> = std.OrderedMap.new()
+    for npc in out.npcs.view_of() {
+        if !templates.contains(npc.id) {
+            templates.insert(npc.id, npc.clone())
+        }
+    }
+    let refreshed: Vec<render.npc.NpcData> = []
+    for instance in npcs {
+        match templates.get_cloned(instance.type_id) {
+            .Some(template_data) => {
+                let template = render.npc.NpcRenderTemplate {
+                    type_id: instance.type_id,
+                    idle_anim: template_data.idle_anim.clone(),
+                    walk_anim: template_data.walk_anim.clone(),
+                    extra_anims: template_data.extra_anims.clone(),
+                }
+                refreshed.push(render.npc.create_npc_data(
+                    template,
+                    instance.clone(),
+                    map_x * rs.scene.MAP_SQUARE_SIZE,
+                    map_y * rs.scene.MAP_SQUARE_SIZE,
+                ))
+            }
+            .None => {}
+        }
+    }
+    out.npcs = refreshed
+    out
+}
+
+pub fn drop_loaded_textures(data: render.loader.SdMapData, loaded: std.Set<i32>) -> render.loader.SdMapData {
+    let out: render.loader.SdMapData = data.clone()
+    let keep: Vec<render.loader.TextureSection> = []
+    for t in out.loaded_textures.view_of() {
+        if !loaded.contains(t.id) {
+            keep.push(t.clone())
+        }
+    }
+    out.loaded_textures = keep
+    out
+}
+
+priv fn is_definition_dataset(key: str) -> bool {
+    key == "definitionArchives" || key == "customDefinitions" || key == "customDefinitionsAppend"
+}
+
+pub fn apply_vars(mut state: WorkerState, values: Vec<i32>) {
+    state.var_manager.set(values.clone())
+    match move state.world_map_tiles {
+        .Some(job) => {
+            let job = job
+            job.set_vars(values.clone())
+            state.world_map_tiles = .Some(job)
+        }
+        .None => {
+            state.world_map_tiles = .None
+        }
+    }
+}
+
+pub fn apply_custom_content(mut state: WorkerState, payload: CustomContentPayload) needs { host.Log, host.Clock } {
+    let sampled_before: i32 = state.sampled_animations.revision()
+    // Worker-side decode of each dataset the pool packs (`build_content_payload`
+    // / `enqueue_sampled_content`): typed `bind.Pack` rows install into the
+    // factory registries the loaders wrap (and the mirrored WorkerState
+    // handles where those exist); `customDefinitions` rows travel as one
+    // packed JSON array text, parsed back through
+    // `replace_custom_definitions_value` (see report).
+    for dataset in payload.datasets.view_of() {
+        if dataset.key == "customItems" {
+            match unpack_custom_item_rows(dataset.rows.view_of()) {
+                .Some(defs) => {
+                    let count: u64 = defs.len()
+                    let gear: custom.items.GearVisualRegistry = state.cache_loader_factory.gear_visuals.share()
+                    match try state.cache_loader_factory.custom_items.replace_all(gear, move defs) {
+                        .Ok(()) => host.Log.line("[GamemodeContentStore] registered $count custom item(s)"),
+                        .Err(_) => host.Log.line("[GamemodeContentStore] failed to register custom items"),
+                    }
+                    custom.items.GearVisualRegistry.release(move gear)
+                },
+                .None => host.Log.line("[GamemodeContentStore] failed to register custom items"),
+            }
+        } else if dataset.key == "customModels" {
+            match unpack_custom_model_rows(dataset.rows.view_of()) {
+                .Some(rows) => {
+                    match try state.custom_models.replace(rows) {
+                        .Ok(()) => {},
+                        .Err(_) => host.Log.line("[GamemodeContentStore] bad custom model"),
+                    }
+                },
+                .None => host.Log.line("[GamemodeContentStore] bad custom model"),
+            }
+        } else if dataset.key == "customDefinitions" {
+            match unpack_packed_text(dataset.rows.view_of()) {
+                .Some(text) => {
+                    match try std.json.Value.parse(text) {
+                        .Ok(v) => {
+                            match try state.custom_definitions.replace_custom_definitions_value(v) {
+                                .Ok(()) => {},
+                                .Err(_) => host.Log.line("[GamemodeContentStore] bad custom definitions"),
+                            }
+                        },
+                        .Err(_) => host.Log.line("[GamemodeContentStore] bad custom definitions"),
+                    }
+                },
+                .None => host.Log.line("[GamemodeContentStore] bad custom definitions"),
+            }
+        } else if dataset.key == "customAnimations" {
+            match unpack_custom_animation_rows(dataset.rows.view_of()) {
+                .Some(rows) => {
+                    if rows.is_empty() {
+                        state.cache_loader_factory.custom_animations.clear()
+                    }
+                    let r: u64 = 0
+                    while r < rows.len() {
+                        match try state.cache_loader_factory.custom_animations.register(rows[r].clone()) {
+                            .Ok(()) => {},
+                            .Err(e) => match e {
+                                .Message(m) => host.Log.line("[GamemodeContentStore] bad custom animation $m"),
+                            },
+                        }
+                        r += 1
+                    }
+                },
+                .None => host.Log.line("[GamemodeContentStore] bad custom animation"),
+            }
+        } else if dataset.key == "customSampledAnimations" {
+            match unpack_sampled_animation_rows(dataset.rows.view_of()) {
+                .Some(rows) => {
+                    if rows.is_empty() {
+                        state.sampled_animations.clear()
+                    } else {
+                        let r: u64 = 0
+                        while r < rows.len() {
+                            match try state.sampled_animations.accept(rows[r].clone()) {
+                                .Ok(_) => {},
+                                .Err(_) => {}
+                            }
+                            r += 1
+                        }
+                    }
+                },
+                .None => host.Log.line("[GamemodeContentStore] bad sampled animation"),
+            }
+        }
+    }
+    let has_non_sampled: bool = false
+    let has_definition: bool = false
+    let has_custom_animations: bool = false
+    for dataset in payload.datasets.view_of() {
+        if dataset.key != "customSampledAnimations" { has_non_sampled = true }
+        if is_definition_dataset(dataset.key.clone()) { has_definition = true }
+        if dataset.key == "customAnimations" { has_custom_animations = true }
+    }
+    if has_non_sampled {
+        state.obj_type_loader.clear_cache()
+    }
+    if has_definition {
+        state.loc_type_loader.clear_cache()
+        state.npc_type_loader.clear_cache()
+        state.seq_type_loader.clear_cache()
+        state.loc_model_loader.clear_cache()
+        state.npc_model_loader.clear_cache()
+        match move state.world_map_tiles {
+            .Some(job) => {
+                let job = job
+                job.invalidate()
+                state.world_map_tiles = .Some(job)
+            }
+            .None => {
+                state.world_map_tiles = .None
+            }
+        }
+        match move state.npc_poses {
+            .Some(job) => {
+                let job = job
+                job.invalidate()
+                state.npc_poses = .Some(job)
+            }
+            .None => {
+                state.npc_poses = .None
+            }
+        }
+    }
+    if has_custom_animations {
+        state.seq_type_loader.clear_cache()
+        state.seq_frame_loader.clear_cache()
+        match move state.npc_poses {
+            .Some(job) => {
+                let job = job
+                job.invalidate()
+                state.npc_poses = .Some(job)
+            }
+            .None => {
+                state.npc_poses = .None
+            }
+        }
+    }
+    if state.sampled_animations.revision() != sampled_before {
+        state.seq_type_loader.clear_cache()
+        state.npc_model_loader.clear_cache()
+        match move state.npc_poses {
+            .Some(job) => {
+                let job = job
+                job.invalidate()
+                state.npc_poses = .Some(job)
+            }
+            .None => {
+                state.npc_poses = .None
+            }
+        }
+    }
+}
+
+pub fn apply_input(mut state: WorkerState, input: PendingInput) needs { host.Log, host.Clock } {
+    match input {
+        .Vars(values) => apply_vars(mut state, values),
+        .NpcInstances(instances) => {
+            state.npc_instances = instances.clone()
+            let overrides: custom.npcs.NpcModelOverrideRegistry = state.npc_model_overrides.share()
+            register_instance_model_overrides(overrides, instances.view_of())
+            custom.npcs.NpcModelOverrideRegistry.release(move overrides)
+        }
+        .CustomContent(bytes) => {
+            match unpack_custom_content(bytes.view_of()) {
+                .Some(payload) => apply_custom_content(mut state, payload),
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn unpack_custom_content(bytes: [u8]) -> Option<CustomContentPayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try CustomContentPayload.unpack(bytes, mut reader) {
+                .Ok(p) => .Some(p),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_custom_item_rows(bytes: [u8]) -> Option<Vec<custom.items.CustomItemDefinition>> {
+    let rows: Option<Vec<custom.items.CustomItemDefinition>> = try unpack_custom_item_rows_inner(bytes)
+    rows
+}
+
+priv fn unpack_custom_item_rows_inner(bytes: [u8]) -> Vec<custom.items.CustomItemDefinition> fails { std.Malformed, bind.TooLarge } {
+    let r0 = bind.reader(bytes)?
+    let reader = r0
+    let rows: Vec<custom.items.CustomItemDefinition> = bind.Pack.unpack(bytes, mut reader)?
+    rows
+}
+
+priv fn unpack_custom_model_rows(bytes: [u8]) -> Option<Vec<custom.items.CustomModelRow>> {
+    let rows: Option<Vec<custom.items.CustomModelRow>> = try unpack_custom_model_rows_inner(bytes)
+    rows
+}
+
+priv fn unpack_custom_model_rows_inner(bytes: [u8]) -> Vec<custom.items.CustomModelRow> fails { std.Malformed, bind.TooLarge } {
+    let r0 = bind.reader(bytes)?
+    let reader = r0
+    let rows: Vec<custom.items.CustomModelRow> = bind.Pack.unpack(bytes, mut reader)?
+    rows
+}
+
+priv fn unpack_custom_animation_rows(bytes: [u8]) -> Option<Vec<custom.animations.CustomAnimationRow>> {
+    let rows: Option<Vec<custom.animations.CustomAnimationRow>> = try unpack_custom_animation_rows_inner(bytes)
+    rows
+}
+
+priv fn unpack_custom_animation_rows_inner(bytes: [u8]) -> Vec<custom.animations.CustomAnimationRow> fails { std.Malformed, bind.TooLarge } {
+    let r0 = bind.reader(bytes)?
+    let reader = r0
+    let rows: Vec<custom.animations.CustomAnimationRow> = bind.Pack.unpack(bytes, mut reader)?
+    rows
+}
+
+priv fn unpack_sampled_animation_rows(bytes: [u8]) -> Option<Vec<custom.animations.SampledAnimationRow>> {
+    let rows: Option<Vec<custom.animations.SampledAnimationRow>> = try unpack_sampled_animation_rows_inner(bytes)
+    rows
+}
+
+priv fn unpack_sampled_animation_rows_inner(bytes: [u8]) -> Vec<custom.animations.SampledAnimationRow> fails { std.Malformed, bind.TooLarge } {
+    let r0 = bind.reader(bytes)?
+    let reader = r0
+    let rows: Vec<custom.animations.SampledAnimationRow> = bind.Pack.unpack(bytes, mut reader)?
+    rows
+}
+
+priv fn unpack_packed_text(bytes: [u8]) -> Option<str> {
+    let text: Option<str> = try unpack_packed_text_inner(bytes)
+    text
+}
+
+priv fn unpack_packed_text_inner(bytes: [u8]) -> str fails { std.Malformed, bind.TooLarge } {
+    let r0 = bind.reader(bytes)?
+    let reader = r0
+    let text: str = bind.Pack.unpack(bytes, mut reader)?
+    text
+}
+
+/// Consumes the state at worker shutdown: releases the loaders and
+/// registries holding shared handles; the rest drops.
+pub fn WorkerState.release(move s: WorkerState) {
+    rs.config.vartype.VarManager.release(move s.var_manager)
+    rs.model.seq.SeqFrameLoader.release(move s.seq_frame_loader)
+    match move s.skeletal_seq_loader {
+        .Some(x) => rs.model.skeletal.SkeletalSeqLoader.release(move x),
+        .None => {}
+    }
+    rs.config.npctype.NpcModelLoader.release(move s.npc_model_loader)
+    release_state_texture_loader(move s.texture_loader)
+    custom.items.CustomModelRegistry.release(move s.custom_models)
+    custom.animations.SampledAnimationRegistry.release(move s.sampled_animations)
+    custom.npcs.NpcModelOverrideRegistry.release(move s.npc_model_overrides)
+    custom.definitions.CustomDefinitionStore.release(move s.custom_definitions)
+    custom.archives.ArchivedDefinitionStore.release(move s.definition_archives)
+    rs.config.loctype.LocModelLoader.release(move s.loc_model_loader)
+    rs.config.loctype.LocModelLoader.release(move s.scene_builder.loc_model_loader)
+    custom.items.GearVisualRegistry.release(move s.player_model_loader.gear_visuals)
+    rs.texture.TextureLoader.release(move s.player_model_loader.texture_loader)
+    rs.cache.loader.FactoryLocTypeLoader.release(move s.minimap_image_renderer.loc_type_loader)
+    rs.cache.loader.CacheLoaderFactory.release(move s.cache_loader_factory)
+    match move s.world_map_tiles {
+        .Some(job) => WorldMapTileJob.release(move job),
+        .None => {}
+    }
+    match move s.npc_poses {
+        .Some(job) => NpcPoseJob.release(move job),
+        .None => {}
+    }
+}
+
+priv fn release_state_texture_loader(move t: rs.texture.TextureLoader) {
+    match move t {
+        .Sprite(s) => {}
+        .Gear(g) => {
+            let gt = g.into_inner()
+            custom.items.GearVisualRegistry.release(move gt.gear)
+            release_state_texture_loader(move gt.base)
+        }
+    }
+}
+
+pub fn release_inputs(mut state: WorkerState) needs { host.Log, host.Clock } {
+    let pending: Vec<PendingInput> = state.input_updates.release()
+    for input in pending.view_of() {
+        apply_input(mut state, input.clone())
+    }
+}
+
+priv fn unpack_square_payload(bytes: [u8]) -> Option<SquareJobPayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try SquareJobPayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_minimap_payload(bytes: [u8]) -> Option<MinimapJobPayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try MinimapJobPayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_npc_geometry_payload(bytes: [u8]) -> Option<NpcGeometryJobPayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try NpcGeometryJobPayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_texture_payload(bytes: [u8]) -> Option<TextureJobPayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try TextureJobPayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_preload_payload(bytes: [u8]) -> Option<PreloadTexturesPayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try PreloadTexturesPayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_set_vars_payload(bytes: [u8]) -> Option<SetVarsPayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try SetVarsPayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_set_npcs_payload(bytes: [u8]) -> Option<SetNpcInstancesPayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try SetNpcInstancesPayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_set_palette_payload(bytes: [u8]) -> Option<SetPalettePayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try SetPalettePayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_cancel_world_map_payload(bytes: [u8]) -> Option<CancelWorldMapPayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try CancelWorldMapPayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_cancel_load_payload(bytes: [u8]) -> Option<CancelLoadPayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try CancelLoadPayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn unpack_set_performance_payload(bytes: [u8]) -> Option<SetPerformancePayload> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try SetPerformancePayload.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn convert_result(result: render.loader.WorkerResult) -> WorkerResult {
+    WorkerResult { header: result.header.clone(), sections: result.sections.clone() }
+}
+
+priv fn npc_types_hash(instances: [render.npc.NpcInstance]) -> str {
+    let types: Vec<i32> = []
+    for instance in instances {
+        if !types.contains(instance.type_id) {
+            types.push(instance.type_id)
+        }
+    }
+    types.sort()
+    let body: str = ""
+    let first: bool = true
+    for t in types.view_of() {
+        if first { first = false } else { body = "${body}," }
+        body = "${body}${t}"
+    }
+    fnv("[${body}]")
+}
+
+priv fn end_recording(mut state: WorkerState, move recorder: Option<Shared<Mutex<rs.config.vartype.VarReadRecorder>>>) -> Vec<(i32, i32, i32)> {
+    match move recorder {
+        .Some(r) => {
+            let reads = end_var_read_recording(state.var_manager, r)
+            Shared.release_mutex(move r)
+            reads
+        }
+        .None => [],
+    }
+}
+
+/// Stores one deferred square when the worker is idle (the shell calls
+/// this between jobs; the original's idle timer).
+pub fn WorkerState.pump_square_saves(mut s: WorkerState) needs { host.Squares, host.Clock } {
+    s.square_saves.pump_idle(host.Clock.now_ms())
+}
+
+/// One job attempt. `JOB_INIT_CACHE` never reaches here (the shell calls
+/// `init_worker`); `JOB_CHECKSUM` is answered by the shell.
+pub fn handle_job(mut state: WorkerState, kind: i32, payload: [u8]) -> JobOutcome needs { host.Cache, host.Log, host.Clock, host.Squares } fails { rs.cache.CacheError } {
+    if kind == JOB_SQUARE {
+        handle_load_square(mut state, payload)?
+    } else if kind == JOB_MINIMAP {
+        handle_load_minimap(mut state, payload)?
+    } else if kind == JOB_WORLD_MAP_TILE {
+        handle_world_map_tile(mut state, payload)?
+    } else if kind == JOB_NPC_POSE {
+        handle_npc_pose(mut state, payload)?
+    } else if kind == JOB_NPC_GEOMETRY {
+        handle_npc_geometry(mut state, payload)?
+    } else if kind == JOB_TEXTURE {
+        handle_load_texture(mut state, payload)?
+    } else if kind == JOB_PRELOAD_TEXTURES {
+        handle_preload_textures(mut state, payload)?
+    } else if kind == JOB_SET_VARS {
+        handle_set_vars(mut state, payload)
+    } else if kind == JOB_SET_NPC_INSTANCES {
+        handle_set_npc_instances(mut state, payload)
+    } else if kind == JOB_SET_CUSTOM_CONTENT {
+        handle_set_custom_content(mut state, payload)
+    } else if kind == JOB_SET_PALETTE {
+        handle_set_palette(mut state, payload)
+    } else if kind == JOB_CANCEL_WORLD_MAP {
+        handle_cancel_world_map(mut state, payload)
+    } else if kind == JOB_CANCEL_LOAD {
+        handle_cancel_load(mut state, payload)
+    } else if kind == JOB_SET_PERFORMANCE {
+        handle_set_performance(mut state, payload)
+    } else {
+        .Failed("unknown worker job kind ${kind}")
+    }
+}
+
+priv fn map_load_error_text(e: render.loader.MapLoadError) -> str {
+    match e {
+        .GroupMissing { index, archive } => "group missing ${index}/${archive}",
+        .Cache(_) => "cache error",
+        .Data(_) => "data error",
+        .InvalidMinimapLevel => "invalid minimap level",
+    }
+}
+
+priv fn handle_load_square(mut state: WorkerState, payload: [u8]) -> JobOutcome needs { host.Cache, host.Log, host.Clock, host.Squares } fails { rs.cache.CacheError } {
+    let job: SquareJobPayload = match unpack_square_payload(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad square job payload"),
+    }
+    if state.is_cancelled(job.request_id) {
+        return .Failed("square build ${job.request_id} cancelled")
+    }
+    let input: render.loader.SdMapLoaderInput = job.input.clone()
+    let cacheable: bool = is_cacheable(input.clone())
+    state.input_updates.hold()
+    let recorder: Option<Shared<Mutex<rs.config.vartype.VarReadRecorder>>> = if cacheable {
+        .Some(begin_var_read_recording(state.var_manager))
+    } else { .None }
+    let mut_key: str = ""
+    if cacheable {
+        let square_npcs: Vec<render.npc.NpcInstance> = if input.load_npcs {
+            square_npc_instances(state.npc_instances.view_of(), input.map_x, input.map_y, input.max_level)
+        } else { [] }
+        let npcs_hash: str = if input.load_npcs { npc_types_hash(square_npcs.view_of()) } else { "" }
+        let key: str = cache_key(state.cache_info.clone(), input.clone(), npcs_hash, state.definition_archives.get_definition_archive_key(), state.custom_definitions.get_custom_definition_key())
+        mut_key = key.clone()
+        state.square_saves.settle(key.clone(), host.Clock.now_ms())
+        match read_square(key.clone()) {
+            .Some(hit) => {
+                let vm_copy = state.var_manager.duplicate()
+                let reads_match = var_reads_match(vm_copy, hit.reads.view_of())
+                rs.config.vartype.VarManager.release(move vm_copy)
+                if reads_match {
+                    match hit.chunks.clone() {
+                        .Some(chunks) => {
+                            state.sd_loader.scene_chunks.restore_geometry(rs.map.get_map_square_id(input.map_x, input.map_y), chunks.clone(), hit.packed.clone())
+                        }
+                        .None => {}
+                    }
+                    let packed: render.loader.PackedSdMapData = hit.packed.clone()
+                    let packed: render.loader.PackedSdMapData = if input.load_npcs {
+                        let p: render.loader.PackedSdMapData = move packed
+                        p.data = refresh_npcs(p.data.clone(), square_npcs.view_of(), input.map_x, input.map_y)
+                        p
+                    } else { packed }
+                    let packed: render.loader.PackedSdMapData = {
+                        let p: render.loader.PackedSdMapData = move packed
+                        p.data = drop_loaded_textures(p.data.clone(), input.loaded_texture_ids.clone())
+                        p.data.var_reads = hit.reads.clone()
+                        p
+                    }
+                    end_recording(mut state, move recorder)
+                    release_inputs(mut state)
+                    return .Done(convert_result(packed.pack()))
+                }
+            }
+            .None => {}
+        }
+    }
+    let build_input: render.loader.SdMapLoaderInput = if cacheable {
+        let copy: render.loader.SdMapLoaderInput = input.clone()
+        copy.loaded_texture_ids = std.Set.new()
+        copy
+    } else { input.clone() }
+    state.scene_jobs += 1
+    state.scene_passes += 1
+    let misses_before: i32 = state.miss_count()
+    // A loc-only rebuild repeats the models of the square it changes: its
+    // decoded models stay for the next one. The next whole build clears
+    // them again.
+    let repeats_square: bool = input.loc_only && input.instance.is_none()
+    let loader_copy: render.loader.SdMapDataLoader = state.sd_loader.clone()
+    let square_outcome: Result<render.loader.MapLoadResult, render.loader.MapLoadError> = try loader_copy.load(mut state, build_input.clone())
+    state.sd_loader = loader_copy
+    match square_outcome {
+        .Err(render.loader.MapLoadError.GroupMissing { index, archive }) => {
+            state.scene_passes -= 1
+            state.scene_jobs -= 1
+            if !repeats_square { clear_worker_cache(mut state) }
+            end_recording(mut state, move recorder)
+            release_inputs(mut state)
+            .Missing(index, archive)
+        }
+        .Err(e) => {
+            state.scene_passes -= 1
+            state.scene_jobs -= 1
+            if !repeats_square { clear_worker_cache(mut state) }
+            end_recording(mut state, move recorder)
+            release_inputs(mut state)
+            .Failed("square load failed: ${map_load_error_text(e)}")
+        }
+        .Ok(result) => {
+            state.scene_passes -= 1
+            state.scene_jobs -= 1
+            if !repeats_square { clear_worker_cache(mut state) }
+            match result {
+                .Square(packed) => {
+                    if state.miss_count() != misses_before {
+                        end_recording(mut state, move recorder)
+                        release_inputs(mut state)
+                        return .Incomplete
+                    }
+                    let reads: Vec<(i32, i32, i32)> = end_recording(mut state, move recorder)
+                    let packed: render.loader.PackedSdMapData = packed.clone()
+                    if cacheable && should_store(true, true, any_decode_failure(state)) {
+                        let chunks: Option<Vec<render.loader.SceneChunkSnapshot>> = if input.far_only {
+                            .None
+                        } else {
+                            state.sd_loader.scene_chunks.geometry_view(rs.map.get_map_square_id(input.map_x, input.map_y), packed.clone())
+                        }
+                        state.square_saves.save(mut_key.clone(), SquareEntry {
+                            packed: packed.clone(),
+                            reads: reads.clone(),
+                            chunks,
+                        }, host.Clock.now_ms())
+                    }
+                    let packed: render.loader.PackedSdMapData = if cacheable {
+                        let p: render.loader.PackedSdMapData = move packed
+                        p.data = drop_loaded_textures(p.data.clone(), input.loaded_texture_ids.clone())
+                        p.data.var_reads = reads.clone()
+                        p
+                    } else { packed }
+                    release_inputs(mut state)
+                    .Done(convert_result(packed.pack()))
+                }
+                .Minimap(_) => {
+                    end_recording(mut state, move recorder)
+                    release_inputs(mut state)
+                    .Failed("square load returned a minimap")
+                }
+                .Incomplete => {
+                    end_recording(mut state, move recorder)
+                    release_inputs(mut state)
+                    .Incomplete
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_load_minimap(mut state: WorkerState, payload: [u8]) -> JobOutcome needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let job: MinimapJobPayload = match unpack_minimap_payload(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad minimap job payload"),
+    }
+    if state.is_cancelled(job.request_id) {
+        return .Failed("minimap build ${job.request_id} cancelled")
+    }
+    let build_input: render.loader.SdMapLoaderInput = job.input.clone()
+    build_input.minimap_only = true
+    build_input.minimap_level = .Some(job.level)
+    state.input_updates.hold()
+    state.scene_jobs += 1
+    state.scene_passes += 1
+    let misses_before: i32 = state.miss_count()
+    let loader_copy: render.loader.SdMapDataLoader = state.sd_loader.clone()
+    let square_outcome: Result<render.loader.MapLoadResult, render.loader.MapLoadError> = try loader_copy.load(mut state, build_input)
+    state.sd_loader = loader_copy
+    match square_outcome {
+        .Err(render.loader.MapLoadError.GroupMissing { index, archive }) => {
+            state.scene_passes -= 1
+            state.scene_jobs -= 1
+            clear_worker_cache(mut state)
+            release_inputs(mut state)
+            .Missing(index, archive)
+        }
+        .Err(e) => {
+            state.scene_passes -= 1
+            state.scene_jobs -= 1
+            clear_worker_cache(mut state)
+            release_inputs(mut state)
+            .Failed("minimap load failed: ${map_load_error_text(e)}")
+        }
+        .Ok(result) => {
+            state.scene_passes -= 1
+            state.scene_jobs -= 1
+            clear_worker_cache(mut state)
+            match result {
+                .Minimap(data) => {
+                    if state.miss_count() != misses_before {
+                        release_inputs(mut state)
+                        return .Incomplete
+                    }
+                    release_inputs(mut state)
+                    .Done(data.pack())
+                }
+                .Square(_) => {
+                    release_inputs(mut state)
+                    .Failed("minimap load returned a square")
+                }
+                .Incomplete => {
+                    release_inputs(mut state)
+                    .Incomplete
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_npc_geometry(mut state: WorkerState, payload: [u8]) -> JobOutcome needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let job: NpcGeometryJobPayload = match unpack_npc_geometry_payload(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad npc geometry payload"),
+    }
+    let loaded: std.Set<i32> = std.Set.new()
+    for id in job.loaded_texture_ids.view_of() {
+        loaded.insert(id)
+    }
+    let input = render.loader.NpcGeometryInput {
+        map_x: job.map_x,
+        map_y: job.map_y,
+        max_level: job.max_level,
+        loaded_texture_ids: loaded,
+        render_base_tile: job.render_base_tile.clone(),
+    }
+    state.input_updates.hold()
+    state.scene_jobs += 1
+    state.scene_passes += 1
+    let misses_before: i32 = state.miss_count()
+    let loader_copy: render.loader.SdMapDataLoader = state.sd_loader.clone()
+    let geometry_outcome: Result<render.loader.PackedNpcGeometryData, render.loader.MapLoadError> = try loader_copy.load_npc_geometry(mut state, input)
+    state.sd_loader = loader_copy
+    match move geometry_outcome {
+        .Err(render.loader.MapLoadError.GroupMissing { index, archive }) => {
+            state.scene_passes -= 1
+            state.scene_jobs -= 1
+            clear_worker_cache(mut state)
+            release_inputs(mut state)
+            .Missing(index, archive)
+        }
+        .Err(e) => {
+            state.scene_passes -= 1
+            state.scene_jobs -= 1
+            clear_worker_cache(mut state)
+            release_inputs(mut state)
+            .Failed("npc geometry load failed: ${map_load_error_text(e)}")
+        }
+        .Ok(data) => {
+            let owned_copy: render.loader.PackedNpcGeometryData = data.clone()
+            let result: WorkerResult = convert_result(owned_copy.pack())
+            state.scene_passes -= 1
+            state.scene_jobs -= 1
+            clear_worker_cache(mut state)
+            if state.miss_count() != misses_before {
+                release_inputs(mut state)
+                return .Incomplete
+            }
+            release_inputs(mut state)
+            .Done(result)
+        }
+    }
+}
+
+priv fn handle_load_texture(mut state: WorkerState, payload: [u8]) -> JobOutcome needs { host.Cache } fails { rs.cache.CacheError } {
+    let job: TextureJobPayload = match unpack_texture_payload(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad texture payload"),
+    }
+    match try state.texture_loader.get_pixels_argb(job.id, job.size, job.flip_h, job.brightness, 0) {
+        .Ok(pixels) => {
+            let sections: Sections = Sections {}
+            let section: Section = sections.add_i32(pixels)
+            let header: Vec<u8> = []
+            bind.Pack.pack(TextureHead { pixels: section }, mut header.items)
+            .Done(WorkerResult { header, sections: sections.bytes })
+        }
+        .Err(.GroupMissing { index, archive }) => .Missing(index, archive),
+        .Err(e) => .Failed("texture load failed: ${e}"),
+    }
+}
+
+priv fn handle_preload_textures(mut state: WorkerState, payload: [u8]) -> JobOutcome needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
+    let job: PreloadTexturesPayload = match unpack_preload_payload(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad preload payload"),
+    }
+    let cap_64: bool = state.cache_info.game == .Runescape && state.cache_info.revision >= 508
+    let ids: Vec<i32> = []
+    for id in job.ids.view_of() {
+        if cap_64 && ids.len() >= 64u64 {
+            // capped at 64 for runescape >= 508, as the original
+        } else {
+            ids.push(id)
+        }
+    }
+    let sections: Sections = Sections {}
+    let entries: Vec<PreloadEntry> = []
+    for id in ids.view_of() {
+        match try state.texture_loader.get_pixels_argb(id, job.size, true, 1.0, 0) {
+            .Ok(pixels) => {
+                if pixels.len() > 0u64 {
+                    let section: Section = sections.add_i32(pixels)
+                    entries.push(PreloadEntry { id, pixels: section })
+                }
+            }
+            .Err(e) => {
+                host.Log.line("World texture will load with its map ${id}: ${e}")
+            }
+        }
+    }
+    let header: Vec<u8> = []
+    bind.Pack.pack(PreloadTexturesHead { entries }, mut header.items)
+    .Done(WorkerResult { header, sections: sections.bytes })
+}
+
+priv fn handle_npc_pose(mut state: WorkerState, payload: [u8]) -> JobOutcome needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let input: NpcPoseInput = match unpack_npc_pose_input(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad npc pose payload"),
+    }
+    match try state.load_npc_pose(input.clone()) {
+        .Ok(outcome) => {
+            match outcome {
+                .Busy => pose_status_result(1, input.key.clone()),
+                .Absent => pose_status_result(0, input.key.clone()),
+                .Geometry(geometry) => pose_geometry_result(geometry),
+            }
+        }
+        .Err(.GroupMissing { index, archive }) => {
+            host.Cache.request(index, archive)
+            pose_status_result(0, input.key.clone())
+        }
+        .Err(e) => fail e,
+    }
+}
+
+priv fn pose_status_result(status: i32, move key: str) -> JobOutcome {
+    let head = NpcPoseHead {
+        status,
+        key,
+        npc_type_id: 0,
+        seq_id: 0,
+        frame_id: 0,
+        overlay_seq_id: .None,
+        overlay_frame_id: .None,
+        opaque_vertices: Section { offset: 0, len: 0 },
+        opaque_indices: Section { offset: 0, len: 0 },
+        alpha_vertices: Section { offset: 0, len: 0 },
+        alpha_indices: Section { offset: 0, len: 0 },
+        approx_bytes: 0,
+        bounds: .None,
+        snow_contact: .None,
+    }
+    let header: Vec<u8> = []
+    bind.Pack.pack(head, mut header.items)
+    .Done(WorkerResult { header, sections: [] })
+}
+
+priv fn pose_geometry_result(geometry: render.npc.DynamicNpcFrameGeometry) -> JobOutcome {
+    let sections: Sections = Sections {}
+    let opaque_vertices: Section = sections.add_bytes(geometry.opaque_vertices.view_of())
+    let opaque_indices: Section = sections.add_i32(geometry.opaque_indices.view_of())
+    let alpha_vertices: Section = sections.add_bytes(geometry.alpha_vertices.view_of())
+    let alpha_indices: Section = sections.add_i32(geometry.alpha_indices.view_of())
+    let head = NpcPoseHead {
+        status: 2,
+        key: geometry.key.clone(),
+        npc_type_id: geometry.npc_type_id,
+        seq_id: geometry.seq_id,
+        frame_id: geometry.frame_id,
+        overlay_seq_id: geometry.overlay_seq_id.clone(),
+        overlay_frame_id: geometry.overlay_frame_id.clone(),
+        opaque_vertices,
+        opaque_indices,
+        alpha_vertices,
+        alpha_indices,
+        approx_bytes: geometry.approx_bytes,
+        bounds: geometry.bounds.clone(),
+        snow_contact: geometry.snow_contact.clone(),
+    }
+    let header: Vec<u8> = []
+    bind.Pack.pack(head, mut header.items)
+    .Done(WorkerResult { header, sections: sections.bytes })
+}
+
+priv fn unpack_npc_pose_input(bytes: [u8]) -> Option<NpcPoseInput> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try NpcPoseInput.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn handle_world_map_tile(mut state: WorkerState, payload: [u8]) -> JobOutcome needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let request: game.world_map.WorldMapTileRequest = match game.world_map.WorldMapTileRequest.decode(payload) {
+        .Some(r) => r,
+        .None => return .Failed("bad world map tile payload"),
+    }
+    let reply: WorldMapTileReply = match try state.load_world_map_tile(request.input(), request.cache_epoch) {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    .Done(game.world_map.encode_world_map_tile_reply(reply))
+}
+
+priv fn handle_set_vars(mut state: WorkerState, payload: [u8]) -> JobOutcome {
+    let job: SetVarsPayload = match unpack_set_vars_payload(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad set vars payload"),
+    }
+    match move state.world_map_tiles {
+        .Some(tile_job) => {
+            let tile_job = tile_job
+            tile_job.set_vars(job.values.view_of())
+            state.world_map_tiles = .Some(tile_job)
+        }
+        .None => {
+            state.world_map_tiles = .None
+        }
+    }
+    if state.input_updates.update_vars(job.values.clone()) {
+        apply_vars(mut state, job.values.clone())
+    }
+    .Done(empty_result())
+}
+
+priv fn handle_set_npc_instances(mut state: WorkerState, payload: [u8]) -> JobOutcome {
+    let job: SetNpcInstancesPayload = match unpack_set_npcs_payload(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad set npc instances payload"),
+    }
+    if state.input_updates.update_npcs(job.instances.clone()) {
+        state.npc_instances = job.instances.clone()
+        let overrides = state.npc_model_overrides.share()
+        register_instance_model_overrides(overrides, job.instances.view_of())
+        custom.npcs.NpcModelOverrideRegistry.release(move overrides)
+    }
+    .Done(empty_result())
+}
+
+priv fn handle_set_custom_content(mut state: WorkerState, payload: [u8]) -> JobOutcome needs { host.Log, host.Clock } {
+    let content: CustomContentPayload = match unpack_custom_content(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad custom content payload"),
+    }
+    let bytes: Vec<u8> = payload.to_vec()
+    if state.input_updates.update_custom(bytes.clone()) {
+        apply_custom_content(mut state, content)
+    }
+    .Done(empty_result())
+}
+
+priv fn handle_set_palette(mut state: WorkerState, payload: [u8]) -> JobOutcome {
+    let job: SetPalettePayload = match unpack_set_palette_payload(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad set palette payload"),
+    }
+    let _palette_changed: bool = rs.util.set_palette_brightness(mut state.palette, job.gamma)
+    .Done(empty_result())
+}
+
+priv fn handle_cancel_world_map(mut state: WorkerState, payload: [u8]) -> JobOutcome {
+    let job: CancelWorldMapPayload = match unpack_cancel_world_map_payload(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad cancel world map payload"),
+    }
+    match move state.world_map_tiles {
+        .Some(tile_job) => {
+            let tile_job = tile_job
+            tile_job.cancel(job.epoch, job.clear_cache)
+            state.world_map_tiles = .Some(tile_job)
+        }
+        .None => {
+            let fresh: game.worker.WorldMapTileJob = game.worker.WorldMapTileJob.new(state.var_manager.duplicate(), state.raster_supported)
+            fresh.cancel(job.epoch, job.clear_cache)
+            state.world_map_tiles = .Some(fresh)
+        }
+    }
+    .Done(empty_result())
+}
+
+priv fn handle_cancel_load(mut state: WorkerState, payload: [u8]) -> JobOutcome {
+    let job: CancelLoadPayload = match unpack_cancel_load_payload(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad cancel load payload"),
+    }
+    state.cancel_build(job.request_id)
+    .Done(empty_result())
+}
+
+priv fn handle_set_performance(mut state: WorkerState, payload: [u8]) -> JobOutcome {
+    let job: SetPerformancePayload = match unpack_set_performance_payload(payload) {
+        .Some(p) => p,
+        .None => return .Failed("bad set performance payload"),
+    }
+    state.square_saves.limit_bytes = job.deferred_save_bytes
+    set_map_square_cache_limit(mut state, job.map_square_cache_limit)
+    state.sd_loader.scene_chunks.set_limits(job.scene_chunk_max_squares, job.scene_chunk_max_bytes)
+    .Done(empty_result())
+}

@@ -1,0 +1,285 @@
+// Port of game/input/TouchGestureRecognizer.ts: a pure one-finger gesture
+// FSM. No DOM / timers — callers supply timestamps and invoke
+// check_long_press (e.g. from a timeout or frame tick).
+//
+// Mapping (OSRS-mobile style):
+// - short stationary release -> tap
+// - hold without moving -> longPress
+// - move past threshold -> orbit (if enabled) or drag (scroll / no tap)
+namespace game.input
+
+pub enum TouchGestureIntent {
+    Move { x: f64, y: f64 },
+    Tap { x: f64, y: f64 },
+    LongPress { x: f64, y: f64 },
+    WidgetPress { x: f64, y: f64 },
+    WidgetRelease,
+    OrbitStart { x: f64, y: f64 },
+    OrbitMove { x: f64, y: f64, delta_x: f64, delta_y: f64 },
+    OrbitEnd,
+    ScrollSample { y: f64, delta_y: f64, delta_time_ms: f64 },
+    Cancel,
+}
+
+/// How a touch on something draggable drags it: at once (an item), once the
+/// finger has left the tap tolerance (anything else), after a short hold as
+/// well (in a scrolling list), or not at all. Immediate is the original's
+/// boolean `true`, None its `false`.
+@derive(Copy, Eq, Show)
+pub enum TouchItemDrag {
+    None,
+    Immediate,
+    AfterMove,
+    AfterHold,
+}
+
+@derive(Copy, Eq, Show)
+enum Phase {
+    Idle,
+    Pending,
+    LongPressed,
+    Orbiting,
+    Dragging,
+    WidgetDragging,
+}
+
+pub struct TouchGestureRecognizer {
+    priv phase: Phase = .Idle,
+    priv orbit_only: bool = false,
+    priv widget_drag: bool = false,
+    /// How long the finger must rest before a move drags; None when nothing
+    /// under it drags so.
+    priv drag_after_ms: Option<f64> = .None,
+    priv start_x: f64 = 0.0,
+    priv start_y: f64 = 0.0,
+    priv start_time_ms: f64 = 0.0,
+    priv last_x: f64 = 0.0,
+    priv last_y: f64 = 0.0,
+    priv last_time_ms: f64 = 0.0,
+    priv config: TouchControlsConfig = TouchControlsConfig {},
+}
+
+pub fn TouchGestureRecognizer.new() -> TouchGestureRecognizer {
+    TouchGestureRecognizer {}
+}
+
+pub fn TouchGestureRecognizer.with_config(move config: TouchControlsConfig) -> TouchGestureRecognizer {
+    TouchGestureRecognizer { config }
+}
+
+pub fn TouchGestureRecognizer.set_config(mut r: TouchGestureRecognizer, patch: TouchControlsConfigPatch) {
+    r.config.apply_patch(patch)
+}
+
+pub fn TouchGestureRecognizer.get_config(r: TouchGestureRecognizer) -> TouchControlsConfig {
+    r.config.clone()
+}
+
+pub fn TouchGestureRecognizer.is_active(r: TouchGestureRecognizer) -> bool {
+    r.phase != .Idle
+}
+
+/// True while a finger is down and long-press has not fired / been cancelled.
+pub fn TouchGestureRecognizer.is_awaiting_long_press(r: TouchGestureRecognizer) -> bool {
+    r.phase == .Pending
+}
+
+fn drag_after_for(config: TouchControlsConfig, orbit_only: bool, widget_drag: TouchItemDrag) -> Option<f64> {
+    if orbit_only {
+        return .None
+    }
+    match widget_drag {
+        .AfterHold => .Some(config.item_drag_hold_ms),
+        .AfterMove => .Some(0.0),
+        .Immediate => .None,
+        .None => .None,
+    }
+}
+
+/// Finger down — draggable items hold LEFT; other gestures wait for release.
+/// `orbit_only` (the finger left on the screen after a pinch) may still orbit
+/// or drag, but never taps or long-presses. Other draggable widgets
+/// (AfterMove) press LEFT once the finger moves, and those in a scrolling
+/// list (AfterHold) only when it moves after resting for item_drag_hold_ms.
+pub fn TouchGestureRecognizer.finger_down(
+    mut r: TouchGestureRecognizer,
+    x: f64,
+    y: f64,
+    time_ms: f64,
+    orbit_only: bool,
+    widget_drag: TouchItemDrag,
+) -> Vec<TouchGestureIntent> {
+    r.phase = .Pending
+    r.orbit_only = orbit_only
+    r.widget_drag = widget_drag == .Immediate && !orbit_only
+    r.drag_after_ms = drag_after_for(r.config.clone(), orbit_only, widget_drag)
+    r.start_x = x
+    r.start_y = y
+    r.start_time_ms = time_ms
+    r.last_x = x
+    r.last_y = y
+    r.last_time_ms = time_ms
+    if r.widget_drag {
+        [.Move { x: x, y: y }, .WidgetPress { x: x, y: y }]
+    } else {
+        [.Move { x: x, y: y }]
+    }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn TouchGestureRecognizer.finger_move(
+    mut r: TouchGestureRecognizer,
+    x: f64,
+    y: f64,
+    time_ms: f64,
+) -> Vec<TouchGestureIntent> {
+    if r.phase == .Idle {
+        return []
+    }
+    let intents: Vec<TouchGestureIntent> = [.Move { x: x, y: y }]
+    let delta_time_ms: f64 = max_f64(0.0, time_ms - r.last_time_ms)
+    let delta_y: f64 = y - r.last_y
+
+    if r.phase == .Orbiting {
+        // Same convention as middle-mouse: previous - current.
+        let delta_x: f64 = r.last_x - x
+        let cam_delta_y: f64 = r.last_y - y
+        r.last_x = x
+        r.last_y = y
+        r.last_time_ms = time_ms
+        intents.push(.OrbitMove {
+            x: x,
+            y: y,
+            delta_x: delta_x * r.config.orbit_sensitivity,
+            delta_y: cam_delta_y * r.config.orbit_sensitivity,
+        })
+        return intents
+    }
+
+    if !r.widget_drag && (r.phase == .Dragging || r.phase == .Pending || r.phase == .LongPressed) {
+        if delta_time_ms > 0.0 && delta_y.abs() > 2.0 {
+            intents.push(.ScrollSample { y: y, delta_y: delta_y, delta_time_ms: delta_time_ms })
+        }
+    }
+
+    if r.phase == .Pending || r.phase == .LongPressed {
+        let tolerance: f64 = r.config.drag_threshold_px * max_f64(1.0, r.config.pointer_scale)
+        if (x - r.start_x).abs() > tolerance || (y - r.start_y).abs() > tolerance {
+            if r.widget_drag && r.phase == .Pending {
+                r.phase = .WidgetDragging
+                return intents
+            }
+            let drag_ready: bool = match r.drag_after_ms {
+                .Some(after_ms) => r.phase == .Pending && time_ms - r.start_time_ms >= after_ms,
+                .None => false,
+            }
+            if drag_ready {
+                // Press where the finger rested; the move above already put
+                // the pointer here.
+                r.phase = .WidgetDragging
+                r.widget_drag = true
+                intents.push(.WidgetPress { x: r.start_x, y: r.start_y })
+                return intents
+            }
+            if r.phase == .LongPressed {
+                // Already fired right-click; moving after that cancels hold state.
+                intents.push(.Cancel)
+            }
+            if r.config.enable_camera_orbit {
+                r.phase = .Orbiting
+                r.last_x = x
+                r.last_y = y
+                r.last_time_ms = time_ms
+                intents.push(.OrbitStart { x: x, y: y })
+                return intents
+            }
+            r.phase = .Dragging
+        }
+    }
+
+    r.last_x = x
+    r.last_y = y
+    r.last_time_ms = time_ms
+    intents
+}
+
+/// Call periodically while a finger is down (timeout or frame). Emits
+/// longPress once when hold_ms elapses without leaving pending.
+pub fn TouchGestureRecognizer.check_long_press(
+    mut r: TouchGestureRecognizer,
+    time_ms: f64,
+) -> Vec<TouchGestureIntent> {
+    if r.phase != .Pending || r.orbit_only {
+        return []
+    }
+    if time_ms - r.start_time_ms < r.config.hold_ms {
+        return []
+    }
+    r.phase = .LongPressed
+    if r.widget_drag {
+        r.widget_drag = false
+        [.Cancel, .LongPress { x: r.start_x, y: r.start_y }]
+    } else {
+        [.LongPress { x: r.start_x, y: r.start_y }]
+    }
+}
+
+pub fn TouchGestureRecognizer.finger_up(
+    mut r: TouchGestureRecognizer,
+    x: f64,
+    y: f64,
+    _time_ms: f64,
+) -> Vec<TouchGestureIntent> {
+    if r.phase == .Idle {
+        return []
+    }
+    let intents: Vec<TouchGestureIntent> = [.Move { x: x, y: y }]
+    if r.widget_drag {
+        intents.push(.WidgetRelease)
+    } else if r.phase == .Pending {
+        if r.orbit_only {
+            intents.push(.Cancel)
+        } else {
+            intents.push(.Tap { x: r.start_x, y: r.start_y })
+        }
+    } else if r.phase == .Orbiting {
+        intents.push(.OrbitEnd)
+    } else if r.phase == .LongPressed {
+        // Right-click already pulsed on longPress; release clears held state via cancel.
+        intents.push(.Cancel)
+    } else if r.phase == .Dragging {
+        intents.push(.Cancel)
+    }
+    r.reset()
+    intents
+}
+
+/// Abort current gesture (e.g. second finger / pinch started).
+pub fn TouchGestureRecognizer.cancel(mut r: TouchGestureRecognizer) -> Vec<TouchGestureIntent> {
+    if r.phase == .Idle {
+        return []
+    }
+    let intents: Vec<TouchGestureIntent> = if r.phase == .Orbiting {
+        [.OrbitEnd]
+    } else {
+        [.Cancel]
+    }
+    r.reset()
+    intents
+}
+
+pub fn TouchGestureRecognizer.reset(mut r: TouchGestureRecognizer) {
+    r.phase = .Idle
+    r.orbit_only = false
+    r.widget_drag = false
+    r.drag_after_ms = .None
+    r.start_x = 0.0
+    r.start_y = 0.0
+    r.start_time_ms = 0.0
+    r.last_x = 0.0
+    r.last_y = 0.0
+    r.last_time_ms = 0.0
+}

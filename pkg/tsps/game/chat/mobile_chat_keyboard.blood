@@ -1,0 +1,1017 @@
+// Port of game/chat/MobileChatKeyboard.ts: the soft-keyboard bridge
+// for mobile chat (CS2 mobile_keyboardshow / hide).
+//
+// The hidden HTML input belongs to the page: it focuses it from the
+// tap gesture (host.Dom.show_keyboard), reports its edits here
+// (field_input), its Enter/Backspace-empty keys (field_key_down, fed
+// to InputManager.enqueue_osrs_key_press), composition and blur, and
+// takes field text/caret writes back through
+// host.Dom.set_keyboard_field (a new host op; see the port report).
+//
+// The original's keysFor generator (keys worked out one by one as the
+// game takes them) is a resumable state machine here: begin_next_edit
+// pops one queued field edit, next_edit_key yields one KeyEvent at a
+// time and resumes from what the game made of the last one. The
+// widget key pass drives it (see game.KeyEvent.edit).
+namespace game.chat
+
+const OSRS_KEY_ENTER: i32 = 84
+const OSRS_KEY_BACKSPACE: i32 = 85
+/// A custom interface's search box, among the lines that are varcs.
+const SEARCH_BOX: i32 = -1
+/// The known-map key for a line whose varc is not (yet) known.
+const NO_VARC_KEY: i32 = -2
+/// The line id no letter belongs to.
+const NO_LINE_ID: i32 = 0
+
+/// A line of text the keyboard's keys may have letters in. Once
+/// anything else has changed the line it is another one, and so is
+/// the next prompt: what was typed for one is not the other's,
+/// however alike their texts are.
+pub struct MobileLine {
+    pub id: i32,
+    pub text: str,
+}
+
+/// One letter in a field: the line it was for, nothing if refused or
+/// picked an option.
+struct Letter {
+    line_id: i32,
+    text: str,
+}
+
+/// The line that takes the keys, as far as known: where it was told,
+/// its varc if known, and the text a script told it with.
+struct Taker {
+    place: str,
+    varc: Option<i32>,
+    text: Option<str>,
+}
+
+/// One queued field edit: the field's new text and the composing word.
+struct EditRequest {
+    next: str,
+    word: str,
+}
+
+/// The resumable keysFor run (see the file header).
+struct EditRun {
+    next: str,
+    word: str,
+    from_i: i32,
+    end_i: i32,
+    to_i: i32,
+    before_len: i32,
+    texts: Vec<str>,
+    letters: Vec<Letter>,
+    line_id: i32,
+    is_backspace: bool,
+    same: i32,
+    backspaces: i32,
+    text_only: bool,
+    idx: i32,
+    length_acc: i32,
+    lost: i32,
+    resumed: bool,
+    pending_index: i32,
+    pending_letter: str,
+    pending_text_before: str,
+    pending_lines: Vec<(i32, str)>,
+}
+
+/// Soft-keyboard bridge state. Held at app.mobile_chat_keyboard.
+pub struct MobileChatKeyboard {
+    /// Whether the soft keyboard is open.
+    pub open: bool = false,
+    priv typed_field: str = "",
+    priv typed_letters: Vec<Letter> = [],
+    priv known: std.OrderedMap<i32, MobileLine> = std.OrderedMap.new(),
+    priv next_line_id: i32 = 1,
+    /// True while the game handles a key of an edit. Anything that
+    /// changes a line at another time makes it another one.
+    priv typing: bool = false,
+    priv taker: Option<Taker> = .None,
+    /// The word the phone's keyboard is composing.
+    priv word: Option<str> = .None,
+    /// True around the deliberate blur in a forced refocus, so the
+    /// blur handler does not reset.
+    priv refocusing: bool = false,
+    priv field_text: str = "",
+    priv field_selection_end: i32 = 0,
+    priv pending_edits: Vec<EditRequest> = [],
+    priv edit_run: Option<EditRun> = .None,
+    priv can_show: bool = false,
+}
+
+pub fn MobileChatKeyboard.new(can_show: bool) -> MobileChatKeyboard {
+    MobileChatKeyboard { can_show: can_show }
+}
+
+pub fn MobileChatKeyboard.new_for_device(info: common.utils.DeviceInfo) -> MobileChatKeyboard {
+    let can_show: bool = info.is_mobile_mode() || info.is_touch_device()
+    MobileChatKeyboard { can_show: can_show }
+}
+
+pub fn MobileChatKeyboard.is_open(kb: MobileChatKeyboard) -> bool {
+    kb.open
+}
+
+/// Script 2251 hides the keyboard when varc 1226 is 1; the chat button
+/// is a toggle.
+pub fn MobileChatKeyboard.toggle_will_close(kb: MobileChatKeyboard, vars: rs.config.vartype.VarManager) -> bool {
+    get_varc_int_or(vars, runelite.api.gameval.var_client_id.OSM_CHAT_KEYBOARD) == 1
+}
+
+fn get_varc_int_or(vars: rs.config.vartype.VarManager, varc: i32) -> i32 {
+    vars.get_varc_int(varc)
+}
+
+// === scalar string helpers (JS indices are UTF-16 units; the port
+// works in scalars, which agree on the BMP) ===
+
+fn kb_chars_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for ch: u32 in s.clone().chars() {
+        out.push(std.text.from_scalar(ch))
+    }
+    out
+}
+
+fn kb_len(s: str) -> i32 {
+    std.text.char_count(s.clone()).to_i32()
+}
+
+fn kb_join(chars: [str]) -> str {
+    let out: str = "".clone()
+    let i: u64 = 0
+    while i < chars.len() {
+        out = "${out}${chars[i]}"
+        i += 1
+    }
+    out
+}
+
+fn kb_clamp_index(idx: i32, len: i32) -> i32 {
+    if idx < 0 {
+        let from_end: i32 = len + idx
+        if from_end < 0 { 0 } else { from_end }
+    } else if idx > len {
+        len
+    } else {
+        idx
+    }
+}
+
+/// JS String.slice on scalars (negative indices count from the end).
+fn kb_slice(s: str, from: i32, to: Option<i32>) -> str {
+    let chars: Vec<str> = kb_chars_of(s.clone())
+    let len: i32 = chars.len().to_i32()
+    let start: i32 = kb_clamp_index(from, len)
+    let end: i32 = kb_clamp_index(match to {
+        .Some(t) => t,
+        .None => len,
+    }, len)
+    if end <= start { return "".clone() }
+    let part: Vec<str> = []
+    let i: i32 = start
+    while i < end {
+        part.push(chars[i.to_u64()].clone())
+        i += 1
+    }
+    kb_join(part.view_of())
+}
+
+fn kb_first_lower(s: str) -> str {
+    let chars: Vec<str> = kb_chars_of(std.text.lower(s.clone()))
+    if chars.is_empty() { "".clone() } else { chars[0].clone() }
+}
+
+fn kb_first_code(s: str) -> i32 {
+    for ch: u32 in s.clone().chars() {
+        return ch.to_i32()
+    }
+    0
+}
+
+/// Where an edit starts, and where what it replaced ends in the old
+/// text and in the new.
+fn changed(old: str, next: str) -> (i32, i32, i32) {
+    let old_chars: Vec<str> = kb_chars_of(old.clone())
+    let next_chars: Vec<str> = kb_chars_of(next.clone())
+    let from: i32 = 0
+    let end: i32 = old_chars.len().to_i32()
+    let to: i32 = next_chars.len().to_i32()
+    while from < end && from < to && next_chars[from.to_u64()] == old_chars[from.to_u64()] {
+        from += 1
+    }
+    while to > from && end > from && next_chars[(to - 1).to_u64()] == old_chars[(end - 1).to_u64()] {
+        end -= 1
+        to -= 1
+    }
+    (from, end, to)
+}
+
+/// Whether a composed word is a new one in the place of the old,
+/// rather than that one corrected or taken back.
+fn is_new_word(word: str, old: str) -> bool {
+    if word.is_empty() { return false }
+    let same_start: bool = kb_first_lower(word.clone()) == kb_first_lower(old.clone())
+    if kb_len(word.clone()) == 1 {
+        !same_start || kb_len(old.clone()) > 2
+    } else {
+        !same_start && kb_len(word.clone()) != kb_len(old.clone())
+    }
+}
+
+fn kb_letters_slice(letters: Vec<Letter>, from: i32, to: i32) -> Vec<Letter> {
+    let out: Vec<Letter> = []
+    let len: i32 = letters.len().to_i32()
+    let start: i32 = kb_clamp_index(from, len)
+    let end: i32 = kb_clamp_index(to, len)
+    let i: i32 = start
+    while i < end {
+        out.push(letters[i.to_u64()].clone())
+        i += 1
+    }
+    out
+}
+
+/// One past the last letter of another line (0 when there is none).
+fn kb_others(letters: Vec<Letter>, line_id: i32) -> i32 {
+    let found: i32 = -1
+    let j: i32 = letters.len().to_i32() - 1
+    while j >= 0 {
+        if letters[j.to_u64()].line_id != line_id {
+            found = j
+            break
+        }
+        j -= 1
+    }
+    found + 1
+}
+
+fn kb_is_other(letters: Vec<Letter>, idx: i32, line_id: i32) -> bool {
+    idx >= 0 && idx < letters.len().to_i32() && letters[idx.to_u64()].line_id != line_id
+}
+
+/// This line's letters joined (what the line ends with of the field).
+fn kb_mine(letters: Vec<Letter>, line_id: i32) -> str {
+    let parts: Vec<str> = []
+    let mi: u64 = 0
+    while mi < letters.len() {
+        if letters[mi].line_id == line_id {
+            parts.push(letters[mi].text.clone())
+        }
+        mi += 1
+    }
+    kb_join(parts.view_of())
+}
+
+fn kb_common_prefix(a: str, b: str) -> i32 {
+    let ga: Vec<str> = kb_chars_of(a.clone())
+    let gb: Vec<str> = kb_chars_of(b.clone())
+    let count: i32 = 0
+    while count < ga.len().to_i32() && count < gb.len().to_i32() && ga[count.to_u64()] == gb[count.to_u64()] {
+        count += 1
+    }
+    count
+}
+
+fn kb_count_letters(letters: Vec<Letter>, line_id: i32) -> i32 {
+    let count: i32 = 0
+    let i: u64 = 0
+    while i < letters.len() {
+        if letters[i].line_id == line_id {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+// === show / hide ===
+
+pub fn MobileChatKeyboard.init_toggle(kb: MobileChatKeyboard, mut vars: rs.config.vartype.VarManager) {
+    // The chat toggle treats an unset (-1) varc as open and would
+    // immediately hide it.
+    if get_varc_int_or(vars, runelite.api.gameval.var_client_id.OSM_CHAT_KEYBOARD) < 0 {
+        vars.set_varc_int(runelite.api.gameval.var_client_id.OSM_CHAT_KEYBOARD, 0)
+    }
+}
+
+/// Another place once a prompt or a search opens or closes: the keys
+/// may go to another line then.
+pub fn MobileChatKeyboard.place(kb: MobileChatKeyboard, vars: rs.config.vartype.VarManager, search_text: Option<str>) -> str {
+    let meslayer: i32 = get_varc_int_or(vars, runelite.api.gameval.var_client_id.MESLAYERMODE)
+    let snapshot: i32 = get_varc_int_or(vars, runelite.api.gameval.var_client_id.SNAPSHOT_OPEN)
+    let search: str = match search_text {
+        .Some(_) => "true".clone(),
+        .None => "false".clone(),
+    }
+    "${meslayer},${snapshot},${search}"
+}
+
+fn fallback_varc(vars: rs.config.vartype.VarManager, search_text: Option<str>) -> i32 {
+    if get_varc_int_or(vars, runelite.api.gameval.var_client_id.MESLAYERMODE) > 0 {
+        runelite.api.gameval.var_client_id.MESLAYERINPUT
+    } else if search_text.is_none() {
+        runelite.api.gameval.var_client_id.CHATINPUT
+    } else {
+        SEARCH_BOX
+    }
+}
+
+/// The varc of the line the keys go to, as far as is known before one
+/// is pressed (None when a script told the line's text instead).
+pub fn MobileChatKeyboard.varc_of(kb: MobileChatKeyboard, vars: rs.config.vartype.VarManager, search_text: Option<str>) -> Option<i32> {
+    let place: str = kb.place(vars, search_text.clone())
+    match kb.taker.clone() {
+        .Some(t) => {
+            if t.place == place {
+                t.varc.clone()
+            } else {
+                .Some(fallback_varc(vars, search_text.clone()))
+            }
+        }
+        .None => .Some(fallback_varc(vars, search_text.clone())),
+    }
+}
+
+fn varc_key_of(varc: Option<i32>) -> i32 {
+    match varc {
+        .Some(v) => v,
+        .None => NO_VARC_KEY,
+    }
+}
+
+pub fn MobileChatKeyboard.game_line(kb: MobileChatKeyboard, vars: rs.config.vartype.VarManager, search_text: Option<str>) -> str {
+    match kb.varc_of(vars, search_text.clone()) {
+        .None => {
+            match kb.taker.clone() {
+                .Some(t) => match t.text.clone() {
+                    .Some(x) => x.clone(),
+                    .None => "".clone(),
+                },
+                .None => "".clone(),
+            }
+        }
+        .Some(v) => {
+            if v == SEARCH_BOX {
+                match search_text.clone() {
+                    .Some(s) => s.clone(),
+                    .None => "".clone(),
+                }
+            } else {
+                vars.get_varc_string_text(v)
+            }
+        }
+    }
+}
+
+/// The line the keys go to: the one it was before, unless something
+/// else has changed it. Returns its line id. `text_override` is the
+/// original's explicit-text form (line(old) in find_taker).
+pub fn MobileChatKeyboard.ensure_line(mut kb: MobileChatKeyboard, vars: rs.config.vartype.VarManager, search_text: Option<str>, text_override: Option<str>) -> i32 {
+    if search_text.is_none() {
+        kb.known.remove(SEARCH_BOX)
+    }
+    let text: str = match text_override.clone() {
+        .Some(t) => t.clone(),
+        .None => kb.game_line(vars, search_text.clone()),
+    }
+    let key: i32 = varc_key_of(kb.varc_of(vars, search_text.clone()))
+    match kb.known.get_cloned(key) {
+        .Some(rec) => {
+            if rec.text == text { return rec.id }
+        }
+        .None => {}
+    }
+    let id: i32 = kb.next_line_id
+    kb.next_line_id = kb.next_line_id + 1
+    kb.known.insert(key, MobileLine { id: id, text: text.clone() })
+    id
+}
+
+pub fn MobileChatKeyboard.line_text(kb: MobileChatKeyboard, line_id: i32) -> str {
+    for e in kb.known.entries().view_of() {
+        if e.1.id == line_id { return e.1.text.clone() }
+    }
+    "".clone()
+}
+
+pub fn MobileChatKeyboard.set_line_text(mut kb: MobileChatKeyboard, line_id: i32, text: str) {
+    let keys: Vec<i32> = []
+    for e in kb.known.entries().view_of() {
+        keys.push(e.0)
+    }
+    let i: u64 = 0
+    while i < keys.len() {
+        let key: i32 = keys[i]
+        match kb.known.get_cloned(key) {
+            .Some(rec) => {
+                if rec.id == line_id {
+                    kb.known.insert(key, MobileLine { id: line_id, text: text.clone() })
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+}
+
+/// The field starts again from the game's line, once that has every
+/// edit. Writes through to the page's hidden input.
+pub fn MobileChatKeyboard.set_field(mut kb: MobileChatKeyboard, vars: rs.config.vartype.VarManager, search_text: Option<str>) needs { host.Dom } {
+    if !kb.pending_edits.is_empty() || kb.edit_run.is_some() { return }
+    let line_id: i32 = kb.ensure_line(vars, search_text.clone(), .None)
+    let line_text: str = kb.line_text(line_id)
+    if kb.field_text != line_text {
+        // The caret stays in front of the text it was in front of,
+        // unless that was another line's. Counted from the end: a
+        // full line may have refused some of what was put in before
+        // it.
+        let behind: str = kb_slice(kb.field_text.clone(), kb.field_selection_end, .None)
+        let behind_len: i32 = kb_len(behind.clone())
+        let letters: Vec<Letter> = kb.typed_letters.clone()
+        let start: i32 = if behind_len == 0 {
+            0
+        } else if behind_len >= letters.len().to_i32() {
+            0
+        } else {
+            letters.len().to_i32() - behind_len
+        }
+        let is_mine: bool = letters_from_all(letters.view_of(), start, line_id)
+        kb.field_text = line_text.clone()
+        let caret: i32 = -1
+        if is_mine && std.text.ends_with(line_text.clone(), behind.clone()) {
+            caret = kb_len(line_text.clone()) - behind_len
+            kb.field_selection_end = caret
+        }
+        host.Dom.set_keyboard_field(line_text.clone(), caret)
+    }
+    kb.word = .None
+    // Changing the field drops the word, without a compositionend.
+    kb.typed_field = line_text.clone()
+    let chars: Vec<str> = kb_chars_of(line_text.clone())
+    let new_letters: Vec<Letter> = []
+    let ci: u64 = 0
+    while ci < chars.len() {
+        new_letters.push(Letter { line_id: line_id, text: chars[ci].clone() })
+        ci += 1
+    }
+    kb.typed_letters = new_letters.clone()
+}
+
+fn letters_from_all(letters: [Letter], from: i32, line_id: i32) -> bool {
+    let i: i32 = from
+    while i < letters.len().to_i32() {
+        if letters[i.to_u64()].line_id != line_id { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn MobileChatKeyboard.focus_input(mut kb: MobileChatKeyboard, force: bool) needs { host.Dom } {
+    if force && host.Dom.mobile_chat_focused() {
+        kb.refocusing = true
+        host.Dom.show_keyboard(0)
+        kb.refocusing = false
+    }
+    host.Dom.show_keyboard(1)
+}
+
+/// A script opens the keyboard with the text of the line it is for.
+pub fn MobileChatKeyboard.show(mut kb: MobileChatKeyboard, text: Option<str>, mut vars: rs.config.vartype.VarManager, search_text: Option<str>) needs { host.Dom } {
+    if !kb.can_show { return }
+    kb.init_toggle(mut vars)
+    // Without a text it is a tap: the last box may have closed with
+    // its text left in. If it is still open, the next key finds it
+    // again.
+    let game_line: str = kb.game_line(vars, search_text.clone())
+    let varc: Option<i32> = match text.clone() {
+        .Some(t) => {
+            if t == game_line {
+                kb.varc_of(vars, search_text.clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    // It may be another box with the same text. In the middle of a
+    // word that box doesn't have the field's letters.
+    let is_told: bool = varc.is_none() || kb.word.is_none()
+    let taker_text: Option<str> = match text.clone() {
+        .Some(t) => {
+            if is_told { .Some(t.clone()) } else { .None }
+        }
+        .None => .None,
+    }
+    kb.taker = match text.clone() {
+        .Some(_) => .Some(Taker { place: kb.place(vars, search_text.clone()), varc: varc.clone(), text: taker_text.clone() }),
+        .None => .None,
+    }
+    if kb.word.is_none() {
+        kb.set_field(vars, search_text.clone())
+    }
+    kb.open = true
+    kb.focus_input(false)
+}
+
+/// Focus from a user activation (the tap's touchend or its
+/// compatibility click). A server-run search may already have focused
+/// the input outside a gesture, which iOS accepts without opening the
+/// keyboard; blurring first makes the in-gesture focus show it.
+pub fn MobileChatKeyboard.show_from_gesture(mut kb: MobileChatKeyboard, mut vars: rs.config.vartype.VarManager, search_text: Option<str>) needs { host.Dom } {
+    if !kb.can_show { return }
+    kb.init_toggle(mut vars)
+    match kb.taker.clone() {
+        .Some(t) => {
+            if t.text.is_none() {
+                kb.taker = .None
+            }
+        }
+        .None => {}
+    }
+    kb.set_field(vars, search_text.clone())
+    kb.open = true
+    kb.focus_input(true)
+}
+
+pub fn MobileChatKeyboard.hide(mut kb: MobileChatKeyboard, mut vars: rs.config.vartype.VarManager) needs { host.Dom } {
+    kb.open = false
+    vars.set_varc_int(runelite.api.gameval.var_client_id.OSM_CHAT_KEYBOARD, 0)
+    host.Dom.show_keyboard(0)
+}
+
+// === page-reported field events ===
+
+/// The page's hidden input changed: queue the edit (its keys are
+/// worked out as the game takes them). Returns whether it queued.
+pub fn MobileChatKeyboard.field_input(mut kb: MobileChatKeyboard, text: str) -> bool {
+    kb.field_text = text.clone()
+    if !kb.open { return false }
+    let word: str = match kb.word.clone() {
+        .Some(w) => w.clone(),
+        .None => "".clone(),
+    }
+    kb.pending_edits.push(EditRequest { next: text.clone(), word: word.clone() })
+    true
+}
+
+/// The page's field caret moved (selectionEnd, in scalars).
+pub fn MobileChatKeyboard.field_selection(mut kb: MobileChatKeyboard, selection_end: i32) {
+    kb.field_selection_end = selection_end
+}
+
+/// A keydown in the hidden input: Enter, or Backspace on an empty
+/// field, presses through to the game. Returns the OSRS key code to
+/// enqueue (84 Enter, 85 Backspace), or None.
+pub fn MobileChatKeyboard.field_key_down(kb: MobileChatKeyboard, key: str) -> Option<i32> {
+    if key == "Enter" {
+        .Some(OSRS_KEY_ENTER)
+    } else if key == "Backspace" && kb.field_text.is_empty() {
+        .Some(OSRS_KEY_BACKSPACE)
+    } else {
+        .None
+    }
+}
+
+/// Composition started or updated with `data` (None = no data yet).
+pub fn MobileChatKeyboard.composition(mut kb: MobileChatKeyboard, data: Option<str>) {
+    kb.word = .Some(match data {
+        .Some(d) => d.clone(),
+        .None => "".clone(),
+    })
+}
+
+pub fn MobileChatKeyboard.composition_end(mut kb: MobileChatKeyboard) {
+    kb.word = .None
+}
+
+/// The hidden input blurred (iOS Done blurs without hide()): reset
+/// the toggle varc so the next tap counts as "will show".
+pub fn MobileChatKeyboard.field_blur(mut kb: MobileChatKeyboard, mut vars: rs.config.vartype.VarManager) {
+    kb.word = .None
+    if !kb.refocusing {
+        vars.set_varc_int(runelite.api.gameval.var_client_id.OSM_CHAT_KEYBOARD, 0)
+    }
+}
+
+/// VarManager string-change notification (the original subscribes).
+pub fn MobileChatKeyboard.on_varc_string_changed(mut kb: MobileChatKeyboard, varc: i32) {
+    if !kb.typing {
+        let _ = kb.known.remove(varc)
+    }
+}
+
+/// VarManager int-change notification.
+pub fn MobileChatKeyboard.on_varc_int_changed(mut kb: MobileChatKeyboard, varc: i32) {
+    if varc == runelite.api.gameval.var_client_id.MESLAYERMODE {
+        let _ = kb.known.remove(runelite.api.gameval.var_client_id.MESLAYERINPUT)
+    }
+}
+
+/// The frame's keys reached the game (InputManager.onKeysProcessed).
+pub fn MobileChatKeyboard.on_keys_processed(mut kb: MobileChatKeyboard, vars: rs.config.vartype.VarManager, search_text: Option<str>) needs { host.Dom } {
+    if !kb.open { return }
+    // Nothing tells that a search box has closed, but an empty one
+    // may have.
+    let taker_varc: Option<i32> = match kb.taker.clone() {
+        .Some(t) => t.varc.clone(),
+        .None => .None,
+    }
+    match taker_varc {
+        .Some(_) => {
+            if kb.game_line(vars, search_text.clone()).is_empty() {
+                kb.taker = .None
+            }
+        }
+        .None => {}
+    }
+    // Notices that a custom interface's search box has closed, which
+    // no listener tells.
+    kb.ensure_line(vars, search_text.clone(), .None)
+    if kb.word.is_none() {
+        kb.set_field(vars, search_text.clone())
+    }
+}
+
+pub fn MobileChatKeyboard.has_pending_edit(kb: MobileChatKeyboard) -> bool {
+    !kb.pending_edits.is_empty() || kb.edit_run.is_some()
+}
+
+// === the edit keys (the original's keysFor generator) ===
+
+/// Whatever a key may have changed: every varc string plus the search box.
+pub fn MobileChatKeyboard.lines_snapshot(kb: MobileChatKeyboard, vars: rs.config.vartype.VarManager, search_text: Option<str>) -> Vec<(i32, str)> {
+    let out: Vec<(i32, str)> = []
+    for e in vars.varc_strings.entries().view_of() {
+        match e.1.clone() {
+            .Text(s) => out.push((e.0, s.clone())),
+            _ => {}
+        }
+    }
+    let search: str = match search_text.clone() {
+        .Some(s) => s.clone(),
+        .None => "".clone(),
+    }
+    out.push((SEARCH_BOX, search.clone()))
+    out
+}
+
+fn snapshot_get(lines: [(i32, str)], varc: i32) -> str {
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].0 == varc { return lines[i].1.clone() }
+        i += 1
+    }
+    "".clone()
+}
+
+/// The other line than the expected one that the key changed, if any:
+/// that is followed from here on.
+pub fn MobileChatKeyboard.find_taker(mut kb: MobileChatKeyboard, before: [(i32, str)], letter: str, expected_line_id: i32, vars: rs.config.vartype.VarManager, search_text: Option<str>) -> Option<i32> {
+    let prompt: bool = get_varc_int_or(vars, runelite.api.gameval.var_client_id.MESLAYERMODE) > 0 && !snapshot_get(before, runelite.api.gameval.var_client_id.MESLAYERINPUT).is_empty()
+    let lines: Vec<(i32, str)> = kb.lines_snapshot(vars, search_text.clone())
+    let i: u64 = 0
+    while i < lines.len() {
+        let varc: i32 = lines[i].0
+        let text: str = lines[i].1.clone()
+        let old: str = snapshot_get(before, varc)
+        if text == old {
+            i += 1
+            continue
+        }
+        let expected_after: str = if !letter.is_empty() {
+            "${old}${letter}"
+        } else {
+            kb_slice(old.clone(), 0, .Some(kb_len(old.clone()) - 1))
+        }
+        if text != expected_after {
+            i += 1
+            continue
+        }
+        // A search behind a prompt takes the keys as well, and some
+        // that the prompt refuses.
+        if prompt && varc != runelite.api.gameval.var_client_id.MESLAYERINPUT && varc != runelite.api.gameval.var_client_id.CHATINPUT {
+            i += 1
+            continue
+        }
+        let taker_text: Option<str> = match kb.taker.clone() {
+            .Some(t) => t.text.clone(),
+            .None => .None,
+        }
+        match taker_text.clone() {
+            .Some(tt) => {
+                if tt == old {
+                    // The script that opened the keyboard told this
+                    // line's text, so the field started with that.
+                    let old_key: i32 = varc_key_of(kb.varc_of(vars, search_text.clone()))
+                    let expected_text: str = kb.line_text(expected_line_id)
+                    kb.known.remove(old_key)
+                    kb.known.insert(varc, MobileLine { id: expected_line_id, text: expected_text.clone() })
+                }
+            }
+            .None => {}
+        }
+        kb.taker = .Some(Taker { place: kb.place(vars, search_text.clone()), varc: .Some(varc), text: .None })
+        return .Some(kb.ensure_line(vars, search_text.clone(), .Some(old.clone())))
+    }
+    .None
+}
+
+/// Builds one keysFor run: everything up to the first key, from the
+/// typed snapshot and the field's new text.
+pub fn MobileChatKeyboard.build_run(mut kb: MobileChatKeyboard, next: str, word: str, again_line_id: Option<i32>, vars: rs.config.vartype.VarManager, search_text: Option<str>) -> EditRun {
+    let line_id: i32 = match again_line_id.clone() {
+        .Some(id) => id,
+        .None => kb.ensure_line(vars, search_text.clone(), .None),
+    }
+    let field0: str = kb.typed_field.clone()
+    let letters0: Vec<Letter> = kb.typed_letters.clone()
+    let field: str = field0.clone()
+    let letters: Vec<Letter> = letters0.clone()
+    let start0: i32 = kb_len(next.clone()) - kb_len(word.clone())
+    let others: i32 = kb_others(letters.clone(), line_id)
+    if !word.is_empty() && start0 < others && std.text.ends_with(next.clone(), word.clone()) && is_new_word(word.clone(), kb_slice(field.clone(), start0, .None)) {
+        // The word before went to another line, or is in a message
+        // that is already sent. It stays there.
+        field = "${kb_slice(field.clone(), 0, .Some(start0))}${kb_slice(field.clone(), others, .None)}"
+        let head: Vec<Letter> = kb_letters_slice(letters.clone(), 0, start0)
+        let tail: Vec<Letter> = kb_letters_slice(letters.clone(), others, letters.len().to_i32())
+        letters = head.clone()
+        let ti: u64 = 0
+        while ti < tail.len() {
+            letters.push(tail[ti].clone())
+            ti += 1
+        }
+    }
+    let change: (i32, i32, i32) = changed(field.clone(), next.clone())
+    let from_i: i32 = change.0
+    let end_i: i32 = change.1
+    let to_i: i32 = change.2
+    let mine: str = kb_mine(letters.clone(), line_id)
+    let line_text: str = kb.line_text(line_id)
+    let before: str = kb_slice(line_text.clone(), 0, .Some(kb_len(line_text.clone()) - kb_len(mine.clone())))
+    let before_len: i32 = kb_len(before.clone())
+    let now: Vec<Letter> = []
+    let before_chars: Vec<str> = kb_chars_of(before.clone())
+    let bi: u64 = 0
+    while bi < before_chars.len() {
+        now.push(Letter { line_id: line_id, text: before_chars[bi].clone() })
+        bi += 1
+    }
+    let head_count: i32 = kb_clamp_index(from_i, letters.len().to_i32())
+    let hi: i32 = 0
+    while hi < head_count {
+        now.push(letters[hi.to_u64()].clone())
+        hi += 1
+    }
+    let next_chars: Vec<str> = kb_chars_of(next.clone())
+    let ii: i32 = 0
+    while ii < to_i - from_i {
+        let text: str = next_chars[(from_i + ii).to_u64()].clone()
+        // A correction of what another line has is left out, but not
+        // what it adds behind that.
+        let corrects: bool = if from_i + ii < end_i {
+            kb_is_other(letters.clone(), from_i + ii, line_id)
+        } else {
+            kb_is_other(letters.clone(), end_i, line_id) && (end_i == 0 || kb_is_other(letters.clone(), end_i - 1, line_id))
+        }
+        if corrects {
+            now.push(Letter { line_id: NO_LINE_ID, text: text.clone() })
+        } else {
+            let printable: bool = rs.cs2.handlers.is_printable_char(kb_first_code(text.clone()))
+            now.push(Letter { line_id: line_id, text: if printable { text.clone() } else { "".clone() } })
+        }
+        ii += 1
+    }
+    let tail_start: i32 = kb_clamp_index(end_i, letters.len().to_i32())
+    let ti2: i32 = tail_start
+    while ti2 < letters.len().to_i32() {
+        now.push(letters[ti2.to_u64()].clone())
+        ti2 += 1
+    }
+    // One letter less at the end is a Backspace, which takes back
+    // what this line ends with, whoever has the letter.
+    let is_backspace: bool = from_i == kb_len(next.clone()) && end_i == from_i + 1 && kb_is_other(letters.clone(), from_i, line_id)
+    if is_backspace {
+        let last: i32 = -1
+        let li: i32 = now.len().to_i32() - 1
+        while li >= 0 {
+            if now[li.to_u64()].line_id == line_id && !now[li.to_u64()].text.is_empty() {
+                last = li
+                break
+            }
+            li -= 1
+        }
+        if last >= 0 {
+            let taken: Letter = now[last.to_u64()].clone()
+            now[last.to_u64()] = Letter { line_id: NO_LINE_ID, text: taken.text.clone() }
+        }
+    }
+    let texts: Vec<str> = []
+    let xi: u64 = 0
+    while xi < now.len() {
+        texts.push(if now[xi].line_id == line_id { now[xi].text.clone() } else { "".clone() })
+        xi += 1
+    }
+    let wanted: str = kb_join(texts.view_of())
+    let game_text: str = kb.game_line(vars, search_text.clone())
+    let same: i32 = kb_common_prefix(game_text.clone(), wanted.clone())
+    // Even if the line seems empty: it may be the wrong one.
+    let from_game: i32 = kb_len(game_text.clone()) - same
+    let backspaces: i32 = if is_backspace && again_line_id.is_none() && from_game < 1 { 1 } else { from_game }
+    // One key is a key press, and a number picks an option. More of
+    // them, such as the letters behind an edit entered again, only
+    // change the text.
+    let text_only: bool = again_line_id.is_some() || backspaces + kb_len(wanted.clone()) - same > 1
+    EditRun {
+        next: next.clone(),
+        word: word.clone(),
+        from_i: from_i,
+        end_i: end_i,
+        to_i: to_i,
+        before_len: before_len,
+        texts: texts.clone(),
+        letters: now.clone(),
+        line_id: line_id,
+        is_backspace: is_backspace,
+        same: same,
+        backspaces: backspaces,
+        text_only: text_only,
+        idx: -backspaces,
+        length_acc: 0,
+        lost: 0,
+        resumed: false,
+        pending_index: -1,
+        pending_letter: "".clone(),
+        pending_text_before: "".clone(),
+        pending_lines: [],
+    }
+}
+
+pub fn MobileChatKeyboard.finish_run(mut kb: MobileChatKeyboard, run: EditRun) {
+    // Another line still has the letters that the edit took out of
+    // the field, so the rest isn't its text any more.
+    let keys: Vec<i32> = []
+    for e in kb.known.entries().view_of() {
+        keys.push(e.0)
+    }
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let key: i32 = keys[ki]
+        let other: MobileLine = match kb.known.get_cloned(key) {
+            .Some(rec) => rec.clone(),
+            .None => {
+                ki += 1
+                continue
+            }
+        }
+        if other.id != run.line_id && kb_count_letters(run.letters.clone(), other.id) < kb_count_letters(kb.typed_letters.clone(), other.id) {
+            kb.known.remove(key)
+        }
+        ki += 1
+    }
+    kb.set_line_text(run.line_id, kb_join(run.texts.view_of()))
+    let mapped: Vec<Letter> = []
+    let mi: u64 = 0
+    while mi < run.letters.len() {
+        let letter: Letter = run.letters[mi].clone()
+        if letter.line_id == run.line_id {
+            mapped.push(Letter { line_id: run.line_id, text: run.texts[mi].clone() })
+        } else {
+            mapped.push(letter.clone())
+        }
+        mi += 1
+    }
+    kb.typed_letters = kb_letters_slice(mapped.clone(), run.before_len, mapped.len().to_i32())
+    kb.typed_field = run.next.clone()
+}
+
+/// Pops the next queued field edit into a run. Returns false when
+/// there is none (or one is already running).
+pub fn MobileChatKeyboard.begin_next_edit(mut kb: MobileChatKeyboard, vars: rs.config.vartype.VarManager, search_text: Option<str>) -> bool {
+    if kb.edit_run.is_some() { return true }
+    if kb.pending_edits.is_empty() { return false }
+    let request: EditRequest = kb.pending_edits[0].clone()
+    let rest: Vec<EditRequest> = []
+    let ri: u64 = 1
+    while ri < kb.pending_edits.len() {
+        rest.push(kb.pending_edits[ri].clone())
+        ri += 1
+    }
+    kb.pending_edits = rest.clone()
+    kb.edit_run = .Some(kb.build_run(request.next.clone(), request.word.clone(), .None, vars, search_text.clone()))
+    true
+}
+
+/// The next key of the running edit, or None when it is done (the
+/// game has taken every key). Between calls the game processes the
+/// returned key, so the next follows from what the line really is.
+pub fn MobileChatKeyboard.next_edit_key(mut kb: MobileChatKeyboard, vars: rs.config.vartype.VarManager, search_text: Option<str>) -> Option<game.KeyEvent> {
+    let active: bool = kb.edit_run.is_some()
+    if !active { return .None }
+    loop () {
+        let run: EditRun = match kb.edit_run.clone() {
+            .Some(r) => r.clone(),
+            .None => return .None,
+        }
+        if run.resumed {
+            kb.typing = false
+            let after: str = kb.game_line(vars, search_text.clone())
+            let restart: Option<EditRun> = .None
+            if after == run.pending_text_before {
+                match kb.find_taker(run.pending_lines.clone(), run.pending_letter.clone(), run.line_id, vars, search_text.clone()) {
+                    .Some(taker_id) => {
+                        restart = .Some(kb.build_run(run.next.clone(), run.word.clone(), .Some(taker_id), vars, search_text.clone()))
+                    }
+                    .None => {}
+                }
+            }
+            match restart.clone() {
+                .Some(new_run) => {
+                    kb.edit_run = .Some(new_run.clone())
+                    continue
+                }
+                .None => {}
+            }
+            let run2: EditRun = run.clone()
+            if !run2.pending_letter.is_empty() {
+                let pi: u64 = run2.pending_index.to_u64()
+                let new_text: str = if std.text.starts_with(after.clone(), run2.pending_text_before.clone()) {
+                    kb_slice(after.clone(), kb_len(run2.pending_text_before.clone()), .None)
+                } else {
+                    "".clone()
+                }
+                run2.texts[pi] = new_text.clone()
+                if run2.texts[pi].is_empty() && run2.pending_index >= run2.before_len + run2.to_i {
+                    run2.lost = run2.lost + 1
+                }
+            }
+            run2.resumed = false
+            run2.idx = run2.idx + 1
+            kb.edit_run = .Some(run2.clone())
+            continue
+        }
+        if run.idx >= run.texts.len().to_i32() {
+            if run.lost > 0 && run.to_i > run.from_i {
+                // A full line takes as much of an insertion as fits,
+                // not at the cost of the text behind it: the last
+                // letters it took make room.
+                let fits: i32 = run.to_i
+                let lost_left: i32 = run.lost
+                while fits > run.from_i && lost_left > 0 {
+                    fits -= 1
+                    let at: i64 = (run.before_len + fits).to_i64()
+                    if at >= 0 && at.to_u64() < run.texts.len() && !run.texts[at.to_u64()].is_empty() {
+                        lost_left -= 1
+                    }
+                }
+                let new_next: str = "${kb_slice(run.next.clone(), 0, .Some(fits))}${kb_slice(run.next.clone(), run.to_i, .None)}"
+                kb.edit_run = .Some(kb.build_run(new_next.clone(), run.word.clone(), .Some(run.line_id), vars, search_text.clone()))
+                continue
+            }
+            kb.finish_run(run.clone())
+            kb.edit_run = .None
+            return .None
+        }
+        let i: i32 = run.idx
+        let letter: str = if i < 0 { "".clone() } else { run.texts[i.to_u64()].clone() }
+        let run3: EditRun = run.clone()
+        run3.length_acc = run3.length_acc + kb_len(letter.clone())
+        if i >= 0 && (letter.is_empty() || run3.length_acc <= run3.same) {
+            run3.idx = run3.idx + 1
+            kb.edit_run = .Some(run3.clone())
+            continue
+        }
+        run3.pending_index = i
+        run3.pending_letter = letter.clone()
+        run3.pending_text_before = kb.game_line(vars, search_text.clone())
+        run3.pending_lines = kb.lines_snapshot(vars, search_text.clone())
+        run3.resumed = true
+        kb.typing = true
+        kb.edit_run = .Some(run3.clone())
+        if letter.is_empty() {
+            return .Some(game.KeyEvent { key_typed: OSRS_KEY_BACKSPACE, key_pressed: 0, code: "Backspace".clone(), text_only: run3.text_only })
+        }
+        return .Some(game.KeyEvent { key_typed: -1, key_pressed: kb_first_code(letter.clone()), code: "Unidentified".clone(), text_only: run3.text_only })
+    }
+}
+
+/// game.App-level wiring for a page field edit: queue the edit and mark it
+/// on the InputManager (the widget key pass expands the marker).
+pub fn queue_mobile_field_edit(mut app: game.App, text: str) needs { host.Clock } {
+    let queued: bool = match app.mobile_chat_keyboard.take() {
+        .Some(kb) => {
+            let q: bool = kb.field_input(text.clone())
+            app.mobile_chat_keyboard = .Some(kb)
+            q
+        },
+        .None => false,
+    }
+    if queued {
+        app.input_manager.enqueue_edit()
+    }
+}

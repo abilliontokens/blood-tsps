@@ -1,0 +1,774 @@
+namespace game
+
+// OsrsClient NPC synchronization: find-by-type lookup, the NPC_INFO packet,
+// binary spawn/move/block application, server model/type customisations,
+// render-instance travel between map squares, and despawn cleanup.
+//
+// Plugin hooks are dropped with the plugins: the health-bar plugin fan-out,
+// the NPC overhead-text transform, and the actor-event listener sets (no
+// subscribers outside tests) have no call sites here; the renderer and the
+// flush queue still receive every update.
+
+/// One NPC health-bar update for the renderer/flush queue (`{serverId, bar}`
+/// in the original).
+pub struct NpcHealthBarEntry {
+    pub server_id: i32 = 0
+    pub bar: game.sync.HealthBarUpdate
+}
+
+/// The map square that owns (draws and picks) an NPC on a tile.
+pub struct NpcOwnerMap {
+    pub map_x: i32 = 0
+    pub map_y: i32 = 0
+    pub instance: bool = false
+}
+
+/// The map square that draws an instance: its world-view overlay square when
+/// it rides a boat, else the square that owns its tile.
+pub fn get_npc_instance_render_map_id(instance: render.npc.NpcInstance) -> i32 {
+    match instance.world_view_id {
+        .Some(view_id) => {
+            if view_id >= 0 {
+                return rs.map.get_map_square_id(200 + view_id, 200 + view_id)
+            }
+            render.npc.npc_owner_map_id(instance)
+        },
+        .None => render.npc.npc_owner_map_id(instance),
+    }
+}
+
+/// The server id of the NPC of `npc_type_id` nearest `tile` (or the first
+/// linked one in `map_x`/`map_y`), for menu actions built from a type id.
+@overflow(wrap)
+pub fn App.find_npc_server_id(app: game.App, npc_type_id: i32, map_x: Option<i32>, map_y: Option<i32>, tile: Option<rs.MenuTile>) -> Option<i32> {
+    let target: Option<(i64, i64)> = match tile {
+        .Some(t) => .Some((((t.tile_x << 7) + 64).to_i64(), ((t.tile_y << 7) + 64).to_i64())),
+        .None => .None,
+    }
+    let best_id: Option<i32> = .None
+    let best_dist: i64 = std.i64.MAX
+    let base_wanted = app.loader_factory.npc_overrides.base_npc_type_id(npc_type_id)
+    for ecs_id in app.npc_ecs.get_all_active_ids().view_of() {
+        if !app.npc_ecs.is_active(ecs_id) { continue }
+        if !app.npc_ecs.is_linked(ecs_id) { continue }
+        let server_id = app.npc_ecs.get_server_id(ecs_id)
+        if server_id <= 0 { continue }
+        if app.loader_factory.npc_overrides.base_npc_type_id(app.npc_ecs.get_npc_type_id(ecs_id)) != base_wanted { continue }
+        let dist: i64 = 0
+        if target is .Some((target_x, target_y)) {
+            let map_id = app.npc_ecs.get_map_id(ecs_id)
+            let world_x = ((((map_id >> 8) & 255) << 13) + app.npc_ecs.get_x(ecs_id)).to_i64()
+            let world_y = (((map_id & 255) << 13) + app.npc_ecs.get_y(ecs_id)).to_i64()
+            let dx = world_x - target_x
+            let dy = world_y - target_y
+            dist = dx * dx + dy * dy
+        }
+        if best_id.is_none() || dist < best_dist {
+            best_id = .Some(server_id)
+            best_dist = dist
+        }
+    }
+    if best_id.is_some() { return best_id }
+    // Fallback: also check the specific region that was asked for.
+    if map_x is .Some(filter_x) {
+        if map_y is .Some(filter_y) {
+            for ecs_id in app.npc_ecs.query_by_map(filter_x, filter_y).view_of() {
+                if !app.npc_ecs.is_linked(ecs_id) { continue }
+                let server_id = app.npc_ecs.get_server_id(ecs_id)
+                if server_id <= 0 { continue }
+                if app.loader_factory.npc_overrides.base_npc_type_id(app.npc_ecs.get_npc_type_id(ecs_id)) != base_wanted { continue }
+                return .Some(server_id)
+            }
+        }
+    }
+    best_id
+}
+
+// ---------------------------------------------------------------------------
+// NPC_INFO
+
+@overflow(wrap)
+pub fn App.apply_npc_info(mut app: game.App, payload: network.server_connection.types.NpcInfoPayload) needs { host.Cache, host.Clock, host.Log } {
+    let local_id = if app.controlled_player_server_id >= 0 { app.controlled_player_server_id } else { app.last_player_sync_local_index }
+    if app.player_movement_sync.get_state(local_id).is_none() && local_id >= 0 && app.player_sync_manager.has_seen_frame() {
+        if app.player_ecs.get_index_for_server_id(local_id) is .Some(ecs_index) {
+            let sub_x = app.player_ecs.get_x(ecs_index)
+            let sub_y = app.player_ecs.get_y(ecs_index)
+            let level = app.player_ecs.get_level(ecs_index)
+            app.player_movement_sync.register_entity(local_id, ecs_index, game.movement.TileCoord { x: sub_x >> 7, y: sub_y >> 7 }, level, sub_x, sub_y)
+        }
+    }
+
+    // use last known base regardless of localId
+    let decode_base: game.NpcDecodeBase = match app.player_movement_sync.get_state(local_id) {
+        .Some(state) => game.NpcDecodeBase { tile_x: state.tile_x, tile_y: state.tile_y, level: state.level },
+        .None => match app.last_npc_decode_base {
+            .Some(base) => base,
+            .None => return,
+        },
+    }
+    app.last_npc_decode_base = .Some(decode_base.clone())
+
+    let world_view_bases: std.Map<i32, game.sync.NpcFaceTile> = std.Map.new()
+    for view in app.world_view_manager.world_views_list() {
+        if !view.is_top_level() {
+            world_view_bases.insert(view.id, game.sync.NpcFaceTile { x: view.region_x * 8, y: view.region_y * 8 })
+        }
+    }
+    let frame = app.npc_update_decoder.decode(payload.packet, game.sync.NpcDecodeOptions {
+        large: payload.large,
+        cross_floor: payload.cross_floor ?? false,
+        loop_cycle: payload.loop_cycle,
+        client_cycle: network.server_connection.timing.get_client_cycle(mut app),
+        local_tile_x: decode_base.tile_x,
+        local_tile_y: decode_base.tile_y,
+        root_tile_x: .Some(payload.root_tile_x),
+        root_tile_y: .Some(payload.root_tile_y),
+        world_view_bases: world_view_bases,
+        level: decode_base.level,
+    }) catch { _ => return }
+
+    // Removals that the same packet re-adds are type changes, not despawns:
+    // their spot graphics and Tag continue (the ECS unmap callback is
+    // suppressed for them in despawn_npc_binary).
+    let continuing: std.Set<i32> = {
+        let ids: std.Set<i32> = std.Set.new()
+        for spawn in frame.spawns.view_of() { ids.insert(spawn.npc_id) }
+        ids
+    }
+    for server_id in frame.removals.view_of() {
+        app.despawn_npc_binary(server_id, continuing.contains(server_id))
+    }
+    for spawn in frame.spawns.view_of() {
+        app.spawn_npc_binary(spawn.clone(), payload.loop_cycle)
+        if continuing.contains(spawn.npc_id) {
+            game.highlights.sync_npc_highlight_name(mut app, spawn.npc_id)
+        }
+    }
+    for movement in frame.movements.view_of() {
+        app.apply_npc_movement(movement.clone(), payload.loop_cycle)
+    }
+    for npc_id in frame.update_blocks.keys() {
+        if frame.update_blocks.get_cloned(npc_id) is .Some(block) {
+            app.apply_npc_blocks(npc_id, block, payload.loop_cycle)
+        }
+    }
+    // Any unmap the spawn/block paths queued (remaps) drops its graphics now.
+    app.flush_npc_unmapped()
+}
+
+/// The map square that owns (draws and picks) an NPC on a tile. An instance
+/// scene is built as one map square, so while one is drawn every NPC in it
+/// belongs to that square; elsewhere it is the 64x64 square the tile is in.
+pub fn App.npc_owner_map(mut app: game.App, tile_x: i32, tile_y: i32) -> game.NpcOwnerMap {
+    match move app.renderer {
+        .Some(renderer) => {
+            let owner = match renderer.instance_scene_map {
+                .Some(scene) => {
+                    if renderer.instance_active {
+                        game.NpcOwnerMap { map_x: scene.map_x, map_y: scene.map_y, instance: true }
+                    } else {
+                        game.NpcOwnerMap { map_x: rs.map.get_map_index_from_tile(tile_x), map_y: rs.map.get_map_index_from_tile(tile_y), instance: false }
+                    }
+                },
+                .None => game.NpcOwnerMap { map_x: rs.map.get_map_index_from_tile(tile_x), map_y: rs.map.get_map_index_from_tile(tile_y), instance: false },
+            }
+            app.renderer = .Some(move renderer)
+            owner
+        },
+        .None => { app.renderer = .None; game.NpcOwnerMap { map_x: rs.map.get_map_index_from_tile(tile_x), map_y: rs.map.get_map_index_from_tile(tile_y), instance: false } },
+    }
+}
+
+/// Moves every NPC to the map square that now owns it: called when an instance
+/// scene is drawn (all of its NPCs move to its square) or left (they go back
+/// to their own squares). `refresh_map_id` is a map just swapped in, whose
+/// NPCs are rebuilt either way.
+pub fn App.rehome_npcs(mut app: game.App, refresh_map_id: Option<i32> = .None) {
+    let changed = false
+    match refresh_map_id {
+        .Some(map_id) => {
+            app.npc_instances.mark_map_pending_reload(map_id)
+            changed = true
+        },
+        .None => {},
+    }
+    for key in app.npc_instances.instance_map.keys() {
+        let .Some(instance) = app.npc_instances.instance_map.get_cloned(key.clone()) else { continue }
+        if instance.world_view_id is .Some(view_id) {
+            if view_id >= 0 { continue }
+        }
+        let owner = app.npc_owner_map(instance.x, instance.y)
+        let owner_map_id = rs.map.get_map_square_id(owner.map_x, owner.map_y)
+        let next_owner: Option<i32> = if owner.instance { .Some(owner_map_id) } else { .None }
+        if instance.owner_map_id == next_owner && render.npc.npc_owner_map_id(instance.clone()) == owner_map_id { continue }
+        instance.owner_map_id = next_owner
+        if instance.server_id is .Some(server_id) {
+            if app.npc_ecs.get_ecs_id_for_server(server_id) is .Some(ecs_id) {
+                app.npc_ecs.rebase_to_map_square(ecs_id, owner.map_x, owner.map_y)
+            }
+        }
+        app.npc_instances.instance_map.insert(key.clone(), instance)
+        app.npc_instances.mark_map_pending_reload(owner_map_id)
+        changed = true
+    }
+    if changed { app.npc_instances.schedule_flush() }
+}
+
+// ---------------------------------------------------------------------------
+// Spawns and movements
+
+@overflow(wrap)
+pub fn App.spawn_npc_binary(mut app: game.App, spawn: game.sync.NpcSpawn, loop_cycle: i32) needs { host.Cache, host.Clock, host.Log } {
+    let server_id = spawn.npc_id
+    if server_id <= 0 { return }
+    // Keep OSRS-style global NPC index array in sync for menuAction packet gates.
+    if server_id.to_u64() < app.client_state.npcs.len() {
+        app.client_state.npcs[server_id.to_u64()] = .Some(game.ClientEntity { index: .Some(server_id) })
+    }
+
+    let owner = app.npc_owner_map(spawn.tile_x, spawn.tile_y)
+    // Relative to the owning square, which in an instance need not contain the tile.
+    let local_tile_x = spawn.tile_x - owner.map_x * 64
+    let local_tile_y = spawn.tile_y - owner.map_y * 64
+    let map_base_x = owner.map_x << 13
+    let map_base_y = owner.map_y << 13
+
+    if app.npc_ecs.get_ecs_id_for_server(server_id) is .Some(existing) {
+        // Existing NPC ids in the add stream still apply a movement update.
+        // Near-range non-teleport updates queue a walk target; far/teleport
+        // updates reset path.
+        let existing_map_id = app.npc_ecs.get_map_id(existing)
+        if ((existing_map_id >> 8) & 255) != owner.map_x || (existing_map_id & 255) != owner.map_y {
+            app.npc_ecs.rebase_to_map_square(existing, owner.map_x, owner.map_y)
+        }
+        let size = std.num.max(1, app.npc_ecs.get_size(existing))
+        let world_sub_x = (spawn.tile_x << 7) + (size << 6)
+        let world_sub_y = (spawn.tile_y << 7) + (size << 6)
+        let local_x = world_sub_x - map_base_x
+        let local_y = world_sub_y - map_base_y
+
+        let snap = spawn.teleport
+        let queue_absolute_walk = false
+        match app.npc_ecs.get_server_state(existing) {
+            .Some(state) => {
+                if !snap {
+                    if std.i32.abs(spawn.tile_x - state.tile_x) <= 8 && std.i32.abs(spawn.tile_y - state.tile_y) <= 8 {
+                        queue_absolute_walk = true
+                    } else {
+                        snap = true
+                    }
+                }
+            },
+            // Missing movement state: fallback to resetPath semantics.
+            .None => snap = true,
+        }
+
+        let update = game.movement.NpcMovementUpdate {
+            server_id,
+            ecs_index: existing,
+            sub_x: .Some(world_sub_x),
+            sub_y: .Some(world_sub_y),
+            level: spawn.level,
+            running: .Some(false),
+            moved: .Some(true),
+            snap: .Some(snap),
+            local_x,
+            local_y,
+            map_base_x,
+            map_base_y,
+            queue_absolute_walk,
+        }
+        game.movement.NpcMovementSync.apply_npc_update(mut app.npc_movement_sync, mut app.npc_ecs, mut update, spawn.teleport)
+        // Like a new one, a re-added NPC that never turns is drawn at angle 0 again.
+        if app.npc_ecs.get_rotation_speed(existing) == 0 { app.npc_ecs.set_rotation(existing, 0) }
+        app.npc_ecs.set_level(existing, spawn.level)
+        app.npc_ecs.set_occ_tile(existing, local_tile_x, local_tile_y, spawn.level)
+
+        let previous_view = app.npc_ecs.get_world_view_id(existing)
+        if previous_view != spawn.world_view_id {
+            if previous_view >= 0 { app.world_view_manager.remove_npc_from_world_view(previous_view, existing) }
+            app.npc_ecs.set_world_view_id(existing, spawn.world_view_id)
+            if spawn.world_view_id >= 0 { app.world_view_manager.add_npc_to_world_view(spawn.world_view_id, existing) }
+        }
+        app.upsert_npc_instance_from_binary(server_id, spawn.type_id, spawn.tile_x, spawn.tile_y, spawn.level, spawn.world_view_id)
+        return
+    }
+
+    let npc_type = app.npc_type_loader.load_cloned(spawn.type_id) catch { _ => return }
+    let size = std.num.max(1, npc_type.size)
+    // A turn speed of 0 never turns (the Inferno's Ancestral Glyph slides side to side).
+    let rot_speed = std.num.max(0, npc_type.rotation_speed)
+    // Such an NPC is drawn at angle 0 (Sir Tiffy's bench is part of his model, built for it).
+    let drawn_rot = game.utils.npc_added_rotation(rot_speed, spawn.rot)
+    let local_x = local_tile_x * 128 + size * 64
+    let local_y = local_tile_y * 128 + size * 64
+
+    let ecs_id = app.npc_ecs.create_npc(owner.map_x, owner.map_y, spawn.type_id, size, local_x, local_y, spawn.level, drawn_rot, local_tile_x, local_tile_y, rot_speed)
+    app.npc_ecs.set_server_mapping(ecs_id, server_id)
+    if spawn.world_view_id >= 0 {
+        app.npc_ecs.set_world_view_id(ecs_id, spawn.world_view_id)
+        app.world_view_manager.add_npc_to_world_view(spawn.world_view_id, ecs_id)
+    }
+    app.npc_ecs.set_target_rot(ecs_id, spawn.rot)
+    app.npc_ecs.set_rotation(ecs_id, drawn_rot)
+    app.npc_ecs.set_occ_tile(ecs_id, local_tile_x, local_tile_y, spawn.level)
+
+    // Actor world coords include the size-based center offset (size * 64).
+    let world_sub_x = (spawn.tile_x << 7) + (size << 6)
+    let world_sub_y = (spawn.tile_y << 7) + (size << 6)
+    let update = game.movement.NpcMovementUpdate {
+        server_id,
+        ecs_index: ecs_id,
+        sub_x: .Some(world_sub_x),
+        sub_y: .Some(world_sub_y),
+        level: spawn.level,
+        rotation: .Some(spawn.rot & 2047),
+        moved: .Some(true),
+        snap: .Some(true),
+        local_x,
+        local_y,
+        map_base_x,
+        map_base_y,
+    }
+    game.movement.NpcMovementSync.apply_npc_update(mut app.npc_movement_sync, mut app.npc_ecs, mut update, true)
+    app.upsert_npc_instance_from_binary(server_id, spawn.type_id, spawn.tile_x, spawn.tile_y, spawn.level, spawn.world_view_id)
+}
+
+pub fn App.apply_npc_movement(mut app: game.App, movement: game.sync.NpcMovement, loop_cycle: i32) needs { host.Log, host.Cache, host.Clock } {
+    let server_id = movement.npc_id
+    if server_id <= 0 { return }
+    let .Some(ecs_id) = app.npc_ecs.get_ecs_id_for_server(server_id) else { return }
+    let map_id = app.npc_ecs.get_map_id(ecs_id)
+    let map_x = (map_id >> 8) & 255
+    let map_y = map_id & 255
+    let running = false
+    for traversal in movement.traversals.view_of() { if traversal == 2 { running = true } }
+    let update = game.movement.NpcMovementUpdate {
+        server_id,
+        ecs_index: ecs_id,
+        level: app.npc_ecs.get_level(ecs_id),
+        running: .Some(running),
+        moved: .Some(true),
+        directions: .Some(movement.directions.clone()),
+        traversals: .Some(movement.traversals.clone()),
+        local_x: app.npc_ecs.get_target_x(ecs_id),
+        local_y: app.npc_ecs.get_target_y(ecs_id),
+        map_base_x: map_x << 13,
+        map_base_y: map_y << 13,
+    }
+    game.movement.NpcMovementSync.apply_npc_update(mut app.npc_movement_sync, mut app.npc_ecs, mut update, false)
+
+    // Keep NPC instance map squares in sync when an NPC crosses a 64x64
+    // map-square boundary: the renderer batches NPCs per square and samples
+    // height from that map's heightmap.
+    if app.npc_ecs.get_server_state(ecs_id) is .Some(state) {
+        let next_owner = app.npc_owner_map(state.tile_x, state.tile_y)
+        if rs.map.get_map_square_id(next_owner.map_x, next_owner.map_y) != map_id {
+            app.npc_ecs.rebase_to_map_square(ecs_id, next_owner.map_x, next_owner.map_y)
+            let type_id = app.loader_factory.npc_overrides.base_npc_type_id(app.npc_ecs.get_npc_type_id(ecs_id))
+            if type_id >= 0 {
+                app.upsert_npc_instance_from_binary(server_id, type_id, state.tile_x, state.tile_y, state.plane, app.npc_ecs.get_world_view_id(ecs_id))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Update blocks
+
+pub fn App.apply_npc_blocks(mut app: game.App, npc_id: i32, block: game.sync.NpcUpdateBlock, loop_cycle: i32) needs { host.Cache, host.Clock, host.Log } {
+    let server_id = npc_id
+    if server_id <= 0 { return }
+    if block.head_icons is .Some(icons) {
+        // NPC_INFO replaces the customization; an empty update restores
+        // definition icons.
+        if icons.is_empty() {
+            let _ = app.npc_head_icons.remove(server_id)
+        } else {
+            app.npc_head_icons.insert(server_id, icons.clone())
+        }
+    }
+    let ecs_id = app.npc_ecs.get_ecs_id_for_server(server_id)
+    if ecs_id is .Some(ecs) {
+        if block.exact_move is .Some(m) { game.sync.apply_npc_exact_move(mut app.npc_ecs, ecs, m, network.server_connection.timing.get_client_cycle(mut app)) }
+        if block.face_tile is .Some(tile) { game.sync.apply_npc_face_tile(mut app.npc_ecs, ecs, tile) }
+        if block.face_angle is .Some(face) {
+            // Instant sets the drawn angle too: the only way to turn an NPC whose turn speed is 0.
+            app.npc_ecs.set_target_rot(ecs, face.angle)
+            if face.instant { app.npc_ecs.set_rotation(ecs, face.angle) }
+        }
+        if block.face_entity is .Some(entity) { app.npc_ecs.set_interaction_index(ecs, .Some(entity)) }
+        if block.seq is .Some(seq) {
+            if seq.id >= 0 {
+                app.npc_ecs.handle_server_sequence(ecs, seq.id, seq.delay, network.server_connection.timing.get_client_cycle(mut app))
+            } else {
+                app.npc_ecs.clear_seq(ecs)
+            }
+        }
+    }
+    if block.hitsplats is .Some(hitsplats) {
+        for hit in hitsplats.view_of() {
+            let delay_value: i32 = hit.delay_cycles
+            let payload = game.HitsplatEventPayload {
+                target_kind: .Npc,
+                target_id: server_id,
+                damage: hit.damage,
+                style: .Some(hit.type_),
+                tick: .Some(loop_cycle),
+                type2: .Some(hit.type2),
+                damage2: .Some(hit.damage2),
+                delay_cycles: .Some(delay_value),
+            }
+            match move app.renderer {
+                .Some(renderer) => {
+                    app.renderer = .None
+                    renderer.register_hitsplat(mut app, payload)
+                    app.renderer = match move app.renderer {
+                        .Some(existing) => {
+                            render.WebGLOsrsRenderer.release(move existing)
+                            .Some(move renderer)
+                        },
+                        .None => .Some(move renderer),
+                    }
+                },
+                .None => {
+                    app.renderer = .None
+                    app.hitsplat_flush.queue_hitsplat(game.HitsplatPayload { target_type: "npc", target_id: server_id, damage: hit.damage, tick: loop_cycle })
+                },
+            }
+        }
+    }
+    if block.health_bars is .Some(bars) {
+        for bar in bars.view_of() {
+            let event = render.NpcHealthBarUpdateEvent {
+                server_id,
+                bar: render.NpcHealthBarUpdate {
+                    id: bar.id,
+                    cycle: bar.cycle,
+                    health: bar.health,
+                    health2: bar.health2,
+                    cycle_offset: bar.cycle_offset,
+                    removed: if bar.removed { .Some(true) } else { .None },
+                },
+            }
+            match move app.renderer {
+                .Some(renderer) => {
+                    renderer.register_npc_health_bar_update(event)
+                    app.renderer = .Some(move renderer)
+                },
+                .None => {
+                    app.renderer = .None
+                    app.hitsplat_flush.queue_npc_health_bar(game.HealthBarPayload {
+                        server_id,
+                        bar_id: bar.id,
+                        health: bar.health,
+                        health2: bar.health2,
+                        cycle: bar.cycle,
+                        cycle_offset: bar.cycle_offset,
+                        removed: if bar.removed { .Some(true) } else { .None },
+                    })
+                },
+            }
+        }
+    }
+    if block.model_customisation is .Some(entries) {
+        let converted: Vec<custom.npcs.NpcModelOverride> = []
+        for entry in entries.view_of() { converted.push(custom.npcs.NpcModelOverride { slot: entry.slot, model_id: entry.model_id }) }
+        app.apply_npc_model_customisation(server_id, converted)
+    }
+    if block.type_customisation is .Some(customisation) {
+        app.apply_npc_type_customisation(server_id, customisation.clone())
+    }
+    if block.enabled_ops is .Some(enabled) {
+        if ecs_id is .Some(ecs) { app.npc_ecs.set_enabled_ops(ecs, enabled) }
+    }
+    if block.base_animations is .Some(entries) {
+        if ecs_id is .Some(ecs) {
+            let converted: Vec<game.ecs.BaseAnimationEntry> = []
+            for entry in entries.view_of() { converted.push(game.ecs.BaseAnimationEntry { slot: entry.slot, seq_id: entry.seq_id }) }
+            app.npc_ecs.set_base_animations(ecs, converted.view_of())
+        }
+    }
+    if block.transparency is .Some(fade) {
+        if ecs_id is .Some(ecs) {
+            app.npc_ecs.set_transparency(ecs, fade.start_cycle, fade.end_cycle, fade.from, fade.to, network.server_connection.timing.get_client_cycle(mut app))
+        }
+    }
+    if block.say is .Some(text) {
+        if ecs_id is .Some(ecs) { app.npc_ecs.set_overhead_text(ecs, text, 100) }
+    }
+    if block.color_override is .Some(colour) {
+        if ecs_id is .Some(ecs) {
+            app.npc_ecs.set_color_override(ecs, colour.hue, colour.sat, colour.lum, colour.amount, colour.start_cycle, colour.end_cycle)
+        }
+    }
+    if block.spot_anims is .Some(spots) {
+        for spot in spots.view_of() {
+            // spot animation delay is in client cycles (Client.cycle units).
+            let event = game.NpcSpotAnimationEvent {
+                npc_server_id: server_id,
+                spot_id: spot.id,
+                height: spot.height,
+                start_cycle: network.server_connection.timing.get_client_cycle(mut app) + std.num.max(0, spot.delay_cycles),
+                slot: .Some(spot.slot),
+            }
+            match move app.renderer {
+                .Some(renderer) => {
+                    app.renderer = .None
+                    renderer.register_npc_spot_animation(mut app, event)
+                    app.renderer = match move app.renderer {
+                        .Some(existing) => {
+                            render.WebGLOsrsRenderer.release(move existing)
+                            .Some(move renderer)
+                        },
+                        .None => .Some(move renderer),
+                    }
+                },
+                .None => { app.renderer = .None },
+            }
+        }
+    }
+}
+
+pub fn App.apply_npc_model_customisation(mut app: game.App, server_id: i32, entries: Vec<custom.npcs.NpcModelOverride>) needs { host.Log } {
+    host.Log.line("[npc-models] customisation for $server_id entries ${entries.len()}")
+    if entries.is_empty() {
+        let _ = app.npc_slot_overrides.remove(server_id)
+    } else {
+        app.npc_slot_overrides.insert(server_id, entries.clone())
+    }
+    app.refresh_npc_type_override(server_id)
+}
+
+/// A server type customisation (models, recolours, name, level) for one NPC;
+/// no fields resets it.
+pub fn App.apply_npc_type_customisation(mut app: game.App, server_id: i32, customisation: custom.npcs.NpcTypeCustomisation) {
+    if customisation_is_empty(customisation) {
+        let _ = app.npc_type_customisations.remove(server_id)
+    } else {
+        app.npc_type_customisations.insert(server_id, customisation.clone())
+    }
+    app.refresh_npc_type_override(server_id)
+}
+
+fn customisation_is_empty(customisation: custom.npcs.NpcTypeCustomisation) -> bool {
+    customisation.models.is_none() && customisation.recolours.is_none() && customisation.name.is_none() && customisation.combat_level.is_none() && customisation.no_ops.is_none() && customisation.size.is_none() && customisation.like.is_none()
+}
+
+/// Registers the NPC's customisations under one synthetic type id and
+/// re-points its render instance at it (or back at the cache type when it
+/// has none). The square reload rebuilds the geometry with the new models;
+/// menus read the synthetic type's name and level.
+pub fn App.refresh_npc_type_override(mut app: game.App, server_id: i32) {
+    let key = "sid:$server_id"
+    let .Some(instance) = app.npc_instances.instance_map.get_cloned(key.clone()) else { return }
+    let base_id = app.loader_factory.npc_overrides.base_npc_type_id(instance.type_id)
+    let slots: Vec<custom.npcs.NpcModelOverride> = app.npc_slot_overrides.get_cloned(server_id) ?? []
+    let type_customisation: Option<custom.npcs.NpcTypeCustomisation> = app.npc_type_customisations.get_cloned(server_id)
+    if slots.is_empty() && type_customisation.is_none() {
+        let _ = app.npc_model_overrides.remove(server_id)
+        instance.model_override = .None
+    } else {
+        let synthetic_id = app.loader_factory.npc_overrides.register_npc_model_override(base_id, slots.view_of(), type_customisation.clone())
+        app.npc_model_overrides.insert(server_id, synthetic_id)
+        // The worker is another thread: the override rides the instance to it.
+        instance.model_override = .Some(custom.npcs.NpcOverride { base_id, models: slots, type_: type_customisation })
+    }
+    let next_type_id = app.npc_model_overrides.lookup(server_id) ?? base_id
+    if app.npc_ecs.get_ecs_id_for_server(server_id) is .Some(ecs_id) {
+        if app.npc_ecs.get_npc_type_id(ecs_id) != next_type_id {
+            app.npc_ecs.set_npc_type_id(ecs_id, next_type_id)
+        }
+    }
+    if instance.type_id != next_type_id {
+        instance.type_id = next_type_id
+        app.npc_instances.instance_map.insert(key.clone(), instance.clone())
+        app.npc_instances.mark_map_pending_reload(get_npc_instance_render_map_id(instance))
+        app.npc_instances.schedule_flush()
+    } else {
+        // Keep a freshly-set override on the instance even when the type id
+        // is unchanged (the worker registers it from the instance).
+        app.npc_instances.instance_map.insert(key, instance)
+    }
+}
+
+@overflow(wrap)
+pub fn App.upsert_npc_instance_from_binary(mut app: game.App, server_id: i32, type_id: i32, world_tile_x: i32, world_tile_y: i32, level: i32, world_view_id: i32 = -1) {
+    let key = "sid:$server_id"
+    let previous: Option<render.npc.NpcInstance> = app.npc_instances.instance_map.get_cloned(key.clone())
+    let next_world_view: Option<i32> = if world_view_id >= 0 {
+        .Some(world_view_id)
+    } else {
+        match previous.clone() {
+            .Some(prev) => prev.world_view_id,
+            .None => .None,
+        }
+    }
+    let owner = app.npc_owner_map(world_tile_x, world_tile_y)
+    // Slot swaps only ride their own base type: a transformation (the corpse)
+    // drops them. A type customisation carries over to the new form.
+    let override_id: Option<i32> = app.npc_model_overrides.lookup(server_id)
+    let carried: Option<custom.npcs.NpcOverride> = .None
+    let override_dropped = false
+    if override_id is .Some(registered) {
+        if app.loader_factory.npc_overrides.base_npc_type_id(registered) != type_id {
+            let _ = app.npc_model_overrides.remove(server_id)
+            let _ = app.npc_slot_overrides.remove(server_id)
+            override_id = .None
+            override_dropped = true
+            if app.npc_type_customisations.get_cloned(server_id) is .Some(customisation) {
+                let new_id = app.loader_factory.npc_overrides.register_npc_model_override(type_id, [], .Some(customisation.clone()))
+                app.npc_model_overrides.insert(server_id, new_id)
+                override_id = .Some(new_id)
+                carried = .Some(custom.npcs.NpcOverride { base_id: type_id, models: [], type_: .Some(customisation) })
+            }
+        }
+    }
+    let render_type_id = match override_id {
+        .Some(registered) => if app.loader_factory.npc_overrides.base_npc_type_id(registered) == type_id { registered } else { type_id },
+        .None => type_id,
+    }
+    // Keep the ECS render type authoritative alongside the instance snapshot
+    // (a transformation, or the drop above, must show the server's type).
+    if app.npc_ecs.get_ecs_id_for_server(server_id) is .Some(ecs_id) {
+        if app.npc_ecs.get_npc_type_id(ecs_id) != render_type_id {
+            app.npc_ecs.set_npc_type_id(ecs_id, render_type_id)
+        }
+    }
+    let next_instance = render.npc.NpcInstance {
+        server_id: .Some(server_id),
+        type_id: render_type_id,
+        x: world_tile_x,
+        y: world_tile_y,
+        level,
+        world_view_id: next_world_view,
+        name: .None,
+        owner_map_id: if owner.instance { .Some(rs.map.get_map_square_id(owner.map_x, owner.map_y)) } else { .None },
+        model_override: carried.clone(),
+    }
+    let map_id = get_npc_instance_render_map_id(next_instance.clone())
+    match previous {
+        .Some(prev) => {
+            let prev_map_id = get_npc_instance_render_map_id(prev.clone())
+            // Position is sampled from ECS every frame, but type/plane and
+            // world-view changes alter the baked graphical state.
+            let appearance_changed = prev.type_id != render_type_id || prev.level != level || prev.world_view_id != next_world_view
+            if prev_map_id != map_id {
+                app.npc_instances.mark_map_pending_reload(prev_map_id)
+                app.npc_instances.mark_map_pending_reload(map_id)
+            } else if appearance_changed {
+                app.npc_instances.mark_map_pending_reload(map_id)
+            }
+            let merged = prev
+            merged.type_id = render_type_id
+            merged.x = world_tile_x
+            merged.y = world_tile_y
+            merged.level = level
+            merged.server_id = .Some(server_id)
+            merged.world_view_id = next_world_view
+            merged.owner_map_id = next_instance.owner_map_id.clone()
+            if carried.is_some() {
+                merged.model_override = carried
+            } else if override_dropped {
+                merged.model_override = .None
+            }
+            app.npc_instances.instance_map.insert(key, move merged)
+        },
+        .None => {
+            app.npc_instances.instance_map.insert(key, next_instance)
+            app.npc_instances.mark_map_pending_reload(map_id)
+        },
+    }
+    app.npc_instances.schedule_flush()
+}
+
+/// The type whose head icons a specific-headicon packet starts from: the
+/// transformed one, as the head-icon renderer draws, so a transformed NPC
+/// keeps its own defaults.
+pub fn App.head_icon_npc_type(mut app: game.App, type_id: i32) -> Option<rs.config.npctype.NpcType> needs { host.Cache, host.Clock, host.Log } {
+    if type_id < 0 { return .None }
+    let base = app.npc_type_loader.load_cloned(type_id) catch { _ => return .None }
+    if base.transforms.is_none() { return .Some(base) }
+    match base.transform_id(app.var_manager) {
+        .Some(target_id) => .Some(app.npc_type_loader.load_cloned(target_id) catch { _ => return .None }),
+        .None => .None,
+    }
+}
+
+/// The original's `onServerUnmapped` callback, drained after every ECS
+/// mutation that can unmap: drop the server id's head icons and attached
+/// spot animations (graphics follow the mapping's lifetime, not the
+/// reusable server index).
+pub fn App.flush_npc_unmapped(mut app: game.App) {
+    let unmapped = app.npc_ecs.drain_unmapped()
+    let i: u64 = 0
+    while i < unmapped.len() {
+        let server_id: i32 = unmapped[i]
+        let _ = app.npc_head_icons.remove(server_id)
+        match move app.renderer {
+            .Some(renderer) => {
+                app.renderer = .None
+                renderer.clear_npc_spot_animations(mut app, server_id)
+                app.renderer = match move app.renderer {
+                    .Some(existing) => {
+                        render.WebGLOsrsRenderer.release(move existing)
+                        .Some(move renderer)
+                    },
+                    .None => .Some(move renderer),
+                }
+            },
+            .None => { app.renderer = .None },
+        }
+        i += 1
+    }
+}
+
+pub fn App.despawn_npc_binary(mut app: game.App, server_id: i32, continuing: bool = false) {
+    if server_id <= 0 { return }
+    // A type change arrives as a removal and an add of the same index. A true
+    // despawn ends that actor, so its Tag and name overlay must not stick to
+    // the next NPC that reuses the index. Tag-All groups stay.
+    if !continuing {
+        app.remove_npc_highlight_target(server_id)
+        app.delete_npc_overlay(server_id)
+    }
+    let key = "sid:$server_id"
+    let existing: Option<render.npc.NpcInstance> = app.npc_instances.instance_map.get_cloned(key.clone())
+    // Keep OSRS-style global NPC index array in sync for menuAction packet gates.
+    if server_id.to_u64() < app.client_state.npcs.len() { app.client_state.npcs[server_id.to_u64()] = .None }
+    let ecs_id = app.npc_ecs.get_ecs_id_for_server(server_id)
+    // NPC_INFO can change this NPC's type without ending its customized icon lifetime.
+    let _ = app.npc_model_overrides.remove(server_id)
+    let _ = app.npc_slot_overrides.remove(server_id)
+    let _ = app.npc_type_customisations.remove(server_id)
+    match move app.renderer {
+        .Some(renderer) => {
+            renderer.clear_npc_health_bars(server_id)
+            app.renderer = .Some(move renderer)
+        },
+        .None => { app.renderer = .None },
+    }
+    if ecs_id is .Some(ecs) {
+        let view_id = app.npc_ecs.get_world_view_id(ecs)
+        if view_id >= 0 { app.world_view_manager.remove_npc_from_world_view(view_id, ecs) }
+        app.npc_ecs.destroy_npc(ecs)
+    }
+    // The ECS unmap callback (fired by destroy_npc for a mapped NPC) owns
+    // head-icon cleanup and, unless the same packet re-adds this index,
+    // attached spot graphics.
+    if continuing {
+        let _ = app.npc_ecs.drain_unmapped()
+    } else {
+        app.flush_npc_unmapped()
+    }
+    let _ = app.npc_instances.instance_map.remove(key)
+    if existing is .Some(instance) {
+        app.npc_instances.mark_map_pending_reload(get_npc_instance_render_map_id(instance))
+        app.npc_instances.schedule_flush()
+    }
+}
+
+pub fn App.notify_renderer_ready(mut app: game.App) {
+    app.npc_instances.notify_renderer_ready()
+}

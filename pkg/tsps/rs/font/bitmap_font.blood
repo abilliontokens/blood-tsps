@@ -1,0 +1,638 @@
+namespace rs.font
+
+// `BitmapFont` from `rs/font/BitmapFont.ts`: the 256 glyphs of one sprite
+// group plus the metrics file's advances/ascent/kerning. Glyphs render to
+// per-color canvases cached for the font's lifetime. `line_height` is the
+// ascent, kept in step by the loaders.
+pub struct BitmapFont {
+    pub advances: Vec<i32>,
+    pub left_bearings: Vec<i32>,
+    pub top_bearings: Vec<i32>,
+    pub widths: Vec<i32>,
+    pub heights: Vec<i32>,
+    pub ascent: i32,
+    pub line_height: i32,
+    pub max_ascent: i32,
+    pub max_descent: i32,
+    pub glyph_pixels: Vec<Option<Vec<u8>>>,
+    pub glyph_palettes: Option<Vec<i32>>,
+    pub kerning: Option<Vec<i8>>,
+    pub cache_id: u32 = 0,
+    priv glyph_canvas_cache: std.Map<i64, u32>
+}
+
+pub fn BitmapFont.new() -> BitmapFont {
+    BitmapFont {
+        advances: Vec.filled(256, 0),
+        left_bearings: Vec.filled(256, 0),
+        top_bearings: Vec.filled(256, 0),
+        widths: Vec.filled(256, 0),
+        heights: Vec.filled(256, 0),
+        ascent: 0,
+        line_height: 0,
+        max_ascent: 0,
+        max_descent: 0,
+        glyph_pixels: Vec.filled(256, .None),
+        glyph_palettes: .None,
+        kerning: .None,
+        cache_id: 0u32,
+        glyph_canvas_cache: std.Map.new()
+    }
+}
+
+// The reference's `advances[ch] || widths[ch] || 0` for a glyph code 0..256.
+pub fn BitmapFont.glyph_advance(f: BitmapFont, ch: i32) -> i32 {
+    if ch < 0 || ch > 255 { return 0 }
+    let adv = f.advances[ch.to_u64()]
+    if adv != 0 { adv } else { f.widths[ch.to_u64()] }
+}
+
+// The kerning between two glyph codes, or 0 without a kerning table.
+pub fn BitmapFont.kern(f: BitmapFont, prev: i32, ch: i32) -> i32 {
+    if prev < 0 || prev > 255 || ch < 0 || ch > 255 { return 0 }
+    match f.kerning {
+        .Some(table) => {
+            let at: u64 = ((prev << 8) | ch).to_u64()
+            if at < table.len() { table[at].to_i32() } else { 0 }
+        },
+        .None => 0,
+    }
+}
+
+priv struct Utf16Step {
+    first: i32,
+    second: i32,
+    next_at: u64
+}
+
+// The next code point at `at` as UTF-16 unit(s): `second` is -1 for a BMP
+// scalar. JavaScript indexes strings by UTF-16 unit, so the font loops run
+// over units, each reduced to a glyph code with `& 0xff` (NBSP reads as a
+// space).
+priv fn next_utf16_units(text: str, at: u64) -> Utf16Step {
+    let decoded = std.text.decode_char(text, at)
+    let cp: u32 = decoded.c
+    let next_at: u64 = at + decoded.len
+    if cp > 65535u32 {
+        let v: u32 = cp - 65536u32
+        Utf16Step { first: (55296u32 + (v >> 10)).to_i32(), second: (56320u32 + (v & 1023)).to_i32(), next_at }
+    } else {
+        Utf16Step { first: cp.to_i32(), second: -1, next_at }
+    }
+}
+
+priv fn font_unit_code(unit: i32) -> i32 {
+    let code = if unit == 160 { 32 } else { unit }
+    code & 255
+}
+
+priv struct Utf16Units {
+    units: Vec<i32>,
+    starts: Vec<u64>
+}
+
+priv fn utf16_units_of(text: str) -> Utf16Units {
+    let units: Vec<i32> = []
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let step = next_utf16_units(text, at)
+        units.push(step.first)
+        starts.push(at)
+        if step.second >= 0 {
+            units.push(step.second)
+            starts.push(at)
+        }
+        at = step.next_at
+    }
+    Utf16Units { units, starts }
+}
+
+priv fn utf16_unit_count(text: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let step = next_utf16_units(text, at)
+        count += 1
+        if step.second >= 0 { count += 1 }
+        at = step.next_at
+    }
+    count
+}
+
+// JS Math.round (half toward +infinity), saturated to i32.
+priv fn js_round(v: f64) -> i32 {
+    std.f64.floor(v + 0.5).to_i32()
+}
+
+priv fn is_js_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 || c == 11u8
+}
+
+priv fn hex_digit(c: u8) -> Option<i32> {
+    if c >= 48u8 && c <= 57u8 { .Some((c - 48u8).to_i32()) }
+    else if c >= 97u8 && c <= 102u8 { .Some((c - 87u8).to_i32()) }
+    else if c >= 65u8 && c <= 70u8 { .Some((c - 55u8).to_i32()) }
+    else { .None }
+}
+
+// JS parseInt(s, 16) | 0, with no digits reading as 0 (NaN >> 0 paths).
+priv fn parse_hex_prefix(s: str) -> i32 {
+    let i: u64 = 0
+    while i < s.len() && is_js_space(s.byte(i)) { i += 1 }
+    let negative: bool = false
+    if i < s.len() && (s.byte(i) == 45u8 || s.byte(i) == 43u8) {
+        negative = s.byte(i) == 45u8
+        i += 1
+    }
+    if i + 1u64 < s.len() && s.byte(i) == 48u8 && (s.byte(i + 1u64) == 120u8 || s.byte(i + 1u64) == 88u8) { i += 2u64 }
+    let value: u64 = 0
+    let any: bool = false
+    while i < s.len() {
+        match hex_digit(s.byte(i)) {
+            .Some(d) => {
+                value = (value * 16u64 + d.to_u64()) & 4294967295u64
+                any = true
+                i += 1
+            },
+            .None => { i = s.len() },
+        }
+    }
+    if !any { return 0 }
+    if negative { js.to_int32(0.0 - value.to_f64()) } else { value.to_i32() }
+}
+
+// The reference's color parse: "#rgb" expands by doubling each digit, any
+// other "#..." parses as hex, "black" is black, anything else is white.
+priv fn parse_css_color(color: str) -> i32 {
+    if color == "black" { return 0 }
+    if color.starts_with("#") {
+        let hex: str = color[1u64..color.len()].clone()
+        if hex.len() == 3u64 {
+            let expanded: str = "${hex[0u64..1u64]}${hex[0u64..1u64]}${hex[1u64..2u64]}${hex[1u64..2u64]}${hex[2u64..3u64]}${hex[2u64..3u64]}"
+            return parse_hex_prefix(expanded.clone())
+        }
+        return parse_hex_prefix(hex.clone())
+    }
+    16777215
+}
+
+priv fn css_hex_color(rgb: i32) -> str {
+    let hex: str = js.uint_to_string_radix(js.to_uint32(rgb.to_f64()), 16)
+    let out: str = "#".clone()
+    let i: u64 = hex.len()
+    while i < 6u64 {
+        out = "${out}0"
+        i += 1
+    }
+    "${out}${hex}"
+}
+
+@overflow(wrap)
+pub fn BitmapFont.measure_plain(f: BitmapFont, text: str) -> i32 {
+    let width: i32 = 0
+    let prev: i32 = -1
+    let at: u64 = 0
+    while at < text.len() {
+        let step = next_utf16_units(text, at)
+        at = step.next_at
+        let code = font_unit_code(step.first)
+        width += f.glyph_advance(code)
+        if prev >= 0 { width += f.kern(prev, code) }
+        prev = code
+        if step.second >= 0 {
+            let code2 = font_unit_code(step.second)
+            width += f.glyph_advance(code2)
+            width += f.kern(prev, code2)
+            prev = code2
+        }
+    }
+    width
+}
+
+pub fn BitmapFont.measure(f: BitmapFont, text: str, mut templates: TextTemplateState) -> i32 {
+    if has_templates(text) {
+        let resolved: str = resolve_text_templates(mut templates, text)
+        f.measure_plain(resolved.clone())
+    } else {
+        f.measure_plain(text)
+    }
+}
+
+priv fn BitmapFont.render_glyph(f: BitmapFont, ch: i32, rgb: i32) -> u32 needs { host.Canvas2d } {
+    let w: i32 = f.widths[ch.to_u64()]
+    let h: i32 = f.heights[ch.to_u64()]
+    let canvas = host.Canvas2d.create(w, h)
+    if w <= 0 || h <= 0 { return canvas }
+    let pixel_count: u64 = w.to_u64() * h.to_u64()
+    let rgba: Vec<u8> = Vec.filled(pixel_count * 4u64, 0u8)
+    match f.glyph_pixels[ch.to_u64()] {
+        .Some(gp) => {
+            let r: u8 = ((rgb >> 16) & 255).to_u8()
+            let g: u8 = ((rgb >> 8) & 255).to_u8()
+            let b: u8 = (rgb & 255).to_u8()
+            let i: u64 = 0
+            while i < gp.len() && i < pixel_count {
+                if gp[i] != 0u8 {
+                    let at: u64 = i * 4u64
+                    rgba[at] = r
+                    rgba[at + 1u64] = g
+                    rgba[at + 2u64] = b
+                    rgba[at + 3u64] = 255u8
+                }
+                i += 1
+            }
+        },
+        .None => {},
+    }
+    host.Canvas2d.put_image_data(canvas, w, h, rgba.view_of(), 0, 0)
+    canvas
+}
+
+priv fn BitmapFont.glyph_canvas(mut f: BitmapFont, ch: i32, rgb: i32) -> u32 needs { host.Canvas2d } {
+    let key: i64 = (rgb.to_i64() << 16) | ch.to_i64()
+    match f.glyph_canvas_cache.get_cloned(key) {
+        .Some(canvas) => canvas,
+        .None => {
+            let canvas = f.render_glyph(ch, rgb)
+            f.glyph_canvas_cache.insert(key, canvas)
+            canvas
+        },
+    }
+}
+
+priv fn BitmapFont.draw_unit(mut f: BitmapFont, canvas: u32, unit: i32, pen_x: f64, base_y: i32, rgb: i32, prev: i32) -> f64 needs { host.Canvas2d } {
+    let code = font_unit_code(unit)
+    let kerned: f64 = pen_x + f.kern(prev, code).to_f64()
+    let w: i32 = f.widths[code.to_u64()]
+    let h: i32 = f.heights[code.to_u64()]
+    if w != 0 && h != 0 && f.glyph_pixels[code.to_u64()] is .Some(_) {
+        let glyph = f.glyph_canvas(code, rgb)
+        let dst_x = js_round(kerned + f.left_bearings[code.to_u64()].to_f64())
+        let dst_y = base_y + f.top_bearings[code.to_u64()]
+        host.Canvas2d.draw_image(canvas, glyph, 0.0, 0.0, w.to_f64(), h.to_f64(), dst_x.to_f64(), dst_y.to_f64(), w.to_f64(), h.to_f64())
+    }
+    kerned + f.glyph_advance(code).to_f64()
+}
+
+// Draws already-resolved text. Kerning and advances apply per UTF-16 unit.
+pub fn BitmapFont.draw_plain(mut f: BitmapFont, canvas: u32, text: str, x: f64, y: f64, color: str) needs { host.Canvas2d } {
+    let rgb: i32 = parse_css_color(color.clone())
+    let base_y: i32 = js_round(y - f.ascent.to_f64())
+    let pen_x: f64 = x
+    let prev: i32 = -1
+    let at: u64 = 0
+    while at < text.len() {
+        let step = next_utf16_units(text, at)
+        at = step.next_at
+        pen_x = f.draw_unit(canvas, step.first, pen_x, base_y, rgb, prev)
+        prev = font_unit_code(step.first)
+        if step.second >= 0 {
+            pen_x = f.draw_unit(canvas, step.second, pen_x, base_y, rgb, prev)
+            prev = font_unit_code(step.second)
+        }
+    }
+}
+
+pub fn BitmapFont.draw(mut f: BitmapFont, canvas: u32, text: str, x: f64, y: f64, color: str, mut templates: TextTemplateState) needs { host.Canvas2d } {
+    if has_templates(text) {
+        let resolved: str = resolve_text_templates(mut templates, text)
+        f.draw_plain(canvas, resolved.clone(), x, y, color.clone())
+    } else {
+        f.draw_plain(canvas, text.clone(), x, y, color.clone())
+    }
+}
+
+priv fn shadow_rgb_of(shadow: Option<str>) -> Option<i32> {
+    match shadow {
+        .Some(s) => .Some(parse_css_color(s.clone())),
+        .None => .None,
+    }
+}
+
+priv fn offset_at(x_offsets: [i32], idx: i64) -> i32 {
+    if idx < 0 || idx.to_u64() >= x_offsets.len() { 0 } else { x_offsets[idx.to_u64()] }
+}
+
+priv fn BitmapFont.draw_glyph_at(mut f: BitmapFont, canvas: u32, code: i32, pen_x: f64, y: f64, x_offset: i32, color_rgb: i32, shadow_rgb: Option<i32>, prev: i32, skip_space: bool) -> f64 needs { host.Canvas2d } {
+    let kerned: f64 = pen_x + f.kern(prev, code).to_f64()
+    let w: i32 = f.widths[code.to_u64()]
+    let h: i32 = f.heights[code.to_u64()]
+    let drawable: bool = w != 0 && h != 0 && f.glyph_pixels[code.to_u64()] is .Some(_) && !(skip_space && code == 32)
+    if drawable {
+        let base_y: i32 = js_round(y - f.ascent.to_f64())
+        let dst_x: i32 = js_round(kerned + x_offset.to_f64() + f.left_bearings[code.to_u64()].to_f64())
+        let dst_y: i32 = base_y + f.top_bearings[code.to_u64()]
+        match shadow_rgb {
+            .Some(srgb) => {
+                let shadow_canvas = f.glyph_canvas(code, srgb)
+                host.Canvas2d.draw_image(canvas, shadow_canvas, 0.0, 0.0, w.to_f64(), h.to_f64(), (dst_x + 1).to_f64(), (dst_y + 1).to_f64(), w.to_f64(), h.to_f64())
+            },
+            .None => {},
+        }
+        let glyph = f.glyph_canvas(code, color_rgb)
+        host.Canvas2d.draw_image(canvas, glyph, 0.0, 0.0, w.to_f64(), h.to_f64(), dst_x.to_f64(), dst_y.to_f64(), w.to_f64(), h.to_f64())
+    }
+    kerned + f.glyph_advance(code).to_f64()
+}
+
+pub fn BitmapFont.draw_markup_with_x_offsets(mut f: BitmapFont, canvas: u32, text: str, x: f64, y: f64, default_color: str, default_shadow: Option<str>, global_alpha: f64, x_offsets: [i32], mut templates: TextTemplateState) needs { host.Canvas2d } {
+    let source: str = if has_templates(text) { resolve_text_templates(mut templates, text) } else { text.clone() }
+    let set_alpha: bool = global_alpha.is_finite()
+    let prev_alpha: f64 = if set_alpha { host.Canvas2d.global_alpha(canvas) } else { 1.0 }
+    if set_alpha { host.Canvas2d.set_global_alpha(canvas, std.num.clamp(global_alpha, 0.0, 1.0)) }
+    let units = utf16_units_of(source.clone())
+    let pen_x: f64 = x
+    let prev: i32 = -1
+    let idx: i64 = 0
+    let tag_start: i64 = -1
+    let cur_color: str = default_color.clone()
+    let cur_shadow: Option<str> = default_shadow.clone()
+    let k: u64 = 0
+    while k < units.units.len() {
+        let unit: i32 = units.units[k]
+        let here: u64 = units.starts[k]
+        if unit == 60 {
+            tag_start = here.to_i64()
+        } else if unit == 62 && tag_start >= 0 {
+            let tag: str = std.text.lower(source[tag_start.to_u64() + 1u64..here].clone())
+            tag_start = -1
+            if tag == "lt" || tag == "gt" || tag == "at" {
+                let lit: i32 = if tag == "gt" { 62 } else if tag == "at" { 64 } else { 60 }
+                let xo: i32 = offset_at(x_offsets, idx)
+                pen_x = f.draw_glyph_at(canvas, lit, pen_x, y, xo, parse_css_color(cur_color.clone()), shadow_rgb_of(cur_shadow.clone()), prev, false)
+                prev = lit
+                idx += 1
+            } else if tag.starts_with("col=") || tag.starts_with("color=") {
+                let hex: str = if tag.starts_with("color=") { tag[6u64..tag.len()].clone() } else { tag[4u64..tag.len()].clone() }
+                let value: str = if hex.starts_with("#") { hex[1u64..hex.len()].clone() } else { hex.clone() }
+                if !value.is_empty() { cur_color = "#${value}" }
+            } else if tag == "/col" || tag == "/color" {
+                cur_color = default_color.clone()
+            } else if tag.starts_with("shad=") {
+                let hex: str = tag[5u64..tag.len()].clone()
+                let value: str = if hex.starts_with("#") { hex[1u64..hex.len()].clone() } else { hex.clone() }
+                if !value.is_empty() { cur_shadow = .Some("#${value}".clone()) }
+            } else if tag == "shad" {
+                cur_shadow = .Some("#000000".clone())
+            } else if tag == "/shad" {
+                cur_shadow = default_shadow.clone()
+            } else if tag == "br" {
+                cur_color = default_color.clone()
+                cur_shadow = default_shadow.clone()
+                prev = -1
+            } else if tag.starts_with("img=") {
+                idx += 1
+                prev = -1
+            }
+        } else if tag_start >= 0 {
+            // Inside a tag: skipped.
+        } else {
+            let code: i32 = font_unit_code(unit)
+            let xo: i32 = offset_at(x_offsets, idx)
+            pen_x = f.draw_glyph_at(canvas, code, pen_x, y, xo, parse_css_color(cur_color.clone()), shadow_rgb_of(cur_shadow.clone()), prev, true)
+            prev = code
+            idx += 1
+        }
+        k += 1
+    }
+    if set_alpha { host.Canvas2d.set_global_alpha(canvas, prev_alpha) }
+}
+
+pub fn BitmapFont.draw_random_alpha_and_spacing(mut f: BitmapFont, canvas: u32, text: str, x: f64, y: f64, color_rgb: i32, shadow_rgb: i32, seed: i32, mut templates: TextTemplateState) needs { host.Canvas2d } {
+    let source: str = if has_templates(text) { resolve_text_templates(mut templates, text) } else { text.clone() }
+    if source.is_empty() { return }
+    let default_color: str = css_hex_color(color_rgb)
+    let default_shadow: Option<str> = if shadow_rgb >= 0 { .Some(css_hex_color(shadow_rgb)) } else { .None }
+    let rng = js.JavaRandom.new(seed.to_i64())
+    let alpha: f64 = (192 + (rng.next_int() & 31)).to_f64() / 256.0
+    let unit_count: u64 = utf16_unit_count(source.clone())
+    let x_offsets: Vec<i32> = Vec.with_capacity(unit_count)
+    let accum: i32 = 0
+    let i: u64 = 0
+    while i < unit_count {
+        x_offsets.push(accum)
+        if (rng.next_int() & 3) == 0 { accum += 1 }
+        i += 1
+    }
+    f.draw_markup_with_x_offsets(canvas, source.clone(), x, y, default_color, default_shadow, alpha, x_offsets.view_of(), mut templates)
+}
+
+pub fn BitmapFont.draw_with_shadow_plain(mut f: BitmapFont, canvas: u32, text: str, x: f64, y: f64, color: str) needs { host.Canvas2d } {
+    f.draw_plain(canvas, text.clone(), x + 1.0, y + 1.0, "#000".clone())
+    f.draw_plain(canvas, text.clone(), x, y, color.clone())
+}
+
+pub fn BitmapFont.draw_with_shadow(mut f: BitmapFont, canvas: u32, text: str, x: f64, y: f64, color: str, mut templates: TextTemplateState) needs { host.Canvas2d } {
+    if has_templates(text) {
+        let resolved: str = resolve_text_templates(mut templates, text)
+        f.draw_with_shadow_plain(canvas, resolved.clone(), x, y, color.clone())
+    } else {
+        f.draw_with_shadow_plain(canvas, text.clone(), x, y, color.clone())
+    }
+}
+
+pub fn BitmapFont.draw_centered_with_shadow_plain(mut f: BitmapFont, canvas: u32, text: str, cx: f64, cy: f64, shadow_dx: i32, shadow_dy: i32) needs { host.Canvas2d } {
+    let w: i32 = f.measure_plain(text)
+    let x: f64 = js_round(cx - w.to_f64() / 2.0).to_f64()
+    let y: f64 = js_round(cy).to_f64()
+    f.draw_plain(canvas, text.clone(), x + shadow_dx.to_f64(), y + shadow_dy.to_f64(), "#000".clone())
+    f.draw_plain(canvas, text.clone(), x, y, "#fff".clone())
+}
+
+pub fn BitmapFont.draw_centered_with_shadow(mut f: BitmapFont, canvas: u32, text: str, cx: f64, cy: f64, shadow_dx: i32, shadow_dy: i32, mut templates: TextTemplateState) needs { host.Canvas2d } {
+    if has_templates(text) {
+        let resolved: str = resolve_text_templates(mut templates, text)
+        f.draw_centered_with_shadow_plain(canvas, resolved.clone(), cx, cy, shadow_dx, shadow_dy)
+    } else {
+        f.draw_centered_with_shadow_plain(canvas, text.clone(), cx, cy, shadow_dx, shadow_dy)
+    }
+}
+
+priv fn metrics_byte(data: [u8], at: u64) -> i32 {
+    if at < data.len() { data[at].to_i32() } else { 0 }
+}
+
+priv fn compute_kerning(right: [Vec<i32>], left: [Vec<i32>], top_bearings: [i32], advances: [i32], heights: [i32], a: i32, b: i32) -> i32 {
+    let top_a: i32 = top_bearings[a.to_u64()]
+    let bottom_a: i32 = top_a + heights[a.to_u64()]
+    let top_b: i32 = top_bearings[b.to_u64()]
+    let bottom_b: i32 = top_b + heights[b.to_u64()]
+    let start: i32 = std.num.max(top_a, top_b)
+    let end: i32 = std.num.min(bottom_a, bottom_b)
+    let smallest: i32 = std.num.min(advances[a.to_u64()], advances[b.to_u64()])
+    let row_a: i32 = start - top_a
+    let row_b: i32 = start - top_b
+    let row: i32 = start
+    while row < end {
+        let pair: i32 = left[a.to_u64()][row_a.to_u64()] + right[b.to_u64()][row_b.to_u64()]
+        if pair < smallest { smallest = pair }
+        row_a += 1
+        row_b += 1
+        row += 1
+    }
+    -smallest
+}
+
+priv fn BitmapFont.read_metrics(mut f: BitmapFont, data: [u8]) {
+    if data.len() == 257u64 {
+        let i: u64 = 0
+        while i < 256u64 {
+            f.advances[i] = data[i].to_i32()
+            i += 1
+        }
+        f.ascent = data[256].to_i32()
+        f.line_height = f.ascent
+        return
+    }
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < 256u64 {
+        f.advances[i] = metrics_byte(data, at)
+        at += 1
+        i += 1
+    }
+    let heights: Vec<i32> = Vec.with_capacity(256)
+    i = 0
+    while i < 256u64 {
+        heights.push(metrics_byte(data, at))
+        at += 1
+        i += 1
+    }
+    let top_bearings: Vec<i32> = Vec.with_capacity(256)
+    i = 0
+    while i < 256u64 {
+        top_bearings.push(metrics_byte(data, at))
+        at += 1
+        i += 1
+    }
+    let right: Vec<Vec<i32>> = Vec.with_capacity(256)
+    let g: u64 = 0
+    while g < 256u64 {
+        let len: u64 = heights[g].to_u64()
+        let arr: Vec<i32> = Vec.with_capacity(len)
+        let v: i32 = 0
+        let j: u64 = 0
+        while j < len {
+            v += metrics_byte(data, at)
+            arr.push(v & 255)
+            at += 1
+            j += 1
+        }
+        right.push(arr)
+        g += 1
+    }
+    let left: Vec<Vec<i32>> = Vec.with_capacity(256)
+    g = 0
+    while g < 256u64 {
+        let len: u64 = heights[g].to_u64()
+        let arr: Vec<i32> = Vec.with_capacity(len)
+        let v: i32 = 0
+        let j: u64 = 0
+        while j < len {
+            v += metrics_byte(data, at)
+            arr.push(v & 255)
+            at += 1
+            j += 1
+        }
+        left.push(arr)
+        g += 1
+    }
+    let kerning: Vec<i8> = Vec.filled(65536, 0i8)
+    let a: i32 = 0
+    while a < 256 {
+        if a != 32 && a != 160 {
+            let b: i32 = 0
+            while b < 256 {
+                if b != 32 && b != 160 {
+                    let k: i32 = compute_kerning(right.view_of(), left.view_of(), top_bearings.view_of(), f.advances.view_of(), heights.view_of(), a, b)
+                    let clamped: i32 = std.num.clamp(k, -128, 127)
+                    kerning[((a << 8) | b).to_u64()] = clamped.to_i8()
+                }
+                b += 1
+            }
+        }
+        a += 1
+    }
+    f.kerning = .Some(kerning)
+    f.ascent = top_bearings[32] + heights[32]
+    f.line_height = f.ascent
+}
+
+priv fn BitmapFont.apply_sprite_group(mut f: BitmapFont, group: rs.sprite.SpriteLoader, sprites_only: bool) {
+    let count: i32 = group.sprite_count
+    f.glyph_palettes = .Some(group.palette.clone())
+    let i: i32 = 0
+    while i < count && i < 256 {
+        let at: u64 = i.to_u64()
+        f.widths[at] = group.widths[at]
+        f.heights[at] = group.heights[at]
+        f.left_bearings[at] = group.x_offsets[at]
+        f.top_bearings[at] = group.y_offsets[at]
+        f.glyph_pixels[at] = .Some(group.pixels[at].clone())
+        if sprites_only { f.advances[at] = f.widths[at] }
+        i += 1
+    }
+    if sprites_only {
+        f.ascent = group.height
+        f.line_height = group.height
+    }
+    let min_top: i64 = 9007199254740991
+    let max_bottom: i64 = -9007199254740991
+    let j: i32 = 0
+    while j < 256 {
+        let at: u64 = j.to_u64()
+        if f.heights[at] != 0 {
+            if f.top_bearings[at].to_i64() < min_top { min_top = f.top_bearings[at].to_i64() }
+            let bottom: i64 = f.top_bearings[at].to_i64() + f.heights[at].to_i64()
+            if bottom > max_bottom { max_bottom = bottom }
+        }
+        j += 1
+    }
+    if sprites_only && min_top == 9007199254740991 {
+        min_top = 0
+        max_bottom = f.ascent.to_i64()
+    }
+    f.max_ascent = (f.ascent.to_i64() - min_top).to_i32()
+    f.max_descent = (max_bottom - f.ascent.to_i64()).to_i32()
+}
+
+priv fn BitmapFont.load_from_sprites(sprites: rs.cache.CacheIndex, font_id: i32) -> BitmapFont needs { host.Cache } fails { rs.cache.CacheError } {
+    let group = match rs.sprite.SpriteLoader.load_from_index(sprites, font_id)? {
+        .Some(g) => g,
+        .None => fail .Data(.BadFormat),
+    }
+    let f = BitmapFont.new()
+    f.apply_sprite_group(group, true)
+    f
+}
+
+// Loads the font's metrics plus glyphs. A font whose group has not landed
+// reports GroupMissing so the caller can retry; a missing metrics archive
+// falls back to sprites-only metrics, as the original does.
+pub fn BitmapFont.load(cache: rs.cache.CacheSystem, font_id: i32) -> BitmapFont needs { host.Cache } fails { rs.cache.CacheError } {
+    if font_id < 0 { fail .Data(.BadFormat) }
+    let sprites: rs.cache.CacheIndex = cache.expect_index(rs.cache.IDX_DAT2_SPRITES)?.to_owned()
+    let .Some(fonts_view) = cache.get_index(rs.cache.IDX_DAT2_FONTS) else { return BitmapFont.load_from_sprites(sprites, font_id)? }
+    let fonts: rs.cache.CacheIndex = fonts_view.to_owned()
+    if !fonts.archive_exists(font_id) { return BitmapFont.load_from_sprites(sprites, font_id)? }
+    let metrics_file = fonts.get_file(font_id, 0, [])?
+    let .Some(file) = metrics_file else { return BitmapFont.load_from_sprites(sprites, font_id)? }
+    let f = BitmapFont.new()
+    f.read_metrics(file.data.view_of())
+    let group = match rs.sprite.SpriteLoader.load_from_index(sprites, font_id)? {
+        .Some(g) => g,
+        .None => fail .Data(.BadFormat),
+    }
+    f.apply_sprite_group(group, false)
+    f
+}
+
+// The font for `font_id`, or none when it cannot be loaded now (the
+// original's last-resort sprites-only fallback included).
+pub fn BitmapFont.try_load(cache: rs.cache.CacheSystem, font_id: i32) -> Option<BitmapFont> needs { host.Cache } {
+    match try BitmapFont.load(cache, font_id) {
+        .Ok(font) => .Some(font),
+        .Err(_) => .None,
+    }
+}

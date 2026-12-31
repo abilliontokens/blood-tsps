@@ -1,0 +1,1097 @@
+// Port of ui/item/ItemIconRenderer.ts. Renders item icons (36x32 sprites,
+// or a requested larger size) with the software rasteriser, exactly as
+// UserComparator7.getItemSprite does: model rotation/zoom from the object
+// type, per-face flat/Gouraud and textured drawing with near-plane clipping,
+// baked outline/shadow, noted/placeholder overlays and the stack-quantity
+// text. Results are cached (LRU, 2048 sprites) and invalidated by a content
+// key over the custom-content and palette revisions.
+//
+// Porting deviations forced by Blood, all local to this file:
+// - the module-global HSL palette and SINE/COSINE tables are held on the
+//   renderer (Palette/MathTables fields, from game.App);
+// - canvases are host Canvas2d ids, so render_to_canvas returns a canvas id
+//   and icons are converted to/from raw RGBA through the service;
+// - Rasterizer2D/Rasterizer3D setup is dropped: it only zero-filled the
+//   fresh buffer (already zero) and set clip/viewport state this file's own
+//   rasteriser never reads (the original's rasterGouraudLowRes=false global
+//   has no shared-state equivalent; the scene renderer sets its own mode);
+// - the face-visibility predicate setter is dropped: it stored a capturing
+//   closure, no caller in the client sets it, and the plugin surface that
+//   might have is cut;
+// - JS f64 rotation products are reproduced with fixed_mul16 helpers
+//   (ToInt32 wrap, then arithmetic shift), matching `(a * b) >> 16`;
+// - dead rasteriser counters (triDrawn and friends) are not kept.
+namespace ui.item
+
+/// How a quantity is drawn on the sprite (the original's quantityMode):
+/// 0 never, 1 always (when a number is worn), 2 stackables only off-1.
+pub struct ItemIconRenderOptions {
+    pub outline: Option<i32> = .None,
+    pub shadow: Option<i32> = .None,
+    pub quantity_mode: Option<i32> = .None,
+    /// The sprite's size, when not the standard 36x32 (never smaller).
+    pub width: Option<i32> = .None,
+    pub height: Option<i32> = .None
+}
+
+/// The standard OSRS item sprite size.
+pub const OSRS_SPRITE_W: i32 = 36
+pub const OSRS_SPRITE_H: i32 = 32
+/// Cap of the item sprite cache, least recently cached first.
+pub const ITEM_SPRITE_CACHE_MAX: i64 = 2048
+
+/// One cached item sprite: RGB pixels (0 = transparent), whether the item
+/// stacks always, and its rendered canvas once the quantity text is baked.
+pub struct ItemSpriteEntry {
+    pub pixels: Vec<i32>,
+    pub is_stackable: bool,
+    pub canvas: Option<u32> = .None
+}
+
+/// A cached texture's pixels at its fixed size.
+pub struct ItemTextureEntry {
+    pub size: i32,
+    pub pixels: Vec<i32>
+}
+
+@derive(Copy)
+priv struct RasterVertex {
+    x: f64,
+    y: f64,
+    inv_z: f64,
+    u_over_z: f64,
+    v_over_z: f64,
+    i_over_z: f64
+}
+
+@derive(Copy)
+priv struct ClipVertex {
+    x: f64,
+    y: f64,
+    z: f64,
+    inv_z: f64,
+    u_over_z: f64,
+    v_over_z: f64,
+    i_over_z: f64
+}
+
+priv struct OverlayFlatFace {
+    face_index: i32,
+    c0: i32,
+    c1: i32,
+    c2: i32,
+    face_alpha: i32,
+    depth_bias: f64
+}
+
+/// The software item sprite renderer. Holds the type/model/texture loaders,
+/// the cache system (for fonts), the colour palette and the sine/cosine
+/// tables.
+/// Consumes the renderer: releases the object model and texture loaders;
+/// the caches drop.
+pub fn ItemIconRenderer.release(move r: ItemIconRenderer) {
+    rs.config.objtype.ObjModelLoader.release(move r.obj_model)
+    rs.texture.TextureLoader.release(move r.texture_loader)
+}
+
+pub struct ItemIconRenderer {
+    pub obj_loader: rs.config.objtype.ObjTypeLoader,
+    pub obj_model: rs.config.objtype.ObjModelLoader,
+    pub texture_loader: rs.texture.TextureLoader,
+    pub cache_system: Option<rs.cache.CacheSystem> = .None,
+    pub palette: rs.util.Palette,
+    pub tables: rs.MathTables,
+    pub clan_motif: common.social.ClanMotifState,
+    pub content_key: str = "",
+    pub tex_cache: std.Map<i32, ItemTextureEntry> = std.Map.new(),
+    pub font_cache: std.Map<i32, Option<rs.font.BitmapFont>> = std.Map.new(),
+    /// Least recently cached first; capped like the GL icon textures.
+    pub item_sprite_cache: std.OrderedMap<i64, ItemSpriteEntry> = std.OrderedMap.new()
+}
+
+pub fn ItemIconRenderer.new(move obj_loader: rs.config.objtype.ObjTypeLoader, model_loader: rs.model.ModelLoader, move texture_loader: rs.texture.TextureLoader, move cache_system: Option<rs.cache.CacheSystem>, move palette: rs.util.Palette, move tables: rs.MathTables, move clan_motif: common.social.ClanMotifState) -> ItemIconRenderer needs { host.Cache } {
+    // Item icons use no custom content. The model loader takes its own registry handles.
+    let custom_items = custom.items.CustomItemRegistry.new()
+    let custom_models = custom.items.CustomModelRegistry.new()
+    let gear_visuals = custom.items.GearVisualRegistry.new()
+    let obj_model = rs.config.objtype.ObjModelLoader.new(rs.config.objtype.PostProcessedObjTypeLoader.new(obj_loader), model_loader, texture_loader, custom_items, custom_models, gear_visuals, custom.items.ColorDebugState {}, clan_motif)
+    custom.items.CustomItemRegistry.release(move custom_items)
+    custom.items.CustomModelRegistry.release(move custom_models)
+    custom.items.GearVisualRegistry.release(move gear_visuals)
+    ItemIconRenderer {
+        obj_loader: move obj_loader,
+        obj_model,
+        texture_loader: move texture_loader,
+        cache_system: move cache_system,
+        palette: move palette,
+        tables: move tables,
+        clan_motif: move clan_motif
+    }
+}
+
+/// Renders an item icon canvas (host Canvas2d id) using the software
+/// rasteriser: 36x32 with baked outline/shadow and stack text, or the
+/// requested larger size without text.
+pub fn ItemIconRenderer.render_to_canvas(mut r: ItemIconRenderer, item_id: i32, quantity: i32, options: view ItemIconRenderOptions, mut definition_archives: custom.archives.ArchivedDefinitionStore) -> Option<u32> needs { host.Cache, host.Canvas2d, host.Log, host.Clock } {
+    let qty = quantity
+    let outline = match options.outline { .Some(v) => v, .None => 0 }
+    let shadow = match options.shadow { .Some(v) => v, .None => 0 }
+    let qty_mode_raw = match options.quantity_mode { .Some(v) => v, .None => 2 }
+    let width_raw = match options.width { .Some(v) => v, .None => 0 }
+    let height_raw = match options.height { .Some(v) => v, .None => 0 }
+    let width = if width_raw > OSRS_SPRITE_W { width_raw } else { OSRS_SPRITE_W }
+    let height = if height_raw > OSRS_SPRITE_H { height_raw } else { OSRS_SPRITE_H }
+    if width != OSRS_SPRITE_W || height != OSRS_SPRITE_H {
+        return match r.get_item_sprite_entry(item_id, qty, outline, shadow, 0, false, 512, width, height, mut definition_archives) {
+            .Some(entry) => .Some(item_pixels_to_canvas(entry.pixels.view_of(), width, height)),
+            .None => .None
+        }
+    }
+    let qty_mode = item_normalize_quantity_mode(qty, qty_mode_raw)
+    let key = item_sprite_key(item_id, qty, outline, shadow, qty_mode)
+    let entry = match r.get_item_sprite_entry(item_id, qty, outline, shadow, qty_mode, false, 512, OSRS_SPRITE_W, OSRS_SPRITE_H, mut definition_archives) {
+        .Some(e) => e,
+        .None => return .None
+    }
+    match entry.canvas {
+        .Some(canvas) => return .Some(canvas),
+        .None => {}
+    }
+    let canvas = item_pixels_to_canvas(entry.pixels.view_of(), OSRS_SPRITE_W, OSRS_SPRITE_H)
+    r.draw_item_quantity(canvas, qty, qty_mode, entry.is_stackable)
+    let entry2 = ItemSpriteEntry { pixels: entry.pixels.clone(), is_stackable: entry.is_stackable, canvas: .Some(canvas) }
+    r.cache_item_sprite(key, entry2)
+    .Some(canvas)
+}
+
+/// The plugin API and widgets share the same software item sprite renderer:
+/// renders the sprite (with quantity text) into RGB pixels.
+pub fn ItemIconRenderer.create_sprite(mut r: ItemIconRenderer, item_id: i32, quantity: i32, outline: i32, shadow: i32, quantity_mode: i32, noted: bool, scale: i32, mut definition_archives: custom.archives.ArchivedDefinitionStore) -> Option<rs.sprite.SpritePixels> needs { host.Cache, host.Canvas2d, host.Log, host.Clock } {
+    let mode = item_normalize_quantity_mode(quantity, quantity_mode)
+    let entry = match r.get_item_sprite_entry(item_id, quantity, outline, shadow, mode, noted, scale, OSRS_SPRITE_W, OSRS_SPRITE_H, mut definition_archives) {
+        .Some(e) => e,
+        .None => return .None
+    }
+    let canvas = item_pixels_to_canvas(entry.pixels.view_of(), OSRS_SPRITE_W, OSRS_SPRITE_H)
+    r.draw_item_quantity(canvas, quantity, mode, entry.is_stackable)
+    let rgba: Vec<u8> = Vec.filled((OSRS_SPRITE_W * OSRS_SPRITE_H * 4).to_u64(), 0u8)
+    host.Canvas2d.get_image_data(canvas, 0, 0, OSRS_SPRITE_W, OSRS_SPRITE_H, mut rgba)
+    let pixels: Vec<i32> = Vec.filled((OSRS_SPRITE_W * OSRS_SPRITE_H).to_u64(), 0)
+    let i: u64 = 0
+    while i < pixels.len() {
+        let a = rgba[i * 4 + 3]
+        if a != 0u8 {
+            pixels[i] = (rgba[i * 4].to_i32() << 16) | (rgba[i * 4 + 1].to_i32() << 8) | rgba[i * 4 + 2].to_i32()
+        }
+        i += 1
+    }
+    .Some(rs.sprite.SpritePixels.from_pixels(move pixels, OSRS_SPRITE_W, OSRS_SPRITE_H))
+}
+
+pub fn ItemIconRenderer.clear_sprite_cache(mut r: ItemIconRenderer) {
+    r.item_sprite_cache.clear()
+}
+
+pub fn ItemIconRenderer.clear_model_cache(mut r: ItemIconRenderer) needs { host.Cache } {
+    r.obj_model.clear_cache()
+}
+
+pub fn item_normalize_quantity_mode(quantity: i32, quantity_mode: i32) -> i32 {
+    let mode = quantity_mode
+    let qty = quantity
+    if qty == -1 {
+        mode = 0
+    } else if mode == 2 && qty != 1 {
+        mode = 1
+    }
+    mode
+}
+
+/// ((mode << 40) + (qty << 16) + item + (outline << 38) + (shadow << 42)) in
+/// wrapping i64, matching the original's BigInt key's low bits.
+@overflow(wrap)
+pub fn item_sprite_key(item_id: i32, quantity: i32, outline: i32, shadow: i32, quantity_mode: i32) -> i64 {
+    (quantity_mode.to_i64() << 40) + (quantity.to_i64() << 16) + item_id.to_i64() + (outline.to_i64() << 38) + (shadow.to_i64() << 42)
+}
+
+priv fn item_content_key(palette: view rs.util.Palette, clan_motif: view common.social.ClanMotifState, custom_items: view custom.items.CustomItemRegistry, custom_models: view custom.items.CustomModelRegistry, definition_archives: custom.archives.ArchivedDefinitionStore) -> str {
+    "${custom_items.revision()}:${custom_models.revision()}:${definition_archives.get_definition_archive_key()}:${rs.util.get_palette_revision(palette)}:${clan_motif.clan_motif_revision()}"
+}
+
+priv fn item_pixels_to_canvas(pixels: [i32], sw: i32, sh: i32) -> u32 needs { host.Canvas2d } {
+    let canvas = host.Canvas2d.create(sw, sh)
+    let rgba: Vec<u8> = Vec.filled((sw * sh * 4).to_u64(), 0u8)
+    let i: u64 = 0
+    while i < pixels.len() {
+        let p = i * 4
+        if p + 3 < rgba.len() {
+            let rgb = pixels[i]
+            if rgb != 0 {
+                rgba[p] = ((rgb >> 16) & 255).to_u8()
+                rgba[p + 1] = ((rgb >> 8) & 255).to_u8()
+                rgba[p + 2] = (rgb & 255).to_u8()
+                rgba[p + 3] = 255u8
+            }
+        }
+        i += 1
+    }
+    host.Canvas2d.put_image_data(canvas, sw, sh, rgba, 0, 0)
+    canvas
+}
+
+priv fn ItemIconRenderer.get_font(mut r: ItemIconRenderer, id: i32) -> Option<rs.font.BitmapFont> needs { host.Cache } {
+    let cache_system = match r.cache_system {
+        .Some(cs) => cs.clone(),
+        .None => return .None
+    }
+    match r.font_cache.lookup(id) {
+        .Some(cached) => return cached,
+        .None => {}
+    }
+    let font = rs.font.BitmapFont.try_load(cache_system, id)
+    r.font_cache.insert(id, font.clone())
+    font
+}
+
+priv fn ItemIconRenderer.draw_item_quantity(mut r: ItemIconRenderer, canvas: u32, quantity: i32, quantity_mode: i32, is_stackable: bool) needs { host.Cache, host.Canvas2d } {
+    if !(quantity_mode == 1 || (quantity_mode == 2 && is_stackable)) {
+        return
+    }
+    let font = match r.get_font(ui.FONT_PLAIN_11) {
+        .Some(f) => f,
+        .None => return
+    }
+    let qty = quantity
+    let text: str = ""
+    let color: str = ""
+    if qty < 100000 {
+        text = "${qty}"
+        color = "#ffff00"
+    } else if qty < 10000000 {
+        text = "${qty / 1000}K"
+        color = "#ffffff"
+    } else {
+        text = "${qty / 1000000}M"
+        color = "#00ff80"
+    }
+    // OSRS: Font.draw(var21, 0, 9, 16776960, 1) -> shadow at +1,+1 and main at +0,+0.
+    font.draw_plain(canvas, text, 1.0, 10.0, "#000001")
+    font.draw_plain(canvas, text, 0.0, 9.0, color)
+}
+
+/// Draws `src` over `dst` treating 0 as transparent (SpritePixels'
+/// drawTransBgAt with 0 transparent). With a different dst width, a standard
+/// 36x32 source is drawn at the destination's top-left.
+pub fn item_blit_trans_bg_at(mut dst: [i32], src: [i32], dst_width: Option<i32>) {
+    match dst_width {
+        .Some(dw) => {
+            if dw > 0 && dw != OSRS_SPRITE_W && src.len() == (OSRS_SPRITE_W * OSRS_SPRITE_H).to_u64() {
+                let dst_rows = dst.len().to_i32() / dw
+                let rows = if dst_rows < OSRS_SPRITE_H { dst_rows } else { OSRS_SPRITE_H }
+                let y: i32 = 0
+                while y < rows {
+                    let x: i32 = 0
+                    while x < OSRS_SPRITE_W {
+                        let rgb = src[(y * OSRS_SPRITE_W + x).to_u64()]
+                        if rgb != 0 {
+                            dst[(y * dw + x).to_u64()] = rgb
+                        }
+                        x += 1
+                    }
+                    y += 1
+                }
+                return
+            }
+        }
+        .None => {}
+    }
+    let len = if dst.len() < src.len() { dst.len() } else { src.len() }
+    let i: u64 = 0
+    while i < len {
+        let rgb = src[i]
+        if rgb != 0 {
+            dst[i] = rgb
+        }
+        i += 1
+    }
+}
+
+priv fn ItemIconRenderer.cache_item_sprite(mut r: ItemIconRenderer, key: i64, move entry: ItemSpriteEntry) {
+    r.item_sprite_cache.remove(key)
+    r.item_sprite_cache.insert(key, move entry)
+    if r.item_sprite_cache.len().to_i64() > ITEM_SPRITE_CACHE_MAX {
+        let ents = r.item_sprite_cache.entries()
+        if ents.len() > 0 {
+            let evicted = r.item_sprite_cache.remove(ents[0].0)
+        }
+    }
+}
+
+priv fn ItemIconRenderer.get_item_sprite_entry(mut r: ItemIconRenderer, item_id: i32, quantity: i32, outline: i32, shadow: i32, quantity_mode: i32, var5: bool, scale: i32, sw: i32, sh: i32, mut definition_archives: custom.archives.ArchivedDefinitionStore) -> Option<ItemSpriteEntry> needs { host.Cache, host.Canvas2d, host.Log, host.Clock } {
+    let standard_size = sw == OSRS_SPRITE_W && sh == OSRS_SPRITE_H
+    // Widgets and the plugin createSprite API share this boundary. The
+    // private model loader also holds same-id models across content swaps.
+    let palette = r.palette.clone()
+    let clan_motif = r.clan_motif.clone()
+    let content_key = item_content_key(palette, clan_motif, r.obj_model.custom_items, r.obj_model.custom_models, definition_archives)
+    if content_key != r.content_key {
+        r.item_sprite_cache.clear()
+        r.obj_model.clear_cache()
+        r.tex_cache.clear()
+        r.content_key = content_key
+    }
+    let key = item_sprite_key(item_id, quantity, outline, shadow, quantity_mode)
+    if !var5 && scale == 512 && standard_size {
+        match r.item_sprite_cache.get_cloned(key) {
+            .Some(cached) => return .Some(cached),
+            .None => {}
+        }
+    }
+
+    let obj = match try r.obj_loader.load_cloned(item_id) {
+        .Ok(o) => o,
+        .Err(_) => return .None
+    }
+    let obj = match try obj.get_count_obj(mut rs.config.objtype.PostProcessedObjTypeLoader.new(r.obj_loader.clone()), quantity) {
+        .Ok(o) => o,
+        .Err(_) => return .None
+    }
+
+    let loaded_model: Option<rs.model.Model> = try {
+        r.obj_model.get_model(obj.id, 1)?
+    } catch {
+        _ => .None
+    }
+    let model = match loaded_model {
+        .Some(m) => m,
+        .None => return .None
+    }
+    model.calculate_bounds_cylinder()
+
+    let is_stackable = obj.stackability == rs.config.objtype.ObjStackability.Always
+
+    let overlay_pixels: Option<Vec<i32>> = .None
+    let overlay_mode: i32 = 0
+    // 1 = note template, 2 = noted id, 3 = placeholder template
+    if obj.note_template != -1 {
+        overlay_mode = 1
+        match r.get_item_sprite_entry(obj.note, 10, 1, 0, 0, true, 512, OSRS_SPRITE_W, OSRS_SPRITE_H, mut definition_archives) {
+            .Some(ov) => {
+                overlay_pixels = .Some(ov.pixels)
+            }
+            .None => return .None
+        }
+    } else if obj.noted_id != -1 {
+        overlay_mode = 2
+        match r.get_item_sprite_entry(obj.unnoted_id, quantity, outline, shadow, 0, false, 512, OSRS_SPRITE_W, OSRS_SPRITE_H, mut definition_archives) {
+            .Some(ov) => {
+                overlay_pixels = .Some(ov.pixels)
+            }
+            .None => return .None
+        }
+    } else if obj.placeholder_template != -1 {
+        overlay_mode = 3
+        match r.get_item_sprite_entry(obj.placeholder, quantity, 0, 0, 0, false, 512, OSRS_SPRITE_W, OSRS_SPRITE_H, mut definition_archives) {
+            .Some(ov) => {
+                overlay_pixels = .Some(ov.pixels)
+            }
+            .None => return .None
+        }
+    }
+
+    let base: Vec<i32> = Vec.filled((sw * sh).to_u64(), 0)
+
+    // Placeholder background is drawn BEFORE the model.
+    if overlay_mode == 3 {
+        match overlay_pixels {
+            .Some(p) => {
+                item_blit_trans_bg_at(mut base, p.view_of(), .Some(sw))
+            }
+            .None => {}
+        }
+    }
+
+    // Model is drawn onto the sprite (transparent pixels leave background intact).
+    let zoom_multiplier = if var5 { 1.5 } else if outline == 2 { 1.04 } else { 1.0 }
+    let model_pixels = r.render_model_software_to_pixels(model, obj, sw, sh, zoom_multiplier, scale)
+    item_blit_trans_bg_at(mut base, model_pixels.view_of(), .None)
+
+    // NotedId overlay is drawn AFTER the model, BEFORE outline/shadow.
+    if overlay_mode == 2 {
+        match overlay_pixels {
+            .Some(p) => {
+                item_blit_trans_bg_at(mut base, p.view_of(), .Some(sw))
+            }
+            .None => {}
+        }
+    }
+
+    // Outline/shadow post-process.
+    let spr = rs.sprite.SpritePixels.from_pixels(move base, sw, sh)
+    if outline >= 1 {
+        spr.outline(1)
+    }
+    if outline >= 2 {
+        spr.outline(0xffffff)
+    }
+    if shadow != 0 {
+        spr.shadow(shadow)
+    }
+
+    // NoteTemplate overlay is drawn AFTER outline/shadow.
+    if overlay_mode == 1 {
+        match overlay_pixels {
+            .Some(p) => {
+                item_blit_trans_bg_at(mut spr.pixels, p.view_of(), .Some(sw))
+            }
+            .None => {}
+        }
+    }
+
+    let entry = ItemSpriteEntry { pixels: spr.pixels, is_stackable, canvas: .None }
+    if !var5 && scale == 512 && standard_size {
+        r.cache_item_sprite(key, entry.clone())
+    }
+    .Some(entry)
+}
+
+priv fn ItemIconRenderer.get_texture(mut r: ItemIconRenderer, id: i32) -> ItemTextureEntry needs { host.Cache } {
+    match r.tex_cache.lookup(id) {
+        .Some(cached) => return cached,
+        .None => {}
+    }
+    let size: i32 = 128
+    let brightness = rs.util.get_palette_brightness(r.palette)
+    let pixels: Vec<i32> = match try r.texture_loader.get_pixels_argb(id, size, true, brightness, 0) {
+        .Ok(p) => p,
+        .Err(_) => []
+    }
+    let entry = ItemTextureEntry { size, pixels }
+    r.tex_cache.insert(id, entry.clone())
+    entry
+}
+
+/// `(a * b) >> 16` with JS semantics: the f64 product truncated to i32
+/// (wrapping), then an arithmetic shift.
+pub fn fixed_mul16(a: i32, b: i32) -> i32 {
+    js.sar(js.to_int32(a.to_f64() * b.to_f64()), 16)
+}
+
+/// `(a * b + c * d) >> 16`, JS semantics as above.
+pub fn fixed_mul_add16(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    js.sar(js.to_int32(a.to_f64() * b.to_f64() + c.to_f64() * d.to_f64()), 16)
+}
+
+/// `(a * b - c * d) >> 16`, JS semantics as above.
+pub fn fixed_mul_sub16(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    js.sar(js.to_int32(a.to_f64() * b.to_f64() - c.to_f64() * d.to_f64()), 16)
+}
+
+priv fn item_vertex_at(arr: [i32], i: i32) -> i32 {
+    let u = i.to_u64()
+    if u < arr.len() { arr[u] } else { 0 }
+}
+
+/// Model-space vertices are f32 (exact integers in integer mode); the
+/// original truncates each with `| 0`.
+priv fn item_vertex_at_f(arr: [f32], i: i32) -> i32 {
+    let u = i.to_u64()
+    if u < arr.len() { arr[u].to_i32() } else { 0 }
+}
+
+priv fn item_color_at(arr: [i32], i: i32, fallback: i32) -> i32 {
+    let u = i.to_u64()
+    if u < arr.len() { arr[u] } else { fallback }
+}
+
+priv fn item_is_top_left(ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    ay < by || (ay == by && bx < ax)
+}
+
+priv fn item_lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + t * (b - a)
+}
+
+priv fn item_clip_lerp_vertex(prev: view ClipVertex, curr: view ClipVertex, t: f64, clipped_z: f64) -> ClipVertex {
+    ClipVertex {
+        x: item_lerp(prev.x, curr.x, t),
+        y: item_lerp(prev.y, curr.y, t),
+        z: clipped_z,
+        inv_z: item_lerp(prev.inv_z, curr.inv_z, t),
+        u_over_z: item_lerp(prev.u_over_z, curr.u_over_z, t),
+        v_over_z: item_lerp(prev.v_over_z, curr.v_over_z, t),
+        i_over_z: item_lerp(prev.i_over_z, curr.i_over_z, t)
+    }
+}
+
+priv fn item_clip_against_near(move vertices: Vec<ClipVertex>, near: f64) -> Vec<ClipVertex> {
+    if vertices.len() == 0 {
+        return vertices
+    }
+    let out: Vec<ClipVertex> = []
+    let clipped_z = near + 0.00001
+    let n = vertices.len()
+    let i: u64 = 0
+    while i < n {
+        let curr = vertices[i]
+        let prev = if i == 0 { vertices[n - 1] } else { vertices[i - 1] }
+        let curr_in = curr.z > near
+        let prev_in = prev.z > near
+        if curr_in {
+            if !prev_in {
+                let t = (near - prev.z) / (curr.z - prev.z)
+                out.push(item_clip_lerp_vertex(prev, curr, t, clipped_z))
+            }
+            out.push(curr)
+        } else if prev_in {
+            let t = (near - prev.z) / (curr.z - prev.z)
+            out.push(item_clip_lerp_vertex(prev, curr, t, clipped_z))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn item_project_to_screen(v: view ClipVertex, center_x: i32, center_y: i32, zoom3d: i32, screen_scale: f64, offset_x: f64, offset_y: f64) -> Option<RasterVertex> {
+    let inv_z = v.inv_z
+    if !inv_z.is_finite() || inv_z <= 0.0 {
+        return .None
+    }
+    let depth = 1.0 / inv_z
+    if !depth.is_finite() || depth <= 0.0 {
+        return .None
+    }
+    // Integer projection matching OSRS exactly to prevent edge gaps. The
+    // original's vertical scale fix is 1.0 throughout.
+    let proj_x_inner = js.to_int32(v.x * zoom3d.to_f64() / depth)
+    let proj_x_base = js.to_int32(center_x.to_f64() + proj_x_inner.to_f64())
+    let proj_x = proj_x_base.to_f64() * screen_scale + offset_x
+    let proj_y_inner = js.to_int32(v.y * zoom3d.to_f64() / depth)
+    let proj_y_base = js.to_int32(center_y.to_f64() + proj_y_inner.to_f64())
+    let proj_y = proj_y_base.to_f64() * screen_scale + offset_y
+    .Some(RasterVertex { x: proj_x, y: proj_y, inv_z, u_over_z: v.u_over_z, v_over_z: v.v_over_z, i_over_z: v.i_over_z })
+}
+
+priv fn item_tri_bounds(sw: i32, sh: i32, v0: view RasterVertex, v1: view RasterVertex, v2: view RasterVertex) -> (i32, i32, i32, i32) {
+    let min_x_f = std.f64.min(v0.x, std.f64.min(v1.x, v2.x))
+    let max_x_f = std.f64.max(v0.x, std.f64.max(v1.x, v2.x))
+    let min_y_f = std.f64.min(v0.y, std.f64.min(v1.y, v2.y))
+    let max_y_f = std.f64.max(v0.y, std.f64.max(v1.y, v2.y))
+    let min_x = js.to_int32(min_x_f.floor())
+    let max_x = js.to_int32(max_x_f.ceil()) - 1
+    let min_y = js.to_int32(min_y_f.floor())
+    let max_y = js.to_int32(max_y_f.ceil()) - 1
+    (
+        if min_x < 0 { 0 } else { min_x },
+        if max_x > sw - 1 { sw - 1 } else { max_x },
+        if min_y < 0 { 0 } else { min_y },
+        if max_y > sh - 1 { sh - 1 } else { max_y }
+    )
+}
+
+priv fn item_draw_textured_tri(mut buf: [i32], mut zbuf: [f32], sw: i32, sh: i32, v0: view RasterVertex, v1: view RasterVertex, v2: view RasterVertex, tex_pixels: [i32], tex_size: i32, face_alpha: i32, depth_bias: f64, osrs_exact: bool) {
+    if tex_size <= 0 || tex_pixels.len() == 0 {
+        return
+    }
+    let bounds = item_tri_bounds(sw, sh, v0, v1, v2)
+    let (min_x, max_x, min_y, max_y) = bounds
+    if min_x > max_x || min_y > max_y {
+        return
+    }
+    let (x0, y0) = (v0.x, v0.y)
+    let (x1, y1) = (v1.x, v1.y)
+    let (x2, y2) = (v2.x, v2.y)
+    let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    if denom == 0.0 {
+        return
+    }
+    let denom_sign: f64 = if denom > 0.0 { 1.0 } else { -1.0 }
+    let inv_denom = 1.0 / denom
+    let top_left01 = if denom_sign > 0.0 { item_is_top_left(x0, y0, x1, y1) } else { item_is_top_left(x1, y1, x0, y0) }
+    let top_left12 = if denom_sign > 0.0 { item_is_top_left(x1, y1, x2, y2) } else { item_is_top_left(x2, y2, x1, y1) }
+    let top_left20 = if denom_sign > 0.0 { item_is_top_left(x2, y2, x0, y0) } else { item_is_top_left(x0, y0, x2, y2) }
+    let alpha_threshold: u32 = if osrs_exact { 1 } else { 12 }
+    let ai_raw = face_alpha & 255
+    let ai = if ai_raw < 0 { 0 } else if ai_raw > 255 { 255 } else { ai_raw }
+
+    let y: i32 = min_y
+    while y <= max_y {
+        let py = y.to_f64() + 0.5
+        let x: i32 = min_x
+        while x <= max_x {
+            let px = x.to_f64() + 0.5
+            let w0_num = (y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)
+            if w0_num * denom_sign < 0.0 || (w0_num == 0.0 && !top_left12) {
+                x += 1
+                continue
+            }
+            let w1_num = (y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)
+            if w1_num * denom_sign < 0.0 || (w1_num == 0.0 && !top_left20) {
+                x += 1
+                continue
+            }
+            let w2_num = denom - w0_num - w1_num
+            if w2_num * denom_sign < 0.0 || (w2_num == 0.0 && !top_left01) {
+                x += 1
+                continue
+            }
+            let w0 = w0_num * inv_denom
+            let w1 = w1_num * inv_denom
+            let w2 = w2_num * inv_denom
+            let inv_w = w0 * v0.inv_z + w1 * v1.inv_z + w2 * v2.inv_z
+            if inv_w <= 0.0 {
+                x += 1
+                continue
+            }
+            let idx = (y * sw + x).to_u64()
+            let z = (1.0 / inv_w - depth_bias).to_f32()
+            if z >= zbuf[idx] {
+                x += 1
+                continue
+            }
+            let u = (w0 * v0.u_over_z + w1 * v1.u_over_z + w2 * v2.u_over_z) / inv_w
+            let v = (w0 * v0.v_over_z + w1 * v1.v_over_z + w2 * v2.v_over_z) / inv_w
+            let i_interp = (w0 * v0.i_over_z + w1 * v1.i_over_z + w2 * v2.i_over_z) / inv_w
+            if !i_interp.is_finite() {
+                i_interp = 126.0
+            }
+            let clamped_i = std.f64.max(0.0, std.f64.min(126.0, i_interp))
+            let shade = clamped_i / 126.0
+            let frac_u = ((u % 1.0) + 1.0) % 1.0
+            let frac_v = ((v % 1.0) + 1.0) % 1.0
+            let tx = js.to_int32((frac_u * tex_size.to_f64()).floor())
+            let ty = js.to_int32((frac_v * tex_size.to_f64()).floor())
+            if tx < 0 { tx = 0 }
+            if tx > tex_size - 1 { tx = tex_size - 1 }
+            if ty < 0 { ty = 0 }
+            if ty > tex_size - 1 { ty = tex_size - 1 }
+            let src_index = (ty * tex_size + tx).to_u64()
+            if src_index >= tex_pixels.len() {
+                x += 1
+                continue
+            }
+            let src = tex_pixels[src_index].to_u32()
+            let a_t = (src >> 24u32) & 0xffu32
+            if a_t < alpha_threshold {
+                x += 1
+                continue
+            }
+            let r_src = js.to_int32(((src >> 16u32) & 0xffu32).to_f64() * shade)
+            let g_src = js.to_int32(((src >> 8u32) & 0xffu32).to_f64() * shade)
+            let b_src = js.to_int32((src & 0xffu32).to_f64() * shade)
+            let a_comb = js.to_int32((a_t.to_f64() * ai.to_f64() / 255.0).floor())
+            let dst = buf[idx].to_u32()
+            let d_r = ((dst >> 16u32) & 0xffu32).to_i32()
+            let d_g = ((dst >> 8u32) & 0xffu32).to_i32()
+            let d_b = (dst & 0xffu32).to_i32()
+            let out_r = js.to_int32((r_src.to_f64() * a_comb.to_f64() + d_r.to_f64() * (255.0 - a_comb.to_f64())) / 255.0)
+            let out_g = js.to_int32((g_src.to_f64() * a_comb.to_f64() + d_g.to_f64() * (255.0 - a_comb.to_f64())) / 255.0)
+            let out_b = js.to_int32((b_src.to_f64() * a_comb.to_f64() + d_b.to_f64() * (255.0 - a_comb.to_f64())) / 255.0)
+            buf[idx] = (out_r << 16) | (out_g << 8) | out_b
+            zbuf[idx] = z
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn item_draw_flat_tri(mut buf: [i32], mut zbuf: [f32], sw: i32, sh: i32, v0: view RasterVertex, v1: view RasterVertex, v2: view RasterVertex, c0: i32, c1: i32, c2: i32, face_alpha: i32, depth_bias: f64) {
+    let bounds = item_tri_bounds(sw, sh, v0, v1, v2)
+    let (min_x, max_x, min_y, max_y) = bounds
+    if min_x > max_x || min_y > max_y {
+        return
+    }
+    let (x0, y0) = (v0.x, v0.y)
+    let (x1, y1) = (v1.x, v1.y)
+    let (x2, y2) = (v2.x, v2.y)
+    let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    if denom == 0.0 {
+        return
+    }
+    let denom_sign: f64 = if denom > 0.0 { 1.0 } else { -1.0 }
+    let inv_denom = 1.0 / denom
+    let top_left01 = if denom_sign > 0.0 { item_is_top_left(x0, y0, x1, y1) } else { item_is_top_left(x1, y1, x0, y0) }
+    let top_left12 = if denom_sign > 0.0 { item_is_top_left(x1, y1, x2, y2) } else { item_is_top_left(x2, y2, x1, y1) }
+    let top_left20 = if denom_sign > 0.0 { item_is_top_left(x2, y2, x0, y0) } else { item_is_top_left(x0, y0, x2, y2) }
+    let (r0, g0, b0) = (((c0 >> 16) & 255), ((c0 >> 8) & 255), (c0 & 255))
+    let (r1, g1, b1) = (((c1 >> 16) & 255), ((c1 >> 8) & 255), (c1 & 255))
+    let (r2, g2, b2) = (((c2 >> 16) & 255), ((c2 >> 8) & 255), (c2 & 255))
+    let ai_raw = face_alpha & 255
+    let ai = if ai_raw < 0 { 0 } else if ai_raw > 255 { 255 } else { ai_raw }
+
+    let y: i32 = min_y
+    while y <= max_y {
+        let py = y.to_f64() + 0.5
+        let x: i32 = min_x
+        while x <= max_x {
+            let px = x.to_f64() + 0.5
+            let w0_num = (y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)
+            if w0_num * denom_sign < 0.0 || (w0_num == 0.0 && !top_left12) {
+                x += 1
+                continue
+            }
+            let w1_num = (y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)
+            if w1_num * denom_sign < 0.0 || (w1_num == 0.0 && !top_left20) {
+                x += 1
+                continue
+            }
+            let w2_num = denom - w0_num - w1_num
+            if w2_num * denom_sign < 0.0 || (w2_num == 0.0 && !top_left01) {
+                x += 1
+                continue
+            }
+            let w0 = w0_num * inv_denom
+            let w1 = w1_num * inv_denom
+            let w2 = w2_num * inv_denom
+            let inv_w = w0 * v0.inv_z + w1 * v1.inv_z + w2 * v2.inv_z
+            if inv_w <= 0.0 {
+                x += 1
+                continue
+            }
+            let idx = (y * sw + x).to_u64()
+            let z = (1.0 / inv_w - depth_bias).to_f32()
+            if z >= zbuf[idx] {
+                x += 1
+                continue
+            }
+            let r_col = js.to_int32(w0 * r0.to_f64() + w1 * r1.to_f64() + w2 * r2.to_f64())
+            let g_col = js.to_int32(w0 * g0.to_f64() + w1 * g1.to_f64() + w2 * g2.to_f64())
+            let b_col = js.to_int32(w0 * b0.to_f64() + w1 * b1.to_f64() + w2 * b2.to_f64())
+            let dst = buf[idx].to_u32()
+            let d_r = ((dst >> 16u32) & 0xffu32).to_i32()
+            let d_g = ((dst >> 8u32) & 0xffu32).to_i32()
+            let d_b = (dst & 0xffu32).to_i32()
+            let out_r = js.to_int32((r_col.to_f64() * ai.to_f64() + d_r.to_f64() * (255.0 - ai.to_f64())) / 255.0)
+            let out_g = js.to_int32((g_col.to_f64() * ai.to_f64() + d_g.to_f64() * (255.0 - ai.to_f64())) / 255.0)
+            let out_b = js.to_int32((b_col.to_f64() * ai.to_f64() + d_b.to_f64() * (255.0 - ai.to_f64())) / 255.0)
+            buf[idx] = (out_r << 16) | (out_g << 8) | out_b
+            zbuf[idx] = z
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn item_clip_vertex(cxv: [i32], cyv: [i32], zc: [i32], idx: i32, u: f64, v: f64, inten: f64) -> ClipVertex {
+    let z = item_vertex_at(zc, idx)
+    let inv_z = if z > 0 { 1.0 / z.to_f64() } else { 0.0 }
+    ClipVertex {
+        x: item_vertex_at(cxv, idx).to_f64(),
+        y: item_vertex_at(cyv, idx).to_f64(),
+        z: z.to_f64(),
+        inv_z,
+        u_over_z: u * inv_z,
+        v_over_z: v * inv_z,
+        i_over_z: inten * inv_z
+    }
+}
+
+priv fn item_render_flat_face(mut buf: [i32], mut zbuf: [f32], sw: i32, sh: i32, model: view rs.model.Model, face_index: i32, cxv: [i32], cyv: [i32], zc: [i32], center_x: i32, center_y: i32, zoom3d: i32, screen_scale: f64, offset_x: f64, offset_y: f64, c0: i32, c1: i32, c2: i32, face_alpha: i32, depth_bias: f64) {
+    let a_idx = item_vertex_at(model.indices1.view_of(), face_index)
+    let b_idx = item_vertex_at(model.indices2.view_of(), face_index)
+    let c_idx = item_vertex_at(model.indices3.view_of(), face_index)
+    let base_vertices: Vec<ClipVertex> = [
+        item_clip_vertex(cxv, cyv, zc, a_idx, 0.0, 0.0, 0.0),
+        item_clip_vertex(cxv, cyv, zc, b_idx, 0.0, 0.0, 0.0),
+        item_clip_vertex(cxv, cyv, zc, c_idx, 0.0, 0.0, 0.0)
+    ]
+    let clipped = item_clip_against_near(move base_vertices, 50.0)
+    if clipped.len() < 3 {
+        return
+    }
+    let t: u64 = 1
+    while t + 1 < clipped.len() {
+        let s0 = item_project_to_screen(clipped[0], center_x, center_y, zoom3d, screen_scale, offset_x, offset_y)
+        let s1 = item_project_to_screen(clipped[t], center_x, center_y, zoom3d, screen_scale, offset_x, offset_y)
+        let s2 = item_project_to_screen(clipped[t + 1], center_x, center_y, zoom3d, screen_scale, offset_x, offset_y)
+        match (s0, s1, s2) {
+            (.Some(p0), .Some(p1), .Some(p2)) => {
+                let orient2 = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
+                // Small epsilon avoids culling nearly-degenerate triangles.
+                if orient2 < -0.01 {
+                    item_draw_flat_tri(mut buf, mut zbuf, sw, sh, p0, p1, p2, c0, c1, c2, face_alpha, depth_bias)
+                }
+            }
+            _ => {}
+        }
+        t += 1
+    }
+}
+
+/// Software-renders a model to RGB pixels with the OSRS item-icon math.
+priv fn ItemIconRenderer.render_model_software_to_pixels(mut r: ItemIconRenderer, model: view rs.model.Model, obj: view rs.config.objtype.ObjType, sw: i32, sh: i32, zoom_multiplier: f64, projection_scale: i32) -> Vec<i32> needs { host.Cache } {
+    let buf: Vec<i32> = Vec.filled((sw * sh).to_u64(), 0)
+    let zbuf: Vec<f32> = Vec.filled((sw * sh).to_u64(), 1.0e30f32)
+    // OSRS centres the model at half the sprite's height on both axes,
+    // whatever its size.
+    let osrs_exact = sw == 36 && sh == 32
+    let center_x = if osrs_exact { 16 } else { sh >> 1 }
+    let center_y = if osrs_exact { 16 } else { sh >> 1 }
+
+    let var1: i32 = 0
+    let var2 = obj.yan2d & 2047
+    let var3 = obj.zan2d & 2047
+    let var4 = obj.xan2d & 2047
+    let var5 = obj.offset_x2d
+    // A sprite wider than 36 brings the model closer in proportion.
+    let zoom2d_raw = if sw != 36 { js.to_int32(obj.zoom2d.to_f64() * 32.0 / sw.to_f64()) } else { obj.zoom2d }
+    let zoom2d_floored = js.to_int32((zoom2d_raw.to_f64() * zoom_multiplier).floor())
+    let zoom2d = if zoom2d_floored < 1 { 1 } else { zoom2d_floored }
+    let sin4 = rs.sine_at_zero(r.tables, var4)
+    let cos4 = rs.cosine_at_zero(r.tables, var4)
+    let var6 = (model.height / 2) + fixed_mul16(zoom2d, sin4) + obj.offset_y2d
+    let var7 = fixed_mul16(zoom2d, cos4) + obj.offset_y2d
+
+    let var10 = rs.sine_at_zero(r.tables, var1)
+    let var11 = rs.cosine_at_zero(r.tables, var1)
+    let var12 = rs.sine_at_zero(r.tables, var2)
+    let var13 = rs.cosine_at_zero(r.tables, var2)
+    let var14 = rs.sine_at_zero(r.tables, var3)
+    let var15 = rs.cosine_at_zero(r.tables, var3)
+    let var16 = sin4
+    let var17 = cos4
+    let var18 = fixed_mul_add16(var16, var6, var17, var7)
+
+    let vc = model.vertices_count
+    // Int32Array screen coordinates, matching OSRS integer math exactly.
+    let sx: Vec<i32> = Vec.filled(vc.to_u64(), 0)
+    let sy: Vec<i32> = Vec.filled(vc.to_u64(), 0)
+    let vz: Vec<i32> = Vec.filled(vc.to_u64(), 0)
+    let zc: Vec<i32> = Vec.filled(vc.to_u64(), 0)
+    let cxv: Vec<i32> = Vec.filled(vc.to_u64(), 0)
+    let cyv: Vec<i32> = Vec.filled(vc.to_u64(), 0)
+    let zoom3d = projection_scale
+
+    let i: i32 = 0
+    while i < vc {
+        let u = i.to_u64()
+        let vx = item_vertex_at_f(model.vertices_x.view_of(), i)
+        let vy = item_vertex_at_f(model.vertices_y.view_of(), i)
+        let vz0 = item_vertex_at_f(model.vertices_z.view_of(), i)
+        if var3 != 0 {
+            let t = fixed_mul_add16(vy, var14, vx, var15)
+            vy = fixed_mul_sub16(vy, var15, vx, var14)
+            vx = t
+        }
+        if var1 != 0 {
+            let t = fixed_mul_sub16(vy, var11, vz0, var10)
+            vz0 = fixed_mul_add16(vy, var10, vz0, var11)
+            vy = t
+        }
+        if var2 != 0 {
+            let t = fixed_mul_add16(vz0, var12, vx, var13)
+            vz0 = fixed_mul_sub16(vz0, var13, vx, var12)
+            vx = t
+        }
+        vx += var5
+        vy += var6
+        vz0 += var7
+        let t = fixed_mul_sub16(vy, var17, vz0, var16)
+        let vz1 = fixed_mul_add16(vy, var16, vz0, var17)
+        zc[u] = vz1
+        cxv[u] = vx
+        cyv[u] = t
+        vz[u] = vz1 - var18
+        if vz1 <= 50 {
+            sx[u] = 0
+            sy[u] = 0
+        } else {
+            sx[u] = js.to_int32(center_x.to_f64() + vx.to_f64() * zoom3d.to_f64() / vz1.to_f64())
+            let inner_y = js.to_int32(t.to_f64() * zoom3d.to_f64() / vz1.to_f64())
+            sy[u] = js.to_int32(center_y.to_f64() + inner_y.to_f64())
+        }
+        i += 1
+    }
+
+    // Projected bounds drive the auto-fit scale for non-standard sizes.
+    let k: f64 = 1.0
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    if !osrs_exact {
+        let min_sx: i32 = 1000000000
+        let min_sy: i32 = 1000000000
+        let max_sx: i32 = -1000000000
+        let max_sy: i32 = -1000000000
+        let i: i32 = 0
+        while i < vc {
+            let u = i.to_u64()
+            if zc[u] > 50 {
+                if sx[u] < min_sx { min_sx = sx[u] }
+                if sy[u] < min_sy { min_sy = sy[u] }
+                if sx[u] > max_sx { max_sx = sx[u] }
+                if sy[u] > max_sy { max_sy = sy[u] }
+            }
+            i += 1
+        }
+        let pad: i32 = 8
+        let curr_w_raw = max_sx - min_sx
+        let curr_w = if curr_w_raw < 1 { 1 } else { curr_w_raw }
+        let curr_h_raw = max_sy - min_sy
+        let curr_h = if curr_h_raw < 1 { 1 } else { curr_h_raw }
+        let target_w_raw = sw - pad * 2
+        let target_w = if target_w_raw < 1 { 1 } else { target_w_raw }
+        let target_h_raw = sh - pad * 2
+        let target_h = if target_h_raw < 1 { 1 } else { target_h_raw }
+        let fit = std.f64.min(target_w.to_f64() / curr_w.to_f64(), target_h.to_f64() / curr_h.to_f64())
+        k = std.f64.max(0.5, std.f64.min(4.0, fit))
+        let c_sx = (min_sx.to_f64() + max_sx.to_f64()) * 0.5
+        let c_sy = (min_sy.to_f64() + max_sy.to_f64()) * 0.5
+        dx = (center_x.to_f64() - c_sx) * k
+        dy = (center_y.to_f64() - c_sy) * k
+    }
+
+    let screen_scale = if osrs_exact { 1.0 } else { k }
+    let screen_offset_x = if osrs_exact { 0.0 } else { dx }
+    let screen_offset_y = if osrs_exact { 0.0 } else { dy }
+
+    let fc = model.face_count
+    let face_depths: Vec<i32> = Vec.filled(fc.to_u64(), 0)
+    let f: i32 = 0
+    while f < fc {
+        let a = item_vertex_at(model.indices1.view_of(), f)
+        let b = item_vertex_at(model.indices2.view_of(), f)
+        let c = item_vertex_at(model.indices3.view_of(), f)
+        face_depths[f.to_u64()] = item_vertex_at(vz.view_of(), a) + item_vertex_at(vz.view_of(), b) + item_vertex_at(vz.view_of(), c)
+        f += 1
+    }
+
+    // Bucket faces by render priority (OSRS skips faceColors3 == -2 entirely).
+    let face_lists: Vec<Vec<i32>> = []
+    let p: i32 = 0
+    while p < 12 {
+        face_lists.push([])
+        p += 1
+    }
+    let f: i32 = 0
+    while f < fc {
+        let skipped = f.to_u64() < model.face_colors3.len() && model.face_colors3[f.to_u64()] == -2
+        if !skipped {
+            let prio: i32 = 0
+            match model.face_render_priorities {
+                .Some(priorities) => {
+                    if f.to_u64() < priorities.len() {
+                        prio = priorities[f.to_u64()] & 0xff
+                    }
+                }
+                .None => {}
+            }
+            if prio < 0 { prio = 0 }
+            if prio > 11 { prio = 11 }
+            face_lists[prio.to_u64()].push(f)
+        }
+        f += 1
+    }
+
+    let overlay_flat_faces: Vec<OverlayFlatFace> = []
+    let overlay_depth_bias: f64 = 5.0
+
+    let p: i32 = 0
+    while p < 12 {
+        let list = face_lists[p.to_u64()].clone()
+        if list.len() > 0 {
+            // Sort this priority group by depth, back-to-front.
+            let depths = face_depths.view_of()
+            list.sort_by_key({ idx => -depths[idx.to_u64()] })
+            let li: u64 = 0
+            while li < list.len() {
+                let f = list[li]
+                let a = item_vertex_at(model.indices1.view_of(), f)
+                let b = item_vertex_at(model.indices2.view_of(), f)
+                let c = item_vertex_at(model.indices3.view_of(), f)
+                let face_tex_id: i32 = match model.face_textures {
+                    .Some(textures) => if f.to_u64() < textures.len() { textures[f.to_u64()] } else { -1 },
+                    .None => -1
+                }
+                let face_alpha: i32 = match model.face_alphas {
+                    .Some(alphas) => if f.to_u64() < alphas.len() { 0xff - (alphas[f.to_u64()] & 0xff) } else { 0xff },
+                    .None => 0xff
+                }
+                let is_priority_overlay = p > 0
+                let depth_bias = if p > 0 { overlay_depth_bias * p.to_f64() } else { 0.0 }
+
+                let uvs_ready: bool = match model.uvs {
+                    .Some(uvs) => (f * 6 + 5).to_u64() < uvs.len(),
+                    .None => false
+                }
+                if face_tex_id != -1 && uvs_ready {
+                    let uvs = match model.uvs {
+                        .Some(u) => u.clone(),
+                        .None => Vec.filled(6, 0.0)
+                    }
+                    let uv_index = (f * 6).to_u64()
+                    let (u0, v0) = (uvs[uv_index], uvs[uv_index + 1])
+                    let (u1, v1) = (uvs[uv_index + 2], uvs[uv_index + 3])
+                    let (u2, v2) = (uvs[uv_index + 4], uvs[uv_index + 5])
+                    let i0 = item_color_at(model.face_colors1.view_of(), f, 126)
+                    let i1 = item_color_at(model.face_colors2.view_of(), f, 126)
+                    let i2v = item_color_at(model.face_colors3.view_of(), f, 126)
+                    if f.to_u64() < model.face_colors3.len() && model.face_colors3[f.to_u64()] == -1 {
+                        i1 = i0
+                        i2v = i0
+                    } else if i2v < 0 {
+                        i2v = if i1 > 0 { i1 } else { i0 }
+                    }
+                    let tex = r.get_texture(face_tex_id)
+                    let poly: Vec<ClipVertex> = [
+                        item_clip_vertex(cxv.view_of(), cyv.view_of(), zc.view_of(), a, u0.to_f64(), v0.to_f64(), i0.to_f64()),
+                        item_clip_vertex(cxv.view_of(), cyv.view_of(), zc.view_of(), b, u1.to_f64(), v1.to_f64(), i1.to_f64()),
+                        item_clip_vertex(cxv.view_of(), cyv.view_of(), zc.view_of(), c, u2.to_f64(), v2.to_f64(), i2v.to_f64())
+                    ]
+                    let clipped = item_clip_against_near(move poly, 50.0)
+                    if clipped.len() >= 3 {
+                        let t: u64 = 1
+                        while t + 1 < clipped.len() {
+                            let s0 = item_project_to_screen(clipped[0], center_x, center_y, zoom3d, screen_scale, screen_offset_x, screen_offset_y)
+                            let s1 = item_project_to_screen(clipped[t], center_x, center_y, zoom3d, screen_scale, screen_offset_x, screen_offset_y)
+                            let s2 = item_project_to_screen(clipped[t + 1], center_x, center_y, zoom3d, screen_scale, screen_offset_x, screen_offset_y)
+                            match (s0, s1, s2) {
+                                (.Some(p0), .Some(p1), .Some(p2)) => {
+                                    let orient2 = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
+                                    if orient2 < 0.0 {
+                                        item_draw_textured_tri(mut buf, mut zbuf, sw, sh, p0, p1, p2, tex.pixels.view_of(), tex.size, face_alpha, depth_bias, osrs_exact)
+                                    }
+                                }
+                                _ => {}
+                            }
+                            t += 1
+                        }
+                    }
+                } else {
+                    let i0c = item_color_at(model.face_colors1.view_of(), f, item_color_at(model.face_colors.view_of(), f, 0))
+                    let i1c = item_color_at(model.face_colors2.view_of(), f, item_color_at(model.face_colors.view_of(), f, 0))
+                    let i2c = item_color_at(model.face_colors3.view_of(), f, item_color_at(model.face_colors.view_of(), f, 0))
+                    if f.to_u64() < model.face_colors3.len() && model.face_colors3[f.to_u64()] == -1 {
+                        i1c = i0c
+                        i2c = i0c
+                    } else if i2c < 0 {
+                        i2c = i1c
+                    }
+                    let c0 = r.palette.rgb_at(i0c & 0xffff)
+                    let c1 = r.palette.rgb_at(i1c & 0xffff)
+                    let c2 = r.palette.rgb_at(i2c & 0xffff)
+                    if is_priority_overlay {
+                        overlay_flat_faces.push(OverlayFlatFace { face_index: f, c0, c1, c2, face_alpha, depth_bias })
+                    } else {
+                        item_render_flat_face(mut buf, mut zbuf, sw, sh, model, f, cxv.view_of(), cyv.view_of(), zc.view_of(), center_x, center_y, zoom3d, screen_scale, screen_offset_x, screen_offset_y, c0, c1, c2, face_alpha, depth_bias)
+                    }
+                }
+                li += 1
+            }
+        }
+        p += 1
+    }
+
+    if overlay_flat_faces.len() > 0 {
+        let overlays = overlay_flat_faces
+        let depths = face_depths.view_of()
+        overlays.sort_by_key({ o => -depths[o.face_index.to_u64()] })
+        let oi: u64 = 0
+        while oi < overlays.len() {
+            let overlay = overlays[oi].clone()
+            item_render_flat_face(mut buf, mut zbuf, sw, sh, model, overlay.face_index, cxv.view_of(), cyv.view_of(), zc.view_of(), center_x, center_y, zoom3d, screen_scale, screen_offset_x, screen_offset_y, overlay.c0, overlay.c1, overlay.c2, overlay.face_alpha, overlay.depth_bias)
+            oi += 1
+        }
+    }
+
+    buf
+}
