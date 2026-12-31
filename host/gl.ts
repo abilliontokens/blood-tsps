@@ -1,6 +1,14 @@
 // Implements the `gl_*` imports of main.wasm on the page's two WebGL2 contexts.
-export function glImports(canvases: { scene: HTMLCanvasElement; ui: HTMLCanvasElement }) {
-    const contexts = [canvases.scene, canvases.ui].map((c) => {
+
+/** What the GL imports need from the page. `memory` is main.wasm's linear memory; `blob` is a kept worker result. */
+export interface GlEnv {
+    canvases: { scene: HTMLCanvasElement; ui: HTMLCanvasElement };
+    memory: () => ArrayBuffer;
+    blob: (id: number) => Uint8Array;
+}
+
+export function glImports(env: GlEnv) {
+    const contexts = [env.canvases.scene, env.canvases.ui].map((c) => {
         const gl = c.getContext("webgl2");
         if (!gl) throw new Error("WebGL2 is not available");
         return gl;
