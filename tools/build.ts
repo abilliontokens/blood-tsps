@@ -21,7 +21,9 @@ const shells: [string, string, number][] = [
 for (const [pkg, out, stack] of shells) {
     console.log(`[tsps] blood build pkg/${pkg} -> dist/${out}`);
     const run = Bun.spawnSync(
-        [bloodBin, "build", "--target", "wasm32-unknown-unknown", "--wasm-stack-size", String(stack), "--emit", "cdylib", "--opt=3", "--lto=thin", path.join("pkg", pkg), "-o", path.join("dist", out)],
+        // --symbols keeps the wasm name section so release profiles (CDP Profiler)
+        // attribute time by function instead of wasm-function[N].
+        [bloodBin, "build", "--target", "wasm32-unknown-unknown", "--wasm-stack-size", String(stack), "--emit", "cdylib", "--opt=3", "--lto=thin", "--symbols", path.join("pkg", pkg), "-o", path.join("dist", out)],
         // SIMD and bulk memory are already Blood's wasm32 baseline.
         { cwd: root, env: bloodEnv, stdio: ["inherit", "inherit", "inherit"] },
     );
