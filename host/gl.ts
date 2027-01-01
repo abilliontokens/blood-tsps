@@ -14,7 +14,9 @@ export interface GlEnv {
 // Every `gl_*` import crosses the wasm boundary as JS numbers (i32/f32/f64
 // parameters and i32 returns; slices arrive as pointer/length number pairs).
 export function glImports(env: GlEnv): Record<string, (...args: number[]) => number | void> {
-    const sceneGl = env.canvases.scene.getContext("webgl2");
+    // As the original's createApp: the canvas only receives the composited frame
+    // texture and 2D overlays. Depth and MSAA live on the offscreen scene target.
+    const sceneGl = env.canvases.scene.getContext("webgl2", { antialias: false, depth: false });
     if (!sceneGl) throw new Error("WebGL2 is not available");
     // Keyed by canvas2d id; 0 is the scene canvas.
     const contexts = new Map<number, WebGL2RenderingContext>([[0, sceneGl]]);
@@ -70,25 +72,25 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
     const blobBytes = (id: number, offset: number, len: number) => env.blob(id).subarray(offset, offset + len);
     // WebGL requires the ArrayBufferView constructor to match the GL type
     // exactly (BYTE needs Int8Array, HALF_FLOAT needs Uint16Array, ...).
-    const typeCtors = (): Record<
+    const typeCtors: Record<
         number,
         {
             new (length: number): ArrayBufferView & { buffer: ArrayBufferLike };
             new (buffer: ArrayBufferLike, byteOffset: number, length: number): ArrayBufferView;
             BYTES_PER_ELEMENT: number;
         }
-    > => ({
-        [gl.BYTE]: Int8Array,
-        [gl.UNSIGNED_BYTE]: Uint8Array,
-        [gl.SHORT]: Int16Array,
-        [gl.UNSIGNED_SHORT]: Uint16Array,
-        [gl.INT]: Int32Array,
-        [gl.UNSIGNED_INT]: Uint32Array,
-        [gl.FLOAT]: Float32Array,
-        [gl.HALF_FLOAT]: Uint16Array,
-    });
+    > = {
+        [sceneGl.BYTE]: Int8Array,
+        [sceneGl.UNSIGNED_BYTE]: Uint8Array,
+        [sceneGl.SHORT]: Int16Array,
+        [sceneGl.UNSIGNED_SHORT]: Uint16Array,
+        [sceneGl.INT]: Int32Array,
+        [sceneGl.UNSIGNED_INT]: Uint32Array,
+        [sceneGl.FLOAT]: Float32Array,
+        [sceneGl.HALF_FLOAT]: Uint16Array,
+    };
     const blobView = (bytes: Uint8Array, type: number) => {
-        const Ctor = typeCtors()[type >>> 0];
+        const Ctor = typeCtors[type >>> 0];
         if (!Ctor) return bytes;
         const count = Math.floor(bytes.byteLength / Ctor.BYTES_PER_ELEMENT);
         try {
@@ -103,7 +105,7 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
     // viewed as the GL `type`. Falls back to a copy when `ptr` is unaligned
     // for the element type.
     const memViewForType = (ptr: number, byteLen: number, type: number) => {
-        const Ctor = typeCtors()[type >>> 0];
+        const Ctor = typeCtors[type >>> 0];
         if (!Ctor || Ctor === Uint8Array) return u8v(ptr, byteLen);
         const count = Math.floor(byteLen / Ctor.BYTES_PER_ELEMENT);
         try {
@@ -672,7 +674,7 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
             return Number(gl.getQueryParameter(queries.get(query)!, pname >>> 0));
         },
         gl_read_pixels_u8: (x, y, width, height, format, type_, outPtr, outLen) => {
-            const Ctor = typeCtors()[type_ >>> 0];
+            const Ctor = typeCtors[type_ >>> 0];
             if (!Ctor || Ctor === Uint8Array || Ctor === Int8Array) {
                 gl.readPixels(x, y, width, height, format >>> 0, type_ >>> 0, memViewForType(outPtr, outLen, type_));
                 return;
@@ -683,7 +685,7 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
             u8v(outPtr, outLen).set(new Uint8Array(tmp.buffer, tmp.byteOffset, count * Ctor.BYTES_PER_ELEMENT));
         },
         gl_read_pixels_f32: (x, y, width, height, format, type_, outPtr, outLen) => {
-            const Ctor = typeCtors()[type_ >>> 0];
+            const Ctor = typeCtors[type_ >>> 0];
             if (!Ctor || Ctor === Float32Array) {
                 gl.readPixels(x, y, width, height, format >>> 0, type_ >>> 0, memViewForType(outPtr, outLen * 4, type_));
                 return;
