@@ -15,8 +15,8 @@ editors, and HD and weather modes are out of scope.
 
 Known gaps against the TypeScript client (2027-01-01):
 
-- Frame time in game is about 1.25 times the TypeScript release build (0.59 against 0.47 ms on
-  average, worst 1% of frames 2.0 against 1.45 ms). Tab memory is slightly below the TypeScript build.
+- Frame time in game is about 1.2 to 1.25 times the TypeScript release build, both on average and
+  for the worst 1% of frames. Tab memory is slightly below the TypeScript build.
 - Missing map squares at the edge of the loaded area have been reported but not reproduced.
 
 ## Requirements
