@@ -15,11 +15,8 @@ editors, and HD and weather modes are out of scope.
 
 Known gaps against the TypeScript client (2027-01-01):
 
-- Inventory item icons do not draw.
-- The welcome screen is missing its banner and bottom scroll.
-- Map squares can fail to load when walking to the edge of the loaded area.
-- Some clicks do not register.
 - Frame time at Lumbridge is about 1.3 to 1.7 times the TypeScript release build.
+- Missing map squares at the edge of the loaded area have been reported but not reproduced.
 
 ## Requirements
 
