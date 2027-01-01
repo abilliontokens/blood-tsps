@@ -34,7 +34,7 @@ const COMMON = `
   var realDateNow = Date.now.bind(Date);
   var perf0 = MODE === "replay" ? __PERF0__ : realNow();
   var epoch0 = MODE === "replay" ? __EPOCH0__ : realDateNow();
-  var vt = 0;
+  var vt = __INIT_VT__;
   function elapsed() {
     return MODE === "replay" ? vt : Math.floor((realNow() - perf0) / TICK) * TICK;
   }
@@ -196,6 +196,13 @@ const COMMON = `
       var c = window.osrsClient || window.__osrsClient;
       if (c && c.playerEcs && c.playerEcs.getClientCycle) return c.playerEcs.getClientCycle() | 0;
     } catch (e) {}
+    try {
+      if (typeof window.__tspsSessionSnapshot === "function") {
+        var o = window.__tspsSessionSnapshot();
+        var p = typeof o === "string" ? JSON.parse(o) : o;
+        if (p && p.ready && typeof p.tick === "number") return p.tick | 0;
+      }
+    } catch (e) {}
     return -1;
   };
 
@@ -339,7 +346,7 @@ const REPLAY_TAIL = `
 })();
 `;
 
-function fill(source: string, mode: "record" | "replay", seed: number, epoch0: number, perf0: number): string {
+function fill(source: string, mode: "record" | "replay", seed: number, epoch0: number, perf0: number, initVt: number): string {
     return source
         .split("__SEED__")
         .join(String(seed >>> 0))
@@ -347,6 +354,8 @@ function fill(source: string, mode: "record" | "replay", seed: number, epoch0: n
         .join(String(Math.trunc(epoch0)))
         .split("__PERF0__")
         .join(String(perf0))
+        .split("__INIT_VT__")
+        .join(String(Math.trunc(initVt)))
         .split("__TICK_MS__")
         .join("20")
         .split("__MODE__")
@@ -355,10 +364,10 @@ function fill(source: string, mode: "record" | "replay", seed: number, epoch0: n
 
 /** Prelude for recording against the live server. */
 export function recordPrelude(seed: number): string {
-    return fill(COMMON + RECORD_TAIL, "record", seed, 0, 0);
+    return fill(COMMON + RECORD_TAIL, "record", seed, 0, 0, 0);
 }
 
 /** Prelude for replay: fake WebSocket, virtual clock at the recording's epoch/perf bases. */
-export function replayPrelude(seed: number, epoch0: number, perf0: number): string {
-    return fill(COMMON + REPLAY_TAIL, "replay", seed, epoch0, perf0);
+export function replayPrelude(seed: number, epoch0: number, perf0: number, initVt = 0): string {
+    return fill(COMMON + REPLAY_TAIL, "replay", seed, epoch0, perf0, initVt);
 }
