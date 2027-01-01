@@ -549,6 +549,10 @@ pub struct App {
     pub seq_type_loader: custom.animations.CustomSeqTypeLoader = empty_seq_type_loader()
     pub seq_frame_loader: Option<rs.model.seq.SeqFrameLoader> = .None
     pub skeletal_seq_loader: Option<rs.model.skeletal.SkeletalSeqLoader> = .None
+    /// The player base-model loaders, built on first use and kept until the
+    /// loaders they copy are replaced (the original's deps bag holds
+    /// references; building this copy decodes whole archives).
+    pub player_base_deps: Option<game.ecs.PlayerBaseDeps> = .None
     pub world_entity_type_loader: Option<rs.config.worldentitytype.ArchiveWorldEntityTypeLoader> = .None
     pub world_view_manager: game.worldview.WorldViewManager = game.worldview.WorldViewManager.new()
     pub spot_anim_type_loader: rs.cache.loader.FactorySpotAnimTypeLoader = empty_spot_anim_type_loader()
@@ -933,7 +937,6 @@ pub struct App {
     pub widget_js_listeners: std.Map<i32, widgets.custom.WidgetJsListener> = std.Map.new()
     pub spawn_search: rs.cs2.SpawnSearch = rs.cs2.SpawnSearch.new()
     pub world_list: Option<game.worldswitcher.WorldList> = .None
-    pub ui_clicks: Option<widgets.gl.click_registry.ClickRegistry> = .None
     pub followed_place: Option<content.CameraTarget> = .None
     pub remote_views: content.RemoteViews = content.RemoteViews.new()
     pub remote_view: Option<content.RemoteView> = .None
@@ -998,6 +1001,12 @@ pub fn App.release(move app: game.App) {
         }
         .None => {}
     }
+    match move app.player_base_deps {
+        .Some(deps) => {
+            game.ecs.PlayerBaseDeps.release(move deps)
+        }
+        .None => {}
+    }
     match move app.item_icon_renderer {
         .Some(renderer) => {
             ui.item.ItemIconRenderer.release(move renderer)
@@ -1021,6 +1030,7 @@ pub fn App.release(move app: game.App) {
     custom.items.CustomItemRegistry.release(move app.custom_items)
     custom.items.CustomModelRegistry.release(move app.custom_models)
     rs.texture.TextureLoader.release(move app.texture_loader)
+    rs.model.ModelLoader.release(move app.model_loader)
     rs.config.vartype.VarManager.release(move app.var_manager)
     app.seq_type_loader.release()
     rs.cache.loader.FactorySpotAnimTypeLoader.release(move app.spot_anim_type_loader)
@@ -1045,6 +1055,25 @@ pub fn App.start(mut app: game.App, config_bytes: [u8], assets_bytes: [u8]) need
     app.assets_len = assets_bytes.len()
     app.started = true
     app.device_info = common.utils.DeviceInfo.capture()
+    // Storage quota (OsrsClientApp.tsx's load()): ask the browser to keep
+    // the cache; a denial only warns, but too little room aborts the boot
+    // with the shortfall message. (The original's dismissible warning
+    // banner has no surface in this host; the unsupported case logs.)
+    let persisted: common.utils.StoragePersist = common.utils.ensure_persistent_storage()
+    let effectively_persistent: bool = persisted == .Persisted || (common.utils.is_standalone_display_mode() && app.device_info.is_ios())
+    if !effectively_persistent {
+        match persisted {
+            .Denied => host.Log.line("[storage] Browser denied persistent storage; cached RuneScape data may be evicted"),
+            .Unsupported => host.Log.line("[storage] Persistent storage API not available; browser may evict cached data"),
+            .Persisted => {}
+        }
+    }
+    let expected_bytes: f64 = if app.config.cache_size.to_f64() > 268435456.0 { app.config.cache_size.to_f64() } else { 268435456.0 }
+    if !common.utils.has_enough_storage(expected_bytes) {
+        let shortfall: str = common.utils.describe_storage_shortfall(expected_bytes, common.utils.get_storage_budget())
+        host.Dom.show_fatal("Not enough storage available to keep the RuneScape cache. $shortfall")
+        return
+    }
     // `OsrsClient.minimapFloors`: 64 cached squares on touch devices, else 128.
     app.minimap_floors = game.scene.MinimapFloorStore.new(if app.device_info.is_touch_device() { 64 } else { 128 })
     // The login state and renderer are OsrsClient field initializers in the
@@ -1231,7 +1260,16 @@ pub fn App.frame(mut app: game.App, now_ms: f64) needs { gl.Gl, host.Cache, host
                     r.stats.update(now_ms)
                     r.on_render_start(mut app)
                     r.render(mut app, now_ms, delta_time, resized) catch {
-                        _ => host.Log.line("[tsps] frame render failed"),
+                        rs.cache.CacheError.GroupMissing { .. } => host.Log.line("[tsps] frame render failed"),
+                        rs.cache.CacheError.ArchiveNotFound { .. } => host.Log.line("[tsps] frame render failed"),
+                        rs.cache.CacheError.IndexNotFound { .. } => host.Log.line("[tsps] frame render failed"),
+                        rs.cache.CacheError.Data(_) => host.Log.line("[tsps] frame render failed"),
+                        rs.io.DataError.Truncated => host.Log.line("[tsps] frame render failed"),
+                        rs.io.DataError.BadOpcode { .. } => host.Log.line("[tsps] frame render failed"),
+                        rs.io.DataError.BadFormat => host.Log.line("[tsps] frame render failed"),
+                        rs.io.DataError.SizeMismatch => host.Log.line("[tsps] frame render failed"),
+                        rs.io.DataError.UnsupportedCompression { .. } => host.Log.line("[tsps] frame render failed"),
+                        std.Malformed { .. } => host.Log.line("[tsps] frame render failed"),
                     }
                     r.on_render_end(mut app)
                     r.on_frame_end(mut app)
@@ -1414,6 +1452,34 @@ pub fn App.key(mut app: game.App, kind: i32, code: [u8], text: [u8], mods: i32, 
     app.input.last_key_text = text_text.clone()
     app.input.last_key_mods = mods
     app.input.last_key_repeat = repeat
+    // Ctrl+; / Ctrl+/ send the ::teleports / ::commands chat commands
+    // (OsrsClient's keydown listener, before construction capture and
+    // hotkeys; a repeat consumes the key but sends nothing).
+    if kind == KEY_DOWN {
+        let outcome: game.chat.CommandShortcutResult = game.chat.handle_command_shortcut(
+            text_text,
+            (mods & MOD_CTRL) != 0,
+            (mods & MOD_ALT) != 0,
+            (mods & MOD_SHIFT) != 0,
+            (mods & MOD_META) != 0,
+            false,
+            repeat,
+            app.is_logged_in(),
+            host.Dom.mobile_chat_focused(),
+        )
+        match outcome {
+            .SendTeleports => {
+                content.send_chat(mut app, "::teleports")
+                return
+            }
+            .SendCommands => {
+                content.send_chat(mut app, "::commands")
+                return
+            }
+            .Handled => return,
+            .NotHandled => {}
+        }
+    }
     // Escape lets go of the screen buttons (their pressElsewhere), which
     // never consumes the key.
     let content_kind: content.ContentInputKind = match kind {

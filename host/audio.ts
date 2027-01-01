@@ -14,8 +14,11 @@ const SYNTH_BYTES_PER_FRAME = 4;
 
 export class AudioHost {
     private ctx: AudioContext | null = null;
-    private synthNode: AudioWorkletNode | null = null;
-    private synthQueue: ArrayBuffer[] = [];
+    // One worklet node (hence one synth engine) per MusicSystem synth slot,
+    // as in the original: sharing an engine lets one synth's stop-all or
+    // zero output gain silence another synth's music.
+    private readonly synthNodes: Array<AudioWorkletNode | null> = [null, null, null];
+    private readonly synthQueues: Array<ArrayBuffer[]> = [[], [], []];
     private readonly buffers = new Map<number, AudioBuffer>();
     private readonly voices = new Map<number, Voice>();
     // Page-lifecycle bookkeeping, mirroring game.audio.ManagedAudioContexts:
@@ -121,16 +124,18 @@ export class AudioHost {
             // them to the processor in processorOptions.
             const wasmBytes = await (await fetch(wasmUrl)).arrayBuffer();
             await ctx.audioWorklet.addModule(moduleUrl);
-            const node = new AudioWorkletNode(ctx, "tsps-synth", {
-                processorOptions: { wasmBytes, sampleRate: ctx.sampleRate },
-                numberOfInputs: 0,
-                numberOfOutputs: 1,
-                outputChannelCount: [2],
-            });
-            node.connect(ctx.destination);
-            this.synthNode = node;
-            for (const data of this.synthQueue) node.port.postMessage({ type: "synth", data }, [data]);
-            this.synthQueue = [];
+            for (let slot = 0; slot < 3; slot++) {
+                const node = new AudioWorkletNode(ctx, "tsps-synth", {
+                    processorOptions: { wasmBytes, sampleRate: ctx.sampleRate },
+                    numberOfInputs: 0,
+                    numberOfOutputs: 1,
+                    outputChannelCount: [2],
+                });
+                node.connect(ctx.destination);
+                this.synthNodes[slot] = node;
+                for (const data of this.synthQueues[slot]) node.port.postMessage({ type: "synth", data }, [data]);
+                this.synthQueues[slot] = [];
+            }
         } catch (error) {
             console.warn("[tsps] synth worklet failed to load", error);
         }
@@ -219,11 +224,13 @@ export class AudioHost {
                 entry.source.loop = loopOn !== 0;
             },
             audio_stop: (voice: number) => this.stopVoice(voice),
-            audio_synth_send: (ptr: number, len: number) => {
+            audio_synth_send: (synth: number, ptr: number, len: number) => {
                 this.ensureGraph();
+                const slot = synth >= 0 && synth < 3 ? synth : 0;
                 const data = copyBytes(env, ptr, len).buffer as ArrayBuffer;
-                if (this.synthNode) this.synthNode.port.postMessage({ type: "synth", data }, [data]);
-                else this.synthQueue.push(data);
+                const node = this.synthNodes[slot];
+                if (node) node.port.postMessage({ type: "synth", data }, [data]);
+                else this.synthQueues[slot].push(data);
             },
         };
     }

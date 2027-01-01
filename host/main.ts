@@ -163,7 +163,7 @@ async function boot(): Promise<void> {
     const canvasElements = new Map<number, HTMLCanvasElement>();
 
     const gl = glImports({
-        canvases: { scene, ui },
+        canvases: { scene },
         memory: env.memory,
         blob: (id) => blobs.get(id),
         imageSource: (id) => {

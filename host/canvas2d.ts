@@ -18,7 +18,8 @@ const TEXT_BASELINES = ["alphabetic", "top", "middle", "bottom", "hanging", "ide
 
 interface CanvasEntry {
     canvas: HTMLCanvasElement;
-    ctx: CanvasRenderingContext2D;
+    /** Made on the first 2D call: a canvas drawn with WebGL (the widget renderer's) never takes one. */
+    ctx?: CanvasRenderingContext2D;
 }
 
 export function canvasImports(env: WasmEnv & CanvasEnv) {
@@ -29,16 +30,22 @@ export function canvasImports(env: WasmEnv & CanvasEnv) {
         if (!found) throw new Error(`unknown canvas id ${id}`);
         return found;
     };
-    const ctx = (id: number): CanvasRenderingContext2D => entry(id).ctx;
+    const ctx = (id: number): CanvasRenderingContext2D => {
+        const found = entry(id);
+        if (!found.ctx) {
+            const context = found.canvas.getContext("2d");
+            if (!context) throw new Error(`2d context unavailable for canvas ${id}`);
+            found.ctx = context;
+        }
+        return found.ctx;
+    };
 
     return {
         canvas_create: (w: number, h: number): number => {
             const canvas = document.createElement("canvas");
             canvas.width = Math.max(0, w);
             canvas.height = Math.max(0, h);
-            const context = canvas.getContext("2d");
-            if (!context) throw new Error("2d context unavailable");
-            entries.push({ canvas, ctx: context });
+            entries.push({ canvas });
             const id = entries.length - 1;
             env.onCreate?.(id, canvas);
             return id;

@@ -1,6 +1,7 @@
 // `dom_*` imports: cursor, title, links, fullscreen, pointer lock, vibration,
 // the mobile keyboard input (#kb) and the clipboard.
 import { bytes, text, writeDoubles, type WasmEnv } from "./bridge";
+import { showTrapScreen } from "./trap";
 
 const CURSORS = ["default", "pointer", "text", "none", "grab", "grabbing", "move", "wait"];
 
@@ -214,6 +215,9 @@ export function domImports(env: WasmEnv & DomEnv) {
         },
         dom_set_title: (ptr: number, len: number) => {
             document.title = text(env, ptr, len);
+        },
+        dom_show_fatal: (ptr: number, len: number) => {
+            showTrapScreen(text(env, ptr, len));
         },
         dom_open_link: (ptr: number, len: number) => {
             window.open(text(env, ptr, len), "_blank", "noopener");

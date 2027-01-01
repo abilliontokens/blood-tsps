@@ -35,11 +35,21 @@ pub struct NpcOutline {
 }
 
 fn try_load_npc_type(mut app: game.App, id: i32) -> Option<rs.config.npctype.NpcType> needs { host.Cache, host.Log, host.Clock } {
-    .Some(app.npc_type_loader.load_cloned(id) catch { _ => return .None })
+    .Some(app.npc_type_loader.load_cloned(id) catch {
+        rs.cache.CacheError.GroupMissing { index: _, archive: _ } => return .None,
+        rs.cache.CacheError.ArchiveNotFound { index: _, archive: _ } => return .None,
+        rs.cache.CacheError.IndexNotFound { index: _ } => return .None,
+        rs.cache.CacheError.Data(_) => return .None,
+    })
 }
 
 fn try_load_loc_type(mut app: game.App, id: i32) -> Option<rs.config.loctype.LocType> needs { host.Cache, host.Log, host.Clock } {
-    .Some(app.loc_type_loader.load_cloned(id) catch { _ => return .None })
+    .Some(app.loc_type_loader.load_cloned(id) catch {
+        rs.cache.CacheError.GroupMissing { index: _, archive: _ } => return .None,
+        rs.cache.CacheError.ArchiveNotFound { index: _, archive: _ } => return .None,
+        rs.cache.CacheError.IndexNotFound { index: _ } => return .None,
+        rs.cache.CacheError.Data(_) => return .None,
+    })
 }
 
 fn level_array<T: std.Clone>(levels: Vec<Vec<T>>, plane: i32) -> Option<Vec<T>> {
@@ -94,14 +104,18 @@ fn plain_npc_type_loader(app: game.App) -> rs.config.npctype.NpcTypeLoader {
 }
 
 /// The archive seq type loader inside the app's custom seq loader, when
-/// the base sequence loader is the archive one.
+/// the base sequence loader is the archive one. On OSRS the base is
+/// `.Archived`, whose native archive loader is `a.base` (as in the
+/// worker's render_data_worker precedent); cloning just that shares the
+/// archive instead of duplicating the whole archived loader.
 fn archive_seq_type_loader(app: game.App) -> Option<rs.config.seqtype.ArchiveSeqTypeLoader> {
     match app.seq_type_loader.base.base.duplicate() {
         .Archive(a) => .Some(a),
         .Index(_) => .None,
         .Archived(a) => {
+            let base = a.base.clone()
             custom.animations.ArchivedSeqTypeLoader.release(move a)
-            .None
+            .Some(base)
         },
     }
 }
@@ -546,88 +560,130 @@ pub fn render.WebGLOsrsRenderer.build_highlight_triangle_points(
     }
 }
 
-/// The loc model loader for interaction outlines, built on first use
-/// from the client's loaders (the interaction loader keeps its own small
-/// cache).
-pub fn render.WebGLOsrsRenderer.get_interact_loc_model_loader(
+/// The loc model loader for interaction outlines, taken out of the
+/// renderer's cache (built on first use from the client's loaders; that
+/// one build copies the app sub-loaders). The caller must return it with
+/// `put_interact_loc_model_loader` so its decoded cache persists;
+/// handing out a copy would re-decode from scratch on every call.
+pub fn render.WebGLOsrsRenderer.take_interact_loc_model_loader(
     mut r: render.WebGLOsrsRenderer,
     mut app: game.App,
 ) -> Option<rs.config.loctype.LocModelLoader> {
-    match r.interact_loc_model_loader {
-        .Some(l) => return .Some(l.duplicate()),
-        .None => {}
-    }
-    let seq_frame_loader: rs.model.seq.SeqFrameLoader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
-        .Some(l) => l,
-        .None => return .None,
-    }
-    let seq_archive_loader: rs.config.seqtype.ArchiveSeqTypeLoader = match archive_seq_type_loader(app) {
-        .Some(a) => a,
+    match move r.interact_loc_model_loader {
+        .Some(l) => {
+            r.interact_loc_model_loader = .None
+            .Some(l)
+        },
         .None => {
-            rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
-            return .None
+            r.interact_loc_model_loader = .None
+            let seq_frame_loader: rs.model.seq.SeqFrameLoader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
+                .Some(l) => l,
+                .None => return .None,
+            }
+            let seq_archive_loader: rs.config.seqtype.ArchiveSeqTypeLoader = match archive_seq_type_loader(app) {
+                .Some(a) => a,
+                .None => {
+                    rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+                    return .None
+                },
+            }
+            .Some(rs.config.loctype.LocModelLoader.new(
+                plain_loc_type_loader(app),
+                app.model_loader.duplicate(),
+                app.texture_loader,
+                seq_archive_loader,
+                seq_frame_loader,
+                app.skeletal_seq_loader,
+                rs.MathTables.new(),
+            ))
         },
     }
-    let loader: rs.config.loctype.LocModelLoader = rs.config.loctype.LocModelLoader.new(
-        plain_loc_type_loader(app),
-        app.model_loader,
-        app.texture_loader,
-        seq_archive_loader,
-        seq_frame_loader,
-        app.skeletal_seq_loader,
-        rs.MathTables.new(),
-    )
+}
+
+/// Returns a taken loc interaction loader to the renderer's cache,
+/// releasing whatever it still holds.
+pub fn render.WebGLOsrsRenderer.put_interact_loc_model_loader(
+    mut r: render.WebGLOsrsRenderer,
+    move loader: rs.config.loctype.LocModelLoader,
+) {
     match move r.interact_loc_model_loader {
         .Some(old) => rs.config.loctype.LocModelLoader.release(move old),
         .None => {}
     }
-    r.interact_loc_model_loader = .Some(loader.duplicate())
-    .Some(loader)
+    r.interact_loc_model_loader = .Some(loader)
 }
 
-/// The NPC model loader for interaction outlines, built on first use
-/// with a bounded cache (interaction and widget previews should not
-/// retain an entire NPC catalogue).
-pub fn render.WebGLOsrsRenderer.get_interact_npc_model_loader(
+/// The NPC model loader for interaction outlines, taken out of the
+/// renderer's bounded cache (built on first use; that one build copies
+/// the app sub-loaders). The caller must return it with
+/// `put_interact_npc_model_loader` so its decoded cache persists.
+/// Interaction and widget previews should not retain an entire NPC
+/// catalogue beyond this cache.
+pub fn render.WebGLOsrsRenderer.take_interact_npc_model_loader(
     mut r: render.WebGLOsrsRenderer,
     mut app: game.App,
 ) -> Option<rs.config.npctype.NpcModelLoader> {
-    match r.interact_npc_model_loader {
-        .Some(l) => return .Some(l.duplicate()),
-        .None => {}
-    }
-    let seq_frame_loader: rs.model.seq.SeqFrameLoader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
-        .Some(l) => l,
-        .None => return .None,
-    }
-    let seq_archive_loader: rs.config.seqtype.ArchiveSeqTypeLoader = match archive_seq_type_loader(app) {
-        .Some(a) => a,
+    match move r.interact_npc_model_loader {
+        .Some(l) => {
+            r.interact_npc_model_loader = .None
+            .Some(l)
+        },
         .None => {
+            r.interact_npc_model_loader = .None
+            let seq_frame_loader: rs.model.seq.SeqFrameLoader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
+                .Some(l) => l,
+                .None => return .None,
+            }
+            let seq_archive_loader: rs.config.seqtype.ArchiveSeqTypeLoader = match archive_seq_type_loader(app) {
+                .Some(a) => a,
+                .None => {
+                    rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+                    return .None
+                },
+            }
+            let loader: rs.config.npctype.NpcModelLoader = rs.config.npctype.NpcModelLoader.new(
+                plain_npc_type_loader(app),
+                app.model_loader.duplicate(),
+                app.texture_loader,
+                seq_archive_loader,
+                seq_frame_loader,
+                app.skeletal_seq_loader,
+                app.sampled_animations,
+                128,
+            )
             rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
-            return .None
+            .Some(loader)
         },
     }
-    let loader: rs.config.npctype.NpcModelLoader = rs.config.npctype.NpcModelLoader.new(
-        plain_npc_type_loader(app),
-        app.model_loader,
-        app.texture_loader,
-        seq_archive_loader,
-        seq_frame_loader,
-        app.skeletal_seq_loader,
-        app.sampled_animations,
-        128,
-    )
-    rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
+}
+
+/// Returns a taken NPC interaction loader to the renderer's cache,
+/// releasing whatever it still holds.
+pub fn render.WebGLOsrsRenderer.put_interact_npc_model_loader(
+    mut r: render.WebGLOsrsRenderer,
+    move loader: rs.config.npctype.NpcModelLoader,
+) {
     match move r.interact_npc_model_loader {
-        .Some(old) => {
-            rs.config.npctype.NpcModelLoader.release(move old)
-            r.interact_npc_model_loader = .Some(loader.duplicate())
-        }
-        .None => {
-            r.interact_npc_model_loader = .Some(loader.duplicate())
-        }
+        .Some(old) => rs.config.npctype.NpcModelLoader.release(move old),
+        .None => {}
     }
-    .Some(loader)
+    r.interact_npc_model_loader = .Some(loader)
+}
+
+/// Drops both cached interaction loaders, so the next take rebuilds them
+/// from the app's current loaders (called when definition caches are
+/// invalidated, alongside the other loader drops).
+pub fn render.WebGLOsrsRenderer.drop_interact_model_loaders(mut r: render.WebGLOsrsRenderer) {
+    match move r.interact_loc_model_loader {
+        .Some(old) => rs.config.loctype.LocModelLoader.release(move old),
+        .None => {}
+    }
+    r.interact_loc_model_loader = .None
+    match move r.interact_npc_model_loader {
+        .Some(old) => rs.config.npctype.NpcModelLoader.release(move old),
+        .None => {}
+    }
+    r.interact_npc_model_loader = .None
 }
 
 /// Whether every face alpha is (near-)opaque-excluded: all faces fully
@@ -688,13 +744,33 @@ pub fn render.WebGLOsrsRenderer.find_visual_proxy_model(
                                     .Some(st) => st.id,
                                     .None => -1,
                                 }
-                                let proxy: Option<rs.model.Model> = loc_model_loader.get_model_animated(proxy_type.clone(), rs.config.loctype.LocModelType.Normal, anim.rotation, seq_id, anim.frame, 0, false) catch { _ => .None }
+                                let proxy: Option<rs.model.Model> = loc_model_loader.get_model_animated(proxy_type.clone(), rs.config.loctype.LocModelType.Normal, anim.rotation, seq_id, anim.frame, 0, false) catch {
+                                    rs.cache.CacheError.GroupMissing { index: _, archive: _ } => .None,
+                                    rs.cache.CacheError.ArchiveNotFound { index: _, archive: _ } => .None,
+                                    rs.cache.CacheError.IndexNotFound { index: _ } => .None,
+                                    rs.cache.CacheError.Data(_) => .None,
+                                    rs.io.DataError.Truncated => .None,
+                                    rs.io.DataError.BadOpcode { opcode: _ } => .None,
+                                    rs.io.DataError.BadFormat => .None,
+                                    rs.io.DataError.SizeMismatch => .None,
+                                    rs.io.DataError.UnsupportedCompression { value: _ } => .None,
+                                }
                                 match proxy.clone() {
                                     .Some(_) => {}
                                     .None => {
                                         match rs.config.loctype.LocModelType.from_value(model_type) {
                                             .Some(mt) => {
-                                                proxy = loc_model_loader.get_model_animated(proxy_type, mt, model_rotation, seq_id, anim.frame, 0, false) catch { _ => .None }
+                                                proxy = loc_model_loader.get_model_animated(proxy_type, mt, model_rotation, seq_id, anim.frame, 0, false) catch {
+                                                    rs.cache.CacheError.GroupMissing { index: _, archive: _ } => .None,
+                                                    rs.cache.CacheError.ArchiveNotFound { index: _, archive: _ } => .None,
+                                                    rs.cache.CacheError.IndexNotFound { index: _ } => .None,
+                                                    rs.cache.CacheError.Data(_) => .None,
+                                                    rs.io.DataError.Truncated => .None,
+                                                    rs.io.DataError.BadOpcode { opcode: _ } => .None,
+                                                    rs.io.DataError.BadFormat => .None,
+                                                    rs.io.DataError.SizeMismatch => .None,
+                                                    rs.io.DataError.UnsupportedCompression { value: _ } => .None,
+                                                }
                                             }
                                             .None => {}
                                         }

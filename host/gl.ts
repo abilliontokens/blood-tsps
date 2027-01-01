@@ -1,10 +1,11 @@
-// Implements the `gl_*` imports of main.wasm on the page's two WebGL2 contexts.
+// Implements the `gl_*` imports of main.wasm: the scene canvas's WebGL2 context,
+// plus one per offscreen canvas Blood draws on (the widget renderer's).
 
 /** What the GL imports need from the page. `memory` is main.wasm's linear memory;
  * `blob` is a kept worker result. `imageSource` resolves a canvas/image id for
  * `tex_image_2d_canvas` uploads (wired by the Canvas2d host code). */
 export interface GlEnv {
-    canvases: { scene: HTMLCanvasElement; ui: HTMLCanvasElement };
+    canvases: { scene: HTMLCanvasElement };
     memory: () => ArrayBuffer;
     blob: (id: number) => Uint8Array;
     imageSource?: (id: number) => TexImageSource;
@@ -13,13 +14,12 @@ export interface GlEnv {
 // Every `gl_*` import crosses the wasm boundary as JS numbers (i32/f32/f64
 // parameters and i32 returns; slices arrive as pointer/length number pairs).
 export function glImports(env: GlEnv): Record<string, (...args: number[]) => number | void> {
-    const contexts = [env.canvases.scene, env.canvases.ui].map((c) => {
-        const gl = c.getContext("webgl2");
-        if (!gl) throw new Error("WebGL2 is not available");
-        return gl;
-    });
+    const sceneGl = env.canvases.scene.getContext("webgl2");
+    if (!sceneGl) throw new Error("WebGL2 is not available");
+    // Keyed by canvas2d id; 0 is the scene canvas.
+    const contexts = new Map<number, WebGL2RenderingContext>([[0, sceneGl]]);
     let ctx = 0;
-    let gl: WebGL2RenderingContext = contexts[0];
+    let gl: WebGL2RenderingContext = sceneGl;
 
     // Views over wasm memory are created per call: memory can grow between calls.
     const u8v = (ptr: number, len: number) => new Uint8Array(env.memory(), ptr, len);
@@ -72,7 +72,11 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
     // exactly (BYTE needs Int8Array, HALF_FLOAT needs Uint16Array, ...).
     const typeCtors = (): Record<
         number,
-        { new (buffer: ArrayBufferLike, byteOffset: number, length: number): ArrayBufferView; BYTES_PER_ELEMENT: number }
+        {
+            new (length: number): ArrayBufferView & { buffer: ArrayBufferLike };
+            new (buffer: ArrayBufferLike, byteOffset: number, length: number): ArrayBufferView;
+            BYTES_PER_ELEMENT: number;
+        }
     > => ({
         [gl.BYTE]: Int8Array,
         [gl.UNSIGNED_BYTE]: Uint8Array,
@@ -140,9 +144,22 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
     };
 
     return {
-        gl_use_context: (ctxIndex) => {
-            ctx = ctxIndex;
-            gl = contexts[ctx];
+        gl_use_context: (canvasId) => {
+            let next = contexts.get(canvasId);
+            if (!next) {
+                // The original's createGL for the widget renderer's canvas.
+                const canvas = imageSource(canvasId) as HTMLCanvasElement;
+                next = canvas.getContext("webgl2", {
+                    alpha: true,
+                    antialias: false,
+                    premultipliedAlpha: true,
+                    preserveDrawingBuffer: false,
+                }) ?? undefined;
+                if (!next) throw new Error(`gl: canvas ${canvasId} has no WebGL2 context`);
+                contexts.set(canvasId, next);
+            }
+            ctx = canvasId;
+            gl = next;
         },
         gl_viewport: (x, y, width, height) => {
             gl.viewport(x, y, width, height);
@@ -229,8 +246,8 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
             return gl.drawingBufferHeight;
         },
         gl_canvas_resize: (width, height) => {
-            contexts[ctx].canvas.width = width;
-            contexts[ctx].canvas.height = height;
+            gl.canvas.width = width;
+            gl.canvas.height = height;
         },
         gl_get_extension: (namePtr, nameLen) => {
             return ext(str(namePtr, nameLen)) ? 1 : 0;

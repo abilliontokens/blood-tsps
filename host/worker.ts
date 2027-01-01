@@ -30,28 +30,53 @@ let wasm: WorkerExports | null = null;
 let workerHandle: bigint = 0n;
 let store: SparseMemoryStore | undefined;
 let loading: Promise<void> | null = null;
-let pendingReady: { index: number; archive: number } | null = null;
 let tail: Promise<void> = Promise.resolve();
 
 const env = { memory: () => wasm!.memory.buffer };
 
+// Sparse waits (the original's `runWithSparseRetry`): a job Blood stashed on
+// missing groups reruns once every group it requested has landed, or after
+// the original's GROUP_WAIT_TIMEOUT_MS.
+const GROUP_WAIT_TIMEOUT_MS = 3000;
+/** Groups requested from the page and not landed yet. */
+const pending = new Set<string>();
+/** A job returned without replying: Blood holds it until `tsps_cache_ready`. */
+let stashed = false;
+let groupWait: number | undefined;
+
 function cacheRequest(index: number, archive: number): void {
+    const key = `${index}:${archive}`;
+    if (pending.has(key)) return;
+    pending.add(key);
     scope.postMessage({ type: "cache-request", index, archive });
 }
 
-/** Reports an arrived cache group to Blood, which reruns a job stashed on it. */
-function noteCacheReady(index: number, archive: number): void {
-    if (wasm && workerHandle !== 0n) {
-        try {
-            wasm.tsps_cache_ready(workerHandle, index, archive);
-        } catch (error) {
-            scope.postMessage({ type: "trap", job: 0, message: formatTrap(wasm, error).message });
-            scope.close();
-        }
+/** Starts the group wait of a stashed job. */
+function awaitGroups(): void {
+    clearTimeout(groupWait);
+    if (!stashed) return;
+    groupWait = setTimeout(() => {
+        pending.clear();
+        rerunStashed(-1, -1);
+    }, GROUP_WAIT_TIMEOUT_MS);
+}
+
+/** Reruns the stashed job; `index`/`archive` name the last group that landed, -1 after a timeout. */
+function rerunStashed(index: number, archive: number): void {
+    clearTimeout(groupWait);
+    try {
+        wasm!.tsps_cache_ready(workerHandle, index, archive);
+    } catch (error) {
+        scope.postMessage({ type: "trap", job: 0, message: formatTrap(wasm!, error).message });
+        scope.close();
         return;
     }
-    // No instance yet: flush after instantiation in `ensureWasm`.
-    pendingReady = { index, archive };
+    awaitGroups();
+}
+
+function groupArrived(index: number, archive: number): void {
+    pending.delete(`${index}:${archive}`);
+    if (stashed && pending.size === 0) rerunStashed(index, archive);
 }
 
 async function ensureWasm(): Promise<void> {
@@ -62,7 +87,11 @@ async function ensureWasm(): Promise<void> {
         const imports = {
             cache_size: (index: number, archive: number): number => {
                 if (!store) return -1;
-                if (!store.isGroupPresent(index, archive)) return -1;
+                if (!store.isGroupPresent(index, archive)) {
+                    // The original's `store.onMiss` requests every group a build misses.
+                    cacheRequest(index, archive);
+                    return -1;
+                }
                 return groupPayloadSize(store, index, archive);
             },
             cache_read: (index: number, archive: number, outPtr: number, outLen: number) => {
@@ -79,6 +108,8 @@ async function ensureWasm(): Promise<void> {
             ...miscImports(env),
             ...squareStoreImports(env),
             worker_reply: (job: number, ok: number, headerPtr: number, headerLen: number, sectionsPtr: number, sectionsLen: number) => {
+                stashed = false;
+                pending.clear();
                 const header = new Uint8Array(env.memory(), headerPtr >>> 0, headerLen >>> 0).slice();
                 const sections = new Uint8Array(env.memory(), sectionsPtr >>> 0, sectionsLen >>> 0).slice();
                 scope.postMessage(
@@ -91,11 +122,6 @@ async function ensureWasm(): Promise<void> {
         wasm = instance.exports as unknown as WorkerExports;
         wasm.__wasm_call_ctors?.();
         workerHandle = wasm.tsps_worker_init();
-        if (pendingReady) {
-            const { index, archive } = pendingReady;
-            pendingReady = null;
-            noteCacheReady(index, archive);
-        }
     })();
     await loading;
 }
@@ -112,8 +138,10 @@ async function runJob(job: number, kind: number, payload: ArrayBuffer): Promise<
     const size = Math.max(1, data.length);
     const ptr = wasm!.blood_alloc(size, 16) >>> 0;
     new Uint8Array(wasm!.memory.buffer, ptr, data.length).set(data);
+    stashed = true; // until the reply arrives
     try {
         wasm!.tsps_worker_job(workerHandle, job, kind, ptr, data.length);
+        awaitGroups();
     } catch (error) {
         scope.postMessage({ type: "trap", job, message: formatTrap(wasm!, error).message });
         scope.close();
@@ -136,7 +164,7 @@ scope.onmessage = (event: MessageEvent) => {
     if (data.type === "cache" && data.snapshot) {
         store = storeFromSnapshot(data.snapshot);
         if (typeof data.readyIndex === "number" && typeof data.readyArchive === "number") {
-            noteCacheReady(data.readyIndex, data.readyArchive);
+            groupArrived(data.readyIndex, data.readyArchive);
         }
         return;
     }

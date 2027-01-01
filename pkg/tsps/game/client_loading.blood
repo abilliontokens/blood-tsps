@@ -351,6 +351,7 @@ pub fn App.retry_heading_indicator(mut app: game.App) needs { host.Cache, host.L
 /// types, while the factory returns the custom-wrapped loaders the game.App
 /// fields now hold, so both wraps are applied at integration, not here.
 pub fn App.load_phase_config(mut app: game.App, info: rs.cache.CacheInfo) -> bool needs { host.Cache, host.Clock, host.Log } {
+    app.drop_player_base_deps()
     app.phased_loading.player_huffman.init(.Some(app.cache_system.clone()))
     match try rs.cache.loader.get_cache_loader_factory(info.clone(), app.cache_system.clone()) {
         .Ok(factory) => {
@@ -487,7 +488,7 @@ pub fn App.load_phase_config(mut app: game.App, info: rs.cache.CacheInfo) -> boo
     match app.obj_type_loader.base {
         .PostProcessed(post_processed) => {
             let old_obj_model_loader = move app.obj_model_loader
-            app.obj_model_loader = rs.config.objtype.ObjModelLoader.new(post_processed.duplicate(), app.model_loader, app.texture_loader, app.custom_items, app.custom_models, app.gear_visuals, custom.items.ColorDebugState {}, app.clan_motif)
+            app.obj_model_loader = rs.config.objtype.ObjModelLoader.new(post_processed.duplicate(), app.model_loader.duplicate(), app.texture_loader, app.custom_items, app.custom_models, app.gear_visuals, custom.items.ColorDebugState {}, app.clan_motif)
             rs.config.objtype.ObjModelLoader.release(move old_obj_model_loader)
         },
         .CustomDefinition(_) => {},
@@ -516,6 +517,28 @@ pub fn App.load_phase_config(mut app: game.App, info: rs.cache.CacheInfo) -> boo
         },
         .Err(_) => return false,
     }
+    // The CS2 VM's inv/param/struct loaders (OsrsClient's Cs2Vm context:
+    // `invTypeLoader: this.loaderFactory.getInvTypeLoader()`, and the param
+    // and struct siblings immediately after it). Without them the VM's
+    // param/struct ops answer None and INV_SIZE falls back to fixed sizes.
+    match try app.loader_factory.get_inv_type_loader() {
+        .Ok(loader) => {
+            app.inv_type_loader = loader
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_param_type_loader() {
+        .Ok(loader) => {
+            app.param_type_loader = .Some(loader)
+        },
+        .Err(_) => return false,
+    }
+    match try app.loader_factory.get_struct_type_loader() {
+        .Ok(loader) => {
+            app.struct_type_loader = loader
+        },
+        .Err(_) => return false,
+    }
     true
 }
 
@@ -526,14 +549,27 @@ pub fn App.load_phase_config(mut app: game.App, info: rs.cache.CacheInfo) -> boo
 /// rather than stored. `None` before the config phase has assigned the
 /// loaders, or when a required archive/loader is unavailable.
 pub fn App.build_player_base_deps(mut app: game.App) -> Option<game.ecs.PlayerBaseDeps> needs { host.Cache, host.Log, host.Clock } {
+    if app.seq_frame_loader is .None { return .None }
+    // The obj and idk archives the player loader needs, read before the
+    // expensive copies so a still-streaming cache costs nothing.
+    let .Some(info) = app.cache_system.cache_info.clone() else { return .None }
+    let obj_archive: rs.cache.Archive = match app.cache_system.get_index(rs.cache.IDX_DAT2_CONFIGS) {
+        .Some(configs_index) => match try rs.cache.CacheIndex.get_archive(configs_index, rs.cache.CFG_DAT2_OBJS, []) {
+            .Ok(a) => a,
+            .Err(_) => return .None,
+        },
+        .None => return .None,
+    }
     let seq_frame_loader: rs.model.seq.SeqFrameLoader = match rs.model.seq.SeqFrameLoader.duplicate_opt(app.seq_frame_loader) {
         .Some(l) => l,
         .None => return .None,
     }
-    let seq_archive_loader: rs.config.seqtype.ArchiveSeqTypeLoader = match app.seq_type_loader.base.base.duplicate() {
-        .Archive(a) => a,
-        other => {
-            other.release()
+    // The bag only builds unanimated NPC models, so an archived (OSRS)
+    // loader's native archive serves, as in the render worker.
+    let seq_archive_loader: rs.config.seqtype.ArchiveSeqTypeLoader = match app.seq_type_loader.base.base {
+        .Archive(a) => a.clone(),
+        .Archived(a) => a.base.clone(),
+        .Index(_) => {
             rs.model.seq.SeqFrameLoader.release(move seq_frame_loader)
             return .None
         },
@@ -554,7 +590,7 @@ pub fn App.build_player_base_deps(mut app: game.App) -> Option<game.ecs.PlayerBa
     let sampled_dup: custom.animations.SampledAnimationRegistry = app.sampled_animations.share()
     let npc_model_loader: rs.config.npctype.NpcModelLoader = rs.config.npctype.NpcModelLoader.new(
         npc_type_loader.duplicate(),
-        app.model_loader,
+        app.model_loader.duplicate(),
         app.texture_loader,
         seq_archive_loader,
         seq_frame_loader,
@@ -569,31 +605,10 @@ pub fn App.build_player_base_deps(mut app: game.App) -> Option<game.ecs.PlayerBa
     }
     custom.animations.SampledAnimationRegistry.release(move sampled_dup)
     let rs.config.seqtype.ArchiveSeqTypeLoader { loader: _seq_archive_inner } = move seq_archive_loader
-    let configs_index: rs.cache.CacheIndex = match app.cache_system.get_index(rs.cache.IDX_DAT2_CONFIGS) {
-        .Some(index_view) => index_view.to_owned(),
-        .None => {
-            rs.config.npctype.NpcModelLoader.release(move npc_model_loader)
-            npc_type_loader.release()
-            return .None
-        },
-    }
-    let .Some(info) = app.cache_system.cache_info.clone() else {
-        rs.config.npctype.NpcModelLoader.release(move npc_model_loader)
-        npc_type_loader.release()
-        return .None
-    }
-    let obj_archive: rs.cache.Archive = match try rs.cache.CacheIndex.get_archive(configs_index, rs.cache.CFG_DAT2_OBJS, []) {
-        .Ok(a) => a,
-        .Err(_) => {
-            rs.config.npctype.NpcModelLoader.release(move npc_model_loader)
-            npc_type_loader.release()
-            return .None
-        },
-    }
     let player_model_loader: rs.config.player.PlayerModelLoader = rs.config.player.PlayerModelLoader.new(
         rs.config.ArchiveTypeLoader.new(app.idk_type_loader.loader.cache_info.clone(), app.idk_type_loader.loader.archive.clone()),
         rs.config.ArchiveTypeLoader.new(info, obj_archive),
-        app.model_loader.clone(),
+        app.model_loader.duplicate(),
         custom.items.clone_texture_loader(app.texture_loader),
     )
     player_model_loader.set_gear_visuals(app.gear_visuals.share())
@@ -603,6 +618,30 @@ pub fn App.build_player_base_deps(mut app: game.App) -> Option<game.ecs.PlayerBa
         npc_type_loader: .Some(npc_type_loader),
         bas_type_loader: .Some(app.bas_type_loader.clone()),
     })
+}
+
+/// Moves the player base-model loaders out, building them on first use;
+/// give them back with `put_player_base_deps`.
+pub fn App.take_player_base_deps(mut app: game.App) -> Option<game.ecs.PlayerBaseDeps> needs { host.Cache, host.Log, host.Clock } {
+    match std.mem.replace(mut app.player_base_deps, .None) {
+        .Some(deps) => .Some(deps),
+        .None => app.build_player_base_deps(),
+    }
+}
+
+pub fn App.put_player_base_deps(mut app: game.App, move deps: game.ecs.PlayerBaseDeps) {
+    match std.mem.replace(mut app.player_base_deps, .Some(move deps)) {
+        .Some(old) => game.ecs.PlayerBaseDeps.release(move old),
+        .None => {}
+    }
+}
+
+/// The loaders the player base-model loaders copy changed: rebuild on next use.
+pub fn App.drop_player_base_deps(mut app: game.App) {
+    match std.mem.replace(mut app.player_base_deps, .None) {
+        .Some(old) => game.ecs.PlayerBaseDeps.release(move old),
+        .None => {}
+    }
 }
 
 /// Phase 7: variables. Returns false when a var definition loader fails.
@@ -759,5 +798,18 @@ pub fn App.drain_loaded_var_changes(mut app: game.App) needs { host.Cache, host.
 pub fn App.on_loaded_varc_change(mut app: game.App, varc_id: i32) {
     if app.var_manager.is_persistent_varc(varc_id) {
         app.mark_varcs_changed()
+    }
+    // MobileChatKeyboard subscribes to varc changes (the original's
+    // varcString/IntChangeListeners): a changed line is no longer the
+    // one the soft keyboard typed into. The pending list does not say
+    // string or int; the int listener only ever acts on MESLAYERMODE.
+    match app.mobile_chat_keyboard.take() {
+        .Some(keyboard) => {
+            let kb: game.chat.MobileChatKeyboard = keyboard
+            kb.on_varc_string_changed(varc_id)
+            kb.on_varc_int_changed(varc_id)
+            app.mobile_chat_keyboard = .Some(move kb)
+        }
+        .None => {}
     }
 }
