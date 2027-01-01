@@ -50,6 +50,15 @@ npm exec --yes --package @yarnpkg/cli-dist@4.12.0 -- yarn --cwd server ensure-ca
 npm exec --yes --package @yarnpkg/cli-dist@4.12.0 -- yarn --cwd server dev
 ```
 
+To have new accounts skip Tutorial Island and start in Lumbridge, create
+`server/data/definitions/world.local.json` before starting the server:
+
+```json
+{ "plugins": { "TutorialIsland": false } }
+```
+
+New accounts then start without the tutorial's starter kit.
+
 Tell the client where that tree is. The default is `D:/blood-tsps/tsps`:
 
 ```powershell
