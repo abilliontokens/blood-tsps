@@ -44,22 +44,25 @@ pub fn DrawBackend.init(mut backend: DrawBackend, mut app: picogl.App) needs { g
         backend.draw_id_remap_data[i.to_u64()] = i
         i += 1
     }
-    // PicoGL tracks the active unit and each bound texture. A direct GL bind
-    // would leave that cache pointing at the texture this integer upload
-    // displaced, so upload through the texture wrapper.
-    match backend.draw_id_remap_texture.clone() {
-        .Some(tex0) => {
-            let tex = tex0
-            let data = backend.draw_id_remap_data.clone()
-            tex.data_one(mut app.state, .I32(data))
-            backend.draw_id_remap_texture = .Some(tex)
+    upload_draw_id_remap(backend, mut app.state)
+}
+
+fn upload_draw_id_remap(backend: DrawBackend, mut state: picogl.State) needs { gl.Gl } {
+    match backend.draw_id_remap_texture {
+        .Some(tex) => {
+            // Keep PicoGL's active unit and texture binding cache in sync.
+            let unit = state.texture_unit(tex.texture)
+            tex.bind(mut state, if unit > 0 { unit } else { 0 })
+            gl.Gl.pixel_storei(gl.UNPACK_FLIP_Y_WEBGL, 0)
+            gl.Gl.pixel_storei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0)
+            gl.Gl.tex_sub_image_2d_i32(tex.binding, 0, 0, 0, tex.width, tex.height, tex.format, tex.type_, backend.draw_id_remap_data)
         }
         .None => {}
     }
 }
 
 pub fn DrawBackend.configure_draw_call(mut backend: DrawBackend, mut draw_call: picogl.DrawCall, program: picogl.Program) {
-    match backend.draw_id_remap_texture.clone() {
+    match backend.draw_id_remap_texture {
         .Some(tex) => draw_call.texture(program, "u_drawIdRemap", tex),
         .None => {}
     }
@@ -70,34 +73,31 @@ pub fn DrawBackend.configure_draw_call(mut backend: DrawBackend, mut draw_call: 
 }
 
 pub fn DrawBackend.draw(mut backend: DrawBackend, mut draw_call: picogl.DrawCall, mut state: picogl.State, mut program: picogl.Program, va: picogl.VertexArray, has_va: bool,
-    draw_ranges: [DrawRange], draw_indices: Option<Vec<i32>>) needs { gl.Gl } {
-    backend.configure_draw_call(mut draw_call, program.clone())
+    draw_ranges: [DrawRange], draw_indices: Option<[i32]>) needs { gl.Gl } {
     if !backend.supports_multi_draw {
-        let indices_vec: Vec<i32> = match draw_indices.clone() {
+        let indices: [i32] = match draw_indices {
             .Some(v) => v,
             .None => [],
         }
-        backend.draw_single(mut draw_call, mut state, mut program, va, has_va, draw_ranges, indices_vec.view_of())
+        backend.draw_single(mut draw_call, mut state, mut program, va, has_va, draw_ranges, indices)
         return
     }
-    match draw_indices.clone() {
+    backend.configure_draw_call(mut draw_call, program)
+    match draw_indices {
         .Some(indices) => {
             if !indices.is_empty() {
-                backend.ensure_draw_id_remap(mut state, indices.view_of(), draw_ranges)
+                backend.ensure_draw_id_remap(mut state, indices, draw_ranges)
                 draw_call.uniform_bool("u_useDrawIdRemap", true)
                 draw_call.uniform_i32("u_drawIdOverride", -1)
-                let original_offsets = draw_call.offsets.clone()
-                let original_counts = draw_call.num_elements.clone()
-                let original_instances = draw_call.num_instances.clone()
                 let original_draws: i32 = draw_call.num_draws
-                draw_call.offsets = backend.multi_draw_offsets.clone()
-                draw_call.num_elements = backend.multi_draw_counts.clone()
-                draw_call.num_instances = backend.multi_draw_instances.clone()
+                std.mem.swap(mut draw_call.offsets, mut backend.multi_draw_offsets)
+                std.mem.swap(mut draw_call.num_elements, mut backend.multi_draw_counts)
+                std.mem.swap(mut draw_call.num_instances, mut backend.multi_draw_instances)
                 draw_call.num_draws = indices.len().to_i32()
                 draw_call.draw(mut state, mut program, va, has_va)
-                draw_call.offsets = original_offsets
-                draw_call.num_elements = original_counts
-                draw_call.num_instances = original_instances
+                std.mem.swap(mut draw_call.offsets, mut backend.multi_draw_offsets)
+                std.mem.swap(mut draw_call.num_elements, mut backend.multi_draw_counts)
+                std.mem.swap(mut draw_call.num_instances, mut backend.multi_draw_instances)
                 draw_call.num_draws = original_draws
                 draw_call.uniform_bool("u_useDrawIdRemap", false)
                 return
@@ -110,36 +110,42 @@ pub fn DrawBackend.draw(mut backend: DrawBackend, mut draw_call: picogl.DrawCall
 
 pub fn DrawBackend.draw_single(mut backend: DrawBackend, mut draw_call: picogl.DrawCall, mut state: picogl.State, mut program: picogl.Program, va: picogl.VertexArray, has_va: bool,
     draw_ranges: [DrawRange], draw_indices: [i32]) needs { gl.Gl } {
-    backend.configure_draw_call(mut draw_call, program.clone())
+    backend.configure_draw_call(mut draw_call, program)
     let count: i32 = if draw_indices.is_empty() { draw_ranges.len().to_i32() } else { draw_indices.len().to_i32() }
+    let bound: bool = false
     let i: i32 = 0
     while i < count {
         let original_index: i32 = if draw_indices.is_empty() { i } else { draw_indices[i.to_u64()] }
         let skipped: bool = false
-        let range = DrawRange {}
+        let range_offset: i32 = 0
+        let range_instances: i32 = 0
+        let range_batch_key: Option<i32> = .None
         if original_index < 0 || original_index.to_u64() >= draw_ranges.len() {
             skipped = true
         } else {
-            range = draw_ranges[original_index.to_u64()].clone()
+            let range = draw_ranges[original_index.to_u64()]
+            range_offset = range.offset
+            range_instances = range.instances
+            range_batch_key = range.batch_key
             if range.elements <= 0 || range.instances <= 0 { skipped = true }
         }
         if !skipped {
-            let elements: i32 = range.elements
-            match range.batch_key.clone() {
+            let elements: i32 = draw_ranges[original_index.to_u64()].elements
+            match range_batch_key {
                 .Some(key) => {
-                    if range.instances == 1 {
+                    if range_instances == 1 {
                         let merging: bool = true
                         while merging && i + 1 < count {
                             let next_index: i32 = if draw_indices.is_empty() { i + 1 } else { draw_indices[(i + 1).to_u64()] }
                             if next_index < 0 || next_index.to_u64() >= draw_ranges.len() {
                                 merging = false
                             } else {
-                                let next = draw_ranges[next_index.to_u64()].clone()
+                                let next = draw_ranges[next_index.to_u64()]
                                 let same_key: bool = match next.batch_key {
                                     .Some(k) => k == key,
                                     .None => false,
                                 }
-                                if !same_key || next.instances != 1 || next.offset != range.offset + elements * 4 {
+                                if !same_key || next.instances != 1 || next.offset != range_offset + elements * 4 {
                                     merging = false
                                 } else {
                                     elements += next.elements
@@ -151,10 +157,18 @@ pub fn DrawBackend.draw_single(mut backend: DrawBackend, mut draw_call: picogl.D
                 }
                 .None => {}
             }
-            draw_call.uniform_i32("u_drawIdOverride", original_index)
-            let merged: Vec<picogl.DrawRange> = [picogl.DrawRange { offset: range.offset, count: elements, instances: range.instances }]
-            draw_call.draw_ranges(merged)
-            draw_call.draw(mut state, mut program, va, has_va)
+            if !bound {
+                draw_call.uniform_i32("u_drawIdOverride", original_index)
+                draw_call.bind(mut state, mut program, va, has_va)
+                bound = true
+            } else {
+                program.uniform_i32("u_drawIdOverride", original_index)
+            }
+            if has_va && va.indexed {
+                gl.Gl.draw_elements_instanced(draw_call.draw_primitive, elements, va.index_type, range_offset, range_instances)
+            } else {
+                gl.Gl.draw_arrays_instanced(draw_call.draw_primitive, range_offset, elements, range_instances)
+            }
         }
         i += 1
     }
@@ -207,7 +221,7 @@ pub fn DrawBackend.ensure_draw_id_remap(mut backend: DrawBackend, mut state: pic
         let original_index: i32 = filtered_indices[i.to_u64()]
         backend.draw_id_remap_data[i.to_u64()] = original_index
         let (offset, count, instances): (i32, i32, i32) = if original_index >= 0 && original_index.to_u64() < draw_ranges.len() {
-            let range = draw_ranges[original_index.to_u64()].clone()
+            let range = draw_ranges[original_index.to_u64()]
             (range.offset, range.elements, range.instances)
         } else { (0, 0, 1) }
         backend.multi_draw_offsets[i.to_u64()] = offset
@@ -215,14 +229,6 @@ pub fn DrawBackend.ensure_draw_id_remap(mut backend: DrawBackend, mut state: pic
         backend.multi_draw_instances[i.to_u64()] = instances
         i += 1
     }
-    match backend.draw_id_remap_texture.clone() {
-        .Some(tex0) => {
-            let tex = tex0
-            let data = backend.draw_id_remap_data.clone()
-            tex.data_one(mut state, .I32(data))
-            backend.draw_id_remap_texture = .Some(tex)
-        }
-        .None => {}
-    }
+    upload_draw_id_remap(backend, mut state)
 }
 
