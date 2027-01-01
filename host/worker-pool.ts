@@ -32,6 +32,21 @@ const KIND_INIT_CACHE = 9;
 /** Scalar setters whose latest posting supersedes earlier ones in the retained chain. */
 const SUPERSEDING_KINDS = new Set([10, 11, 13, 16]); // set-vars, set-npc-instances, set-palette, set-performance
 
+/**
+ * Idle recycle: wasm linear memory only grows, so a worker's heap is its
+ * session high-water mark (hundreds of MiB after a few square builds).
+ * The TS workers' JS heaps are returned by V8 once freed; the wasm
+ * equivalent is a fresh worker. A fresh worker replays the retained
+ * broadcast chain before reuse, and per-build caches are cleared
+ * between jobs anyway, so little warm state is lost. Recycle is
+ * opportunistic: when the pump leaves a worker free (nothing queued
+ * for it), ask its heap and replace it if over the floor. Even an idle
+ * scene posts pose jobs in bursts, so no idle-duration window is
+ * waited out; a fresh worker stays under the floor until it builds
+ * again, which bounds the churn.
+ */
+const RECYCLE_MIN_BYTES = 128 * 1024 * 1024;
+
 interface PendingJob {
     kind: number;
     payload: Uint8Array;
@@ -68,6 +83,10 @@ interface WorkerRec {
     busy: boolean;
     /** Last wasm heap size the worker reported (`__tsps.memory()`). */
     memoryBytes: number;
+    /** `performance.now()` when the worker last became free, 0 while busy/starting (idle recycle). */
+    freeSince: number;
+    /** Heap may have grown since the last report; refresh before recycling (idle recycle). */
+    memStale: boolean;
     /** Seq of the last broadcast entry sent to this worker. */
     cursor: number;
     seenInit: boolean;
@@ -255,7 +274,7 @@ export class WorkerPool {
      */
     private spawn(attempt = 1, snapshot = this.opts.cacheSnapshot?.()): void {
         const worker = new Worker(this.opts.url, { type: "module" });
-        const rec: WorkerRec = { worker, ready: false, busy: false, memoryBytes: 0, cursor: 0, seenInit: false, current: null };
+        const rec: WorkerRec = { worker, ready: false, busy: false, memoryBytes: 0, freeSince: 0, memStale: false, cursor: 0, seenInit: false, current: null };
         this.recs.add(rec);
         let settled = false;
         const fail = (error: unknown): void => {
@@ -326,6 +345,8 @@ export class WorkerPool {
             payload.byteOffset + payload.byteLength,
         ) as ArrayBuffer;
         rec.busy = true;
+        rec.freeSince = 0;
+        rec.memStale = true;
         rec.worker.postMessage({ type: "job", job, kind, payload: copy }, [copy]);
     }
 
@@ -375,6 +396,34 @@ export class WorkerPool {
                 progressed = true;
             }
         }
+        this.recycleFreeWorkers();
+    }
+
+    /** Every worker the pump just left free gets a recycle check (see RECYCLE_MIN_BYTES). */
+    private recycleFreeWorkers(): void {
+        for (const rec of [...this.recs]) this.maybeRecycle(rec);
+    }
+
+    /**
+     * If the worker is free (ready, not busy, nothing current) and its
+     * heap is over the floor, replace it with a fresh spawn (chain
+     * replay on ready). A stale heap figure is refreshed first; the
+     * memory reply re-checks. A worker owing a broadcast ack is left be.
+     */
+    private maybeRecycle(rec: WorkerRec): void {
+        if (!this.recs.has(rec) || !rec.ready || rec.busy || rec.current !== null || rec.freeSince === 0) return;
+        if (rec.memStale) {
+            rec.memStale = false;
+            rec.worker.postMessage({ type: "memory" });
+            return;
+        }
+        if (rec.memoryBytes <= RECYCLE_MIN_BYTES) return;
+        for (const group of this.groups.values()) {
+            if (group.pending.has(rec)) return;
+        }
+        this.recs.delete(rec);
+        rec.worker.terminate();
+        this.spawn();
     }
 
     private finish(job: number, ok: boolean, blobId: number, header: Uint8Array): void {
@@ -386,11 +435,14 @@ export class WorkerPool {
         if (!data || typeof data !== "object") return;
         const msg = data as Record<string, unknown>;
         if (msg.type === "ready") {
+            rec.freeSince = performance.now();
             this.pump();
             return;
         }
         if (msg.type === "memory") {
             if (typeof msg.bytes === "number") rec.memoryBytes = msg.bytes;
+            rec.memStale = false;
+            this.maybeRecycle(rec);
             return;
         }
         if (msg.type === "cache-request") {
@@ -406,6 +458,7 @@ export class WorkerPool {
         const current = rec.current;
         rec.current = null;
         rec.busy = false;
+        rec.freeSince = performance.now();
         if (!current) {
             this.pump();
             return;
