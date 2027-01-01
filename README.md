@@ -17,11 +17,9 @@ Known gaps against the TypeScript client (2027-01-01):
 
 - Inventory item icons do not draw.
 - The welcome screen is missing its banner and bottom scroll.
-- Hitsplats display incorrectly.
 - Map squares can fail to load when walking to the edge of the loaded area.
 - Some clicks do not register.
-- The world map loads its tiles slowly.
-- Frame time is about twice the TypeScript release build at Lumbridge.
+- Frame time at Lumbridge is about 1.3 to 1.7 times the TypeScript release build.
 
 ## Requirements
 
