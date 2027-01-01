@@ -88,6 +88,6 @@ export function buildConfigJson(cache?: CacheInfo): string {
                   iceServers: iceServersJson(relay?.iceServers),
               }
             : null,
-        configuredServers: (development ? getConfiguredServers() : undefined)?.map(serverJson) ?? [],
+        configuredServers: getConfiguredServers()?.map(serverJson) ?? [],
     });
 }

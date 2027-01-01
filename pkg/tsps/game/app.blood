@@ -207,27 +207,13 @@ pub struct InventoryMovePrediction {
     pub after: str = ""
 }
 
-/// A sub-interface open waiting for its cache group to stream in.
-pub struct PendingInterfaceOpen {
-    pub group_id: i32 = 0
-    pub target_uid: i32 = 0
-}
-
-/// One post-open script run scoped to a mounted widget.
-pub struct WidgetPostScript {
-    pub script_id: i32 = 0
-    pub args: Vec<rs.cs2.Cs2Value> = []
-}
-
 /// A server sub-interface mount, kept by its standard (161) target uid.
-/// `modal` is the payload's type 0 (modal) as the network layer decodes it;
 /// `type_` carries the raw type (0 modal, 1 overlay, 3 tab/sidemodal).
 pub struct SubInterfacePayload {
     pub group_id: i32 = 0
     pub target_uid: i32 = 0
-    pub modal: bool = false
     pub type_: i32 = 0
-    pub post_scripts: Vec<WidgetPostScript> = []
+    pub post_scripts: Vec<game.WidgetOpenScript> = []
     pub hidden_uids: Vec<i32> = []
 }
 
@@ -791,7 +777,7 @@ pub struct App {
     pub last_active_spellbook: Option<i32> = .None
     // Widget mounting and server subscriptions.
     pub pending_interface_updates: widgets.custom.PendingInterfaceUpdates<game.WidgetPayload> = widgets.custom.PendingInterfaceUpdates.new()
-    pub pending_interface_opens: std.OrderedMap<i32, game.PendingInterfaceOpen> = std.OrderedMap.new()
+    pub pending_interface_opens: std.OrderedMap<i32, game.SubInterfacePayload> = std.OrderedMap.new()
     pub server_sub_interfaces: std.OrderedMap<i32, game.SubInterfacePayload> = std.OrderedMap.new()
     pub string_vectors: std.OrderedMap<i32, Vec<str>> = std.OrderedMap.new()
     pub gameframe_pane_redirects: std.Map<i32, Option<std.Map<i32, i32>>> = std.Map.new()
@@ -905,6 +891,10 @@ pub struct App {
     /// Item-icon renderer, taken out per icon render and put back
     /// (populated by ensure_item_icon_renderer at cache init).
     pub item_icon_renderer: Option<ui.item.ItemIconRenderer> = .None
+    /// Widget factory host (model/chathead renderers), taken out per model
+    /// render and put back, so its loaders are built once (the original's
+    /// renderer-hosted factory state).
+    pub model_host: Option<widgets.gl.WidgetsOverlayHost> = .None
     pub plugin_orbs: content.OrbState = content.OrbState {}
     pub server_content: content.ServerContent = content.ServerContent {}
     pub skills_tab_state: content.SkillsTabState = content.SkillsTabState {}
@@ -1040,6 +1030,10 @@ pub fn App.release(move app: game.App) {
         .Some(l) => l.release(),
         .None => {}
     }
+    match move app.model_host {
+        .Some(host) => { widgets.gl.WidgetsOverlayHost.release(move host) },
+        .None => {},
+    }
 }
 
 /// `tsps_start`: the client boot (game/OsrsClientApp.tsx's load(), adapted
@@ -1079,8 +1073,28 @@ pub fn App.start(mut app: game.App, config_bytes: [u8], assets_bytes: [u8]) need
     // The login state and renderer are OsrsClient field initializers in the
     // original (seeded from the page config); the field defaults are the
     // pre-boot placeholders.
-    app.login_state = game.login.LoginState.new(app.config.duplicate(), app.config.boot_config())
+    let boot: game.login.LoginBootConfig = app.config.boot_config()
+    app.login_state = game.login.LoginState.new(app.config.duplicate(), boot.clone())
     app.login_renderer = game.login.LoginRenderer.new()
+    // The renderer reads the same boot facts (page hostname for the
+    // local-server filter, configured servers, relay discovery) as the
+    // state; leaving its default boot made the server list filter out
+    // every local entry and skip relay discovery. The relay defaults are
+    // config/clientEnv.ts's public relay (the build bakes no env relay).
+    match boot.browser_host_world.clone() {
+        .Some(host_world) => {
+            app.login_renderer.relay_signal_url = host_world.signal_url.clone()
+            app.login_renderer.relay_ice_servers = host_world.ice_servers.clone()
+        }
+        .None => {
+            app.login_renderer.relay_signal_url = "wss://worlds.rsps.app"
+            app.login_renderer.relay_ice_servers = [game.login.renderer.IceServer { urls: ["stun:stun.rsps.app:3478"] }]
+        }
+    }
+    if !app.config.server_list_url.is_empty() {
+        app.login_renderer.server_list_url = app.config.server_list_url.clone()
+    }
+    app.login_renderer.boot = boot
     // The ?username=&password= URL login (game/login/urlLogin.ts; the page
     // already applied its local-host gate when it built the config).
     if !app.config.username.is_empty() && !app.config.password.is_empty() {
@@ -1510,8 +1524,24 @@ pub fn App.key(mut app: game.App, kind: i32, code: [u8], text: [u8], mods: i32, 
 /// queued as an edit for the widget key pass (MobileChatKeyboard:
 /// `enqueueEdit(keysFor(text, word))`). Scene keydown characters arrive
 /// through App.key instead, so they are not sent here.
-pub fn App.text_input(mut app: game.App, text: [u8]) needs { host.Clock } {
+pub fn App.text_input(mut app: game.App, text: [u8]) needs { host.Clock, host.Storage, host.Dom } {
     let t = std.text.from_utf8_lossy(text)
+    // On the mobile login form the hidden input's whole text is the field
+    // (TS onMobileLoginInput -> setActiveLoginFieldValue), applied in the
+    // input event itself. Queueing it as tick-drained chat edits let the
+    // per-frame kb sync overwrite typed characters with the stale field
+    // before the queue drained, losing fast-typed characters.
+    if app.is_on_login_screen()
+        && app.login_state.login_index == game.login.LoginIndex.LoginForm
+        && app.login_state.virtual_keyboard_visible {
+        if app.login_state.current_login_field == 0 {
+            app.login_state.set_username(game.login.take_chars(t.clone(), 320u64))
+        } else {
+            app.login_state.password = game.login.take_chars(t.clone(), 20u64)
+        }
+        app.login_state.save_persisted_login_state()
+        return
+    }
     game.chat.queue_mobile_field_edit(mut app, t)
 }
 

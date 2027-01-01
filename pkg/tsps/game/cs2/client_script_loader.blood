@@ -3,11 +3,10 @@ namespace game.cs2
 /// LRU-ish client script cache and on-demand loader from the DAT2
 /// clientScript index.
 ///
-/// The original's async `loadWithRetry` / `getRawBytesWithRetry` (timed
-/// retries on missing groups) become request-and-retry-pending here:
-/// `request_script` asks the page for a missing group and records the
-/// script as pending; the game.App calls `retry_pending` when the page reports
-/// the group arrived. RuneLite's patched scripts and the RuneLite
+/// `load` reads the index synchronously, as the original's does; a missing
+/// group is requested from the page and the load returns None. Callers that
+/// must run once it arrives (the original's `loadWithRetry`) queue a
+/// `PendingClientScript`. RuneLite's patched scripts and the RuneLite
 /// sort/zoom callback injections are dropped with the plugins (they only
 /// added plugin callbacks); the native spell-quest bypass and the
 /// minimap zoom toggle fix still patch scripts on load, as before.
@@ -19,10 +18,8 @@ pub struct ClientScriptLoader {
     cache: std.OrderedMap<i32, rs.cs2.Script>,
     overrides: std.Map<i32, rs.cs2.Script>,
     archived: std.Map<i32, Vec<u8>>,
-    profile: rs.cache.CacheDecodeProfile,
     definition_archives: custom.archives.ArchivedDefinitionStore,
-    archive_key: str,
-    pending_retries: Vec<i32>
+    archive_key: str
 }
 
 /// Consumes the loader: releases the definition-archives store handle;
@@ -45,17 +42,9 @@ pub fn ClientScriptLoader.new_with_store(move store: custom.archives.ArchivedDef
         cache: std.OrderedMap.new(),
         overrides: std.Map.new(),
         archived: std.Map.new(),
-        profile: rs.cache.CacheDecodeProfile.default(),
         definition_archives: move store,
         archive_key: key,
-        pending_retries: [],
     }
-}
-
-/// The decode profile for parsing archived bundle scripts on the pure
-/// path (the game.App sets it from its cache system at startup).
-pub fn ClientScriptLoader.set_profile(mut l: ClientScriptLoader, profile: rs.cache.CacheDecodeProfile) {
-    l.profile = profile.clone()
 }
 
 /// Point the loader at the shared definition-archives store (the game.App's
@@ -240,56 +229,6 @@ pub fn ClientScriptLoader.load(mut l: ClientScriptLoader, cache: rs.cache.CacheS
     .Some(content.apply_quest_progress(mut app, move patched))
 }
 
-/// Load a script using only what is already here (overrides, the parsed
-/// cache, archived bundle bytes): no cache service calls, so the VM loop
-/// and stored handlers can call it. A script whose group has not arrived
-/// is None, as in the original's synchronous load.
-pub fn ClientScriptLoader.load_cached(mut l: ClientScriptLoader, mut app: game.App, script_id: i32) -> Option<rs.cs2.Script> {
-    match load_cached_inner(mut l, script_id) {
-        .Some(s) => .Some(content.apply_quest_progress(mut app, move s)),
-        .None => .None,
-    }
-}
-
-fn load_cached_inner(mut l: ClientScriptLoader, script_id: i32) -> Option<rs.cs2.Script> {
-    match l.overrides.get_cloned(script_id) {
-        .Some(s) => return .Some(s),
-        .None => {},
-    }
-    follow_archives(mut l)
-    match l.cache.get_cloned(script_id) {
-        .Some(cached) => {
-            match l.cache.remove(script_id) {
-                .Some(c) => l.cache.insert(script_id, move c),
-                .None => {},
-            }
-            return .Some(cached)
-        },
-        .None => {},
-    }
-    let data: Vec<u8> = match l.archived.get_cloned(script_id) {
-        .Some(b) => b,
-        .None => return .None,
-    }
-    let parsed: rs.cs2.Script = match try rs.cs2.parse_script_from_bytes(script_id, data.view_of(), l.profile.clone()) {
-        .Ok(s) => s,
-        .Err(_) => return .None,
-    }
-    let ready: rs.cs2.Script = parsed
-    let (patched, _fixed, _zoom_fixed): (rs.cs2.Script, bool, bool) = patch_and_cache(mut l, mut ready)
-    .Some(patched)
-}
-
-/// Pure loader-only existence check + load (no game.App borrow, no services):
-/// for callers that hold the loader mutably (world-map event lookup).
-/// Never requests a missing group.
-pub fn ClientScriptLoader.load_if_exists_cached(mut l: ClientScriptLoader, script_id: i32) -> Option<rs.cs2.Script> {
-    if l.overrides.contains(script_id) || l.archived.contains(script_id) || l.cache.contains(script_id) {
-        return load_cached_inner(mut l, script_id)
-    }
-    .None
-}
-
 /// Load a script only when it exists (override, bundle, or cache archive);
 /// never requests a missing group.
 pub fn ClientScriptLoader.load_if_exists(mut l: ClientScriptLoader, cache: rs.cache.CacheSystem, mut app: game.App, script_id: i32) -> Option<rs.cs2.Script> needs { host.Cache, host.Log } {
@@ -310,49 +249,3 @@ pub fn ClientScriptLoader.load_if_exists(mut l: ClientScriptLoader, cache: rs.ca
     l.load(cache, mut app, script_id)
 }
 
-fn pending_contains(l: ClientScriptLoader, script_id: i32) -> bool {
-    let i: u64 = 0
-    while i < l.pending_retries.len() {
-        if l.pending_retries[i] == script_id {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-/// Load, or record the script as pending a retry when its group arrives
-/// (the original's `loadWithRetry`, without the timed waits). A script
-/// already pending stays pending once.
-pub fn ClientScriptLoader.request_script(mut l: ClientScriptLoader, cache: rs.cache.CacheSystem, mut app: game.App, script_id: i32) -> Option<rs.cs2.Script> needs { host.Cache, host.Log } {
-    match l.load(cache, mut app, script_id) {
-        .Some(s) => .Some(s),
-        .None => {
-            if !pending_contains(l, script_id) {
-                l.pending_retries.push(script_id)
-            }
-            .None
-        },
-    }
-}
-
-/// Retry every pending script (call when the page reports a group
-/// arrived); returns those that loaded now.
-pub fn ClientScriptLoader.retry_pending(mut l: ClientScriptLoader, cache: rs.cache.CacheSystem, mut app: game.App) -> Vec<rs.cs2.Script> needs { host.Cache, host.Log } {
-    let pending: Vec<i32> = l.pending_retries.clone()
-    l.pending_retries.clear()
-    let out: Vec<rs.cs2.Script> = []
-    let i: u64 = 0
-    while i < pending.len() {
-        match l.load(cache, mut app, pending[i]) {
-            .Some(s) => out.push(s),
-            .None => {
-                if !pending_contains(l, pending[i]) {
-                    l.pending_retries.push(pending[i])
-                }
-            },
-        }
-        i += 1
-    }
-    out
-}

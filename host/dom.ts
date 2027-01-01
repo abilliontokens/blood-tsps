@@ -278,7 +278,9 @@ export function domImports(env: WasmEnv & DomEnv) {
             writeDoubles(env, outPtr, outLen, forcedLandscapeSize()),
         dom_ios_safari_rotated: () => (document.querySelector(".ios-safari-force-landscape-rotated") ? 1 : 0),
         dom_canvas_css_size: (id: number, outPtr: number, outLen: number) => {
-            const canvas = env.canvasById?.(id);
+            // Id 0 is the page's main (scene) canvas, which is never registered
+            // as a created canvas; the original reads its client box directly.
+            const canvas = env.canvasById?.(id) ?? (id === 0 ? env.canvas : undefined);
             if (!canvas) return writeDoubles(env, outPtr, outLen, [0, 0]);
             const clientW = canvas.clientWidth || canvas.offsetWidth;
             const clientH = canvas.clientHeight || canvas.offsetHeight;

@@ -392,11 +392,15 @@ async function boot(): Promise<void> {
                 sendBytes(ex, encoder.encode(kb.value), (ptr, len) => ex.tsps_text_input(handle, ptr, len)),
             );
         });
+        // TS parity (render/mobileLogin.ts): the hidden input's keydown
+        // handler only acts on Enter; printable keys and Backspace edit
+        // the input itself and arrive whole through the `input` event.
+        // Forwarding them as game keys too double-feeds the field.
         kb.addEventListener("keydown", (event) => {
-            if (PREVENT_KEYS[event.key] || event.key === "Enter") event.preventDefault();
+            if (event.key !== "Enter") return;
+            event.preventDefault();
             sendKey(event, 0);
         });
-        kb.addEventListener("keyup", (event) => sendKey(event, 1));
         for (const type of ["compositionstart", "compositionupdate"] as const) {
             kb.addEventListener(type, (event) => {
                 bridge.composition(encoder.encode(event.data ?? ""));
