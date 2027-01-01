@@ -21,8 +21,10 @@ const shells: [string, string, number][] = [
 for (const [pkg, out, stack] of shells) {
     console.log(`[tsps] blood build pkg/${pkg} -> dist/${out}`);
     const run = Bun.spawnSync(
-        [bloodBin, "build", "--target", "wasm32-unknown-unknown", "--wasm-stack-size", String(stack), "--emit", "cdylib", path.join("pkg", pkg), "-o", path.join("dist", out)],
-        { cwd: root, env: bloodEnv, stdio: ["inherit", "inherit", "inherit"] },
+        [bloodBin, "build", "--target", "wasm32-unknown-unknown", "--wasm-stack-size", String(stack), "--emit", "cdylib", "--opt=3", "--lto=thin", path.join("pkg", pkg), "-o", path.join("dist", out)],
+        // bleeding-edge enables wasm SIMD + bulk-memory (both shipped in
+        // Chrome for years); an explicit BLOOD_CPU still wins.
+        { cwd: root, env: { ...bloodEnv, BLOOD_CPU: process.env.BLOOD_CPU ?? "bleeding-edge" }, stdio: ["inherit", "inherit", "inherit"] },
     );
     if (run.exitCode !== 0) {
         console.error(`[tsps] blood build for ${pkg} failed (${run.exitCode ?? "killed"})`);
