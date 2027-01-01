@@ -12,10 +12,49 @@ pub struct Archive {
     pub file_name_hashes: Vec<i32>,
     priv files: std.OrderedMap<i32, ArchiveFile>,
     priv packed_data: Vec<u8>,
+    /// Hot-box handle to the shared packed bytes once `share_packed` ran
+    /// (0 = bytes still in `packed_data`). Loader clones share the box
+    /// instead of copying the buffer per clone.
+    priv packed_handle: u64,
     priv packed_offsets: Vec<i32>,
     priv packed: bool,
     priv name_hash_to_id: std.Map<i32, i32>,
+    /// Hot-box handle to the shared name-hash index (0 = still inline).
+    priv hash_handle: u64,
     priv old_hash: bool
+}
+
+fn box_any<T: ?Discard + std.Storable>(move v: T) -> u64 {
+    match std.hot.try_box_new<Box<T>>(Box.new(move v)) {
+        .Ok(handle) => handle,
+        .Err(lost) => box_any(move lost.into_inner()),
+    }
+}
+
+fn any_take<T: ?Discard + std.Storable>(handle: u64) -> Option<T> {
+    match std.hot.try_box_take<Box<T>>(handle) {
+        .Some(boxed) => .Some(boxed.into_inner()),
+        .None => .None,
+    }
+}
+
+fn any_put<T: ?Discard + std.Storable>(handle: u64, move v: T) {
+    std.hot.box_put<Box<T>>(handle, Box.new(move v))
+}
+
+/// Moves the packed bytes (and the name-hash index) into shared hot boxes
+/// so every clone of this archive shares them. Called by
+/// `ArchiveTypeLoader` construction; transient archives never share.
+pub fn Archive.share_packed(mut a: Archive) {
+    if a.packed_handle == 0u64 && !a.packed_data.is_empty() {
+        let data = std.mem.take(mut a.packed_data)
+        a.packed_handle = box_any(move data)
+    }
+    if a.hash_handle == 0u64 && a.name_hash_to_id.len() > 0u64 {
+        let map = std.mem.take(mut a.name_hash_to_id)
+        a.hash_handle = box_any(move map)
+        a.name_hash_to_id = std.Map.new()
+    }
 }
 
 fn archive_new(id: i32, last_file_id: i32, file_count: i32, move file_ids: Vec<i32>, move file_name_hashes: Vec<i32>, move files: std.OrderedMap<i32, ArchiveFile>, move packed_data: Vec<u8>, move packed_offsets: Vec<i32>, packed: bool, old_hash: bool) -> Archive {
@@ -27,7 +66,7 @@ fn archive_new(id: i32, last_file_id: i32, file_count: i32, move file_ids: Vec<i
             i += 1
         }
     }
-    Archive { id, last_file_id, file_count, file_ids, file_name_hashes, files, packed_data, packed_offsets, packed, name_hash_to_id, old_hash }
+    Archive { id, last_file_id, file_count, file_ids, file_name_hashes, files, packed_data, packed_handle: 0u64, packed_offsets, packed, name_hash_to_id, hash_handle: 0u64, old_hash }
 }
 
 /// One file holding all of `data` (the original's `Archive.create`).
@@ -151,13 +190,28 @@ fn packed_index(a: Archive, id: i32) -> Option<u64> {
 
 /// The file's bytes, sliced from the packed buffer when not yet materialized
 /// (no copy), or lent from the materialized file.
-pub fn Archive.file_data(a: Archive, id: i32) -> Option<[u8]> from { a } {
+pub fn Archive.file_data(a: Archive, id: i32) -> Option<Vec<u8>> {
     match a.files.get_view(id) {
-        .Some(f) => .Some(f.data.view_of()),
+        .Some(f) => .Some(f.data.clone()),
         .None => {
             if a.packed {
                 match packed_index(a, id) {
-                    .Some(mid) => .Some(a.packed_data[a.packed_offsets[mid].to_u64()..a.packed_offsets[mid + 1u64].to_u64()]),
+                    .Some(mid) => {
+                        let s = a.packed_offsets[mid].to_u64()
+                        let e = a.packed_offsets[mid + 1u64].to_u64()
+                        if a.packed_handle != 0u64 {
+                            match any_take<Vec<u8>>(a.packed_handle) {
+                                .Some(data) => {
+                                    let bytes = data[s..e].to_vec()
+                                    any_put(a.packed_handle, move data)
+                                    .Some(bytes)
+                                },
+                                .None => .None,
+                            }
+                        } else {
+                            .Some(a.packed_data[s..e].to_vec())
+                        }
+                    },
                     .None => .None,
                 }
             } else {
@@ -178,7 +232,18 @@ pub fn Archive.get_file(mut a: Archive, id: i32) -> Option<view ArchiveFile> fro
                     .Some(mid) => {
                         let s = a.packed_offsets[mid].to_u64()
                         let e = a.packed_offsets[mid + 1u64].to_u64()
-                        let bytes: Vec<u8> = std.slice.to_vec(a.packed_data[s..e])
+                        let bytes: Vec<u8> = if a.packed_handle != 0u64 {
+                            match any_take<Vec<u8>>(a.packed_handle) {
+                                .Some(data) => {
+                                    let copied = data[s..e].to_vec()
+                                    any_put(a.packed_handle, move data)
+                                    copied
+                                },
+                                .None => return .None,
+                            }
+                        } else {
+                            std.slice.to_vec(a.packed_data[s..e])
+                        }
                         a.files.insert(id, ArchiveFile { id, archive_id: a.id, data: bytes })
                         a.files.get_view(id)
                     },
@@ -194,7 +259,7 @@ pub fn Archive.get_file(mut a: Archive, id: i32) -> Option<view ArchiveFile> fro
 /// A cursor over a copy of the file's bytes, or `None` when absent.
 pub fn Archive.get_data_as_buffer(a: Archive, id: i32) -> Option<rs.io.ByteBuffer> {
     match a.file_data(id) {
-        .Some(bytes) => .Some(rs.io.ByteBuffer.of(bytes)),
+        .Some(bytes) => .Some(rs.io.ByteBuffer.of(bytes.view_of())),
         .None => .None,
     }
 }
@@ -202,6 +267,19 @@ pub fn Archive.get_data_as_buffer(a: Archive, id: i32) -> Option<rs.io.ByteBuffe
 /// The id registered under `name`'s hash, or -1.
 pub fn Archive.get_file_id(a: Archive, name: str) -> i32 {
     let hash = if a.old_hash { rs.util.StringUtil.hash_old(name) } else { rs.util.StringUtil.hash_djb2(name) }
+    if a.hash_handle != 0u64 {
+        return match any_take<std.Map<i32, i32>>(a.hash_handle) {
+            .Some(map) => {
+                let found = map.get_cloned(hash)
+                any_put(a.hash_handle, move map)
+                match found {
+                    .Some(v) => v,
+                    .None => -1,
+                }
+            },
+            .None => -1,
+        }
+    }
     match a.name_hash_to_id.get_cloned(hash) {
         .Some(v) => v,
         .None => -1,

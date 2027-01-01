@@ -16,15 +16,86 @@ pub const META_INDEX_ID: i32 = 255
 
 /// `CacheIndex` from `rs/cache/CacheIndex.ts`, dat2 path only (the dat and
 /// legacy variants are dropped with their loaders). An index is a handle:
-/// `id` + decoded reference table; group bytes are read through
-/// `host.Cache` per `get_archive`.
+/// `id` plus a hot-box handle to the one decoded reference table. Cloning
+/// a handle shares the table (the original shares it too); group bytes are
+/// read through `host.Cache` per `get_archive`.
 pub struct CacheIndex {
     pub id: i32,
-    pub table: ref.ReferenceTable
+    pub handle: u64
+}
+
+fn box_table(move boxed: Box<ref.ReferenceTable>) -> u64 {
+    match std.hot.try_box_new<Box<ref.ReferenceTable>>(move boxed) {
+        .Ok(handle) => handle,
+        .Err(lost) => box_table(move lost),
+    }
 }
 
 pub fn CacheIndex.with_table(id: i32, move table: ref.ReferenceTable) -> CacheIndex {
-    CacheIndex { id, table }
+    CacheIndex { id, handle: box_table(Box.new(move table)) }
+}
+
+/// Claims the shared table for one lookup; `table_put` gives it back.
+/// Takes and puts are sequential (never nested on one handle), so the
+/// take/put pair is the lock.
+fn table_take(handle: u64) -> Option<ref.ReferenceTable> {
+    match std.hot.try_box_take<Box<ref.ReferenceTable>>(handle) {
+        .Some(boxed) => .Some(boxed.into_inner()),
+        .None => .None,
+    }
+}
+
+fn table_put(handle: u64, move table: ref.ReferenceTable) {
+    std.hot.box_put<Box<ref.ReferenceTable>>(handle, Box.new(move table))
+}
+
+/// Frees the shared table. Only valid once no clone of the handle is used.
+pub fn CacheIndex.drop_table(ci: CacheIndex) {
+    std.hot.box_drop<Box<ref.ReferenceTable>>(ci.handle)
+}
+
+pub fn CacheIndex.protocol(ci: CacheIndex) -> i32 {
+    match table_take(ci.handle) {
+        .Some(table) => {
+            let value = table.protocol
+            table_put(ci.handle, move table)
+            value
+        },
+        .None => -1,
+    }
+}
+
+pub fn CacheIndex.revision(ci: CacheIndex) -> i32 {
+    match table_take(ci.handle) {
+        .Some(table) => {
+            let value = table.revision
+            table_put(ci.handle, move table)
+            value
+        },
+        .None => -1,
+    }
+}
+
+pub fn CacheIndex.named(ci: CacheIndex) -> bool {
+    match table_take(ci.handle) {
+        .Some(table) => {
+            let value = table.named
+            table_put(ci.handle, move table)
+            value
+        },
+        .None => false,
+    }
+}
+
+pub fn CacheIndex.uses_whirlpool(ci: CacheIndex) -> bool {
+    match table_take(ci.handle) {
+        .Some(table) => {
+            let value = table.uses_whirlpool
+            table_put(ci.handle, move table)
+            value
+        },
+        .None => false,
+    }
 }
 
 /// Reads one group through the page cache. A missing group (-1) is requested
@@ -46,7 +117,7 @@ pub fn read_group(index: i32, archive: i32) -> Vec<u8> needs { host.Cache } fail
 pub fn CacheIndex.open(id: i32) -> CacheIndex needs { host.Cache } fails { CacheError } {
     let data = read_group(META_INDEX_ID, id)?
     if data.len() == 0 {
-        return CacheIndex { id, table: ref.ReferenceTable.invalid() }
+        return CacheIndex.with_table(id, ref.ReferenceTable.invalid())
     }
     let container = match try Container.decode(data.view_of(), []) {
         .Ok(c) => c,
@@ -56,43 +127,89 @@ pub fn CacheIndex.open(id: i32) -> CacheIndex needs { host.Cache } fails { Cache
         .Ok(t) => t,
         .Err(e) => fail .Data(e),
     }
-    CacheIndex { id, table }
+    CacheIndex.with_table(id, move table)
 }
 
-pub fn CacheIndex.get_archive_ids(ci: CacheIndex) -> [i32] from { ci } {
-    ci.table.archive_ids.view_of()
+/// Every archive id in the table, owned (the shared table stays put).
+pub fn CacheIndex.get_archive_ids(ci: CacheIndex) -> Vec<i32> {
+    match table_take(ci.handle) {
+        .Some(table) => {
+            let ids = table.archive_ids.clone()
+            table_put(ci.handle, move table)
+            ids
+        },
+        .None => [],
+    }
 }
 
 pub fn CacheIndex.get_archive_count(ci: CacheIndex) -> i32 {
-    ci.table.archive_count
+    match table_take(ci.handle) {
+        .Some(table) => {
+            let value = table.archive_count
+            table_put(ci.handle, move table)
+            value
+        },
+        .None => 0,
+    }
 }
 
 pub fn CacheIndex.get_last_archive_id(ci: CacheIndex) -> i32 {
-    ci.table.last_archive_id
-}
-
-pub fn CacheIndex.get_archive_reference(ci: CacheIndex, archive_id: i32) -> Option<ref.ArchiveReference> {
-    ci.table.get_archive_reference(archive_id)
-}
-
-/// The archive id registered under `name`, or -1.
-pub fn CacheIndex.get_archive_id(ci: CacheIndex, name: str) -> i32 {
-    match ci.table.get_archive_id(name) {
-        .Some(id) => id,
+    match table_take(ci.handle) {
+        .Some(table) => {
+            let value = table.last_archive_id
+            table_put(ci.handle, move table)
+            value
+        },
         .None => -1,
     }
 }
 
-pub fn CacheIndex.get_file_ids(ci: CacheIndex, archive_id: i32) -> Option<[i32]> from { ci } {
-    ci.table.file_ids_at(archive_id)
+pub fn CacheIndex.get_archive_reference(ci: CacheIndex, archive_id: i32) -> Option<ref.ArchiveReference> {
+    let .Some(table) = table_take(ci.handle) else { return .None }
+    let reference = table.get_archive_reference(archive_id)
+    table_put(ci.handle, move table)
+    reference
+}
+
+/// The archive id registered under `name`, or -1.
+pub fn CacheIndex.get_archive_id(ci: CacheIndex, name: str) -> i32 {
+    match table_take(ci.handle) {
+        .Some(table) => {
+            let found = table.get_archive_id(name)
+            table_put(ci.handle, move table)
+            match found {
+                .Some(id) => id,
+                .None => -1,
+            }
+        },
+        .None => -1,
+    }
+}
+
+/// The file ids of `archive_id`, owned.
+pub fn CacheIndex.get_file_ids(ci: CacheIndex, archive_id: i32) -> Option<Vec<i32>> {
+    let .Some(table) = table_take(ci.handle) else { return .None }
+    let out = match table.file_ids_at(archive_id) {
+        .Some(ids) => .Some(ids.to_vec()),
+        .None => .None,
+    }
+    table_put(ci.handle, move table)
+    out
 }
 
 pub fn CacheIndex.archive_exists(ci: CacheIndex, archive_id: i32) -> bool {
-    ci.table.archive_exists(archive_id)
+    match table_take(ci.handle) {
+        .Some(table) => {
+            let value = table.archive_exists(archive_id)
+            table_put(ci.handle, move table)
+            value
+        },
+        .None => false,
+    }
 }
 
 pub fn CacheIndex.get_file_count(ci: CacheIndex, archive_id: i32) -> i32 {
-    match ci.table.get_archive_reference(archive_id) {
+    match ci.get_archive_reference(archive_id) {
         .Some(r) => r.file_count,
         .None => 0,
     }
@@ -125,7 +242,7 @@ pub fn CacheIndex.get_file(ci: CacheIndex, archive_id: i32, file_id: i32, key: [
 pub fn CacheIndex.get_file_bytes(ci: CacheIndex, archive_id: i32, file_id: i32, key: [i32]) -> Option<Vec<u8>> needs { host.Cache } fails { CacheError } {
     let archive = ci.get_archive(archive_id, key)?
     match archive.file_data(file_id) {
-        .Some(bytes) => .Some(bytes.to_vec()),
+        .Some(bytes) => .Some(bytes),
         .None => .None,
     }
 }
