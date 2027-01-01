@@ -18,8 +18,16 @@ namespace game
 const VARP_POPOUT_PANEL_SETTINGS: i32 = 3417
 const CFG_RS2_MAP_FUNCTIONS: i32 = 36
 
+/// The page timer kind that runs the next loading phase.
+pub const TIMER_PHASED_LOADING: i32 = 3201
+
 /// State the phased loading carries across its steps and completions.
 pub struct PhasedLoading {
+    /// The cache being loaded, until the last phase ran.
+    pub info: Option<rs.cache.CacheInfo> = .None,
+    /// The queued step (1..=11) and the timer that runs it (0 = none).
+    pub step: i32 = 0,
+    pub timer: i32 = 0,
     pub graphics_defaults: Option<rs.config.defaults.GraphicsDefaults> = .None,
     pub heading_defaults_pending: bool = false,
     pub heading_cache_info: Option<rs.cache.CacheInfo> = .None,
@@ -131,25 +139,97 @@ pub fn App.on_dat2_chunk(mut app: game.App, index: i32, chunk: Vec<u8>) needs { 
     }
 }
 
-pub fn App.run_phased_loading(mut app: game.App, move info: rs.cache.CacheInfo) needs { host.Audio, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Http, host.Images, host.Jobs, host.Log, host.Net, host.Random, host.Storage, gl.Gl, host.Timer } {
-    // Phase 1: title background (starts host requests; completion lands in
-    // the login renderer).
-    app.show_loading_phase(5, "Loading title...")
-    if !app.login_renderer.load_title_background(app.cache_system) {
-        host.Log.line("[OsrsClient] Title background load failed")
+/// Starts the phased load. As in the original, each phase runs in its own
+/// task: it shows its progress text, yields on a 1 ms timer so the bar
+/// paints, then works. `init_cache` returns before the load finishes.
+pub fn App.run_phased_loading(mut app: game.App, move info: rs.cache.CacheInfo) needs { host.Timer } {
+    if app.phased_loading.timer != 0 {
+        host.Timer.clear_timeout(app.phased_loading.timer)
     }
+    app.phased_loading.info = .Some(move info)
+    app.queue_loading_phase(1, 5, "Loading title...")
+}
 
-    // Phase 2: logo (same completion path; the cache sprite fallback is the
-    // login unit's).
-    app.show_loading_phase(15, "Loading logo...")
-    if !app.login_renderer.load_logo_image() {
-        host.Log.line("[OsrsClient] Logo load failed")
+priv fn App.queue_loading_phase(mut app: game.App, step: i32, percent: i32, text: str) needs { host.Timer } {
+    app.phased_loading.step = step
+    app.show_loading_phase(percent, text)
+    app.phased_loading.timer = host.Timer.set_timeout(game.TIMER_PHASED_LOADING, 1)
+}
+
+/// The loading timer fired: run the queued phase, then queue the next one.
+pub fn App.run_loading_phase(mut app: game.App, id: i32) needs { host.Audio, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Http, host.Images, host.Jobs, host.Log, host.Net, host.Random, host.Storage, gl.Gl, host.Timer } {
+    if id != app.phased_loading.timer { return }
+    app.phased_loading.timer = 0
+    let .Some(info) = app.phased_loading.info.clone() else { return }
+    let step = app.phased_loading.step
+    if step == 1 {
+        // Phase 1: title background (starts host requests; completion lands
+        // in the login renderer).
+        if !app.login_renderer.load_title_background(app.cache_system) {
+            host.Log.line("[OsrsClient] Title background load failed")
+        }
+        app.queue_loading_phase(2, 15, "Loading logo...")
+    } else if step == 2 {
+        // Phase 2: logo (same completion path; the cache sprite fallback is
+        // the login unit's).
+        if !app.login_renderer.load_logo_image() {
+            host.Log.line("[OsrsClient] Logo load failed")
+        }
+        app.queue_loading_phase(3, 25, "Loading sprites...")
+    } else if step == 3 {
+        app.load_phase_sprites(info)
+        app.queue_loading_phase(4, 35, "Loading fonts...")
+    } else if step == 4 {
+        // Phase 4: fonts (cache parse).
+        if !app.login_renderer.load_fonts(app.cache_system) {
+            host.Log.line("[OsrsClient] Fonts failed to load")
+        }
+        app.queue_loading_phase(5, 45, "Loading config...")
+    } else if step == 5 {
+        // Phase 5: config (type loaders). A factory failure aborts to the
+        // same login-screen tail as any other phased-loading failure.
+        if !app.load_phase_config(info) {
+            app.fail_phased_loading()
+            return
+        }
+        app.queue_loading_phase(6, 55, "Loading sounds...")
+    } else if step == 6 {
+        app.load_phase_sounds(info)
+        app.queue_loading_phase(7, 65, "Loading variables...")
+    } else if step == 7 {
+        // Phase 7 runs in two tasks: the ~15k varbit definitions alone take
+        // as long as any other phase.
+        if !app.load_phase_varbits() {
+            app.fail_phased_loading()
+            return
+        }
+        app.queue_loading_phase(8, 65, "Loading variables...")
+    } else if step == 8 {
+        if !app.load_phase_vars(info) {
+            app.fail_phased_loading()
+            return
+        }
+        app.queue_loading_phase(9, 75, "Loading maps...")
+    } else if step == 9 {
+        if !app.load_phase_maps(info) {
+            app.fail_phased_loading()
+            return
+        }
+        app.queue_loading_phase(10, 90, "Preparing interface...")
+    } else if step == 10 {
+        app.load_phase_interface(info)
+        app.queue_loading_phase(11, 95, "Loading overlays...")
+    } else {
+        app.load_phase_overlays()
+        app.phased_loading.info = .None
+        app.finish_phased_loading()
     }
+}
 
-    // Phase 3: title sprites. The graphics defaults are decoded once here:
-    // the login flames' colours first, then the compass, scrollbars and
-    // heading arrows in phase 9.
-    app.show_loading_phase(25, "Loading sprites...")
+/// Phase 3: title sprites. The graphics defaults are decoded once here: the
+/// login flames' colours first, then the compass, scrollbars and heading
+/// arrows in phase 9.
+priv fn App.load_phase_sprites(mut app: game.App, info: rs.cache.CacheInfo) needs { host.Cache, host.Canvas2d, host.Images, host.Log, host.Random } {
     let graphics_defaults: Option<rs.config.defaults.GraphicsDefaults> = match try rs.config.defaults.load_graphics_defaults(info.clone(), mut app.cache_system) {
         .Ok(defaults) => .Some(defaults),
         .Err(_) => {
@@ -165,23 +245,10 @@ pub fn App.run_phased_loading(mut app: game.App, move info: rs.cache.CacheInfo) 
     if !app.login_renderer.load_title_sprites(app.cache_system, flame_palettes) {
         host.Log.line("[OsrsClient] Title sprites failed to load")
     }
+}
 
-    // Phase 4: fonts (cache parse).
-    app.show_loading_phase(35, "Loading fonts...")
-    if !app.login_renderer.load_fonts(app.cache_system) {
-        host.Log.line("[OsrsClient] Fonts failed to load")
-    }
-
-    // Phase 5: config (type loaders). A factory failure aborts to the same
-    // login-screen tail as any other phased-loading failure.
-    app.show_loading_phase(45, "Loading config...")
-    if !app.load_phase_config(info.clone()) {
-        app.fail_phased_loading()
-        return
-    }
-
-    // Phase 6: sounds (audio systems).
-    app.show_loading_phase(55, "Loading sounds...")
+/// Phase 6: sounds (audio systems).
+priv fn App.load_phase_sounds(mut app: game.App, info: rs.cache.CacheInfo) needs { host.Audio, host.Cache, host.Clock, host.Jobs, host.Log } {
     let sound_loader = rs.audio.SoundEffectLoader.with_off_thread(info.clone(), app.cache_system, true)
     let loader_available = sound_loader.available()
     app.sound_effect_loader = .Some(sound_loader.clone())
@@ -207,23 +274,16 @@ pub fn App.run_phased_loading(mut app: game.App, move info: rs.cache.CacheInfo) 
         },
         .None => {},
     }
+}
 
-    // Phase 7: variables.
-    app.show_loading_phase(65, "Loading variables...")
-    if !app.load_phase_vars(info.clone()) {
-        app.fail_phased_loading()
-        return
-    }
-
-    // Phase 8: maps.
-    app.show_loading_phase(75, "Loading maps...")
+/// Phase 8: maps. False when the map file loader fails.
+priv fn App.load_phase_maps(mut app: game.App, info: rs.cache.CacheInfo) -> bool needs { host.Audio, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Http, host.Images, host.Jobs, host.Log, host.Net, host.Random, host.Storage, gl.Gl, host.Timer } {
     match try app.loader_factory.get_map_file_loader() {
         .Ok(map_file_loader) => {
             app.map_file_index = map_file_loader.map_file_index
         },
         .Err(_) => {
-            app.fail_phased_loading()
-            return
+            return false
         },
     }
     app.is_new_texture_anim = info.game == rs.cache.GameType.Runescape && info.revision >= 681
@@ -232,9 +292,12 @@ pub fn App.run_phased_loading(mut app: game.App, move info: rs.cache.CacheInfo) 
         .Err(_) => app.set_world_map_state(rs.map.WorldMapState.empty()),
     }
     game.world_map.WorldMapController.init_archive_renderer(mut app)
+    true
+}
 
-    // Phase 9: interface.
-    app.show_loading_phase(90, "Preparing interface...")
+/// Phase 9: interface.
+priv fn App.load_phase_interface(mut app: game.App, info: rs.cache.CacheInfo) needs { host.Audio, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Http, host.Images, host.Jobs, host.Log, host.Net, host.Random, host.Storage, gl.Gl, host.Timer } {
+    let graphics_defaults = app.phased_loading.graphics_defaults.clone()
     app.widget_manager = widgets.WidgetManager.with_loader(widgets.WidgetLoader.new_with_cache(app.cache_system))
     app.widget_manager.hooks = widgets.WidgetScriptHooks {
         cache_on_load: true,
@@ -277,9 +340,10 @@ pub fn App.run_phased_loading(mut app: game.App, move info: rs.cache.CacheInfo) 
     }
     app.flush_all_hitsplats()
     app.init_cache_dependent()
+}
 
-    // Phase 10: overlays (hitsplat/health bar sprites and fonts).
-    app.show_loading_phase(95, "Loading overlays...")
+/// Phase 10: overlays (hitsplat/health bar sprites and fonts).
+priv fn App.load_phase_overlays(mut app: game.App) needs { host.Audio, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Http, host.Images, host.Jobs, host.Log, host.Net, host.Random, host.Storage, gl.Gl, host.Timer } {
     match move app.renderer {
         .Some(renderer) => {
             app.renderer = .None
@@ -294,8 +358,6 @@ pub fn App.run_phased_loading(mut app: game.App, move info: rs.cache.CacheInfo) 
         },
         .None => { app.renderer = .None },
     }
-
-    app.finish_phased_loading()
 }
 
 pub fn App.finish_phased_loading(mut app: game.App) needs { host.Audio, host.Cache, host.Clock, host.Dom, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
@@ -306,6 +368,7 @@ pub fn App.finish_phased_loading(mut app: game.App) needs { host.Audio, host.Cac
 }
 
 pub fn App.fail_phased_loading(mut app: game.App) needs { host.Audio, host.Cache, host.Clock, host.Dom, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    app.phased_loading.info = .None
     app.login_state.loading_percent = 100
     app.login_state.loading_text = ""
     app.login_state.login_index = game.login.LoginIndex.Welcome
@@ -659,8 +722,9 @@ pub fn App.drop_player_base_deps(mut app: game.App) {
     }
 }
 
-/// Phase 7: variables. Returns false when a var definition loader fails.
-pub fn App.load_phase_vars(mut app: game.App, info: rs.cache.CacheInfo) -> bool needs { host.Cache, host.Clock, host.Log, host.Storage } {
+/// Phase 7, first half: reset the variable state and prime the varbit
+/// definitions. Returns false when the varbit loader fails.
+priv fn App.load_phase_varbits(mut app: game.App) -> bool needs { host.Cache, host.Clock, host.Log, host.Storage } {
     app.inventory.clear()
     app.inventory_seeded_from_server = false
     app.apply_npc_name_overrides()
@@ -686,6 +750,12 @@ pub fn App.load_phase_vars(mut app: game.App, info: rs.cache.CacheInfo) -> bool 
         },
         .Err(_) => return false,
     }
+    true
+}
+
+/// Phase 7, second half: varc metadata, persisted values and the defaults
+/// read from them. Returns false when the varc loader fails.
+pub fn App.load_phase_vars(mut app: game.App, info: rs.cache.CacheInfo) -> bool needs { host.Cache, host.Clock, host.Log, host.Storage } {
     match try app.loader_factory.get_varc_int_type_loader() {
         .Ok(loader) => {
             let types: Vec<rs.config.vartype.VarcIntType> = []

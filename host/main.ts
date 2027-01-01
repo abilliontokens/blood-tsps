@@ -75,6 +75,21 @@ function sendBytes(ex: MainExports, data: Uint8Array, call: (ptr: number, len: n
     }
 }
 
+/** Main wasm heap grown once at start: login allocates about 450 MB, and the
+ * Blood allocator otherwise grows a few pages at a time, where every grow
+ * makes V8 re-account the memory and collect garbage (seconds in total). */
+const MAIN_HEAP_BYTES = 448 * 1024 * 1024;
+
+function reserveHeap(memory: WebAssembly.Memory, bytes: number): void {
+    const pages = Math.ceil(bytes / 65536) - memory.buffer.byteLength / 65536;
+    if (pages <= 0) return;
+    try {
+        memory.grow(pages);
+    } catch {
+        // Too little address space: the allocator grows on demand instead.
+    }
+}
+
 function modifierBits(event: MouseEvent | KeyboardEvent | WheelEvent): number {
     return (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
 }
@@ -281,6 +296,7 @@ async function boot(): Promise<void> {
     const { instance } = await WebAssembly.instantiate(wasmBytes, { env: importMap });
     ex = instance.exports as unknown as MainExports;
     ex.__wasm_call_ctors?.();
+    reserveHeap(ex.memory, MAIN_HEAP_BYTES);
 
     const assets = await assetsPromise;
     const config = encoder.encode(buildConfigJson(cacheHost.info));

@@ -95,6 +95,8 @@ export class WorkerPool {
     private nextInternalJob = -1;
     /** An INIT_CACHE broadcast has been posted at least once. */
     private hasInit = false;
+    /** Cache chunks and group arrivals not yet posted to the workers. */
+    private unsent: { delta: CacheDelta; ready: [number, number][] } | undefined;
 
     constructor(private readonly opts: WorkerPoolOptions) {}
 
@@ -271,10 +273,26 @@ export class WorkerPool {
         for (const rec of this.recs) this.pushCache(rec.worker, snapshot, readyIndex, readyArchive);
     }
 
-    /** Sends only the chunks that landed since the last push to every live worker. */
-    pushCacheDeltaAll(delta: CacheDelta, readyIndex?: number, readyArchive?: number): void {
+    /** Sends only the chunks that landed since the last push to every live
+     * worker. Groups that land together (a range response holds many) share
+     * one message per worker: posting one each cost 0.4 s at boot. */
+    pushCacheDeltaAll(delta: CacheDelta, readyIndex: number, readyArchive: number): void {
+        if (!this.unsent) {
+            this.unsent = { delta: { chunks: [], presenceBits: delta.presenceBits }, ready: [] };
+            queueMicrotask(() => this.flushCacheDelta());
+        }
+        this.unsent.delta.chunks.push(...delta.chunks);
+        this.unsent.delta.presenceBits = delta.presenceBits;
+        this.unsent.ready.push([readyIndex, readyArchive]);
+    }
+
+    /** Runs before any job is posted, so chunks always reach a worker first. */
+    private flushCacheDelta(): void {
+        const unsent = this.unsent;
+        if (!unsent) return;
+        this.unsent = undefined;
         for (const rec of this.recs) {
-            rec.worker.postMessage({ type: "cache-delta", delta, readyIndex, readyArchive });
+            rec.worker.postMessage({ type: "cache-delta", delta: unsent.delta, ready: unsent.ready });
         }
     }
 
@@ -286,6 +304,7 @@ export class WorkerPool {
     }
 
     private sendToWorker(rec: WorkerRec, job: number, kind: number, payload: Uint8Array): void {
+        this.flushCacheDelta();
         const copy = payload.buffer.slice(
             payload.byteOffset,
             payload.byteOffset + payload.byteLength,

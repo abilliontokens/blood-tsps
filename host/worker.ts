@@ -157,6 +157,7 @@ scope.onmessage = (event: MessageEvent) => {
         delta?: CacheDelta;
         readyIndex?: number;
         readyArchive?: number;
+        ready?: [number, number][];
         job?: number;
         kind?: number;
         payload?: ArrayBuffer;
@@ -182,9 +183,7 @@ scope.onmessage = (event: MessageEvent) => {
                 const incoming = new Uint8Array(data.delta.presenceBits);
                 if (incoming.byteLength === bits.byteLength) bits.set(incoming);
             }
-            if (typeof data.readyIndex === "number" && typeof data.readyArchive === "number") {
-                groupArrived(data.readyIndex, data.readyArchive);
-            }
+            for (const [index, archive] of data.ready ?? []) groupArrived(index, archive);
         }
         return;
     }

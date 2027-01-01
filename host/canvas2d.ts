@@ -24,6 +24,9 @@ interface CanvasEntry {
 
 export function canvasImports(env: WasmEnv & CanvasEnv) {
     const entries: (CanvasEntry | null)[] = [null];
+    // Glyph canvases by font image hash, then character and colour.
+    const glyphs = new Map<number, Map<number, number>>();
+    const glyphKey = (ch: number, rgb: number): number => (ch & 0xff) * 0x1000000 + (rgb & 0xffffff);
     let warnedUpload = false;
     const entry = (id: number): CanvasEntry => {
         const found = entries[id];
@@ -182,6 +185,13 @@ export function canvasImports(env: WasmEnv & CanvasEnv) {
             const clamped = new Uint8ClampedArray(Math.max(0, w) * Math.max(0, h) * 4);
             clamped.set(rgba.subarray(0, clamped.length));
             ctx(id).putImageData(new ImageData(clamped, Math.max(0, w), Math.max(0, h)), dx, dy);
+        },
+        canvas_cached_glyph: (font: number, ch: number, rgb: number): number =>
+            glyphs.get(font >>> 0)?.get(glyphKey(ch, rgb)) ?? 0,
+        canvas_cache_glyph: (font: number, ch: number, rgb: number, canvas: number) => {
+            let byGlyph = glyphs.get(font >>> 0);
+            if (!byGlyph) glyphs.set(font >>> 0, (byGlyph = new Map()));
+            byGlyph.set(glyphKey(ch, rgb), canvas >>> 0);
         },
         canvas_upload_texture: (canvasId: number, textureId: number) => {
             if (env.uploadTexture) {
