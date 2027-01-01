@@ -26,12 +26,15 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
     // port toggles caps around every pass) never reach GL. Every cap change
     // funnels through these imports, so the sets stay truthful; a fresh
     // context starts with every capability disabled, as GL specifies.
-    const enabledCaps = new Map<number, Set<number>>([[0, new Set<number>()]]);
+    // Context ids are canvas2d ids (small sequential ints), so per-context
+    // state lives in arrays indexed by id: these lookups run on every
+    // enable/disable/bind call, hundreds per frame.
+    const enabledCaps: Array<Set<number>> = [new Set<number>()];
     const capsFor = (id: number): Set<number> => {
-        let s = enabledCaps.get(id);
+        let s = enabledCaps[id];
         if (!s) {
             s = new Set<number>();
-            enabledCaps.set(id, s);
+            enabledCaps[id] = s;
         }
         return s;
     };
@@ -39,23 +42,29 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
     // rebind of what is already bound never reaches GL. The ARRAY_BUFFER
     // binding is context-global; the ELEMENT_ARRAY_BUFFER binding is
     // per-vertex-array state, so a VAO switch invalidates that entry.
-    const boundBuffers = new Map<number, Map<number, number>>();
+    const boundBuffers: Array<Map<number, number>> = [];
     const buffersFor = (id: number): Map<number, number> => {
-        let m = boundBuffers.get(id);
+        let m = boundBuffers[id];
         if (!m) {
             m = new Map<number, number>();
-            boundBuffers.set(id, m);
+            boundBuffers[id] = m;
         }
         return m;
     };
 
     // Views over wasm memory are created per call: memory can grow between calls.
-    const u8v = (ptr: number, len: number) => new Uint8Array(env.memory(), ptr, len);
-    const i16v = (ptr: number, len: number) => new Int16Array(env.memory(), ptr, len);
-    const u16v = (ptr: number, len: number) => new Uint16Array(env.memory(), ptr, len);
-    const i32v = (ptr: number, len: number) => new Int32Array(env.memory(), ptr, len);
-    const u32v = (ptr: number, len: number) => new Uint32Array(env.memory(), ptr, len);
-    const f32v = (ptr: number, len: number) => new Float32Array(env.memory(), ptr, len);
+    // The buffer is cached and refreshed when growth detaches it (byteLength 0).
+    let memCache: ArrayBuffer | null = null;
+    const mem = (): ArrayBuffer => {
+        if (!memCache || memCache.byteLength === 0) memCache = env.memory();
+        return memCache;
+    };
+    const u8v = (ptr: number, len: number) => new Uint8Array(mem(), ptr, len);
+    const i16v = (ptr: number, len: number) => new Int16Array(mem(), ptr, len);
+    const u16v = (ptr: number, len: number) => new Uint16Array(mem(), ptr, len);
+    const i32v = (ptr: number, len: number) => new Int32Array(mem(), ptr, len);
+    const u32v = (ptr: number, len: number) => new Uint32Array(mem(), ptr, len);
+    const f32v = (ptr: number, len: number) => new Float32Array(mem(), ptr, len);
     const dec = new TextDecoder();
     const enc = new TextEncoder();
     const str = (ptr: number, len: number) => dec.decode(u8v(ptr, len));
@@ -66,22 +75,31 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
     };
     const paramNum = (v: unknown): number => (typeof v === "boolean" ? (v ? 1 : 0) : typeof v === "number" ? v | 0 : 0);
 
-    const programs = new Map<number, WebGLProgram>();
-    const shaders = new Map<number, WebGLShader>();
-    const buffers = new Map<number, WebGLBuffer>();
-    const vertexArrays = new Map<number, WebGLVertexArrayObject>();
-    const textures = new Map<number, WebGLTexture>();
-    const framebuffers = new Map<number, WebGLFramebuffer>();
-    const renderbuffers = new Map<number, WebGLRenderbuffer>();
-    const queries = new Map<number, WebGLQuery>();
+    // GL object tables keyed by Blood id. Ids come from one sequential
+    // counter, so plain arrays indexed by id beat Map hashing on the hot
+    // bind/uniform paths; the Map-shaped surface keeps call sites unchanged.
+    class IdTable<T> {
+        private items: Array<T | undefined> = [];
+        get(id: number): T | undefined { return this.items[id]; }
+        set(id: number, value: T): void { this.items[id] = value; }
+        delete(id: number): void { this.items[id] = undefined; }
+    }
+    const programs = new IdTable<WebGLProgram>();
+    const shaders = new IdTable<WebGLShader>();
+    const buffers = new IdTable<WebGLBuffer>();
+    const vertexArrays = new IdTable<WebGLVertexArrayObject>();
+    const textures = new IdTable<WebGLTexture>();
+    const framebuffers = new IdTable<WebGLFramebuffer>();
+    const renderbuffers = new IdTable<WebGLRenderbuffer>();
+    const queries = new IdTable<WebGLQuery>();
     let nextId = 1;
-    const addId = <T,>(table: Map<number, T>, obj: T | null) => {
+    const addId = <T,>(table: IdTable<T>, obj: T | null) => {
         if (!obj) return 0;
         const id = nextId++;
         table.set(id, obj);
         return id;
     };
-    const locations = new Map<number, WebGLUniformLocation>();
+    const locations = new IdTable<WebGLUniformLocation>();
     const locationByKey = new Map<string, number>();
     const uniformLocation = (program: WebGLProgram | null, programId: number, name: string) => {
         const key = programId + ":" + name;
@@ -135,7 +153,7 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
         if (!Ctor || Ctor === Uint8Array) return u8v(ptr, byteLen);
         const count = Math.floor(byteLen / Ctor.BYTES_PER_ELEMENT);
         try {
-            return new Ctor(env.memory(), ptr, count);
+            return new Ctor(mem(), ptr, count);
         } catch {
             const buf = new ArrayBuffer(count * Ctor.BYTES_PER_ELEMENT);
             new Uint8Array(buf).set(u8v(ptr, count * Ctor.BYTES_PER_ELEMENT));
@@ -153,10 +171,16 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
         if (!source) throw new Error("gl: no image source for id " + id);
         return source;
     };
+    // Memoized per context: the multi-draw calls run per draw batch and the
+    // context only changes on use_context.
+    let multiExtCtx = -1;
+    let multiExtVal: Record<string, ((...args: unknown[]) => void) | undefined> | null = null;
     const multiExt = () => {
-        const key = ctx + ":multi";
-        if (!extCache.has(key)) extCache.set(key, gl.getExtension("WEBGL_multi_draw"));
-        return extCache.get(key) as Record<string, ((...args: unknown[]) => void) | undefined> | null;
+        if (multiExtCtx !== ctx) {
+            multiExtCtx = ctx;
+            multiExtVal = gl.getExtension("WEBGL_multi_draw") as Record<string, ((...args: unknown[]) => void) | undefined> | null;
+        }
+        return multiExtVal;
     };
     const multiDrawArrays = (mode: number, firsts: Int32Array, firstOff: number, counts: Int32Array, countOff: number, instances: Int32Array, instOff: number, drawCount: number) => {
         const e = multiExt();
