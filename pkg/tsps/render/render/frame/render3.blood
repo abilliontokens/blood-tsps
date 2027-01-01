@@ -6,6 +6,9 @@
 namespace render.render.frame
 
 /// One NPC deferred to the dynamic draw: where it stands and its pose.
+/// The pose is named only by its geometry-cache key: identical poses
+/// share one cache entry, and the draw uploads slices straight from it
+/// instead of every entry owning a cloned copy of the buffers.
 pub struct DynamicNpcDrawEntry {
     pub map_id: i32
     pub npc_index: i32
@@ -16,7 +19,7 @@ pub struct DynamicNpcDrawEntry {
     pub overlay_frame_id: i32
     pub data_offset: i32
     pub frame_id: i32
-    pub geometry: render.npc.DynamicNpcFrameGeometry
+    pub geometry_key: str
 }
 
 /// An actor-data offset by texture index, -1 when the square has none there.
@@ -130,14 +133,10 @@ pub fn npc_pass_group_we_rows(app: game.App, rows: [i32], ids: [i32]) -> Vec<(js
     groups
 }
 
-/// Whether a built pose has any GPU graphics at all.
-pub fn npc_pass_has_graphics(geometry: render.npc.DynamicNpcFrameGeometry) -> bool {
-    (!geometry.opaque_vertices.is_empty() && !geometry.opaque_indices.is_empty()) || (!geometry.alpha_vertices.is_empty() && !geometry.alpha_indices.is_empty())
-}
-
-/// The frame geometry for a dynamic pose (the original's
-/// `loader?.getFrameGeometry(...) ?? (faceProfile ? loader?.getBaseGeometry(...) : undefined)`).
-pub fn npc_pass_dynamic_geometry(mut r: render.WebGLOsrsRenderer, npc_type_id: i32, seq_id: i32, frame_id: i32, overlay_seq_id: i32, overlay_frame_id: i32, face_profile: Option<i32>, vars: rs.config.vartype.VarManager) -> Option<render.npc.DynamicNpcFrameGeometry> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+/// The pose info for a dynamic pose (the original's
+/// `loader?.getFrameGeometry(...) ?? (faceProfile ? loader?.getBaseGeometry(...) : undefined)`),
+/// without cloning the pose out of the cache.
+pub fn npc_pass_dynamic_info(mut r: render.WebGLOsrsRenderer, npc_type_id: i32, seq_id: i32, frame_id: i32, overlay_seq_id: i32, overlay_frame_id: i32, face_profile: Option<i32>, vars: rs.config.vartype.VarManager) -> Option<render.npc.FrameGeometryInfo> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
     let loader = match move r.dynamic_npc_anim_loader {
         .Some(found) => found,
         .None => {
@@ -154,7 +153,7 @@ pub fn npc_pass_dynamic_geometry(mut r: render.WebGLOsrsRenderer, npc_type_id: i
         interpolation: .None,
         face_profile: face_profile
     }
-    let geometry = match try loader.get_frame_geometry(request, vars) {
+    let geometry = match try loader.get_frame_geometry_info(request, vars) {
         .Ok(found) => found,
         .Err(error) => {
             r.dynamic_npc_anim_loader = .Some(loader)
@@ -174,7 +173,7 @@ pub fn npc_pass_dynamic_geometry(mut r: render.WebGLOsrsRenderer, npc_type_id: i
                             return .None
                         },
                     }
-                    let base_geometry = match try loader.get_base_geometry(npc_type_id, .Some(profile), vars) {
+                    let base_geometry = match try loader.get_base_geometry_info(npc_type_id, .Some(profile), vars) {
                         .Ok(found_base) => found_base,
                         .Err(error) => {
                             r.dynamic_npc_anim_loader = .Some(loader)
@@ -187,6 +186,56 @@ pub fn npc_pass_dynamic_geometry(mut r: render.WebGLOsrsRenderer, npc_type_id: i
                 .None => .None
             }
         }
+    }
+}
+
+pub fn render.WebGLOsrsRenderer.set_drawing_poses(mut r: render.WebGLOsrsRenderer, active: bool) {
+    match move r.dynamic_npc_anim_loader {
+        .Some(loader) => {
+            loader.set_drawing_poses(active)
+            r.dynamic_npc_anim_loader = .Some(move loader)
+        }
+        .None => { r.dynamic_npc_anim_loader = .None }
+    }
+}
+
+/// Uploads the cached pose named by `key`, taking the loader out of the
+/// renderer for the call (the loader borrows the cache view while the
+/// renderer uploads from it). 0 when there is no loader or no cached pose.
+pub fn npc_pass_upload_cached(mut r: render.WebGLOsrsRenderer, key: str, transparent: bool) -> i32 needs { gl.Gl } {
+    // Take the loader out with replace (not a partial move), so the
+    // renderer itself stays usable while the loader lends its cache view.
+    let taken: Option<render.npc.DynamicNpcAnimLoader> = std.mem.replace(mut r.dynamic_npc_anim_loader, .None)
+    match move taken {
+        .Some(loader) => {
+            let loader = loader
+            let count: i32 = loader.upload_cached_geometry(mut r, key, transparent)
+            let old: Option<render.npc.DynamicNpcAnimLoader> = std.mem.replace(mut r.dynamic_npc_anim_loader, .Some(loader))
+            match move old {
+                .Some(previous) => {
+                    render.npc.DynamicNpcAnimLoader.release(move previous)
+                }
+                .None => {}
+            }
+            count
+        }
+        .None => 0,
+    }
+}
+
+/// The cached pose named by `key` as an owned copy, for the priority pass
+/// (which re-sorts its faces). The only remaining clone-out of the cache.
+pub fn npc_pass_cached_geometry_cloned(mut r: render.WebGLOsrsRenderer, key: str) -> Option<render.npc.DynamicNpcFrameGeometry> {
+    match move r.dynamic_npc_anim_loader {
+        .Some(loader) => {
+            let geometry: Option<render.npc.DynamicNpcFrameGeometry> = loader.get_cached_geometry(key)
+            r.dynamic_npc_anim_loader = .Some(loader)
+            geometry
+        }
+        .None => {
+            r.dynamic_npc_anim_loader = .None
+            .None
+        },
     }
 }
 
@@ -225,17 +274,17 @@ pub fn collect_unbatched_npcs(mut r: render.WebGLOsrsRenderer, mut app: game.App
                     for k in at..run_end {
                         let entry = entries[k].clone()
                         match r.resolve_unbatched_npc_geometry(mut app, entry.ecs_id, .Some(lent.view())) {
-                            .Some(geometry) => out.push(DynamicNpcDrawEntry {
+                            .Some(info) => out.push(DynamicNpcDrawEntry {
                                 map_id,
                                 npc_index: 0,
                                 ecs_id: entry.ecs_id,
-                                npc_type_id: geometry.npc_type_id,
-                                seq_id: geometry.seq_id,
-                                overlay_seq_id: geometry.overlay_seq_id ?? -1,
-                                overlay_frame_id: geometry.overlay_frame_id ?? -1,
+                                npc_type_id: info.npc_type_id,
+                                seq_id: info.seq_id,
+                                overlay_seq_id: info.overlay_seq_id ?? -1,
+                                overlay_frame_id: info.overlay_frame_id ?? -1,
                                 data_offset: entry.data_offset,
-                                frame_id: geometry.frame_id,
-                                geometry
+                                frame_id: info.frame_id,
+                                geometry_key: info.key.clone()
                             }),
                             .None => {}
                         }
@@ -350,10 +399,10 @@ fn draw_square_npc_alpha(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut
                         let face_profile: Option<i32> = render.npc.resolve_live_npc_face_profile(r.dynamic_npc_anim_loader, r, map, id)
                         let pushed_dynamic: bool = false
                         if dynamic_meta || face_profile.is_some() {
-                            match try npc_pass_dynamic_geometry(mut r, npc_type_id, render_seq_id, frame_id, overlay_seq_id, overlay_frame_id, face_profile, app.var_manager) {
-                                .Ok(geometry) => match geometry {
-                                .Some(found_geometry) => {
-                                    if npc_pass_has_graphics(found_geometry.clone()) {
+                            match try npc_pass_dynamic_info(mut r, npc_type_id, render_seq_id, frame_id, overlay_seq_id, overlay_frame_id, face_profile, app.var_manager) {
+                                .Ok(info) => match info {
+                                .Some(found_info) => {
+                                    if found_info.has_graphics {
                                         npc_pass_set_slot(mut dc, mut ranges, j, render.NULL_DRAW_RANGE)
                                         dynamic_npcs.push(DynamicNpcDrawEntry {
                                             map_id: map_id,
@@ -365,7 +414,7 @@ fn draw_square_npc_alpha(mut r: render.WebGLOsrsRenderer, mut app: game.App, mut
                                             overlay_frame_id,
                                             data_offset,
                                             frame_id,
-                                            geometry: found_geometry
+                                            geometry_key: found_info.key.clone()
                                         })
                                         pushed_dynamic = true
                                     }
@@ -501,26 +550,26 @@ pub fn render.WebGLOsrsRenderer.render_transparent_npc_pass(mut r: render.WebGLO
             }
             .None => {}
         }
-        let index_count: i32 = r.upload_dynamic_npc_geometry(move dyn.geometry, true)
+        let index_count: i32 = npc_pass_upload_cached(mut r, dyn.geometry_key.clone(), true)
         if index_count > 0 {
-            match move r.dynamic_npc_draw_call.clone() {
+            match move std.mem.replace(mut r.dynamic_npc_draw_call, .None) {
                 .Some(dyn_draw_call) => { let dyn_draw_call = dyn_draw_call
                     npc_pass_texture(mut dyn_draw_call, mut r, "u_npcDataTexture", npc_texture.clone())
                     let npc_data_offset: i32 = dyn.data_offset + dyn.npc_index
                     dyn_draw_call.uniform("u_npcDataOffset", .I(npc_data_offset))
-                    let map_pos: Vec<f32> = []
-                    map_pos.push(dyn_map_pos_x)
-                    map_pos.push(dyn_map_pos_y)
-                    dyn_draw_call.uniform_matrix("u_mapPos", map_pos)
+                    let map_pos: [f32; 2] = [dyn_map_pos_x, dyn_map_pos_y]
+                    dyn_draw_call.uniform_matrix_slice("u_mapPos", map_pos[0u64..2u64])
                     dyn_draw_call.uniform("u_timeLoaded", .F(dyn_time_loaded))
                     let dyn_wv_id: i32 = app.npc_ecs.get_world_view_id(dyn.ecs_id)
                     if dyn_wv_id >= 0 {
                         let dyn_deck_h: i32 = r.get_world_entity_deck_height(0, 0)
                         dyn_draw_call.uniform("u_modelYOffset", .F(r.get_npc_model_y_offset(dyn_deck_h).to_f32()))
-                        dyn_draw_call.uniform_matrix("u_worldEntityTransform", mat4_to_vec(content.npc_move(app, dyn.ecs_id)))
+                        let transform = content.npc_move(app, dyn.ecs_id)
+                        dyn_draw_call.uniform_matrix_slice("u_worldEntityTransform", transform.m[0u64..16u64])
                     } else {
                         dyn_draw_call.uniform("u_modelYOffset", .F(r.get_npc_model_y_offset(0).to_f32()))
-                        dyn_draw_call.uniform_matrix("u_worldEntityTransform", render.identity_mat4())
+                        let transform = js.Mat4.identity()
+                        dyn_draw_call.uniform_matrix_slice("u_worldEntityTransform", transform.m[0u64..16u64])
                     }
                     npc_pass_texture(mut dyn_draw_call, mut r, "u_heightMap", dyn_height_texture.clone())
                     dyn_draw_call.uniform("u_sceneBorderSize", .I(dyn_border_size))
@@ -549,6 +598,7 @@ pub fn render.WebGLOsrsRenderer.render_transparent_npc_pass(mut r: render.WebGLO
                     std.mem.swap(mut ranges, mut r.dynamic_npc_single_draw_ranges)
                     r.draw_npc(mut app, mut dyn_draw_call, dyn_va, dyn_has_va, ranges.view_of())
                     std.mem.swap(mut ranges, mut r.dynamic_npc_single_draw_ranges)
+                    r.dynamic_npc_draw_call = .Some(move dyn_draw_call)
                 }
                 .None => {}
             }

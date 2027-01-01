@@ -28,6 +28,25 @@ pub struct DynamicNpcFrameGeometry {
     pub snow_contact: Option<NpcGroundContact>,
 }
 
+/// The scalars a draw entry needs from a built pose, without owning its
+/// buffers: the cache key names the geometry in the loader's cache, and
+/// `has_graphics` is the baked-batch fallback test. Resolving a pose to
+/// this instead of cloning `DynamicNpcFrameGeometry` out of the cache per
+/// NPC per pass was the opaque-pass cost.
+pub struct FrameGeometryInfo {
+    pub key: str,
+    pub npc_type_id: i32,
+    pub seq_id: i32,
+    pub frame_id: i32,
+    pub overlay_seq_id: Option<i32>,
+    pub overlay_frame_id: Option<i32>,
+    pub has_graphics: bool,
+}
+
+priv fn geometry_slices_have_graphics(opaque_vertices: [u8], opaque_indices: [i32], alpha_vertices: [u8], alpha_indices: [i32]) -> bool {
+    (!opaque_vertices.is_empty() && !opaque_indices.is_empty()) || (!alpha_vertices.is_empty() && !alpha_indices.is_empty())
+}
+
 /// `Parameters<getFrameGeometry>`: one pose request. `overlay_seq_id` -1
 /// means no overlay; `face_profile` is the HD scoped profile (HD dropped,
 /// so callers pass `None` and the appearance key uses -1).
@@ -171,6 +190,7 @@ pub struct DynamicNpcAnimLoader {
     priv resolved_types: std.Map<i32, ResolvedTypeEntry>,
     priv geom_cache: std.OrderedMap<str, DynamicNpcFrameGeometry>,
     priv geom_cache_bytes: i32 = 0,
+    priv drawing_poses: bool = false,
     priv geometry_types: std.Map<str, i32>,
     priv geometry_type_cache: std.Map<i32, i32>,
     priv next_geometry_type_id: i32 = 0,
@@ -451,6 +471,48 @@ pub fn DynamicNpcAnimLoader.get_frame_geometry(mut l: DynamicNpcAnimLoader, requ
         if request.overlay_seq_id >= 0 { .Some(request.overlay_seq_id) } else { .None },
         if request.overlay_seq_id >= 0 { .Some(resolved.normalized_overlay_frame) } else { .None },
     ))
+}
+
+/// The `FrameGeometryInfo` for one pose request: a cache hit reads the
+/// scalars and the graphics test off the cached view (no buffer clone);
+/// a miss builds through `get_frame_geometry` (the only clone, on the
+/// build) and reports the same scalars.
+pub fn DynamicNpcAnimLoader.get_frame_geometry_info(mut l: DynamicNpcAnimLoader, request: NpcFrameRequest, vars: rs.config.vartype.VarManager) -> Option<FrameGeometryInfo> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    let resolved: ResolvedFrame = match resolve_frame_request(mut l, request.clone(), vars)? {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let hit: Option<FrameGeometryInfo> = match l.geom_cache.get_view(resolved.key.clone()) {
+        .Some(g) => .Some(FrameGeometryInfo {
+            key: g.key.clone(),
+            npc_type_id: resolved.resolved_npc_type_id,
+            seq_id: request.seq_id,
+            frame_id: resolved.normalized_frame,
+            overlay_seq_id: if request.overlay_seq_id >= 0 { .Some(request.overlay_seq_id) } else { .None },
+            overlay_frame_id: if request.overlay_seq_id >= 0 { .Some(resolved.normalized_overlay_frame) } else { .None },
+            has_graphics: geometry_slices_have_graphics(g.opaque_vertices.view_of(), g.opaque_indices.view_of(), g.alpha_vertices.view_of(), g.alpha_indices.view_of()),
+        }),
+        .None => .None,
+    }
+    match hit {
+        .Some(info) => {
+            promote_geometry_entry(mut l, resolved.key.clone())
+            return .Some(info)
+        }
+        .None => {}
+    }
+    match l.get_frame_geometry(request, vars)? {
+        .Some(built) => .Some(FrameGeometryInfo {
+            key: built.key.clone(),
+            npc_type_id: built.npc_type_id,
+            seq_id: built.seq_id,
+            frame_id: built.frame_id,
+            overlay_seq_id: built.overlay_seq_id,
+            overlay_frame_id: built.overlay_frame_id,
+            has_graphics: geometry_slices_have_graphics(built.opaque_vertices.view_of(), built.opaque_indices.view_of(), built.alpha_vertices.view_of(), built.alpha_indices.view_of()),
+        }),
+        .None => .None,
+    }
 }
 
 /// The same normalized pose identity used by the CPU cache, without
@@ -750,6 +812,78 @@ pub fn DynamicNpcAnimLoader.get_base_geometry(mut l: DynamicNpcAnimLoader, npc_t
         .None => return .None,
     }
     .Some(l.cache_model_geometry(key, resolved_npc_type.id, -1, 0, model, face_profile, .None, .None))
+}
+
+/// The `FrameGeometryInfo` for a type's base pose: a cache hit reads the
+/// cached view; a miss builds through `get_base_geometry`. The key is
+/// formed from the resolved type id alone (the cached id -> geometry
+/// mapping), so a hit pays no definition clone.
+pub fn DynamicNpcAnimLoader.get_base_geometry_info(mut l: DynamicNpcAnimLoader, npc_type_id: i32, face_profile: Option<i32>, vars: rs.config.vartype.VarManager) -> Option<FrameGeometryInfo> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    l.get_context_key()
+    if !l.is_ready() { return .None }
+    let resolved_id: i32 = match l.resolve_npc_type_id(npc_type_id, vars)? {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    let key: str = "${l.geometry_key_for_type_id(resolved_id, face_profile)?}:base${geometry_options_key(l.preserve_vanilla_normals, l.collect_snow_contact)}"
+    let hit: Option<FrameGeometryInfo> = match l.geom_cache.get_view(key.clone()) {
+        .Some(g) => .Some(FrameGeometryInfo {
+            key: g.key.clone(),
+            npc_type_id: resolved_id,
+            seq_id: -1,
+            frame_id: 0,
+            overlay_seq_id: .None,
+            overlay_frame_id: .None,
+            has_graphics: geometry_slices_have_graphics(g.opaque_vertices.view_of(), g.opaque_indices.view_of(), g.alpha_vertices.view_of(), g.alpha_indices.view_of()),
+        }),
+        .None => .None,
+    }
+    match hit {
+        .Some(info) => {
+            promote_geometry_entry(mut l, key.clone())
+            return .Some(info)
+        }
+        .None => {}
+    }
+    match l.get_base_geometry(npc_type_id, face_profile, vars)? {
+        .Some(built) => .Some(FrameGeometryInfo {
+            key: built.key.clone(),
+            npc_type_id: built.npc_type_id,
+            seq_id: built.seq_id,
+            frame_id: built.frame_id,
+            overlay_seq_id: built.overlay_seq_id,
+            overlay_frame_id: built.overlay_frame_id,
+            has_graphics: geometry_slices_have_graphics(built.opaque_vertices.view_of(), built.opaque_indices.view_of(), built.alpha_vertices.view_of(), built.alpha_indices.view_of()),
+        }),
+        .None => .None,
+    }
+}
+
+/// Uploads the cached pose named by `key` (one half of it) into the
+/// renderer's shared dynamic buffers, reading the buffer slices straight
+/// out of the cache view: no geometry clone leaves the loader. Returns
+/// the index count, 0 for an empty half. Collection already promoted the
+/// pose, so uploading in draw order must not reorder the LRU a second time.
+pub fn DynamicNpcAnimLoader.upload_cached_geometry(l: DynamicNpcAnimLoader, mut r: render.WebGLOsrsRenderer, key: str, transparent: bool) -> i32 needs { gl.Gl } {
+    match l.geom_cache.get_view(key) {
+        .Some(g) => {
+            let cached_key: str = g.key
+            if transparent {
+                r.upload_dynamic_geometry_slices(cached_key, true, g.alpha_vertices.view_of(), g.alpha_indices.view_of())
+            } else {
+                r.upload_dynamic_geometry_slices(cached_key, false, g.opaque_vertices.view_of(), g.opaque_indices.view_of())
+            }
+        }
+        .None => 0,
+    }
+}
+
+/// Commands hold keys until their pass finishes. A crowded square can
+/// exceed the LRU budget in a single pass; never evict queued draws.
+/// Restore the normal limit before the next pass, including on failure.
+pub fn DynamicNpcAnimLoader.set_drawing_poses(mut l: DynamicNpcAnimLoader, active: bool) {
+    l.drawing_poses = active
+    if !active { evict_geometry_entries_if_needed(mut l) }
 }
 
 priv fn DynamicNpcAnimLoader.cache_model_geometry(mut l: DynamicNpcAnimLoader, key: str, npc_type_id: i32, seq_id: i32, frame_id: i32, model: rs.model.Model, face_profile: Option<i32>, overlay_seq_id: Option<i32>, overlay_frame_id: Option<i32>) -> DynamicNpcFrameGeometry {
@@ -1085,6 +1219,7 @@ priv fn promote_geometry_entry(mut l: DynamicNpcAnimLoader, key: str) {
 }
 
 priv fn evict_geometry_entries_if_needed(mut l: DynamicNpcAnimLoader) {
+    if l.drawing_poses { return }
     while l.geom_cache_bytes > MAX_GEOMETRY_BYTES && l.geom_cache.len() > 1u64 {
         match try l.geom_cache.key_at(0u64) {
             .Ok(oldest_key) => {
