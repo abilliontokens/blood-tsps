@@ -209,6 +209,27 @@ export function domImports(env: WasmEnv & DomEnv) {
         if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return [];
         return [w, h];
     };
+    // Each size costs a layout read, and a frame asks several times: kept until the wasm call returns.
+    const cssSizes = new Map<number, number[]>();
+    const canvasCssSize = (id: number): number[] => {
+        // Id 0 is the page's main (scene) canvas, which is never registered
+        // as a created canvas; the original reads its client box directly.
+        const canvas = env.canvasById?.(id) ?? (id === 0 ? env.canvas : undefined);
+        if (!canvas) return [0, 0];
+        const clientW = canvas.clientWidth || canvas.offsetWidth;
+        const clientH = canvas.clientHeight || canvas.offsetHeight;
+        let rectW = 0;
+        let rectH = 0;
+        try {
+            const rect = canvas.getBoundingClientRect();
+            rectW = Number.isFinite(rect.width) ? rect.width : 0;
+            rectH = Number.isFinite(rect.height) ? rect.height : 0;
+        } catch {}
+        const preferClient = !!document.documentElement?.dataset?.iosSafariForceLandscape;
+        const w = preferClient ? (clientW > 0 ? clientW : rectW) : rectW > 0 ? rectW : clientW;
+        const h = preferClient ? (clientH > 0 ? clientH : rectH) : rectH > 0 ? rectH : clientH;
+        return [w > 0 ? w : 0, h > 0 ? h : 0];
+    };
     return {
         dom_set_cursor: (kind: number) => {
             env.canvas.style.cursor = CURSORS[kind] ?? "default";
@@ -278,23 +299,13 @@ export function domImports(env: WasmEnv & DomEnv) {
             writeDoubles(env, outPtr, outLen, forcedLandscapeSize()),
         dom_ios_safari_rotated: () => (document.querySelector(".ios-safari-force-landscape-rotated") ? 1 : 0),
         dom_canvas_css_size: (id: number, outPtr: number, outLen: number) => {
-            // Id 0 is the page's main (scene) canvas, which is never registered
-            // as a created canvas; the original reads its client box directly.
-            const canvas = env.canvasById?.(id) ?? (id === 0 ? env.canvas : undefined);
-            if (!canvas) return writeDoubles(env, outPtr, outLen, [0, 0]);
-            const clientW = canvas.clientWidth || canvas.offsetWidth;
-            const clientH = canvas.clientHeight || canvas.offsetHeight;
-            let rectW = 0;
-            let rectH = 0;
-            try {
-                const rect = canvas.getBoundingClientRect();
-                rectW = Number.isFinite(rect.width) ? rect.width : 0;
-                rectH = Number.isFinite(rect.height) ? rect.height : 0;
-            } catch {}
-            const preferClient = !!document.documentElement?.dataset?.iosSafariForceLandscape;
-            const w = preferClient ? (clientW > 0 ? clientW : rectW) : rectW > 0 ? rectW : clientW;
-            const h = preferClient ? (clientH > 0 ? clientH : rectH) : rectH > 0 ? rectH : clientH;
-            return writeDoubles(env, outPtr, outLen, [w > 0 ? w : 0, h > 0 ? h : 0]);
+            let size = cssSizes.get(id);
+            if (!size) {
+                size = canvasCssSize(id);
+                if (cssSizes.size === 0) queueMicrotask(() => cssSizes.clear());
+                cssSizes.set(id, size);
+            }
+            return writeDoubles(env, outPtr, outLen, size);
         },
         dom_webgl2_supported: () => (webgl2Supported() ? 1 : 0),
         dom_pulse_haptic: (ms: number): number => {
@@ -431,14 +442,17 @@ export function domImports(env: WasmEnv & DomEnv) {
             (input as HTMLInputElement & { enterKeyHint?: string }).enterKeyHint = textMode ? "go" : "next";
         },
         css_set_var: (namePtr: number, nameLen: number, valuePtr: number, valueLen: number) => {
+            cssSizes.clear();
             document.documentElement.style.setProperty(text(env, namePtr, nameLen), text(env, valuePtr, valueLen));
         },
         css_remove_var: (namePtr: number, nameLen: number) => {
+            cssSizes.clear();
             document.documentElement.style.removeProperty(text(env, namePtr, nameLen));
         },
         css_dataset_get: (keyPtr: number, keyLen: number, outPtr: number, outLen: number) =>
             writeText(outPtr, outLen, document.documentElement.dataset[text(env, keyPtr, keyLen)] ?? ""),
         css_dataset_set: (keyPtr: number, keyLen: number, valuePtr: number, valueLen: number) => {
+            cssSizes.clear();
             document.documentElement.dataset[text(env, keyPtr, keyLen)] = text(env, valuePtr, valueLen);
         },
         css_dataset_delete: (keyPtr: number, keyLen: number) => {

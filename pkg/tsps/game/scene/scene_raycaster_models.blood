@@ -401,48 +401,33 @@ fn gfx_kind_npc() -> i32 { 1 }
 
 // --- Resolved definition types ---
 
-fn load_resolved_loc_type(mut app: game.App, id: i32) -> Option<rs.config.loctype.LocType> needs { host.Cache, host.Log, host.Clock } {
-    let loc = match try app.loc_type_loader.load_cloned(id) {
-        .Ok(l) => l,
-        .Err(_) => return .None,
-    }
-    if loc.transforms.is_some() {
-        match loc.transform_id(app.var_manager) {
-            .Some(variant_id) => {
-                match try app.loc_type_loader.load_cloned(variant_id) {
-                    .Ok(t) => return .Some(t),
-                    .Err(_) => return .None,
-                }
-            }
-            .None => return .Some(loc),
-        }
-    }
-    .Some(loc)
+fn loc_pick_of(t: rs.config.loctype.LocType) -> LocPick {
+    LocPick { id: t.id, seq_id: t.seq_id, interactive: is_loc_type_interactive(t), size_x: t.size_x, size_y: t.size_y }
 }
 
-pub fn SceneRaycaster.get_resolved_loc_type(mut rc: SceneRaycaster, mut app: game.App, loc_id: i32, use_scratch: bool) -> Option<rs.config.loctype.LocType> needs { host.Cache, host.Log, host.Clock } {
-    let id = loc_id
-    let cached = if use_scratch {
-        rc.resolved_loc_types.get_cloned(id)
-    } else {
-        rc.resolved_loc_type_cache.get_cloned(id)
+fn load_loc_pick(mut types: rs.cache.loader.FactoryLocTypeLoader, vars: rs.config.vartype.VarManager, id: i32) -> Option<LocPick> needs { host.Cache, host.Log, host.Clock } {
+    let (pick, variant_id) = match try types.read(id, { t => (loc_pick_of(t), t.transform_id(vars)) }) {
+        .Ok(read) => read,
+        .Err(_) => return .None,
     }
-    match cached {
-        .Some(t) => return .Some(t),
+    match variant_id {
+        .Some(variant_id) => match try types.read(variant_id, { t => loc_pick_of(t) }) {
+            .Ok(shown) => .Some(LocPick { id: shown.id, seq_id: shown.seq_id, interactive: shown.interactive, size_x: pick.size_x, size_y: pick.size_y }),
+            .Err(_) => .None,
+        },
+        .None => .Some(pick),
+    }
+}
+
+/// The loc type the map's `loc_id` shows now, loaded once per raycast. None while it streams.
+pub fn SceneRaycaster.loc_pick(mut rc: SceneRaycaster, mut app: game.App, loc_id: i32) -> Option<LocPick> needs { host.Cache, host.Log, host.Clock } {
+    match rc.loc_picks.get_cloned(loc_id) {
+        .Some(pick) => return .Some(pick),
         .None => {}
     }
-    let resolved = load_resolved_loc_type(mut app, id)
-    match resolved.clone() {
-        .Some(t) => {
-            if use_scratch {
-                rc.resolved_loc_types.insert(id, t)
-            } else {
-                rc.resolved_loc_type_cache.insert(id, t)
-            }
-        }
-        .None => {}
-    }
-    resolved
+    let pick = load_loc_pick(mut app.loc_type_loader, app.var_manager, loc_id)?
+    rc.loc_picks.insert(loc_id, pick)
+    .Some(pick)
 }
 
 pub fn is_loc_type_interactive(loc_type: rs.config.loctype.LocType) -> bool {
@@ -457,27 +442,41 @@ pub fn is_loc_type_interactive(loc_type: rs.config.loctype.LocType) -> bool {
     loc_type.is_interactive == 1
 }
 
-/// Load an NPC type and follow its var transforms; None mirrors the TS
-/// try/catch (definitions still streaming) and model-less missing types.
-fn load_resolved_npc_type(mut app: game.App, interact_id: i32) -> Option<rs.config.npctype.NpcType> needs { host.Cache, host.Log, host.Clock } {
-    let current = match try app.npc_type_loader.load_cloned(interact_id) {
-        .Ok(t) => t,
-        .Err(_) => return .None,
-    }
+/// What the pick reads of an NPC type before posing its model.
+@derive(Copy)
+struct NpcPick {
+    id: i32
+    idle_seq_id: i32
+    has_model: bool
+    variant_id: Option<i32>
+}
+
+/// The NPC type after its var transforms; None mirrors the TS try/catch
+/// (definitions still streaming).
+fn load_npc_pick(mut types: custom.npcs.CustomNpcTypeLoader, vars: rs.config.vartype.VarManager, interact_id: i32) -> Option<NpcPick> needs { host.Cache, host.Log, host.Clock } {
+    let id = interact_id
     let guard: i32 = 0
-    while current.transforms.is_some() && guard < 100 {
-        guard += 1
-        match current.transform_id(app.var_manager) {
+    loop () {
+        let pick = match try types.read(id, { t => NpcPick { id: t.id, idle_seq_id: t.idle_seq_id, has_model: t.has_model(), variant_id: t.transform_id(vars) } }) {
+            .Ok(read) => read,
+            .Err(_) => return .None,
+        }
+        match pick.variant_id {
             .Some(variant_id) => {
-                match try app.npc_type_loader.load_cloned(variant_id) {
-                    .Ok(t) => { current = t }
-                    .Err(_) => return .None,
-                }
+                if guard >= 100 { return .Some(pick) }
+                guard += 1
+                id = variant_id
             }
-            .None => break,
+            .None => return .Some(pick),
         }
     }
-    .Some(current)
+}
+
+fn is_fishing_spot_type(mut types: custom.npcs.CustomNpcTypeLoader, id: i32) -> bool needs { host.Cache, host.Log, host.Clock } {
+    match try types.read(id, { t => std.text.contains(std.text.lower(t.name), "fishing spot") }) {
+        .Ok(fishing) => fishing,
+        .Err(_) => false,
+    }
 }
 
 // --- NPC hits ---
@@ -502,12 +501,12 @@ pub fn SceneRaycaster.collect_npc_hits_for_map(mut rc: SceneRaycaster, mut app: 
         let interact_id = app.npc_type_loader.overrides.base_npc_type_id(app.npc_ecs.get_npc_type_id(ecs_id))
         if interact_id < 0 { continue }
         let npc_plane = app.npc_ecs.get_level(ecs_id)
-        let npc_type = match load_resolved_npc_type(mut app, interact_id) {
+        let npc_type = match load_npc_pick(mut app.npc_type_loader, app.var_manager, interact_id) {
             .Some(t) => t,
             .None => continue,
         }
         // Model-less NPC spawns must not intercept objects behind their box.
-        if !rs.config.npctype.npc_type_has_model(.Some(npc_type.clone())) { continue }
+        if !npc_type.has_model { continue }
         let height_tiles = npc_default_height(mut app, npc_type.id).to_f64() / 128.0
 
         // Coarse cull before posing the model.
@@ -520,10 +519,9 @@ pub fn SceneRaycaster.collect_npc_hits_for_map(mut rc: SceneRaycaster, mut app: 
         let reached = !coarse.is_nan() && coarse <= max_distance
         if graphics.is_none() && !reached { continue }
 
-        let is_fishing_spot = std.text.contains(std.text.lower(npc_type.name.clone()), "fishing spot")
         let t_hit: Option<f64> = .None
         if reached {
-            if is_fishing_spot {
+            if is_fishing_spot_type(mut app.npc_type_loader, npc_type.id) {
                 t_hit = intersect_fishing_spot(ray, max_distance, world_x, world_z, ground_y, height_tiles, size)
             } else {
                 let triangles: Option<FlatPoints> = match npc_pick_triangles(mut rc, mut app, maps, ecs_id, server_id) {
@@ -548,7 +546,7 @@ pub fn SceneRaycaster.collect_npc_hits_for_map(mut rc: SceneRaycaster, mut app: 
         match graphics {
             .Some(meshes) => {
         let seq_types = game.PreloadedSeqLookup.for_app(mut app, [app.npc_ecs.get_seq_id(ecs_id), npc_type.idle_seq_id])
-        let offset = npc_height_offset_values(app.npc_ecs, mut rc.seq_height_cache, mut seq_types, ecs_id, npc_type.clone())
+        let offset = npc_height_offset_with_movement(app.npc_ecs, mut rc.seq_height_cache, mut seq_types, ecs_id, npc_type.idle_seq_id, npc_type.idle_seq_id)
                 let flat = app.world_view_manager.flattened_npcs.contains(ecs_id)
                 t_hit = nearest(t_hit, rc.intersect_attached_gfx(mut app, ray, max_distance, meshes, size == 1, world_x, ground_y - offset.to_f64() / 128.0, world_z, app.npc_ecs.get_rotation(ecs_id), flat))
             }
@@ -591,12 +589,6 @@ fn npc_height_offset_with_movement<L: game.SeqTypeLookup>(npcs: game.ecs.NpcEcs,
     npc_height_offset(npcs, mut cache, mut seq_types, ecs_id, { => (movement_seq_id, idle_seq_id) })
 }
 
-fn npc_height_offset_values<L: game.SeqTypeLookup>(npcs: game.ecs.NpcEcs, mut cache: game.scene.SeqHeightCache, mut seq_types: L, ecs_id: i32, npc_type: rs.config.npctype.NpcType) -> i32 needs { host.Cache, host.Log, host.Clock } {
-    // TS idleMovement: both the movement and idle seq are the type's idleSeqId.
-    let idle = npc_type.idle_seq_id
-    npc_height_offset_with_movement(npcs, mut cache, mut seq_types, ecs_id, idle, idle)
-}
-
 /// Fishing spot models animate within their spawn footprint, so picking uses
 /// a size-based area centred on the NPC for the whole animation.
 fn intersect_fishing_spot(ray: game.math.Ray, max_distance: f64, world_x: f64, world_z: f64, ground_y: f64, height_tiles: f64, size: i32) -> Option<f64> {
@@ -629,11 +621,11 @@ pub fn SceneRaycaster.collect_deck_npc_hits(mut rc: SceneRaycaster, mut app: gam
         let npc_plane = app.npc_ecs.get_level(ecs_id)
         let interact_id = app.npc_type_loader.overrides.base_npc_type_id(app.npc_ecs.get_npc_type_id(ecs_id))
         if interact_id < 0 { continue }
-        let npc_type = match load_resolved_npc_type(mut app, interact_id) {
+        let npc_type = match load_npc_pick(mut app.npc_type_loader, app.var_manager, interact_id) {
             .Some(t) => t,
             .None => continue,
         }
-        if !rs.config.npctype.npc_type_has_model(.Some(npc_type.clone())) { continue }
+        if !npc_type.has_model { continue }
         let height_tiles = npc_default_height(mut app, npc_type.id).to_f64() / 128.0
         let deck_x = app.npc_ecs.get_world_x(ecs_id)
         let deck_y = app.npc_ecs.get_world_y(ecs_id)
@@ -650,7 +642,7 @@ pub fn SceneRaycaster.collect_deck_npc_hits(mut rc: SceneRaycaster, mut app: gam
         match attached_gfx_meshes(mut app, gfx_kind_npc(), server_id) {
             .Some(meshes) => {
                 let seq_types = game.PreloadedSeqLookup.for_app(mut app, [app.npc_ecs.get_seq_id(ecs_id), npc_type.idle_seq_id])
-                let offset = npc_height_offset_values(app.npc_ecs, mut rc.seq_height_cache, mut seq_types, ecs_id, npc_type.clone())
+                let offset = npc_height_offset_with_movement(app.npc_ecs, mut rc.seq_height_cache, mut seq_types, ecs_id, npc_type.idle_seq_id, npc_type.idle_seq_id)
                 t_hit = nearest(t_hit, rc.intersect_attached_gfx(mut app, ray, max_distance, meshes, size == 1, world_x, ground_y - offset.to_f64() / 128.0, world_z, app.npc_ecs.get_rotation(ecs_id) + deck_heading(app, world_view_id), false))
             }
             .None => {}
@@ -855,79 +847,97 @@ pub fn SceneRaycaster.ensure_interact_loc_model_loader(mut rc: SceneRaycaster, a
     true
 }
 
-/// The square's animation of the loc at this fine position (relative to its
-/// render base).
-pub fn SceneRaycaster.animated_loc_at(mut rc: SceneRaycaster, map: view render.WebGLMapSquare, loc_id: i32, level: i32, scene_x: i32, scene_z: i32, drawn_id: i32) -> Option<render.loc.LocAnimated> {
-    if map.locs_animated.is_empty() { return .None }
-    if rc.animated_index_map_id != map.id || rc.animated_index_stamp != map.locs_stamp {
-        rc.animated_loc_index = std.Map.new()
-        for loc in map.locs_animated.view_of() {
-            let key = animated_loc_key(loc.id, loc.x, loc.y)
-            let list = rc.animated_loc_index.get_cloned(key) ?? []
-            list.push(loc.clone())
-            rc.animated_loc_index.insert(key, list)
+/// The sequence and frame a loc's model is tested in; -1 for none.
+@derive(Copy)
+pub struct LocPickPose {
+    pub seq_id: i32
+    pub seq_frame: i32
+}
+
+/// The pose of the loc at this fine position (relative to the square's
+/// render base). OSRS click-tests a loc's model as drawn: an animated loc
+/// uses its current frame (the first, for skeletal ones); one not animated
+/// yet its first frame.
+pub fn SceneRaycaster.loc_pose_at(mut rc: SceneRaycaster, map: view render.WebGLMapSquare, loc_id: i32, level: i32, scene_x: i32, scene_z: i32, pick: LocPick) -> LocPickPose {
+    let at = if map.locs_animated.is_empty() { -1 } else { rc.animated_loc_place(map, loc_id, level, scene_x, scene_z, pick.id) }
+    if at < 0 {
+        return LocPickPose { seq_id: pick.seq_id, seq_frame: if pick.seq_id == -1 { -1 } else { 0 } }
+    }
+    let frame = map.locs_animated[at.to_u64()].frame
+    match map.locs_animated[at.to_u64()].seq_type {
+        .Some(seq) => LocPickPose { seq_id: seq.id, seq_frame: if seq.id == -1 { -1 } else if seq.is_skeletal_seq() { 0 } else { frame } },
+        .None => LocPickPose { seq_id: -1, seq_frame: -1 },
+    }
+}
+
+/// Where `locs_animated` holds the loc at this fine position, or -1.
+fn SceneRaycaster.animated_loc_place(mut rc: SceneRaycaster, map: view render.WebGLMapSquare, loc_id: i32, level: i32, scene_x: i32, scene_z: i32, drawn_id: i32) -> i32 {
+    let current = match rc.animated_loc_index.get_view(map.id) {
+        .Some(index) => index.locs_stamp == map.locs_stamp,
+        .None => false,
+    }
+    if !current {
+        let by_place: std.Map<i64, Vec<i32>> = std.Map.new()
+        let i: u64 = 0
+        while i < map.locs_animated.len() {
+            let key = animated_loc_key(map.locs_animated[i].id, map.locs_animated[i].x, map.locs_animated[i].y)
+            let list = by_place.get_cloned(key) ?? []
+            list.push(i.to_i32())
+            by_place.insert(key, list)
+            i += 1
         }
-        rc.animated_index_map_id = map.id
-        rc.animated_index_stamp = map.locs_stamp
+        rc.animated_loc_index.insert(map.id, AnimatedLocIndex { locs_stamp: map.locs_stamp, by_place: by_place })
     }
-    let matches: Option<Vec<render.loc.LocAnimated>> = match rc.animated_loc_index.get_cloned(animated_loc_key(loc_id, scene_x, scene_z)) {
-        .Some(m) => .Some(m),
-        .None => rc.animated_loc_index.get_cloned(animated_loc_key(drawn_id, scene_x, scene_z)),
+    let index = match rc.animated_loc_index.get_view(map.id) {
+        .Some(index) => index,
+        .None => return -1,
     }
-    match matches {
-        .Some(list) => {
-            for entry in list.view_of() {
-                if entry.level == level { return .Some(entry.clone()) }
-            }
-            if list.is_empty() { .None } else { .Some(list[0].clone()) }
-        }
-        .None => .None,
+    let places = match index.by_place.get_view(animated_loc_key(loc_id, scene_x, scene_z)) {
+        .Some(list) => list,
+        .None => match index.by_place.get_view(animated_loc_key(drawn_id, scene_x, scene_z)) {
+            .Some(list) => list,
+            .None => return -1,
+        },
     }
+    let i: u64 = 0
+    while i < places.len() {
+        if map.locs_animated[places[i].to_u64()].level == level { return places[i] }
+        i += 1
+    }
+    places[0]
 }
 
 fn animated_loc_key(id: i32, scene_x: i32, scene_z: i32) -> i64 {
     ((id.to_i64() * 32768i64) + (scene_x.to_i64() + 1024i64)) * 32768i64 + (scene_z.to_i64() + 1024i64)
 }
 
-/// OSRS click-tests a loc's model as drawn: an animated loc uses its current
-/// frame (the first, for skeletal ones); one not animated yet its first frame.
-pub fn SceneRaycaster.get_loc_model_mesh(mut rc: SceneRaycaster, mut app: game.App, loc_type: rs.config.loctype.LocType, model_type: rs.config.loctype.LocModelType, model_rotation: i32, animated: Option<render.loc.LocAnimated>) -> Option<LocModelMesh> needs { host.Cache, host.Log, host.Clock } {
-    let seq_id = match animated.clone() {
-        .Some(a) => match a.seq_type.clone() {
-            .Some(s) => s.id,
-            .None => -1,
-        },
-        .None => loc_type.seq_id,
-    }
-    let seq_frame = if seq_id == -1 {
-        -1
-    } else {
-        match animated.clone() {
-            .Some(a) => {
-                let skeletal = match a.seq_type.clone() {
-                    .Some(s) => s.is_skeletal_seq(),
-                    .None => false,
-                }
-                if skeletal { 0 } else { a.frame }
-            }
-            .None => 0,
-        }
-    }
-    // Model types take 5 bits, rotations 3, frames 16.
-    let model_key = loc_type.id * 256 + model_type.value() * 8 + model_rotation
-    let frame_key = (seq_id + 1) * 65536 + seq_frame + 1
-    match rc.loc_model_mesh_cache.get_cloned(model_key) {
-        .Some(frames) => {
-            match frames.get_cloned(frame_key) {
-                .Some(mesh) => return .Some(mesh),
-                .None => {}
-            }
-        }
+/// The mesh cache key of a loc model in a pose: model types take 5 bits,
+/// rotations 3, frames 16.
+fn loc_mesh_key(pick: LocPick, model_type: rs.config.loctype.LocModelType, model_rotation: i32, pose: LocPickPose) -> i64 {
+    let model_key = pick.id.to_i64() * 256 + model_type.value().to_i64() * 8 + model_rotation.to_i64()
+    model_key * 4294967296 + (pose.seq_id.to_i64() + 1) * 65536 + pose.seq_frame.to_i64() + 1
+}
+
+/// The extents of the mesh under `key`, built on first use. None while it
+/// streams or when it has no faces.
+fn SceneRaycaster.loc_mesh_bounds(mut rc: SceneRaycaster, mut app: game.App, key: i64, pick: LocPick, model_type: rs.config.loctype.LocModelType, model_rotation: i32, pose: LocPickPose) -> Option<LocMeshBounds> needs { host.Cache, host.Log, host.Clock } {
+    match rc.loc_model_mesh_cache.get_view(key) {
+        .Some(mesh) => return .Some(mesh.bounds),
         .None => {}
     }
+    let mesh = rc.load_loc_model_mesh(mut app, pick, model_type, model_rotation, pose)?
+    let bounds = mesh.bounds
+    rc.loc_model_mesh_cache.insert(key, mesh)
+    .Some(bounds)
+}
 
+fn SceneRaycaster.load_loc_model_mesh(mut rc: SceneRaycaster, mut app: game.App, pick: LocPick, model_type: rs.config.loctype.LocModelType, model_rotation: i32, pose: LocPickPose) -> Option<LocModelMesh> needs { host.Cache, host.Log, host.Clock } {
     if !rc.ensure_interact_loc_model_loader(app) {
         return .None
+    }
+    let loc_type = match try app.loc_type_loader.load_cloned(pick.id) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
     }
     // Animated locs can park parts of their base model far from where they
     // draw, so test a posed frame. Frame-cycle/interpolation default as TS.
@@ -937,7 +947,7 @@ pub fn SceneRaycaster.get_loc_model_mesh(mut rc: SceneRaycaster, mut app: game.A
         .Some(loader) => {
             let loader = loader
             let result: Option<rs.model.Model> = try {
-                loader.get_model_animated(loc_type.clone(), model_type, model_rotation, seq_id, seq_frame, 0, false)?
+                loader.get_model_animated(loc_type, model_type, model_rotation, pose.seq_id, pose.seq_frame, 0, false)?
             } catch {
                 rs.cache.CacheError.GroupMissing { .. } => .None,
                 rs.cache.CacheError.ArchiveNotFound { .. } => .None,
@@ -964,14 +974,7 @@ pub fn SceneRaycaster.get_loc_model_mesh(mut rc: SceneRaycaster, mut app: game.A
     if model.vertices_count <= 0 || model.vertices_x.is_empty() || model.vertices_y.is_empty() || model.vertices_z.is_empty() || model.indices1.is_empty() || model.indices2.is_empty() || model.indices3.is_empty() {
         return .None
     }
-    let mesh = match build_loc_model_mesh(model) {
-        .Some(m) => m,
-        .None => return .None,
-    }
-    let frames = rc.loc_model_mesh_cache.get_cloned(model_key) ?? std.Map.new()
-    frames.insert(frame_key, mesh.clone())
-    rc.loc_model_mesh_cache.insert(model_key, frames)
-    .Some(mesh)
+    build_loc_model_mesh(model)
 }
 
 fn model_vertex(v: f32) -> i32 { js.to_int32(v.to_f64()) }
@@ -1025,25 +1028,20 @@ fn build_loc_model_mesh(model: rs.model.Model) -> Option<LocModelMesh> {
         indices3: model.indices3.clone(),
         face_colors3: face_colors3,
         face_count: face_count,
-        min_x: min_x,
-        max_x: max_x,
-        min_y: min_y,
-        max_y: max_y,
-        min_z: min_z,
-        max_z: max_z,
+        bounds: LocMeshBounds { min_x: min_x, max_x: max_x, min_y: min_y, max_y: max_y, min_z: min_z, max_z: max_z },
     })
 }
 
 /// Whether the ray passes beside the loc's model at every height. False
 /// while it streams.
-pub fn SceneRaycaster.ray_misses_loc_footprint(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, loc_type: rs.config.loctype.LocType, model_type: rs.config.loctype.LocModelType, model_rotation: i32, entity_x: i32, entity_z: i32, animated: Option<render.loc.LocAnimated>) -> bool needs { host.Cache, host.Log, host.Clock } {
-    match rc.get_loc_model_mesh(mut app, loc_type, model_type, model_rotation, animated) {
-        .Some(mesh) => !game.math.ray_crosses_footprint(
+pub fn SceneRaycaster.ray_misses_loc_footprint(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, pick: LocPick, model_type: rs.config.loctype.LocModelType, model_rotation: i32, entity_x: i32, entity_z: i32, pose: LocPickPose) -> bool needs { host.Cache, host.Log, host.Clock } {
+    match rc.loc_mesh_bounds(mut app, loc_mesh_key(pick, model_type, model_rotation, pose), pick, model_type, model_rotation, pose) {
+        .Some(bounds) => !game.math.ray_crosses_footprint(
             ray,
-            entity_x.to_f64() * MODEL_WORLD_SCALE + mesh.min_x.to_f64() * MODEL_WORLD_SCALE,
-            entity_z.to_f64() * MODEL_WORLD_SCALE + mesh.min_z.to_f64() * MODEL_WORLD_SCALE,
-            entity_x.to_f64() * MODEL_WORLD_SCALE + mesh.max_x.to_f64() * MODEL_WORLD_SCALE,
-            entity_z.to_f64() * MODEL_WORLD_SCALE + mesh.max_z.to_f64() * MODEL_WORLD_SCALE,
+            entity_x.to_f64() * MODEL_WORLD_SCALE + bounds.min_x.to_f64() * MODEL_WORLD_SCALE,
+            entity_z.to_f64() * MODEL_WORLD_SCALE + bounds.min_z.to_f64() * MODEL_WORLD_SCALE,
+            entity_x.to_f64() * MODEL_WORLD_SCALE + bounds.max_x.to_f64() * MODEL_WORLD_SCALE,
+            entity_z.to_f64() * MODEL_WORLD_SCALE + bounds.max_z.to_f64() * MODEL_WORLD_SCALE,
         ),
         .None => false,
     }
@@ -1051,25 +1049,24 @@ pub fn SceneRaycaster.ray_misses_loc_footprint(mut rc: SceneRaycaster, mut app: 
 
 fn model_vertex_f(v: i32) -> f64 { v.to_f64() }
 
-pub fn SceneRaycaster.intersect_loc_model(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, max_distance: f64, loc_type: rs.config.loctype.LocType, model_type: rs.config.loctype.LocModelType, model_rotation: i32, entity_x: i32, entity_z: i32, ground_y: f64, animated: Option<render.loc.LocAnimated>) -> Option<f64> needs { host.Cache, host.Log, host.Clock } {
-    let mesh = match rc.get_loc_model_mesh(mut app, loc_type, model_type, model_rotation, animated) {
-        .Some(m) => m,
-        .None => return .None,
-    }
+pub fn SceneRaycaster.intersect_loc_model(mut rc: SceneRaycaster, mut app: game.App, ray: game.math.Ray, max_distance: f64, pick: LocPick, model_type: rs.config.loctype.LocModelType, model_rotation: i32, entity_x: i32, entity_z: i32, ground_y: f64, pose: LocPickPose) -> Option<f64> needs { host.Cache, host.Log, host.Clock } {
+    let key = loc_mesh_key(pick, model_type, model_rotation, pose)
+    let bounds = rc.loc_mesh_bounds(mut app, key, pick, model_type, model_rotation, pose)?
     let base_x = entity_x.to_f64() * MODEL_WORLD_SCALE
     let base_z = entity_z.to_f64() * MODEL_WORLD_SCALE
-    let min_x = base_x + mesh.min_x.to_f64() * MODEL_WORLD_SCALE
-    let max_x = base_x + mesh.max_x.to_f64() * MODEL_WORLD_SCALE
-    let min_y = ground_y + mesh.min_y.to_f64() * MODEL_WORLD_SCALE
-    let max_y = ground_y + mesh.max_y.to_f64() * MODEL_WORLD_SCALE
-    let min_z = base_z + mesh.min_z.to_f64() * MODEL_WORLD_SCALE
-    let max_z = base_z + mesh.max_z.to_f64() * MODEL_WORLD_SCALE
+    let min_x = base_x + bounds.min_x.to_f64() * MODEL_WORLD_SCALE
+    let max_x = base_x + bounds.max_x.to_f64() * MODEL_WORLD_SCALE
+    let min_y = ground_y + bounds.min_y.to_f64() * MODEL_WORLD_SCALE
+    let max_y = ground_y + bounds.max_y.to_f64() * MODEL_WORLD_SCALE
+    let min_z = base_z + bounds.min_z.to_f64() * MODEL_WORLD_SCALE
+    let max_z = base_z + bounds.max_z.to_f64() * MODEL_WORLD_SCALE
 
     let entry = game.math.ray_box_entry(ray, min_x, min_y, min_z, max_x, max_y, max_z)
     if entry.is_nan() { return .None }
     let t_box_min = std.f64.max(entry, 0.0)
     if t_box_min > max_distance { return .None }
 
+    let mesh = rc.loc_model_mesh_cache.get_cloned(key)?
     let frame = rc.mouse_frame(app, ray)
     let vertex_count = mesh.vertices_x.len().to_i32()
     rc.ensure_projection(vertex_count)
@@ -1094,7 +1091,7 @@ pub fn SceneRaycaster.intersect_loc_model(mut rc: SceneRaycaster, mut app: game.
             let b = mesh.indices2[i]
             let c = mesh.indices3[i]
             if a >= 0 && b >= 0 && c >= 0 && a < vertex_count && b < vertex_count && c < vertex_count {
-                match padded_face_depth(rc.projected.clone(), frame.pad, a, b, c) {
+                match padded_face_depth(rc.projected, frame.pad, a, b, c) {
                     .Some(t) => {
                         if t <= max_distance && t < best_t { best_t = t }
                     }

@@ -72,6 +72,37 @@ pub struct SceneRaycastOptions {
     pub scenery_range: Option<f64> = .None
 }
 
+/// What the pick reads of a loc type. Small, so a ray past dozens of locs
+/// copies no definitions.
+@derive(Copy)
+pub struct LocPick {
+    /// The type drawn: a multiloc's current form.
+    pub id: i32
+    pub seq_id: i32
+    pub interactive: bool
+    /// The footprint of the type the map holds, which places the loc.
+    pub size_x: i32
+    pub size_y: i32
+}
+
+/// A mesh's extents in model units.
+@derive(Copy)
+pub struct LocMeshBounds {
+    pub min_x: i32
+    pub max_x: i32
+    pub min_y: i32
+    pub max_y: i32
+    pub min_z: i32
+    pub max_z: i32
+}
+
+/// A square's animated locs: their places in `locs_animated` by
+/// animated_loc_key, while the square's locs stamp holds.
+pub struct AnimatedLocIndex {
+    pub locs_stamp: u64
+    pub by_place: std.Map<i64, Vec<i32>>
+}
+
 /// A loc's model mesh for picking: vertices, face indices, bounds.
 pub struct LocModelMesh {
     pub vertices_x: Vec<i32>
@@ -82,12 +113,7 @@ pub struct LocModelMesh {
     pub indices3: Vec<i32>
     pub face_colors3: Option<Vec<i32>> = .None
     pub face_count: i32
-    pub min_x: i32
-    pub max_x: i32
-    pub min_y: i32
-    pub max_y: i32
-    pub min_z: i32
-    pub max_z: i32
+    pub bounds: LocMeshBounds
 }
 
 /// The fog shape the last frame drew (fogShapeProvider): its end, its height
@@ -102,18 +128,17 @@ pub struct FogShape {
 /// caches are reused across casts; the hover pick runs every frame.
 pub struct SceneRaycaster {
     pub interact_loc_model_loader: Option<rs.config.loctype.LocModelLoader> = .None
-    pub resolved_loc_type_cache: std.Map<i32, rs.config.loctype.LocType> = std.Map.new()
-    /// Meshes by loc id, model type and rotation, then by sequence and frame.
-    pub loc_model_mesh_cache: std.Map<i32, std.Map<i32, LocModelMesh>> = std.Map.new()
-    /// Animated-loc index, rebuilt when a square replaces its list
-    /// (identified by the square's locs stamp).
-    pub animated_loc_index: std.Map<i64, Vec<render.loc.LocAnimated>> = std.Map.new()
-    pub animated_index_stamp: u64 = 0
-    pub animated_index_map_id: i32 = -1
+    /// Meshes by loc_mesh_key.
+    pub loc_model_mesh_cache: std.Map<i64, LocModelMesh> = std.Map.new()
+    /// Each square's animated locs by map id, rebuilt when the square replaces its list.
+    pub animated_loc_index: std.Map<i32, AnimatedLocIndex> = std.Map.new()
     /// The square being tested is a boat whose bare hull can be clicked.
     pub pick_hull: bool = false
-    pub visited_anchors: Vec<u8> = []
-    pub resolved_loc_types: std.Map<i32, rs.config.loctype.LocType> = std.Map.new()
+    /// The last square walk (`visit_mark`) that tested each (plane, x, y).
+    pub visited_anchors: Vec<u64> = []
+    pub visit_mark: u64 = 0
+    /// This raycast's loc types by the id the map holds.
+    pub loc_picks: std.Map<i32, LocPick> = std.Map.new()
     pub players_by_map: std.Map<i32, Vec<i32>> = std.Map.new()
     pub npc_points: Vec<f32> = []
     pub mouse_frame_ray: Option<game.math.Ray> = .None
@@ -130,7 +155,7 @@ pub fn SceneRaycaster.new() -> SceneRaycaster {
 }
 
 pub fn SceneRaycaster.clear_cache(mut rc: SceneRaycaster) {
-    rc.resolved_loc_type_cache.clear()
+    rc.loc_picks.clear()
     rc.loc_model_mesh_cache.clear()
     match move rc.interact_loc_model_loader {
         .Some(loader) => {
@@ -156,6 +181,14 @@ fn deck_to_world(app: game.App, entity_index: i32, fine_x: i32, fine_y: i32) -> 
 }
 
 fn npc_default_height(mut app: game.App, npc_type_id: i32) -> i32 needs { host.Log, host.Cache, host.Clock } {
+    let cached: Option<i32> = match app.renderer {
+        .Some(renderer) => renderer.npc_default_height_cache.get_cloned(npc_type_id),
+        .None => .None,
+    }
+    match cached {
+        .Some(height) => return height,
+        .None => {}
+    }
     match move app.renderer {
         .Some(renderer) => {
             app.renderer = .None
@@ -432,7 +465,7 @@ fn get_world_entity_adjusted_ray(maps: game.MapManager, app: game.App, ray: game
 
 fn raycast_all(mut rc: SceneRaycaster, mut app: game.App, maps: game.MapManager, ray: game.math.Ray, options: SceneRaycastOptions) -> Vec<SceneRaycastHit> needs { host.Cache, host.Log, host.Clock, host.Dom, host.Storage } {
     let hits: Vec<SceneRaycastHit> = []
-    rc.resolved_loc_type_cache.clear()
+    rc.loc_picks.clear()
     rc.cached_mouse_frame = .None
     rc.mouse_frame_ray = .None
 
@@ -846,14 +879,9 @@ pub fn SceneRaycaster.traverse_map_tiles(mut rc: SceneRaycaster, mut app: game.A
     // Adjacent ray tiles share most neighbours; mark (plane, x, y) as visited.
     let anchor_count = MAX_LEVELS * map_tile_span * map_tile_span
     while rc.visited_anchors.len() < anchor_count.to_u64() {
-        rc.visited_anchors.push(0u8)
+        rc.visited_anchors.push(0u64)
     }
-    let vi: u64 = 0
-    while vi < anchor_count.to_u64() {
-        rc.visited_anchors[vi] = 0u8
-        vi += 1
-    }
-    rc.resolved_loc_types.clear()
+    rc.visit_mark += 1
 
     let max_steps = map_tile_span * 2 + 2
     let moved_x: i32 = 0
@@ -983,9 +1011,9 @@ pub fn SceneRaycaster.collect_tile_hits(mut rc: SceneRaycaster, mut app: game.Ap
                     let visited_key = (level * map_tile_span + anchor_local_x) * map_tile_span + anchor_local_y
                     let already_visited = false
                     if visited_key >= 0 && visited_key.to_u64() < rc.visited_anchors.len() {
-                        already_visited = rc.visited_anchors[visited_key.to_u64()] != 0u8
+                        already_visited = rc.visited_anchors[visited_key.to_u64()] == rc.visit_mark
                         if !already_visited {
-                            rc.visited_anchors[visited_key.to_u64()] = 1u8
+                            rc.visited_anchors[visited_key.to_u64()] = rc.visit_mark
                         }
                     }
                     if !already_visited {
@@ -1027,15 +1055,14 @@ pub fn SceneRaycaster.collect_loc_anchor_hits(mut rc: SceneRaycaster, mut app: g
         let loc_id = loc_ids[slot.to_u64()]
         // Loc id 0 is a real loc (Dwarf Cannon's remains multiloc).
         if loc_id >= 0 {
-            let loc_type_opt = rc.get_resolved_loc_type(mut app, loc_id, true)
-            let loc_type = match loc_type_opt {
+            let pick = match rc.loc_pick(mut app, loc_id) {
                 .Some(t) => t,
                 .None => {
                     slot += 1
                     continue
                 }
             }
-            let hull = !roof_hover && !game.scene.is_loc_type_interactive(loc_type) && app.gamemode_content_store.get_map_warp_actions(loc_id, anchor_world_x, anchor_world_y, level).is_none()
+            let hull = !roof_hover && !pick.interactive && app.gamemode_content_store.get_map_warp_actions(loc_id, anchor_world_x, anchor_world_y, level).is_none()
             let skip = if hull { !rc.pick_hull } else { !on_plane }
             if !skip {
                 let packed_type_rot = if have_type_rots && slot >= 0 {
@@ -1048,18 +1075,8 @@ pub fn SceneRaycaster.collect_loc_anchor_hits(mut rc: SceneRaycaster, mut app: g
                 let raw_rotation = decoded.1
                 let model_rotation = decoded.2
 
-                // The scene places a loc by the footprint of the id the map
-                // holds; a multiloc's current form only swaps model/menu.
-                let placed_type = if loc_type.id == loc_id {
-                    loc_type.clone()
-                } else {
-                    match try app.loc_type_loader.load_cloned(loc_id) {
-                        .Ok(t) => t,
-                        .Err(_) => loc_type.clone(),
-                    }
-                }
-                let size_x = std.num.max(1, placed_type.size_x)
-                let size_y = std.num.max(1, placed_type.size_y)
+                let size_x = std.num.max(1, pick.size_x)
+                let size_y = std.num.max(1, pick.size_y)
                 if raw_rotation == 1 || raw_rotation == 3 {
                     let tmp = size_x
                     size_x = size_y
@@ -1080,8 +1097,8 @@ pub fn SceneRaycaster.collect_loc_anchor_hits(mut rc: SceneRaycaster, mut app: g
                     while have_type_rots && wall < end {
                         if (map.tile_loc_type_rot_by_level[packed][wall.to_u64()].to_i32() & 63) <= rs.config.loctype.LocModelType.WallRectCorner.value() {
                             let wall_loc_id = loc_ids[wall.to_u64()]
-                            displacement = match try app.loc_type_loader.load_cloned(wall_loc_id) {
-                                .Ok(t) => t.decor_displacement,
+                            displacement = match try app.loc_type_loader.read(wall_loc_id, { t => t.decor_displacement }) {
+                                .Ok(d) => d,
                                 .Err(_) => displacement,
                             }
                             break
@@ -1095,17 +1112,17 @@ pub fn SceneRaycaster.collect_loc_anchor_hits(mut rc: SceneRaycaster, mut app: g
                     entity_z += displacement * table_z[raw_rotation.to_u64()]
                 }
 
-                let animated = rc.animated_loc_at(map, loc_id, level, entity_x - js.shl(base_x, 7), entity_z - js.shl(base_y, 7), loc_type.id)
+                let pose = rc.loc_pose_at(map, loc_id, level, entity_x - js.shl(base_x, 7), entity_z - js.shl(base_y, 7), pick)
                 // Most locs near the ray are beside it: drop before sampling ground.
                 let misses = raw_type != rs.config.loctype.LocModelType.WallDecorationDiagonalDouble.value()
-                    && rc.ray_misses_loc_footprint(mut app, ray, loc_type, model_type, model_rotation, entity_x, entity_z, animated)
+                    && rc.ray_misses_loc_footprint(mut app, ray, pick, model_type, model_rotation, entity_x, entity_z, pose)
                 if !misses {
                     let ground_y = sample_height_at(maps, app, anchor_world_x.to_f64() + size_x.to_f64() * 0.5, anchor_world_y.to_f64() + size_y.to_f64() * 0.5, level, false)
-                    let t_hit = rc.intersect_loc_model(mut app, ray, max_distance, loc_type, model_type, model_rotation, entity_x, entity_z, ground_y, animated)
+                    let t_hit = rc.intersect_loc_model(mut app, ray, max_distance, pick, model_type, model_rotation, entity_x, entity_z, ground_y, pose)
                     if raw_type == rs.config.loctype.LocModelType.WallDecorationDiagonalDouble.value() {
                         // SceneLocs draws shape 8's opposite face without the offset.
-                        let opposite_animated = rc.animated_loc_at(map, loc_id, level, tile_center_x - js.shl(base_x, 7), tile_center_z - js.shl(base_y, 7), loc_type.id)
-                        let opposite_hit = rc.intersect_loc_model(mut app, ray, max_distance, loc_type, model_type, ((raw_rotation + 2) & 3) + 4, tile_center_x, tile_center_z, ground_y, opposite_animated)
+                        let opposite_pose = rc.loc_pose_at(map, loc_id, level, tile_center_x - js.shl(base_x, 7), tile_center_z - js.shl(base_y, 7), pick)
+                        let opposite_hit = rc.intersect_loc_model(mut app, ray, max_distance, pick, model_type, ((raw_rotation + 2) & 3) + 4, tile_center_x, tile_center_z, ground_y, opposite_pose)
                         match (t_hit, opposite_hit) {
                             (.Some(cur), .Some(opp)) => {
                                 if opp < cur { t_hit = .Some(opp) }
