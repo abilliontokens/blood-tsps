@@ -66,6 +66,8 @@ interface WorkerRec {
     worker: Worker;
     ready: boolean;
     busy: boolean;
+    /** Last wasm heap size the worker reported (`__tsps.memory()`). */
+    memoryBytes: number;
     /** Seq of the last broadcast entry sent to this worker. */
     cursor: number;
     seenInit: boolean;
@@ -108,6 +110,31 @@ export class WorkerPool {
             this.opts.count ??
             (snapshot?.dat2Shared ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency ?? 4) - 1)) : 1);
         for (let i = 0; i < count; i++) this.spawn(1, snapshot);
+    }
+
+    /** Live workers (debug port `__tsps.stats()`). */
+    workerCount(): number {
+        return this.recs.size;
+    }
+
+    /** Single jobs queued or running plus broadcasts awaiting acks. */
+    pendingCount(): number {
+        return this.pending.size + this.groups.size;
+    }
+
+    /**
+     * Each live worker's last reported wasm heap size, oldest spawn
+     * first (debug port `__tsps.memory()`). Asks every worker to
+     * re-report; the reply lands asynchronously, so a call's result
+     * reflects the previous ask (the ask at spawn covers the first).
+     */
+    memoryBytes(): number[] {
+        const out: number[] = [];
+        for (const rec of this.recs) {
+            out.push(rec.memoryBytes);
+            rec.worker.postMessage({ type: "memory" });
+        }
+        return out;
     }
 
     imports(env: WasmEnv) {
@@ -228,7 +255,7 @@ export class WorkerPool {
      */
     private spawn(attempt = 1, snapshot = this.opts.cacheSnapshot?.()): void {
         const worker = new Worker(this.opts.url, { type: "module" });
-        const rec: WorkerRec = { worker, ready: false, busy: false, cursor: 0, seenInit: false, current: null };
+        const rec: WorkerRec = { worker, ready: false, busy: false, memoryBytes: 0, cursor: 0, seenInit: false, current: null };
         this.recs.add(rec);
         let settled = false;
         const fail = (error: unknown): void => {
@@ -251,6 +278,7 @@ export class WorkerPool {
                 settled = true;
                 clearTimeout(startTimer);
                 rec.ready = true;
+                worker.postMessage({ type: "memory" });
             }
             this.onMessage(rec, event.data);
         });
@@ -359,6 +387,10 @@ export class WorkerPool {
         const msg = data as Record<string, unknown>;
         if (msg.type === "ready") {
             this.pump();
+            return;
+        }
+        if (msg.type === "memory") {
+            if (typeof msg.bytes === "number") rec.memoryBytes = msg.bytes;
             return;
         }
         if (msg.type === "cache-request") {

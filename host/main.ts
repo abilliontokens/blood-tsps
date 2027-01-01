@@ -33,6 +33,7 @@ interface MainExports {
     tsps_pointer: (handle: Handle, kind: number, id: number, type: number, x: number, y: number, button: number, buttons: number, mods: number) => void;
     tsps_wheel: (handle: Handle, x: number, y: number, dx: number, dy: number, deltaMode: number, wheelDeltaY: number, mods: number) => void;
     tsps_snapshot: (handle: Handle, out: number, outLen: number) => number;
+    tsps_debug_snapshot: (handle: Handle, out: number, outLen: number) => number;
     tsps_game_state: (handle: Handle) => number;
     tsps_key: (handle: Handle, kind: number, codePtr: number, codeLen: number, textPtr: number, textLen: number, mods: number, repeat: number) => void;
     tsps_text_input: (handle: Handle, ptr: number, len: number) => void;
@@ -341,6 +342,163 @@ async function boot(): Promise<void> {
         }
     };
 
+    // Debug port (`window.__tsps`): a readable JSON dump of the live
+    // client for the page and CDP, plus cheap host-side counters.
+    // `state()`/`snapshot()` run the same two-pass as
+    // __tspsSessionSnapshot above, against tsps_debug_snapshot.
+    // `stats()` counters wrap the tsps_tick/tsps_frame calls below:
+    // durations are those calls' measured costs, frames are rAF
+    // callbacks, and ticks replicate the Blood tick loop's own
+    // 20 ms accumulation (5 ms slices clamped to a 2 s backlog, at
+    // most 50 ticks a slice) from the host slice timestamps, since
+    // the host only sees slices. Nothing here runs unless the page
+    // calls it, beyond the counter pushes in the loops.
+    const readDebugSnapshotString = (): string => {
+        let cap = 1024 * 1024;
+        for (;;) {
+            const ptr = ex.blood_alloc(cap, 16) >>> 0;
+            try {
+                const needed = ex.tsps_debug_snapshot(handle, ptr, cap);
+                if (needed <= 0) return JSON.stringify({ ready: false });
+                if (needed > cap) {
+                    cap = needed;
+                    continue;
+                }
+                return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, needed));
+            } finally {
+                ex.blood_free(ptr, cap, 16);
+            }
+        }
+    };
+    let statFrames = 0;
+    let statTicks = 0;
+    let statLastTickMs = 0;
+    let statLastFrameMs = 0;
+    let statEpoch = performance.now();
+    let statLastSliceAt = 0;
+    let statTickAccumMs = 0;
+    const statTickTimes: number[] = [];
+    const statFrameTimes: number[] = [];
+    const statTickDur: [number, number][] = [];
+    const statFrameDur: [number, number][] = [];
+    const statPointer: [number, number, number, number, number][] = [];
+    const statLongTasks: [number, number][] = [];
+    let statLongTaskObserver: PerformanceObserver | null = null;
+    const pruneWindow = (rows: [number, number][], times: number[], now: number): void => {
+        const cutoff = now - 5000;
+        while (rows.length > 0 && rows[0]![0] < cutoff) rows.shift();
+        while (times.length > 0 && times[0]! < cutoff) times.shift();
+    };
+    const recordTickSlice = (at: number, durationMs: number): void => {
+        statLastTickMs = durationMs;
+        statTickDur.push([at, durationMs]);
+        if (statLastSliceAt > 0) {
+            statTickAccumMs = Math.min(2000, statTickAccumMs + Math.max(0, at - statLastSliceAt));
+            const run = Math.min(50, Math.floor(statTickAccumMs / 20));
+            if (run > 0) {
+                statTickAccumMs = Math.max(0, statTickAccumMs - run * 20);
+                statTicks += run;
+                for (let i = 0; i < run; i++) statTickTimes.push(at);
+            }
+        }
+        statLastSliceAt = at;
+        pruneWindow(statTickDur, statTickTimes, at);
+    };
+    const recordFrame = (at: number, durationMs: number): void => {
+        statFrames += 1;
+        statLastFrameMs = durationMs;
+        statFrameDur.push([at, durationMs]);
+        statFrameTimes.push(at);
+        pruneWindow(statFrameDur, statFrameTimes, at);
+    };
+    const ensureLongTaskObserver = (): void => {
+        if (statLongTaskObserver) return;
+        try {
+            statLongTaskObserver = new PerformanceObserver((list) => {
+                for (const entry of list.getEntries()) {
+                    statLongTasks.push([entry.startTime, entry.duration]);
+                    if (statLongTasks.length > 60) statLongTasks.splice(0, statLongTasks.length - 60);
+                }
+            });
+            statLongTaskObserver.observe({ entryTypes: ["longtask"] });
+        } catch {
+            statLongTaskObserver = null;
+        }
+    };
+    const maxDuration = (rows: [number, number][]): number => {
+        let max = 0;
+        for (const row of rows) if (row[1] > max) max = row[1];
+        return max;
+    };
+    interface TspsDebugPort {
+        state: () => Record<string, unknown>;
+        snapshot: () => string;
+        memory: () => { mainBytes: number; workers: number[]; heapUsedMB: number };
+        stats: () => {
+            ticks: number;
+            frames: number;
+            tickRatePerSec: number;
+            frameRatePerSec: number;
+            lastTickMs: number;
+            lastFrameMs: number;
+            maxTickMs: number;
+            maxFrameMs: number;
+            longTasks: [number, number][];
+            pointer: [number, number, number, number, number][];
+            workers: number;
+            pendingJobs: number;
+        };
+        reset: () => void;
+    }
+    // Chrome's performance.memory is missing from the DOM lib types.
+    const perfMemory = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
+    const debugHost: { __tsps?: TspsDebugPort } = globalThis as unknown as { __tsps?: TspsDebugPort };
+    debugHost.__tsps = {
+        state: () => JSON.parse(readDebugSnapshotString()) as Record<string, unknown>,
+        snapshot: () => readDebugSnapshotString(),
+        memory: () => ({
+            mainBytes: ex.memory.buffer.byteLength,
+            workers: pool.memoryBytes(),
+            heapUsedMB: (perfMemory?.usedJSHeapSize ?? 0) / (1024 * 1024),
+        }),
+        stats: () => {
+            ensureLongTaskObserver();
+            const now = performance.now();
+            pruneWindow(statTickDur, statTickTimes, now);
+            pruneWindow(statFrameDur, statFrameTimes, now);
+            const windowSec = Math.min(5, Math.max(0.001, (now - statEpoch) / 1000));
+            return {
+                ticks: statTicks,
+                frames: statFrames,
+                tickRatePerSec: statTickTimes.length / windowSec,
+                frameRatePerSec: statFrameTimes.length / windowSec,
+                lastTickMs: statLastTickMs,
+                lastFrameMs: statLastFrameMs,
+                maxTickMs: maxDuration(statTickDur),
+                maxFrameMs: maxDuration(statFrameDur),
+                longTasks: statLongTasks.slice(),
+                pointer: statPointer.slice(),
+                workers: pool.workerCount(),
+                pendingJobs: pool.pendingCount(),
+            };
+        },
+        reset: () => {
+            statFrames = 0;
+            statTicks = 0;
+            statLastTickMs = 0;
+            statLastFrameMs = 0;
+            statTickAccumMs = 0;
+            statLastSliceAt = performance.now();
+            statEpoch = statLastSliceAt;
+            statTickTimes.length = 0;
+            statFrameTimes.length = 0;
+            statTickDur.length = 0;
+            statFrameDur.length = 0;
+            statPointer.length = 0;
+            statLongTasks.length = 0;
+        },
+    };
+
     const fit = (): { w: number; h: number; dpr: number } => {
         const dpr = Math.min(2, globalThis.devicePixelRatio || 1);
         for (const canvas of [scene, ui]) {
@@ -360,13 +518,17 @@ async function boot(): Promise<void> {
     // each slice accumulates elapsed time into due 20 ms client ticks.
     const tickLoop = (): void => {
         if (stopped) return;
-        guarded(() => ex.tsps_tick(handle, performance.now()));
+        const sliceAt = performance.now();
+        guarded(() => ex.tsps_tick(handle, sliceAt));
+        recordTickSlice(sliceAt, performance.now() - sliceAt);
         setTimeout(tickLoop, 5);
     };
     setTimeout(tickLoop, 0);
     const frameLoop = (): void => {
         if (stopped) return;
-        guarded(() => ex.tsps_frame(handle, performance.now()));
+        const frameAt = performance.now();
+        guarded(() => ex.tsps_frame(handle, frameAt));
+        recordFrame(frameAt, performance.now() - frameAt);
         requestAnimationFrame(frameLoop);
     };
     requestAnimationFrame(frameLoop);
@@ -388,8 +550,11 @@ async function boot(): Promise<void> {
     };
     window.addEventListener("pointerdown", onFirstGesture, true);
 
-    const sendPointer = (kind: number, id: number, type: number, x: number, y: number, button: number, buttons: number, mods: number) =>
+    const sendPointer = (kind: number, id: number, type: number, x: number, y: number, button: number, buttons: number, mods: number) => {
+        statPointer.push([performance.now(), type, x, y, button]);
+        if (statPointer.length > 20) statPointer.shift();
         guarded(() => ex.tsps_pointer(handle, kind, id, type, x, y, button, buttons, mods));
+    };
     // The TS InputManager works in canvas-buffer pixels: getMousePos scales
     // CSS coordinates by canvas.width / rect.width. Mirror that here so the
     // Blood input manager (a port of the same logic) receives buffer coords;

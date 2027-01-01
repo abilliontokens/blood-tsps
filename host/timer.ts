@@ -25,5 +25,6 @@ export function timerImports(bridge: HostBridge) {
                 timers.delete(id);
             }
         },
+        timer_pending_count: (): number => timers.size,
     };
 }

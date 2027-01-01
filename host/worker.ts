@@ -161,6 +161,12 @@ scope.onmessage = (event: MessageEvent) => {
         payload?: ArrayBuffer;
     };
     if (!data || typeof data !== "object") return;
+    if (data.type === "memory") {
+        // Debug port (`__tsps.memory()`): report this worker's wasm heap
+        // size. Not loaded yet reads 0 rather than forcing the load.
+        scope.postMessage({ type: "memory", bytes: wasm ? wasm.memory.buffer.byteLength : 0 });
+        return;
+    }
     if (data.type === "cache" && data.snapshot) {
         store = storeFromSnapshot(data.snapshot);
         return;

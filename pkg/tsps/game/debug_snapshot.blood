@@ -1,0 +1,632 @@
+namespace game
+
+// Readable JSON dump of the live client for the page debug port
+// (`window.__tsps.state()`, tools and CDP), built from the same App
+// state the session snapshot reads. Unlike that canonical replay
+// shape, this one spells out the animation state (sequence id, frame,
+// frame count, tick/loop counters, delays) for the controlled player,
+// nearby NPCs and animated locs, so a broken or frozen animation is
+// visible from the numbers alone: a sequence whose frame never
+// advances, whose tick never cycles, or whose frame count never
+// loaded (-1) is not playing.
+//
+// Player x,y are world sub-tile coordinates (tile*128 + fine) and
+// NPC x,y are scene-local sub-tile coordinates, as in
+// session_snapshot; tileX/tileY are world tile floats for both, and
+// NPC renderWorldX/renderWorldY are the rendered world sub-tile
+// position. Fields the port does not keep are left out rather than
+// invented: there is no destination/minimap expiry (untilMs), no
+// separate minimap flag state (the minimap flag is the destination's
+// world tile), and actor spot graphics live in the renderer's
+// GfxManager (read here), not on the actors.
+
+fn debug_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// A finite JSON number for `v` (0 for NaN/infinity, which JSON rejects).
+fn debug_num(v: f64) -> str {
+    if v.is_finite() {
+        "${v}"
+    } else {
+        "0"
+    }
+}
+
+/// `s` as a quoted JSON string, via the session snapshot's escape fn.
+fn debug_quoted(s: str) -> str {
+    let escaped: str = "\""
+    escaped = snapshot_escape_into(mut escaped, s)
+    "${escaped}\""
+}
+
+fn debug_cheb(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
+    let dx: i32 = if ax >= bx { ax - bx } else { bx - ax }
+    let dy: i32 = if ay >= by { ay - by } else { by - ay }
+    if dx > dy { dx } else { dy }
+}
+
+/// The TS GameState name for a port state.
+fn debug_game_state_name(s: game.login.GameState) -> str {
+    match s {
+        .Downloading => "DOWNLOADING",
+        .Loading => "LOADING",
+        .LoginScreen => "LOGIN_SCREEN",
+        .Connecting => "CONNECTING",
+        .LoadingGame => "LOADING_GAME",
+        .LoggedIn => "LOGGED_IN",
+        .Reconnecting => "RECONNECTING",
+        .PleaseWait => "PLEASE_WAIT",
+        .SpecialLogin => "SPECIAL_LOGIN",
+        .ConnectionLost => "CONNECTION_LOST",
+        .Error => "ERROR",
+    }
+}
+
+/// One attached spot graphic's facts for one actor, collected while
+/// the renderer is out of the App.
+pub struct DebugSpotRow {
+    pub kind: i32 = 0,
+    pub server_id: i32 = 0,
+    pub spot_id: i32 = -1,
+    pub frame: i32 = -1,
+    pub cycle: i32 = 0,
+    pub start_cycle: i32 = -1,
+    pub instances: i32 = 0,
+}
+
+fn debug_spot_for(rows: [game.DebugSpotRow], kind: i32, server_id: i32) -> game.DebugSpotRow {
+    for row in rows {
+        if row.kind == kind && row.server_id == server_id {
+            return row.clone()
+        }
+    }
+    game.DebugSpotRow {}
+}
+
+/// (name, loaded, combat level, draw priority, idle seq, walk seq) for
+/// an NPC type; the -1/empty shape when the type does not load.
+fn debug_npc_type_info(mut app: game.App, type_id: i32) -> (str, bool, i32, i32, i32, i32) needs { host.Cache, host.Log, host.Clock } {
+    let npc_type = app.npc_type_loader.load_cloned(type_id) catch {
+        rs.cache.CacheError.GroupMissing { .. } => return ("", false, -1, -1, -1, -1),
+        rs.cache.CacheError.ArchiveNotFound { .. } => return ("", false, -1, -1, -1, -1),
+        rs.cache.CacheError.IndexNotFound { .. } => return ("", false, -1, -1, -1, -1),
+        rs.cache.CacheError.Data(_) => return ("", false, -1, -1, -1, -1),
+    }
+    (npc_type.name.clone(), true, npc_type.combat_level, npc_type.draw_priority.value(), npc_type.idle_seq_id, npc_type.walk_seq_id)
+}
+
+/// The readable debug dump as one JSON line (see the file header).
+/// On-demand only: the renderer, music, sound and worker pool are
+/// taken out of the App and put straight back, and sequence/type
+/// loads hit the loaders' decode caches.
+pub fn App.debug_snapshot(mut app: game.App) -> str needs { host.Cache, host.Log, host.Clock, host.Timer } {
+    let tick: i32 = app.player_ecs.get_client_cycle()
+    let npc_cycle: i32 = app.npc_ecs.get_client_cycle()
+    let in_world: bool = app.game_state == .LoggedIn
+
+    // Controlled player facts (index -1 when there is none yet).
+    let controlled_id: i32 = app.controlled_player_server_id
+    let controlled_index: i32 = match app.player_ecs.get_index_for_server_id(controlled_id) {
+        .Some(i) => i,
+        .None => -1,
+    }
+    let has_controlled: bool = controlled_index >= 0
+    let p_x: i32 = if has_controlled { app.player_ecs.get_x(controlled_index) } else { 0 }
+    let p_y: i32 = if has_controlled { app.player_ecs.get_y(controlled_index) } else { 0 }
+    let p_level: i32 = if has_controlled { app.player_ecs.get_level(controlled_index) } else { -1 }
+    let have_centre: bool = has_controlled
+    let centre_x: i32 = if has_controlled {
+        js.sar(p_x, 7)
+    } else {
+        app.camera.focal_point.v[0].to_f64().to_i32()
+    }
+    let centre_y: i32 = if has_controlled {
+        js.sar(p_y, 7)
+    } else {
+        app.camera.focal_point.v[2].to_f64().to_i32()
+    }
+
+    // NPC candidates near the centre: (chebyshev tile distance, ecs
+    // id, server id), sorted by distance then ecs id.
+    let npc_candidates: Vec<(i32, i32, i32)> = []
+    let ecs_ids: Vec<i32> = app.npc_ecs.get_server_linked_ecs_ids()
+    for id in app.npc_ecs.get_all_active_ids().view_of() {
+        ecs_ids.push(id)
+    }
+    ecs_ids.sort()
+    let prev_ecs: i32 = -2
+    for ecs_id in ecs_ids.view_of() {
+        if ecs_id == prev_ecs {
+            continue
+        }
+        prev_ecs = ecs_id
+        let world_x: i32 = app.npc_ecs.get_world_x(ecs_id)
+        let world_y: i32 = app.npc_ecs.get_world_y(ecs_id)
+        let tile_x: i32 = js.sar(world_x, 7)
+        let tile_y: i32 = js.sar(world_y, 7)
+        let dist: i32 = debug_cheb(tile_x, tile_y, centre_x, centre_y)
+        if have_centre && dist > 25 {
+            continue
+        }
+        npc_candidates.push((dist, ecs_id, app.npc_ecs.get_server_id(ecs_id)))
+    }
+    npc_candidates.sort_by { a, b =>
+        if a.0 != b.0 {
+            if a.0 < b.0 { std.Ordering.Less } else { std.Ordering.Greater }
+        } else if a.1 != b.1 {
+            if a.1 < b.1 { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            std.Ordering.Equal
+        }
+    }
+
+    // Renderer facts: animated locs near the centre plus the spot
+    // graphics attached to the controlled player and the candidate
+    // NPCs. The renderer is out of the App for this pass only.
+    let locs_json: str = "[]"
+    let spot_rows: Vec<game.DebugSpotRow> = []
+    let renderer_present: bool = false
+    let visible_squares: i32 = 0
+    let loaded_squares: i32 = 0
+    let renderer_fps: f64 = 0.0
+    let renderer_frame_time: f64 = 0.0
+    let renderer_frames: i32 = 0
+    let renderer_running: bool = false
+    match move app.renderer {
+        .Some(r) => {
+            app.renderer = .None
+            renderer_present = true
+            visible_squares = r.map_manager.visible_map_ids.len().to_i32()
+            loaded_squares = r.map_manager.map_squares.len().to_i32()
+            renderer_fps = r.stats.frame_time_fps
+            renderer_frame_time = r.stats.frame_time
+            renderer_frames = r.stats.frame_count
+            renderer_running = r.running
+            locs_json = "["
+            let loc_count: i32 = 0
+            let loc_first: bool = true
+            let mi: u64 = 0
+            while mi < r.map_manager.visible_map_ids.len() && loc_count < 40 {
+                let map_id: i32 = r.map_manager.visible_map_ids[mi]
+                match r.map_manager.map_squares.get_view(map_id) {
+                    .Some(map) => {
+                        let map_x: i32 = map.map_x
+                        let map_y: i32 = map.map_y
+                        let li: u64 = 0
+                        while li < map.locs_animated.len() && loc_count < 40 {
+                            let loc = map.locs_animated[li]
+                            let seq_id: i32 = -1
+                            let seq_frames: i32 = -1
+                            let has_seq: bool = false
+                            match loc.seq_type {
+                                .Some(seq) => {
+                                    has_seq = true
+                                    seq_id = seq.id
+                                    seq_frames = if seq.is_skeletal_seq() {
+                                        seq.get_skeletal_duration()
+                                    } else {
+                                        seq.frame_ids.len().to_i32()
+                                    }
+                                }
+                                .None => {}
+                            }
+                            if has_seq {
+                                let wx: i32 = map_x * 64 + js.sar(loc.x, 7)
+                                let wy: i32 = map_y * 64 + js.sar(loc.y, 7)
+                                let dist: i32 = debug_cheb(wx, wy, centre_x, centre_y)
+                                if !have_centre || dist <= 25 {
+                                    if !loc_first {
+                                        locs_json = "${locs_json},"
+                                    }
+                                    loc_first = false
+                                    loc_count += 1
+                                    locs_json = "${locs_json}{\"id\":${loc.id},\"type\":${loc.id},\"mapId\":${map_id},\"x\":${loc.x},\"y\":${loc.y},\"worldX\":${wx},\"worldY\":${wy},\"level\":${loc.level},\"rotation\":${loc.rotation},\"seq\":${seq_id},\"seqFrameCount\":${seq_frames},\"frame\":${loc.frame},\"frameCycle\":${loc.frame_cycle},\"frameLength\":${loc.frame_length},\"cycleStart\":${loc.cycle_start},\"drawnFrame\":${loc.drawn_frame}}"
+                                }
+                            }
+                            li += 1
+                        }
+                    }
+                    .None => {}
+                }
+                mi += 1
+            }
+            locs_json = "${locs_json}]"
+            match r.gfx_manager.take() {
+                .Some(mgr) => {
+                    match r.gfx_renderer.take() {
+                        .Some(gr) => {
+                            let cand_i: u64 = 0
+                            while cand_i <= npc_candidates.len() {
+                                let is_player: bool = cand_i == 0
+                                let kind: render.gfx.GfxActorKind = if is_player { .Player } else { .Npc }
+                                let sid: i32 = if is_player {
+                                    controlled_id
+                                } else {
+                                    npc_candidates[cand_i - 1].2
+                                }
+                                if sid >= 0 && (!is_player || has_controlled) {
+                                    let spot_id: i32 = mgr.get_actor_graphic(kind, sid)
+                                    let insts = mgr.get_actor_instances(kind, sid)
+                                    if !insts.is_empty() {
+                                        let frame: i32 = -1
+                                        let frame_cycle: i32 = 0
+                                        let start_cycle: i32 = -1
+                                        for inst in insts.view_of() {
+                                            if frame >= 0 {
+                                                continue
+                                            }
+                                            if inst.visual_token.is_some() {
+                                                continue
+                                            }
+                                            if (inst.slot ?? 0) != 0 {
+                                                continue
+                                            }
+                                            let fr = mgr.get_actor_frame(mut app, mut gr.cache, inst.clone(), app.now_ms)
+                                            frame = fr.frame
+                                            frame_cycle = fr.cycle
+                                            start_cycle = inst.start_cycle
+                                        }
+                                        spot_rows.push(game.DebugSpotRow {
+                                            kind: if is_player { 0 } else { 1 },
+                                            server_id: sid,
+                                            spot_id: spot_id,
+                                            frame: frame,
+                                            cycle: frame_cycle,
+                                            start_cycle: start_cycle,
+                                            instances: insts.len().to_i32(),
+                                        })
+                                    }
+                                }
+                                cand_i += 1
+                            }
+                            r.gfx_renderer = .Some(move gr)
+                        }
+                        .None => {}
+                    }
+                    r.gfx_manager = .Some(move mgr)
+                }
+                .None => {}
+            }
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move r)
+                },
+                .None => .Some(move r),
+            }
+        }
+        .None => { app.renderer = .None }
+    }
+
+    let out: str = "{\"ready\":${debug_bool(app.started)},\"gameState\":${debug_quoted(debug_game_state_name(app.game_state))},\"gameStateValue\":${app.game_state.value()},\"tick\":${tick},\"cycle\":${tick},\"npcCycle\":${npc_cycle},\"frame\":${app.frame_count},\"tickCount\":${app.tick_count},\"inWorld\":${debug_bool(in_world)},\"controlled\":"
+    if has_controlled {
+        let idx: i32 = controlled_index
+        let name_json: str = match app.player_ecs.get_name(idx) {
+            .Some(n) => debug_quoted(n.clone()),
+            .None => "null",
+        }
+        let p_spot = debug_spot_for(spot_rows.view_of(), 0, controlled_id)
+        let target_x: i32 = app.player_ecs.get_target_x(idx)
+        let target_y: i32 = app.player_ecs.get_target_y(idx)
+        let moving: bool = app.player_ecs.is_moving(idx)
+        let run_visual: bool = app.player_ecs.is_run_visual(idx)
+        out = "${out}{\"id\":${controlled_id},\"index\":${idx},\"x\":${p_x},\"y\":${p_y},\"tileX\":${debug_num(p_x.to_f64() / 128.0)},\"tileY\":${debug_num(p_y.to_f64() / 128.0)},\"level\":${p_level},\"rotation\":${app.player_ecs.get_rotation(idx)},\"targetRotation\":${app.player_ecs.get_target_rotation(idx)},\"seq\":${app.player_ecs.get_anim_seq_id(idx)},\"seqFrame\":${app.player_ecs.get_anim_seq_frame(idx)},\"seqFrameCount\":${app.player_ecs.get_anim_frame_count(idx)},\"seqFrameCycle\":${app.player_ecs.get_anim_seq_frame_cycle(idx)},\"animTick\":${app.player_ecs.get_anim_tick(idx)},\"seqDelay\":${app.player_ecs.get_anim_seq_delay(idx)},\"loopCounter\":${app.player_ecs.get_anim_loop_counter(idx)},\"actionSeq\":${app.player_ecs.get_anim_action_seq_id(idx)},\"movementSeq\":${app.player_ecs.get_anim_movement_seq_id(idx)},\"skeletal\":${debug_bool(app.player_ecs.is_anim_skeletal(idx))},\"phaseBias\":${debug_num(app.player_ecs.get_anim_phase_bias(idx).to_f64())},\"spotanim\":${p_spot.spot_id},\"spotanimFrame\":${p_spot.frame},\"spotanimCycle\":${p_spot.cycle},\"spotanimCount\":${p_spot.instances},\"targetX\":${target_x},\"targetY\":${target_y},\"targetTileX\":${debug_num(target_x.to_f64() / 128.0)},\"targetTileY\":${debug_num(target_y.to_f64() / 128.0)},\"walking\":${debug_bool(moving)},\"running\":${debug_bool(app.player_ecs.is_running(idx))},\"runVisual\":${debug_bool(run_visual)},\"runEnergy\":${app.run_energy_percent},\"runEnergyUnits\":${app.run_energy_units},\"runMode\":${debug_bool(app.run_mode)},\"stepT\":${debug_num(app.player_ecs.get_server_step_t(idx).to_f64())},\"serverOverrun\":${debug_num(app.player_ecs.get_server_overrun(idx).to_f64())},\"segTileSpan\":${app.player_ecs.get_server_seg_tile_span(idx)},\"pathLength\":${app.player_ecs.get_server_path_length_like(idx)},\"queuedSteps\":${app.player_ecs.get_queue_len(idx)},\"name\":${name_json},\"combatLevel\":${app.player_ecs.get_combat_level(idx)},\"interaction\":${app.player_ecs.get_interaction_index(idx)},\"baseSeqs\":{\"idle\":${app.player_ecs.get_anim_seq(idx, .Idle)},\"walk\":${app.player_ecs.get_anim_seq(idx, .Walk)},\"run\":${app.player_ecs.get_anim_seq(idx, .Run)},\"turnLeft\":${app.player_ecs.get_anim_seq(idx, .TurnLeft)},\"turnRight\":${app.player_ecs.get_anim_seq(idx, .TurnRight)}}}"
+    } else {
+        out = "${out}null"
+    }
+
+    // Camera, from the follow camera's focal point and OSRS viewport rules.
+    let fov_values = app.camera.get_viewport_fov_values()
+    let camera_level: i32 = p_level
+    out = "${out},\"camera\":{\"x\":${debug_num(app.camera.focal_point.v[0].to_f64())},\"y\":${debug_num(app.camera.focal_point.v[2].to_f64())},\"localX\":${debug_num(app.camera.focal_point.v[0].to_f64() - app.client_state.base_x.to_f64())},\"localY\":${debug_num(app.camera.focal_point.v[2].to_f64() - app.client_state.base_y.to_f64())},\"level\":${camera_level},\"yaw\":${app.camera.get_yaw()},\"pitch\":${debug_num(app.camera.get_scene_pitch_angle())},\"zoom\":${app.camera.viewport_zoom},\"fov\":${fov_values.0},\"fovLow\":${fov_values.0},\"fovHigh\":${fov_values.1},\"targetYaw\":${debug_num(app.camera.get_target_yaw())},\"targetPitch\":${debug_num(app.camera.get_target_pitch())},\"scripted\":${debug_bool(app.camera.is_scripted())}}"
+
+    // Clicks: the destination marker (world tile is also the minimap flag).
+    let has_destination: bool = app.client_state.destination_x != 0 || app.client_state.destination_y != 0
+    let queued_walk: i32 = if has_controlled { app.player_ecs.get_queue_len(controlled_index) } else { 0 }
+    out = "${out},\"clicks\":{\"destination\":"
+    if has_destination {
+        out = "${out}{\"x\":${app.client_state.destination_world_x},\"y\":${app.client_state.destination_world_y},\"localX\":${app.client_state.destination_x},\"localY\":${app.client_state.destination_y}}"
+    } else {
+        out = "${out}null"
+    }
+    out = "${out},\"minimapFlag\":"
+    if has_destination {
+        out = "${out}{\"x\":${app.client_state.destination_world_x},\"y\":${app.client_state.destination_world_y}}"
+    } else {
+        out = "${out}null"
+    }
+    out = "${out},\"queuedWalk\":${queued_walk},\"mouseCross\":{\"x\":${app.client_state.mouse_cross_x},\"y\":${app.client_state.mouse_cross_y},\"color\":${app.client_state.mouse_cross_color},\"state\":${app.client_state.mouse_cross_state}}}"
+
+    // Nearby NPCs with their full sequence/animation counters.
+    out = "${out},\"npcs\":["
+    let npc_first: bool = true
+    let npc_shown: u64 = 0
+    for cand in npc_candidates.view_of() {
+        if npc_shown >= 60u64 {
+            break
+        }
+        npc_shown += 1
+        let ecs_id: i32 = cand.1
+        let server_id: i32 = cand.2
+        let type_id: i32 = app.npc_ecs.get_npc_type_id(ecs_id)
+        let type_info = debug_npc_type_info(mut app, type_id)
+        let seq_id: i32 = app.npc_ecs.get_seq_id(ecs_id)
+        let move_seq_id: i32 = app.npc_ecs.get_movement_seq_id(ecs_id)
+        let seq_info = app.npc_ecs.seq_debug_info(seq_id)
+        let move_seq_info = app.npc_ecs.seq_debug_info(move_seq_id)
+        let spot = debug_spot_for(spot_rows.view_of(), 1, server_id)
+        let name_json: str = if type_info.1 { debug_quoted(type_info.0.clone()) } else { "null" }
+        let raw_x: i32 = app.npc_ecs.get_x(ecs_id)
+        let raw_y: i32 = app.npc_ecs.get_y(ecs_id)
+        let world_x: i32 = app.npc_ecs.get_world_x(ecs_id)
+        let world_y: i32 = app.npc_ecs.get_world_y(ecs_id)
+        if !npc_first {
+            out = "${out},"
+        }
+        npc_first = false
+        out = "${out}{\"ecs\":${ecs_id},\"id\":${server_id},\"type\":${type_id},\"typeName\":${name_json},\"combatLevel\":${type_info.2},\"x\":${raw_x},\"y\":${raw_y},\"tileX\":${debug_num(world_x.to_f64() / 128.0)},\"tileY\":${debug_num(world_y.to_f64() / 128.0)},\"level\":${app.npc_ecs.get_level(ecs_id)},\"rotation\":${app.npc_ecs.get_rotation(ecs_id)},\"targetRotation\":${app.npc_ecs.get_target_rot(ecs_id)},\"rotationSpeed\":${app.npc_ecs.get_rotation_speed(ecs_id)},\"size\":${app.npc_ecs.get_size(ecs_id)},\"seq\":${seq_id},\"seqFrame\":${app.npc_ecs.get_frame_index(ecs_id)},\"frame\":${app.npc_ecs.get_frame_index(ecs_id)},\"frameCycle\":${app.npc_ecs.get_anim_tick(ecs_id)},\"renderWorldX\":${world_x},\"renderWorldY\":${world_y},\"renderTileX\":${debug_num(world_x.to_f64() / 128.0)},\"renderTileY\":${debug_num(world_y.to_f64() / 128.0)},\"seqFrameCount\":${seq_info.0},\"seqPriority\":${seq_info.1},\"seqForcedPriority\":${seq_info.2},\"seqPrecedenceAnimating\":${seq_info.3},\"seqDelay\":${app.npc_ecs.get_seq_delay(ecs_id)},\"animTick\":${app.npc_ecs.get_anim_tick(ecs_id)},\"loopCount\":${app.npc_ecs.get_loop_count(ecs_id)},\"movementSeq\":${move_seq_id},\"movementSeqFrame\":${app.npc_ecs.get_movement_frame_index(ecs_id)},\"movementSeqFrameCount\":${move_seq_info.0},\"movementAnimTick\":${app.npc_ecs.get_movement_anim_tick(ecs_id)},\"movementLoopCount\":${app.npc_ecs.get_movement_loop_count(ecs_id)},\"movementDelay\":${app.npc_ecs.get_movement_delay_counter(ecs_id)},\"seqPathLength\":${app.npc_ecs.get_seq_path_length(ecs_id)},\"pathLength\":${app.npc_ecs.get_path_length_like(ecs_id)},\"walking\":${debug_bool(app.npc_ecs.is_walking(ecs_id))},\"targetX\":${app.npc_ecs.get_target_x(ecs_id)},\"targetY\":${app.npc_ecs.get_target_y(ecs_id)},\"interaction\":${app.npc_ecs.get_interaction_index(ecs_id)},\"spotanim\":${spot.spot_id},\"spotanimFrame\":${spot.frame},\"spotanimCycle\":${spot.cycle},\"spotanimCount\":${spot.instances},\"drawPriority\":${type_info.3},\"idleSeq\":${type_info.4},\"walkSeq\":${type_info.5},\"spawnTileX\":${app.npc_ecs.get_spawn_tile_x(ecs_id)},\"spawnTileY\":${app.npc_ecs.get_spawn_tile_y(ecs_id)},\"occTileX\":${app.npc_ecs.get_occ_tile_x(ecs_id)},\"occTileY\":${app.npc_ecs.get_occ_tile_y(ecs_id)},\"occPlane\":${app.npc_ecs.get_occ_plane(ecs_id)},\"worldView\":${app.npc_ecs.get_world_view_id(ecs_id)}}"
+    }
+    out = "${out}],\"locs\":${locs_json}"
+
+    // Interfaces: root, sorted unique open pairs, first modal parent.
+    let open_triples: Vec<(i32, i32, i32)> = []
+    for parent in app.widget_manager.interface_parents.values().view_of() {
+        open_triples.push((parent.group, parent.type_, if parent.is_modal { 1 } else { 0 }))
+    }
+    open_triples.sort_by { a, b =>
+        if a.0 != b.0 {
+            if a.0 < b.0 { std.Ordering.Less } else { std.Ordering.Greater }
+        } else if a.1 != b.1 {
+            if a.1 < b.1 { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            std.Ordering.Equal
+        }
+    }
+    out = "${out},\"interfaces\":{\"root\":${app.widget_manager.root_interface},\"open\":["
+    let open_first: bool = true
+    let prev_pair: (i32, i32) = (0, 0)
+    let have_prev: bool = false
+    let modal_json: str = "null"
+    let modal_count: i32 = 0
+    for triple in open_triples.view_of() {
+        if triple.2 == 1 {
+            modal_count += 1
+            if modal_json == "null" {
+                modal_json = "[${triple.0},${triple.1}]"
+            }
+        }
+        if have_prev && triple.0 == prev_pair.0 && triple.1 == prev_pair.1 {
+            continue
+        }
+        prev_pair = (triple.0, triple.1)
+        have_prev = true
+        if !open_first {
+            out = "${out},"
+        }
+        open_first = false
+        out = "${out}[${triple.0},${triple.1}]"
+    }
+    out = "${out}],\"modal\":${modal_json},\"modalCount\":${modal_count}}"
+
+    // Varps: every nonzero value, the settings the TS client exposes,
+    // the named common/vars settings, and the transmit set.
+    let varp_values_json: str = "["
+    let varp_first: bool = true
+    let varp_nonzero: i32 = 0
+    let values: [i32] = app.var_manager.values.view_of()
+    let vi: u64 = 0
+    while vi < values.len() {
+        let vv: i32 = values[vi]
+        if vv != 0 {
+            varp_nonzero += 1
+            if !varp_first {
+                varp_values_json = "${varp_values_json},"
+            }
+            varp_first = false
+            varp_values_json = "${varp_values_json}[${vi.to_i32()},${vv}]"
+        }
+        vi += 1
+    }
+    varp_values_json = "${varp_values_json}]"
+    out = "${out},\"varps\":{\"nonzero\":${varp_nonzero},\"values\":${varp_values_json},\"settings\":{\"leftClickOpensMenu\":${debug_bool(app.settings_left_click_opens_menu)},\"tapToDrop\":${debug_bool(app.settings_tap_to_drop)},\"scrollWheelZoomEnabled\":${debug_bool(app.settings_scroll_wheel_zoom_enabled)}},\"named\":{\"run\":${app.var_manager.get_varp(common.VARP_OPTION_RUN)},\"specialAttack\":${app.var_manager.get_varp(common.VARP_SPECIAL_ATTACK)},\"specialEnergy\":${app.var_manager.get_varp(common.VARP_SPECIAL_ENERGY)},\"autoRetaliate\":${app.var_manager.get_varp(common.VARP_AUTO_RETALIATE)},\"attackStyle\":${app.var_manager.get_varp(common.VARP_ATTACK_STYLE)},\"brightness\":${app.var_manager.get_varp(common.VARP_BRIGHTNESS)},\"musicVolume\":${app.var_manager.get_varp(common.VARP_MUSIC_VOLUME)},\"musicPlay\":${app.var_manager.get_varp(common.VARP_MUSICPLAY)},\"musicTrack\":${app.var_manager.get_varp(common.VARP_MUSIC_CURRENT_TRACK)},\"soundEffectsVolume\":${app.var_manager.get_varp(common.VARP_SOUND_EFFECTS_VOLUME)},\"areaSoundsVolume\":${app.var_manager.get_varp(common.VARP_AREA_SOUNDS_VOLUME)},\"masterVolume\":${app.var_manager.get_varp(common.VARP_MASTER_VOLUME)},\"mouseButtons\":${app.var_manager.get_varp(common.VARP_MOUSE_BUTTONS)},\"attackPriorityPlayer\":${app.var_manager.get_varp(common.VARP_OPTION_ATTACK_PRIORITY_PLAYER)},\"attackPriorityNpc\":${app.var_manager.get_varp(common.VARP_OPTION_ATTACK_PRIORITY_NPC)}},\"transmit\":["
+    let transmit_first: bool = true
+    for tid in common.transmit_varps().view_of() {
+        let tv: i32 = app.var_manager.get_varp(tid)
+        if !transmit_first {
+            out = "${out},"
+        }
+        transmit_first = false
+        out = "${out}[${tid},${tv}]"
+    }
+    out = "${out}]}"
+
+    // Hover: the top entry's text and target, plus the hovered tile.
+    let hover_text: str = ""
+    let have_hover_text: bool = false
+    for entry in app.menu_active_simple_entries.view_of() {
+        if have_hover_text {
+            continue
+        }
+        let option: str = entry.option.clone()
+        if option.is_empty() || option == "Cancel" || option == "cancel" {
+            continue
+        }
+        hover_text = option.clone()
+        match entry.target.clone() {
+            .Some(t) => {
+                if !t.is_empty() {
+                    hover_text = "${option} ${t}"
+                }
+            }
+            .None => {}
+        }
+        have_hover_text = true
+    }
+    let hover_kind: str = "null"
+    let hover_kind_value: i32 = -1
+    let hover_target_id: i32 = -1
+    let have_target: bool = false
+    if app.menu_entries.len() > 0u64 {
+        let top = app.menu_entries[0]
+        hover_kind_value = top.target_type.value()
+        hover_target_id = top.target_id
+        have_target = true
+        hover_kind = match top.target_type {
+            .None => "null",
+            .Player => "\"player\"",
+            .Npc => "\"npc\"",
+            .Loc => "\"loc\"",
+            .Obj => "\"obj\"",
+            .Item => "\"item\"",
+            .WorldEntity => "\"worldEntity\"",
+        }
+        if !have_hover_text {
+            hover_text = top.option.clone()
+            if !top.target_name.is_empty() {
+                hover_text = "${top.option} ${top.target_name}"
+            }
+            have_hover_text = true
+        }
+    }
+    out = "${out},\"hover\":{\"text\":"
+    if have_hover_text {
+        out = "${out}${debug_quoted(hover_text.clone())}"
+    } else {
+        out = "${out}null"
+    }
+    out = "${out},\"targetKind\":${hover_kind},\"targetKindValue\":${hover_kind_value},\"targetId\":"
+    if have_target {
+        out = "${out}${hover_target_id}"
+    } else {
+        out = "${out}null"
+    }
+    out = "${out},\"hoveredTile\":"
+    match app.hovered_tile.clone() {
+        .Some(tile) => {
+            let tile_level: i32 = match tile.plane {
+                .Some(p) => p,
+                .None => -1,
+            }
+            out = "${out}{\"x\":${tile.tile_x},\"y\":${tile.tile_y},\"level\":${tile_level}}"
+        }
+        .None => {
+            out = "${out}null"
+        }
+    }
+    out = "${out}}"
+
+    // Menu: open state, entry count and the first (left-click) entry.
+    out = "${out},\"menu\":{\"open\":${debug_bool(app.menu_open)},\"count\":${app.menu_entries.len().to_i32()},\"simpleCount\":${app.menu_active_simple_entries.len().to_i32()},\"firstItem\":"
+    if app.menu_entries.len() > 0u64 {
+        let top = app.menu_entries[0]
+        let first_text: str = top.option.clone()
+        let first_full: str = if top.target_name.is_empty() {
+            first_text.clone()
+        } else {
+            "${top.option} ${top.target_name}"
+        }
+        out = "${out}${debug_quoted(first_full)}"
+    } else {
+        out = "${out}null"
+    }
+    out = "${out},\"x\":${app.menu_x},\"y\":${app.menu_y}}"
+
+    // Chatbox: the last five lines across types, in arrival order.
+    let latest_chat = app.chat_history.get_latest_messages(5)
+    out = "${out},\"chatbox\":{\"lines\":["
+    let chat_first: bool = true
+    for msg in latest_chat.view_of() {
+        let display: str = match msg.rune_lite_format_message.clone() {
+            .Some(t) => t,
+            .None => msg.text.clone(),
+        }
+        if !chat_first {
+            out = "${out},"
+        }
+        chat_first = false
+        out = "${out}{\"type\":${msg.typ},\"uid\":${msg.uid},\"from\":${debug_quoted(msg.from.clone())},\"prefix\":${debug_quoted(msg.prefix.clone())},\"text\":${debug_quoted(display)},\"cycle\":${msg.cycle},\"timestamp\":${msg.timestamp}}"
+    }
+    out = "${out}]}"
+
+    // Orbs: the HUD values the interface-160 scripts draw from.
+    let hp_level: i32 = match app.skills_map.get_cloned(3) {
+        .Some(s) => s.current_level,
+        .None => -1,
+    }
+    let hp_base: i32 = match app.skills_map.get_cloned(3) {
+        .Some(s) => s.base_level,
+        .None => -1,
+    }
+    let prayer_level: i32 = match app.skills_map.get_cloned(5) {
+        .Some(s) => s.current_level,
+        .None => -1,
+    }
+    let prayer_base: i32 = match app.skills_map.get_cloned(5) {
+        .Some(s) => s.base_level,
+        .None => -1,
+    }
+    out = "${out},\"orbs\":{\"hp\":${hp_level},\"baseHp\":${hp_base},\"prayer\":${prayer_level},\"basePrayer\":${prayer_base},\"run\":${app.run_energy_percent},\"runUnits\":${app.run_energy_units},\"spec\":${app.get_special_energy()},\"specEnabled\":${debug_bool(app.is_special_attack_enabled())}}"
+
+    out = "${out},\"renderer\":{\"present\":${debug_bool(renderer_present)},\"visibleMapSquares\":${visible_squares},\"loadedSquares\":${loaded_squares},\"drawDistance\":${app.render_distance},\"lodDistance\":${app.lod_distance},\"mapRadius\":${app.map_radius},\"fps\":${debug_num(renderer_fps)},\"frameTimeMs\":${debug_num(renderer_frame_time)},\"frameCount\":${renderer_frames},\"running\":${debug_bool(renderer_running)}}"
+
+    // Audio: music synth track, jingle state and live SFX voices.
+    let music_track: i32 = -1
+    let music_playing: bool = false
+    let playing_jingle: bool = false
+    match app.music_system.take() {
+        .Some(music) => {
+            music_track = music.current_track_id()
+            music_playing = music.is_playing_music()
+            playing_jingle = music.playing_jingle()
+            app.music_system = .Some(move music)
+        }
+        .None => {}
+    }
+    let voices_active: i32 = 0
+    match app.sound_effect_system.take() {
+        .Some(sound) => {
+            voices_active = sound.active_voice_count()
+            app.sound_effect_system = .Some(move sound)
+        }
+        .None => {}
+    }
+    out = "${out},\"audio\":{\"musicTrack\":${music_track},\"musicTrackVarp\":${app.var_manager.get_varp(common.VARP_MUSIC_CURRENT_TRACK)},\"musicPlaying\":${debug_bool(music_playing)},\"playingJingle\":${debug_bool(playing_jingle)},\"voicesActive\":${voices_active},\"audioState\":${app.audio.state}}"
+
+    out = "${out},\"timers\":{\"pending\":${host.Timer.pending_count()}}"
+
+    // Jobs: the Blood pool's queued/active counts plus completed
+    // results not yet drained by the App.
+    let jobs_queued: i32 = 0
+    let jobs_active: i32 = 0
+    match move app.worker_pool {
+        .Some(pool) => {
+            let counts = pool.pending_job_counts()
+            jobs_queued = counts.0
+            jobs_active = counts.1
+            app.worker_pool = .Some(move pool)
+        }
+        .None => { app.worker_pool = .None }
+    }
+    out = "${out},\"jobs\":{\"pending\":${jobs_queued + jobs_active},\"queued\":${jobs_queued},\"active\":${jobs_active},\"doneUndrained\":${app.jobs.done.len().to_i32()}}"
+
+    // CS2: the pooled VMs' last script and interrupted executions.
+    let cs2_last_script: i32 = -1
+    let cs2_executing: i32 = 0
+    let cs2_interrupted: i32 = 0
+    let cs2_pooled: i32 = app.cs2_vms.len().to_i32()
+    if cs2_pooled > 0 {
+        cs2_last_script = app.cs2_vms[(cs2_pooled - 1).to_u64()].current_script_id
+    }
+    for vm in app.cs2_vms.view_of() {
+        if vm.is_executing {
+            cs2_executing += 1
+        }
+        if vm.execution_state.value() != 1 {
+            cs2_interrupted += 1
+        }
+    }
+    out = "${out},\"cs2\":{\"lastRunScriptId\":${cs2_last_script},\"pooledVms\":${cs2_pooled},\"executing\":${cs2_executing},\"activeInterrupts\":${cs2_interrupted},\"loadedScripts\":${app.script_pool.len().to_i32()}}}"
+
+    out.clone()
+}
