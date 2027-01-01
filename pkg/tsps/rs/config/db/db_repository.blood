@@ -41,12 +41,8 @@ pub fn DbRepository.set_archived_registry(mut r: DbRepository, move registry: rs
 pub fn DbRepository.refresh_archived(mut r: DbRepository, move registry: Option<rs.config.ArchivedDefinitionRegistry>) {
     match registry {
         .Some(reg) => {
-            let generation = reg.generation()
-            let stale: bool = match r.archived_rows.clone() {
-                .Some(current) => current.generation() != generation,
-                .None => true,
-            }
-            if stale {
+            let held = r.archived_generation()
+            if held != .Some(reg.generation()) {
                 r.set_archived_registry(move reg)
             }
         },
@@ -56,6 +52,14 @@ pub fn DbRepository.refresh_archived(mut r: DbRepository, move registry: Option<
                 r.invalidate()
             }
         },
+    }
+}
+
+/// The held archived registry's generation, `None` without one.
+pub fn DbRepository.archived_generation(r: DbRepository) -> Option<i32> {
+    match r.archived_rows {
+        .Some(registry) => .Some(registry.generation()),
+        .None => .None,
     }
 }
 
@@ -96,19 +100,41 @@ fn load_tables(mut tables: std.Map<i32, DbTableDefinition>, configs: rs.cache.Ca
     true
 }
 
-fn push_row(mut rows_by_table: std.OrderedMap<i32, Vec<DbRow>>, move row: DbRow) {
-    if row.table_id < 0 { return }
-    let table_id = row.table_id
-    match rows_by_table.get_cloned(table_id) {
-        .Some(list) => {
-            list.push(move row)
-            rows_by_table.insert(table_id, move list)
-        },
-        .None => rows_by_table.insert(table_id, [move row]),
-    }
+/// Rows grouped by table while loading, with the tables in first-seen order.
+priv struct RowGroups {
+    order: Vec<i32>,
+    lists: std.Map<i32, Vec<DbRow>>,
 }
 
+fn push_row(mut groups: RowGroups, move row: DbRow) {
+    if row.table_id < 0 { return }
+    let table_id = row.table_id
+    // Moved out and back: a lookup that copies the list made loading quadratic.
+    let list: Vec<DbRow> = match groups.lists.remove(table_id) {
+        .Some(found) => found,
+        .None => {
+            groups.order.push(table_id)
+            Vec.new()
+        },
+    }
+    list.push(move row)
+    groups.lists.insert(table_id, move list)
+}
+
+/// Reads every row into `rows_by_table`; a failed load keeps the rows read so far.
 fn load_rows(mut rows_by_table: std.OrderedMap<i32, Vec<DbRow>>, configs: rs.cache.CacheIndex, archived: Option<rs.config.ArchivedDefinitionRegistry>) -> bool needs { host.Cache } {
+    let groups = RowGroups { order: Vec.new(), lists: std.Map.new() }
+    let ok = read_rows(mut groups, configs, archived)
+    for table_id in groups.order.view_of() {
+        match groups.lists.remove(table_id) {
+            .Some(list) => rows_by_table.insert(table_id, move list),
+            .None => {},
+        }
+    }
+    ok
+}
+
+fn read_rows(mut groups: RowGroups, configs: rs.cache.CacheIndex, archived: Option<rs.config.ArchivedDefinitionRegistry>) -> bool needs { host.Cache } {
     match try configs.get_archive(rs.cache.CFG_OSRS_DB_ROW, []) {
         .Ok(archive) => {
             let file_ids = archive.file_ids.clone()
@@ -122,7 +148,7 @@ fn load_rows(mut rows_by_table: std.OrderedMap<i32, Vec<DbRow>>, configs: rs.cac
                 match buf {
                     .Some(bytes) => {
                         match try load_db_row(file_id, mut bytes) {
-                            .Ok(row) => push_row(mut rows_by_table, move row),
+                            .Ok(row) => push_row(mut groups, move row),
                             .Err(_) => return false,
                         }
                     },
@@ -140,7 +166,7 @@ fn load_rows(mut rows_by_table: std.OrderedMap<i32, Vec<DbRow>>, configs: rs.cac
                     .Some(bytes) => {
                         let buf = rs.io.ByteBuffer.of(bytes.view_of())
                         match try load_db_row(id, mut buf) {
-                            .Ok(row) => push_row(mut rows_by_table, move row),
+                            .Ok(row) => push_row(mut groups, move row),
                             .Err(_) => {},
                         }
                     },
@@ -180,25 +206,21 @@ pub fn DbRepository.ensure_loaded(mut r: DbRepository) needs { host.Cache, host.
     r.rows_by_table = .Some(rows_by_table)
 }
 
-/// The loaded db tables by id, owned (loads on first use); an empty map
-/// when nothing loaded.
-pub fn DbRepository.get_tables(mut r: DbRepository) -> std.Map<i32, DbTableDefinition> needs { host.Cache, host.Log } {
-    r.ensure_loaded()
+/// One table's definition, borrowed; `None` when unknown. Reads what
+/// `ensure_loaded` loaded.
+pub fn DbRepository.table_view(r: DbRepository, table_id: i32) -> Option<view DbTableDefinition> from { r } {
     match r.tables {
-        .Some(tables) => tables.clone(),
-        .None => std.Map.new(),
+        .Some(tables) => tables.get_view(table_id),
+        .None => .None,
     }
 }
 
-/// The loaded rows of one table (loads on first use); empty when unknown.
-pub fn DbRepository.get_rows(mut r: DbRepository, table_id: i32) -> Vec<DbRow> needs { host.Cache, host.Log } {
-    r.ensure_loaded()
+/// One table's rows, borrowed; `None` when unknown. Reads what
+/// `ensure_loaded` loaded.
+pub fn DbRepository.rows_view(r: DbRepository, table_id: i32) -> Option<view Vec<DbRow>> from { r } {
     match r.rows_by_table {
-        .Some(rows_by_table) => match rows_by_table.get_cloned(table_id) {
-            .Some(rows) => rows,
-            .None => [],
-        },
-        .None => [],
+        .Some(rows_by_table) => rows_by_table.get_view(table_id),
+        .None => .None,
     }
 }
 
@@ -226,17 +248,22 @@ pub fn DbRepository.find_rows(mut r: DbRepository, predicate: (view DbRow, Optio
     out
 }
 
-/// The row with `row_id` in any table (db_getrowtable's lookup).
-pub fn DbRepository.get_row_by_id(mut r: DbRepository, row_id: i32) -> Option<DbRow> needs { host.Cache, host.Log } {
-    r.ensure_loaded()
+/// The table of the row with `row_id` (db_getrowtable's lookup). Reads what
+/// `ensure_loaded` loaded.
+pub fn DbRepository.row_table(r: DbRepository, row_id: i32) -> Option<i32> {
     match r.rows_by_table {
         .Some(rows_by_table) => {
-            for (_table_id, rows) in rows_by_table.entries() {
-                for row in rows.view_of() {
-                    if row.id == row_id {
-                        return .Some(row.clone())
-                    }
+            let at: u64 = 0
+            while at < rows_by_table.len() {
+                match rows_by_table.value_view_at(at) {
+                    .Some(rows) => {
+                        for row in rows.view_of() {
+                            if row.id == row_id { return .Some(row.table_id) }
+                        }
+                    },
+                    .None => {},
                 }
+                at += 1
             }
             .None
         },

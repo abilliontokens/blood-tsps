@@ -21,17 +21,38 @@ fn streaming_opt_i32(value: Option<i32>) -> i32 {
     }
 }
 
-fn streaming_take_manager(r: render.WebGLOsrsRenderer) -> Option<render.loader.SdMapData> {
-    match r.maps_to_load.front() {
-        .Some(m) => .Some(m.to_owned()),
-        .None => .None
+// Built squares hold their geometry, so this file moves or borrows them where
+// the original passes references: a copy stalled region changes.
+
+fn streaming_batch_contains(r: render.WebGLOsrsRenderer, generation: i32, map_id: i32) -> bool {
+    match r.pending_stream_maps_by_generation.get_view(generation) {
+        .Some(batch) => batch.contains(map_id),
+        .None => false,
     }
+}
+
+/// One square moved out of its generation's batch.
+fn streaming_take_pending(mut r: render.WebGLOsrsRenderer, generation: i32, map_id: i32) -> Option<render.loader.SdMapData> {
+    let .Some(batch) = r.pending_stream_maps_by_generation.remove(generation) else { return .None }
+    let taken = batch.remove(map_id)
+    r.pending_stream_maps_by_generation.insert(generation, move batch)
+    taken
+}
+
+/// Returns a square taken out of its batch that cannot be applied yet.
+fn streaming_put_pending(mut r: render.WebGLOsrsRenderer, generation: i32, map_id: i32, move data: render.loader.SdMapData) {
+    let batch: std.Map<i32, render.loader.SdMapData> = match r.pending_stream_maps_by_generation.remove(generation) {
+        .Some(b) => b,
+        .None => std.Map.new()
+    }
+    batch.insert(map_id, move data)
+    r.pending_stream_maps_by_generation.insert(generation, move batch)
 }
 
 /// TS getPendingStreamMapCount.
 pub fn WebGLOsrsRenderer.get_pending_stream_map_count(r: render.WebGLOsrsRenderer, app: game.App) -> i32 {
     let count: i32 = 0
-    for batch in r.pending_stream_maps_by_generation.values() {
+    for batch in r.pending_stream_maps_by_generation.values_view() {
         count += batch.len().to_i32()
     }
     count
@@ -39,23 +60,17 @@ pub fn WebGLOsrsRenderer.get_pending_stream_map_count(r: render.WebGLOsrsRendere
 
 /// TS cancelPendingMapUploads.
 pub fn WebGLOsrsRenderer.cancel_pending_map_uploads(mut r: render.WebGLOsrsRenderer) needs { gl.Gl } {
-    let queued: Vec<render.loader.SdMapData> = []
     let i: u64 = 0
     while i < r.maps_to_load.len() {
-        match r.maps_to_load.get(i) {
-            .Some(view) => {
-                let data: render.loader.SdMapData = view.to_owned()
-                queued.push(data)
-            }
-            .None => {}
+        let blob_id: i32 = match r.maps_to_load.get(i) {
+            .Some(data) => data.blob_id,
+            .None => -1,
         }
+        render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, blob_id)
         i += 1
     }
-    for data in queued.view_of() {
-        render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, data.blob_id)
-    }
-    for batch in r.pending_stream_maps_by_generation.values() {
-        for data in batch.values() {
+    for batch in r.pending_stream_maps_by_generation.values_view() {
+        for data in batch.values_view() {
             render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, data.blob_id)
         }
     }
@@ -63,13 +78,12 @@ pub fn WebGLOsrsRenderer.cancel_pending_map_uploads(mut r: render.WebGLOsrsRende
 
 /// TS takePreparedQueuedMap.
 pub fn WebGLOsrsRenderer.take_prepared_queued_map(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> Option<render.loader.SdMapData> needs { gl.Gl, host.Clock, host.Dom, host.Storage, host.Jobs } {
-    let next_map: render.loader.SdMapData = match streaming_take_manager(r) {
-        .Some(m) => m,
-        .None => return .None
-    }
-    if !r.is_valid_map_data(mut app, next_map.clone()) {
-        render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, next_map.blob_id)
-        if next_map.blob_id >= 0 { host.Jobs.release_blob(next_map.blob_id) }
+    // Looked at in place until it is popped.
+    let .Some(next_map) = r.maps_to_load.front() else { return .None }
+    let blob_id: i32 = next_map.blob_id
+    if !r.is_valid_map_data(mut app, next_map) {
+        render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, blob_id)
+        if blob_id >= 0 { host.Jobs.release_blob(blob_id) }
         // The caller still clears loc-batch bookkeeping and rejects this payload.
         return r.maps_to_load.pop_front()
     }
@@ -80,7 +94,7 @@ pub fn WebGLOsrsRenderer.take_prepared_queued_map(mut r: render.WebGLOsrsRendere
     }
     let policy: game.performance.PerformancePolicy = game.performance.get_performance_policy(mut app.performance_policy_state, mut app.performance_settings, app.device_info.clone())
     let budget: render.MapUploadBudget = render.map_upload_budget(policy.held_map_upload_bytes, r.scene_frame_hold.is_holding())
-    if render.WebGLMapSquare.prepare_load(mut r.pending_geometry, next_map.blob_id, next_map.clone(), budget) {
+    if render.WebGLMapSquare.prepare_load(mut r.pending_geometry, blob_id, next_map, budget) {
         r.maps_to_load.pop_front()
     } else {
         .None
@@ -204,7 +218,7 @@ pub fn WebGLOsrsRenderer.queue_stream_map_data(mut r: render.WebGLOsrsRenderer, 
         queued_generation
     }
 
-    let batch: std.Map<i32, render.loader.SdMapData> = match r.pending_stream_maps_by_generation.get_cloned(target_generation) {
+    let batch: std.Map<i32, render.loader.SdMapData> = match r.pending_stream_maps_by_generation.remove(target_generation) {
         .Some(b) => b,
         .None => std.Map.new()
     }
@@ -224,12 +238,7 @@ pub fn WebGLOsrsRenderer.queue_stream_map_data(mut r: render.WebGLOsrsRenderer, 
 /// TS applyReadyStreamGenerationBatch.
 pub fn WebGLOsrsRenderer.apply_ready_stream_generation_batch(mut r: render.WebGLOsrsRenderer, mut app: game.App) -> i32 needs { gl.Gl, host.Clock, host.Log, host.Cache, host.Timer, host.Jobs, host.Dom, host.Storage, host.Random } fails { rs.cache.CacheError, rs.io.DataError, std.Malformed } {
     let generation: i32 = r.active_stream_generation
-    let expected: std.Set<i32> = r.active_stream_expected_map_ids.clone()
-    let pending: std.Map<i32, render.loader.SdMapData> = match r.pending_stream_maps_by_generation.get_cloned(generation) {
-        .Some(b) => b,
-        .None => return 0
-    }
-    if expected.is_empty() {
+    if !r.pending_stream_maps_by_generation.contains(generation) || r.active_stream_expected_map_ids.is_empty() {
         return 0
     }
     let main_program: picogl.Program = match r.main_program.clone() {
@@ -275,53 +284,64 @@ pub fn WebGLOsrsRenderer.apply_ready_stream_generation_batch(mut r: render.WebGL
         let first_id: i32 = ordered_map_ids[0]
         let first_mx: i32 = js.sar(first_id, 8)
         let first_my: i32 = first_id & 0xff
-        player_chunk_ready = pending.contains(first_id) || r.map_manager.get_map(first_mx, first_my).is_some() || r.map_manager.invalid_map_ids.contains(first_id)
+        player_chunk_ready = streaming_batch_contains(r, generation, first_id) || r.map_manager.get_map(first_mx, first_my).is_some() || r.map_manager.invalid_map_ids.contains(first_id)
     }
     for map_id in ordered_map_ids.view_of() {
-        let map_data: render.loader.SdMapData = match pending.get_cloned(map_id) {
-            .Some(d) => d,
-            .None => {
-                let mx: i32 = js.sar(map_id, 8)
-                let my: i32 = map_id & 0xff
-                if r.map_manager.get_map(mx, my).is_none() && !r.map_manager.invalid_map_ids.contains(map_id) {
-                    all_ready = false
-                }
-                continue
+        if !streaming_batch_contains(r, generation, map_id) {
+            let mx: i32 = js.sar(map_id, 8)
+            let my: i32 = map_id & 0xff
+            if r.map_manager.get_map(mx, my).is_none() && !r.map_manager.invalid_map_ids.contains(map_id) {
+                all_ready = false
             }
+            continue
         }
         if !player_chunk_ready {
             all_ready = false
             continue
         }
-        if !r.is_valid_map_data(mut app, map_data.clone()) {
+        // Applied squares leave the batch as they go, as in the original.
+        let .Some(map_data) = streaming_take_pending(mut r, generation, map_id) else { continue }
+        if !r.is_valid_map_data(mut app, map_data) {
             render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, map_data.blob_id)
             if map_data.blob_id >= 0 { host.Jobs.release_blob(map_data.blob_id) }
-            let _ = pending.remove(map_id)
             continue
         }
         // Low-end: one square per frame (nearest first, player's chunk first) so
         // GPU uploads don't stall a frame; the rest stay queued for later frames.
         if applied > 0 && (policy.one_map_square_per_frame || host.Clock.now_ms() - started_at >= budget.apply_ms) {
+            streaming_put_pending(mut r, generation, map_id, move map_data)
             all_ready = false
             break
         }
         if !map_data.door_only && !map_data.loc_only && !r.pending_loc_updates.contains(map_id) {
-            if !render.WebGLMapSquare.prepare_load(mut r.pending_geometry, map_data.blob_id, map_data.clone(), budget) {
+            if !render.WebGLMapSquare.prepare_load(mut r.pending_geometry, map_data.blob_id, map_data, budget) {
+                streaming_put_pending(mut r, generation, map_id, move map_data)
                 all_ready = false
                 break
             }
         }
-        let _ = pending.remove(map_id)
         applied += 1
         let apply_started_at: f64 = host.Clock.now_ms()
-        r.load_map(mut app, main_program, main_alpha_program, npc_program, texture_array.clone(), texture_materials.clone(), water_textures.clone(), scene_uniform_buffer, map_data.clone()) catch { _ => ? }
-        render.log_map_applied(map_data.clone(), apply_started_at)
-        if map_data.blob_id >= 0 { host.Jobs.release_blob(map_data.blob_id) }
+        let blob_id: i32 = map_data.blob_id
+        let map_x: i32 = map_data.map_x
+        let map_y: i32 = map_data.map_y
+        let map_profile = map_data.map_profile.clone()
+        r.load_map(mut app, main_program, main_alpha_program, npc_program, texture_array.clone(), texture_materials.clone(), water_textures.clone(), scene_uniform_buffer, move map_data) catch { _ => ? }
+        render.log_map_applied(map_x, map_y, map_profile, apply_started_at)
+        if blob_id >= 0 { host.Jobs.release_blob(blob_id) }
     }
-    if all_ready || pending.is_empty() {
-        let _ = r.pending_stream_maps_by_generation.remove(generation)
-    } else {
-        r.pending_stream_maps_by_generation.insert(generation, move pending)
+    let drained: bool = match r.pending_stream_maps_by_generation.get_view(generation) {
+        .Some(batch) => batch.is_empty(),
+        .None => true,
+    }
+    if all_ready || drained {
+        // Squares outside the grid are dropped with the batch; free their results.
+        if r.pending_stream_maps_by_generation.remove(generation) is .Some(batch) {
+            for data in batch.values_view() {
+                render.WebGLMapSquare.cancel_prepared_load(mut r.pending_geometry, data.blob_id)
+                if data.blob_id >= 0 { host.Jobs.release_blob(data.blob_id) }
+            }
+        }
     }
     applied
 }

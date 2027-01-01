@@ -3,6 +3,9 @@ namespace rs.cache.ref
 /// `ReferenceTable` from `rs/cache/ref/ReferenceTable.ts` (protocols 5-7).
 /// Whirlpool digests are kept as raw bytes (empty when the flag is absent);
 /// CRCs and revisions are decoded to i32s where the original uses DataViews.
+/// A table is copied with each cache handle (the original shares it), so
+/// per-archive lists are stored flat and lookups search sorted arrays: a vector
+/// per archive or a hash map made each copy cost tens of milliseconds.
 pub struct ReferenceTable {
     pub protocol: i32,
     pub revision: i32,
@@ -11,25 +14,39 @@ pub struct ReferenceTable {
     pub archive_count: i32,
     pub last_archive_id: i32,
     pub archive_ids: Vec<i32>,
-    priv archive_id_index: std.Map<i32, i32>,
     priv archive_name_hashes: Vec<i32>,
-    priv archive_whirlpools: Vec<Vec<u8>>,
+    /// 64 bytes per archive when `uses_whirlpool`, else empty.
+    priv archive_whirlpools: Vec<u8>,
     priv archive_crcs: Vec<i32>,
     priv archive_revisions: Vec<i32>,
     priv archive_file_counts: Vec<i32>,
     priv archive_last_file_ids: Vec<i32>,
-    priv archive_file_ids: Vec<Vec<i32>>,
-    priv archive_file_name_hashes: Vec<Vec<i32>>,
-    priv name_hash_to_id: std.Map<i32, i32>
+    /// Archive `i`'s files are `file_ids[file_starts[i]..file_starts[i + 1]]`.
+    priv file_starts: Vec<i32>,
+    priv file_ids: Vec<i32>,
+    /// Parallel to `file_ids` when `named`, else empty.
+    priv file_name_hashes: Vec<i32>,
+    /// Named tables: every name hash ascending (ties in archive order), with
+    /// its archive's id beside it.
+    priv sorted_name_hashes: Vec<i32>,
+    priv sorted_name_ids: Vec<i32>
 }
 
-fn table_new(protocol: i32, revision: i32, named: bool, uses_whirlpool: bool, archive_count: i32, last_archive_id: i32, move archive_id_index: std.Map<i32, i32>, move archive_ids: Vec<i32>, move archive_name_hashes: Vec<i32>, move archive_whirlpools: Vec<Vec<u8>>, move archive_crcs: Vec<i32>, move archive_revisions: Vec<i32>, move archive_file_counts: Vec<i32>, move archive_last_file_ids: Vec<i32>, move archive_file_ids: Vec<Vec<i32>>, move archive_file_name_hashes: Vec<Vec<i32>>) -> ReferenceTable {
-    let name_hash_to_id: std.Map<i32, i32> = std.Map.new()
+fn table_new(protocol: i32, revision: i32, named: bool, uses_whirlpool: bool, archive_count: i32, last_archive_id: i32, move archive_ids: Vec<i32>, move archive_name_hashes: Vec<i32>, move archive_whirlpools: Vec<u8>, move archive_crcs: Vec<i32>, move archive_revisions: Vec<i32>, move archive_file_counts: Vec<i32>, move archive_last_file_ids: Vec<i32>, move file_starts: Vec<i32>, move file_ids: Vec<i32>, move file_name_hashes: Vec<i32>) -> ReferenceTable {
+    let sorted_name_hashes: Vec<i32> = []
+    let sorted_name_ids: Vec<i32> = []
     if named {
+        // (hash, position) packed so one integer sort orders both.
+        let keys: Vec<i64> = []
         let i: u64 = 0
         while i < archive_ids.len() {
-            name_hash_to_id.insert(archive_name_hashes[i], archive_ids[i])
+            keys.push((archive_name_hashes[i].to_i64() << 32) | i.to_i64())
             i += 1
+        }
+        keys.sort()
+        for key in keys.view_of() {
+            sorted_name_hashes.push((key >> 32).to_i32())
+            sorted_name_ids.push(archive_ids[(key & 0xffffffffi64).to_u64()])
         }
     }
     ReferenceTable {
@@ -40,22 +57,23 @@ fn table_new(protocol: i32, revision: i32, named: bool, uses_whirlpool: bool, ar
         archive_count,
         last_archive_id,
         archive_ids,
-        archive_id_index,
         archive_name_hashes,
         archive_whirlpools,
         archive_crcs,
         archive_revisions,
         archive_file_counts,
         archive_last_file_ids,
-        archive_file_ids,
-        archive_file_name_hashes,
-        name_hash_to_id
+        file_starts,
+        file_ids,
+        file_name_hashes,
+        sorted_name_hashes,
+        sorted_name_ids
     }
 }
 
 /// The original's `INVALID_TABLE`: protocol -1, no archives.
 pub fn ReferenceTable.invalid() -> ReferenceTable {
-    table_new(-1, -1, false, false, 0, -1, std.Map.new(), [], [], [], [], [], [], [], [], [])
+    table_new(-1, -1, false, false, 0, -1, [], [], [], [], [], [], [], [0], [], [])
 }
 
 /// A table with `archive_count` empty archives numbered 0..n-1, every file
@@ -64,17 +82,9 @@ pub fn ReferenceTable.invalid() -> ReferenceTable {
 pub fn ReferenceTable.from_archive_count(archive_count: i32) -> ReferenceTable {
     let n: i32 = if archive_count < 0 { 0 } else { archive_count }
     let archive_ids: Vec<i32> = []
-    let archive_id_index: std.Map<i32, i32> = std.Map.new()
-    let archive_file_ids: Vec<Vec<i32>> = []
-    let archive_file_name_hashes: Vec<Vec<i32>> = []
-    let archive_whirlpools: Vec<Vec<u8>> = []
     let i: i32 = 0
     while i < n {
         archive_ids.push(i)
-        archive_id_index.insert(i, i)
-        archive_file_ids.push([])
-        archive_file_name_hashes.push([])
-        archive_whirlpools.push([])
         i += 1
     }
     table_new(
@@ -84,16 +94,16 @@ pub fn ReferenceTable.from_archive_count(archive_count: i32) -> ReferenceTable {
         false,
         n,
         n - 1,
-        move archive_id_index,
         move archive_ids,
         Vec.filled(n.to_u64(), 0),
-        move archive_whirlpools,
+        [],
         Vec.filled(n.to_u64(), 0),
         Vec.filled(n.to_u64(), 0),
         Vec.filled(n.to_u64(), -1),
         Vec.filled(n.to_u64(), 0),
-        move archive_file_ids,
-        move archive_file_name_hashes
+        Vec.filled(n.to_u64() + 1u64, 0),
+        [],
+        []
     )
 }
 
@@ -117,7 +127,6 @@ pub fn ReferenceTable.decode(data: [u8]) -> ReferenceTable fails { rs.io.DataErr
     let archive_count: i32 = if protocol == 7 { buf.read_big_smart()? } else { buf.read_unsigned_short()? }
     if !need_count(archive_count, buf.data.len()) { fail .BadFormat }
     let archive_ids: Vec<i32> = Vec.filled(archive_count.to_u64(), 0)
-    let archive_id_index: std.Map<i32, i32> = std.Map.new()
     let last_archive_id: i32 = 0
     let ai: i32 = 0
     while ai < archive_count {
@@ -127,7 +136,6 @@ pub fn ReferenceTable.decode(data: [u8]) -> ReferenceTable fails { rs.io.DataErr
             last_archive_id += buf.read_unsigned_short()?
         }
         archive_ids[ai.to_u64()] = last_archive_id
-        archive_id_index.insert(last_archive_id, ai)
         ai += 1
     }
     let archive_name_hashes: Vec<i32> = Vec.filled(archive_count.to_u64(), 0)
@@ -138,18 +146,14 @@ pub fn ReferenceTable.decode(data: [u8]) -> ReferenceTable fails { rs.io.DataErr
             i += 1
         }
     }
-    let archive_whirlpools: Vec<Vec<u8>> = []
-    let empty_whirlpools: Vec<Vec<u8>> = []
-    let wi: i32 = 0
-    while wi < archive_count {
-        if has_whirlpool {
-            archive_whirlpools.push(buf.read_bytes(64)?)
-        } else {
-            empty_whirlpools.push([])
+    let archive_whirlpools: Vec<u8> = []
+    if has_whirlpool {
+        let wi: i32 = 0
+        while wi < archive_count {
+            archive_whirlpools.append_copy(buf.read_bytes(64)?)
+            wi += 1
         }
-        wi += 1
     }
-    let whirlpools: Vec<Vec<u8>> = if has_whirlpool { archive_whirlpools } else { empty_whirlpools }
     let archive_crcs: Vec<i32> = Vec.filled(archive_count.to_u64(), 0)
     let ci: i32 = 0
     while ci < archive_count {
@@ -175,11 +179,11 @@ pub fn ReferenceTable.decode(data: [u8]) -> ReferenceTable fails { rs.io.DataErr
         archive_file_counts[fi.to_u64()] = c
         fi += 1
     }
-    let archive_file_ids: Vec<Vec<i32>> = []
+    let file_starts: Vec<i32> = Vec.filled(archive_count.to_u64() + 1u64, 0)
+    let file_ids: Vec<i32> = []
     let archive_last_file_ids: Vec<i32> = Vec.filled(archive_count.to_u64(), 0)
     let outer: i32 = 0
     while outer < archive_count {
-        let ids: Vec<i32> = Vec.filled(archive_file_counts[outer.to_u64()].to_u64(), 0)
         let mut_last: i32 = 0
         let inner: i32 = 0
         while inner < archive_file_counts[outer.to_u64()] {
@@ -188,28 +192,20 @@ pub fn ReferenceTable.decode(data: [u8]) -> ReferenceTable fails { rs.io.DataErr
             } else {
                 mut_last += buf.read_unsigned_short()?
             }
-            ids[inner.to_u64()] = mut_last
+            file_ids.push(mut_last)
             inner += 1
         }
+        file_starts[outer.to_u64() + 1u64] = file_ids.len().to_i32()
         archive_last_file_ids[outer.to_u64()] = mut_last
-        archive_file_ids.push(ids)
         outer += 1
     }
-    let archive_file_name_hashes: Vec<Vec<i32>> = []
-    let hn_outer: i32 = 0
-    while hn_outer < archive_count {
-        if has_names {
-            let hashes: Vec<i32> = Vec.filled(archive_file_counts[hn_outer.to_u64()].to_u64(), 0)
-            let inner2: i32 = 0
-            while inner2 < archive_file_counts[hn_outer.to_u64()] {
-                hashes[inner2.to_u64()] = buf.read_int()?
-                inner2 += 1
-            }
-            archive_file_name_hashes.push(hashes)
-        } else {
-            archive_file_name_hashes.push([])
+    let file_name_hashes: Vec<i32> = []
+    if has_names {
+        let hi: u64 = 0
+        while hi < file_ids.len() {
+            file_name_hashes.push(buf.read_int()?)
+            hi += 1
         }
-        hn_outer += 1
     }
     table_new(
         protocol,
@@ -218,52 +214,70 @@ pub fn ReferenceTable.decode(data: [u8]) -> ReferenceTable fails { rs.io.DataErr
         has_whirlpool,
         archive_count,
         last_archive_id,
-        move archive_id_index,
         move archive_ids,
         move archive_name_hashes,
-        move whirlpools,
+        move archive_whirlpools,
         move archive_crcs,
         move archive_revisions,
         move archive_file_counts,
         move archive_last_file_ids,
-        move archive_file_ids,
-        move archive_file_name_hashes
+        move file_starts,
+        move file_ids,
+        move file_name_hashes
     )
 }
 
+/// How many of the ascending `values` are <= `key`, so the last equal one is
+/// just below (a later duplicate wins, as in the original's maps).
+fn upper_bound(values: [i32], key: i32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = values.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if values[mid] <= key { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
 pub fn ReferenceTable.get_archive_id(t: ReferenceTable, name: str) -> Option<i32> {
-    t.name_hash_to_id.get_cloned(rs.util.StringUtil.hash_djb2(name))
+    let hash = rs.util.StringUtil.hash_djb2(name)
+    let n = upper_bound(t.sorted_name_hashes.view_of(), hash)
+    if n > 0u64 && t.sorted_name_hashes[n - 1u64] == hash { .Some(t.sorted_name_ids[n - 1u64]) } else { .None }
 }
 
 pub fn ReferenceTable.archive_exists(t: ReferenceTable, id: i32) -> bool {
-    t.archive_id_index.contains(id)
+    at_i32(t, id).is_some()
 }
 
+/// The position of archive `id` in `archive_ids`, which ascend.
 fn at_i32(t: ReferenceTable, id: i32) -> Option<i32> {
-    t.archive_id_index.get_cloned(id)
+    let n = upper_bound(t.archive_ids.view_of(), id)
+    if n > 0u64 && t.archive_ids[n - 1u64] == id { .Some((n - 1u64).to_i32()) } else { .None }
 }
 
 /// The file ids of archive `id` lent from the table, or `None`.
 pub fn ReferenceTable.file_ids_at(t: ReferenceTable, id: i32) -> Option<[i32]> from { t } {
     let .Some(i) = at_i32(t, id) else { return .None }
-    let .Some(ids) = t.archive_file_ids.get_view(i.to_u64()) else { return .None }
-    .Some(ids.view_of())
+    let at = i.to_u64()
+    if at + 1u64 >= t.file_starts.len() { return .None }
+    .Some(t.file_ids.view_of()[t.file_starts[at].to_u64()..t.file_starts[at + 1u64].to_u64()])
 }
 
 pub fn ReferenceTable.get_archive_reference(t: ReferenceTable, id: i32) -> Option<ArchiveReference> {
     let .Some(i) = at_i32(t, id) else { return .None }
     let at = i.to_u64()
-    let whirlpool: Vec<u8> = match try t.archive_whirlpools.get(at) {
-        .Ok(v) => v,
-        .Err(_) => [],
+    if at + 1u64 >= t.file_starts.len() { return .None }
+    let start = t.file_starts[at].to_u64()
+    let end = t.file_starts[at + 1u64].to_u64()
+    let whirlpool: Vec<u8> = if t.uses_whirlpool {
+        std.slice.to_vec(t.archive_whirlpools.view_of()[at * 64u64..at * 64u64 + 64u64])
+    } else {
+        []
     }
-    let file_ids = match try t.archive_file_ids.get(at) {
-        .Ok(v) => v,
-        .Err(_) => return .None,
-    }
-    let file_name_hashes: Vec<i32> = match try t.archive_file_name_hashes.get(at) {
-        .Ok(v) => v,
-        .Err(_) => [],
+    let file_name_hashes: Vec<i32> = if t.named {
+        std.slice.to_vec(t.file_name_hashes.view_of()[start..end])
+    } else {
+        []
     }
     .Some(ArchiveReference.new(
         id,
@@ -273,7 +287,7 @@ pub fn ReferenceTable.get_archive_reference(t: ReferenceTable, id: i32) -> Optio
         t.archive_revisions[at],
         t.archive_file_counts[at],
         t.archive_last_file_ids[at],
-        file_ids.view_of(),
+        t.file_ids.view_of()[start..end],
         file_name_hashes.view_of()
     ))
 }
