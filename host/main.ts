@@ -569,8 +569,39 @@ async function boot(): Promise<void> {
         const p = bufferPoint(event.clientX, event.clientY);
         sendPointer(0, 0, type, p.x, p.y, event.button, event.buttons, modifierBits(event));
     };
+    // Document-level mouse grab (the TS InputManager's Java-AWT implicit
+    // grab parity): while a button is held, moves and releases outside
+    // the canvas still reach the game. Without it, a release outside
+    // the canvas never lands — the held mode stays LEFT, the widget
+    // release never fires, and the next press inherits the stale hold.
+    let docGrabInstalled = false;
+    const onDocGrabMove = (event: MouseEvent) => {
+        if (scene.contains(event.target as Node)) return;
+        mouse(event, 1);
+    };
+    const onDocGrabUp = (event: MouseEvent) => {
+        // Another button lifting while the right button is still down
+        // keeps the grab for the right button's release (TS keepRightDrag).
+        const keepGrab = event.button !== 2 && (event.buttons & 2) !== 0;
+        if (!keepGrab) removeDocumentGrab();
+        if (scene.contains(event.target as Node)) return;
+        mouse(event, 2);
+    };
+    const removeDocumentGrab = () => {
+        if (!docGrabInstalled) return;
+        docGrabInstalled = false;
+        document.removeEventListener("mousemove", onDocGrabMove, true);
+        document.removeEventListener("mouseup", onDocGrabUp, true);
+    };
+    const installDocumentGrab = () => {
+        if (docGrabInstalled) return;
+        docGrabInstalled = true;
+        document.addEventListener("mousemove", onDocGrabMove, true);
+        document.addEventListener("mouseup", onDocGrabUp, true);
+    };
     scene.addEventListener("mousedown", (event) => {
         scene.focus();
+        installDocumentGrab();
         mouse(event, 0);
     });
     scene.addEventListener("mousemove", (event) => mouse(event, 1));
