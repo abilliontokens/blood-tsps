@@ -1,5 +1,20 @@
 namespace rs.config.npctype
 
+/// A posed (sequence-applied, pre-scale) NPC model cached by pose identity.
+/// The anchor and geometry passes re-pose the same frames several times a
+/// frame; TS pays this with shared references, so the port caches the pose
+/// and clones on hit instead of re-applying the sequence.
+struct PosedNpcModel {
+    npc_type_id: i32,
+    seq_id: i32,
+    frame: i32,
+    movement_seq_id: i32,
+    movement_frame: i32,
+    interpolation_key: str,
+    remove_vertex_snapping: bool,
+    model: rs.model.Model,
+}
+
 /// Builds NPC models from model data (Stage 2: needs `rs.model`).
 pub struct NpcModelLoader {
     pub npc_type_loader: NpcTypeLoader,
@@ -11,6 +26,7 @@ pub struct NpcModelLoader {
     pub sampled: custom.animations.SampledAnimationRegistry,
     pub max_cache_entries: i32,
     priv model_cache: std.OrderedMap<i32, rs.model.Model>,
+    priv posed_cache: Vec<PosedNpcModel>,
     priv sampled_revision: i32
 }
 
@@ -26,6 +42,7 @@ pub fn NpcModelLoader.new(move npc_type_loader: NpcTypeLoader, move model_loader
         sampled: sampled.share(),
         max_cache_entries,
         model_cache: std.OrderedMap.new(),
+        posed_cache: [],
         sampled_revision
     }
 }
@@ -37,6 +54,7 @@ pub fn NpcModelLoader.duplicate(l: NpcModelLoader) -> NpcModelLoader {
     for entry in l.model_cache.entries() {
         model_cache.insert(entry.0, entry.1.clone())
     }
+    let posed_cache: Vec<PosedNpcModel> = l.posed_cache.clone()
     NpcModelLoader {
         npc_type_loader: l.npc_type_loader.duplicate(),
         model_loader: l.model_loader.duplicate(),
@@ -47,6 +65,7 @@ pub fn NpcModelLoader.duplicate(l: NpcModelLoader) -> NpcModelLoader {
         sampled: l.sampled.share(),
         max_cache_entries: l.max_cache_entries,
         model_cache,
+        posed_cache,
         sampled_revision: l.sampled_revision,
     }
 }
@@ -54,7 +73,8 @@ pub fn NpcModelLoader.duplicate(l: NpcModelLoader) -> NpcModelLoader {
 /// Consumes the loader: releases the texture loader (boxed gear case);
 /// the rest drops.
 pub fn NpcModelLoader.release(move l: NpcModelLoader) {
-    let NpcModelLoader { npc_type_loader, model_loader, texture_loader, seq_type_loader, seq_frame_loader, skeletal_seq_loader, sampled, max_cache_entries, model_cache, sampled_revision } = move l
+    let NpcModelLoader { npc_type_loader, model_loader, texture_loader, seq_type_loader, seq_frame_loader, skeletal_seq_loader, sampled, max_cache_entries, model_cache, posed_cache, sampled_revision } = move l
+    let _ = posed_cache
     npc_type_loader.release()
     rs.model.ModelLoader.release(move model_loader)
     release_texture_loader(move texture_loader)
@@ -93,12 +113,12 @@ pub fn NpcModelLoader.get_model(mut l: NpcModelLoader, npc_type: NpcType, seq_id
     if l.sampled_revision != custom.animations.sampled_animation_revision(l.sampled) {
         l.clear_cache()
     }
-    let model: rs.model.Model = match l.model_cache.get_cloned(npc_type.id) {
+    // Take the cached model out by move and clone it back for the cache
+    // (the LRU promotion is the reinsertion); the taken copy is ours to
+    // pose and scale, so a hit deep-clones once, not twice.
+    let model: rs.model.Model = match l.model_cache.remove(npc_type.id) {
         .Some(v) => {
-            if l.max_cache_entries > 0 {
-                let _ = l.model_cache.remove(npc_type.id)
-                l.model_cache.insert(npc_type.id, v.clone())
-            }
+            l.model_cache.insert(npc_type.id, v.clone())
             v
         },
         .None => {
@@ -188,7 +208,13 @@ pub fn NpcModelLoader.get_model(mut l: NpcModelLoader, npc_type: NpcType, seq_id
     let action_seq: Option<rs.config.seqtype.SeqType> = if seq_id >= 0 && frame >= 0 { .Some(l.seq_type_loader.load_cloned(seq_id)?) } else { .None }
     let movement_seq: Option<rs.config.seqtype.SeqType> = if movement_seq_id >= 0 && movement_frame >= 0 { .Some(l.seq_type_loader.load_cloned(movement_seq_id)?) } else { .None }
     if action_seq.is_some() || movement_seq.is_some() {
-        model = rs.model.Model.copy_animated(model, false, true, remove_vertex_snapping)
+        let interp_key = rs.model.seq.interpolation_key(interpolation)
+        match l.posed_cache_get(npc_type.id, seq_id, frame, movement_seq_id, movement_frame, interp_key.clone(), remove_vertex_snapping) {
+            .Some(posed) => {
+                model = posed
+            }
+            .None => {
+        model.make_animated_in_place(false, true, remove_vertex_snapping)
         let sampled_action: bool = match action_seq.clone() {
             .Some(s) => custom.animations.sampled_animation_is_sampled_sequence(l.sampled, s),
             .None => false,
@@ -236,8 +262,11 @@ pub fn NpcModelLoader.get_model(mut l: NpcModelLoader, npc_type: NpcType, seq_id
         } else {
             model = l.apply_npc_sequence_transformations(mut model, action_seq, seq_id, frame, movement_seq, movement_seq_id, movement_frame, interpolation, remove_vertex_snapping)?
         }
+                l.posed_cache_insert(npc_type.id, seq_id, frame, movement_seq_id, movement_frame, move interp_key, remove_vertex_snapping, model.clone())
+            }
+        }
     } else if has_scale {
-        model = rs.model.Model.copy_animated(model, true, true)
+        model.make_animated_in_place(true, true)
     }
     if has_scale {
         model.scale(npc_type.width_scale, npc_type.height_scale, npc_type.width_scale)
@@ -558,12 +587,38 @@ pub fn NpcModelLoader.evict_oldest_cached_model(mut l: NpcModelLoader) -> bool {
     }
 }
 
-/// Drops one type's cached base model, if present.
+/// Drops one type's cached base model, if present. Its posed entries go
+/// too: the caller removes the base when the type's appearance changed,
+/// and a surviving pose would resurrect the old appearance.
 pub fn NpcModelLoader.remove_cached_model(mut l: NpcModelLoader, npc_id: i32) {
     let _removed: Option<rs.model.Model> = l.model_cache.remove(npc_id)
+    let kept: Vec<PosedNpcModel> = []
+    for entry in l.posed_cache.view_of() {
+        if entry.npc_type_id != npc_id {
+            kept.push(entry.clone())
+        }
+    }
+    l.posed_cache = move kept
+}
+
+priv fn NpcModelLoader.posed_cache_get(l: NpcModelLoader, npc_type_id: i32, seq_id: i32, frame: i32, movement_seq_id: i32, movement_frame: i32, interpolation_key: str, remove_vertex_snapping: bool) -> Option<rs.model.Model> {
+    for entry in l.posed_cache.view_of() {
+        if entry.npc_type_id == npc_type_id && entry.seq_id == seq_id && entry.frame == frame && entry.movement_seq_id == movement_seq_id && entry.movement_frame == movement_frame && entry.interpolation_key == interpolation_key && entry.remove_vertex_snapping == remove_vertex_snapping {
+            return .Some(entry.model.clone())
+        }
+    }
+    .None
+}
+
+priv fn NpcModelLoader.posed_cache_insert(mut l: NpcModelLoader, npc_type_id: i32, seq_id: i32, frame: i32, movement_seq_id: i32, movement_frame: i32, move interpolation_key: str, remove_vertex_snapping: bool, move model: rs.model.Model) {
+    if l.posed_cache.len() >= 512 {
+        l.posed_cache.clear()
+    }
+    l.posed_cache.push(PosedNpcModel { npc_type_id, seq_id, frame, movement_seq_id, movement_frame, interpolation_key, remove_vertex_snapping, model })
 }
 
 pub fn NpcModelLoader.clear_cache(mut l: NpcModelLoader) {
     l.model_cache.clear()
+    l.posed_cache.clear()
     l.sampled_revision = custom.animations.sampled_animation_revision(l.sampled)
 }
