@@ -64,7 +64,13 @@ enum PendingLoad {
 
 enum LoadOutcome {
     Done(bool),
-    Retry { index: i32, archive: i32 }
+    Retry { index: i32, archive: i32 },
+    DecodePending
+}
+
+enum PreloadOutcome {
+    Done,
+    Pending
 }
 
 /// The realtime MIDI synth, main-thread side. The worklet half lives in
@@ -175,6 +181,14 @@ pub fn RealtimeMidiSynth.new() -> RealtimeMidiSynth {
 /// this one's notes.
 pub fn RealtimeMidiSynth.set_engine_index(mut s: RealtimeMidiSynth, index: i32) {
     s.engine_index = index
+    s.sound_cache.set_decoder_slot(index)
+}
+
+/// One worker decode job for this synth finished (or failed): stores the
+/// decoded sample in the cache decoder (or decodes synchronously here as
+/// the fallback). The pending load retries from `tick`.
+pub fn RealtimeMidiSynth.decoder_complete(mut s: RealtimeMidiSynth, job: i32, ok: bool, blob_id: i32, header: [u8]) needs { host.Jobs } {
+    s.sound_cache.decoder_complete(job, ok, blob_id, header)
 }
 
 pub fn RealtimeMidiSynth.send(mut s: RealtimeMidiSynth, msg: WorkletMessage) needs { host.Audio } {
@@ -229,7 +243,9 @@ pub fn RealtimeMidiSynth.register_pending(mut s: RealtimeMidiSynth, move pending
     // must not burn load attempts.
     s.pending_group_index = index
     s.pending_group_archive = archive
-    host.Cache.request(index, archive)
+    if index >= 0 {
+        host.Cache.request(index, archive)
+    }
 }
 
 fn compare_midi_events(a: MidiEvent, b: MidiEvent) -> std.Ordering fails { rs.io.DataError } {
@@ -319,8 +335,13 @@ pub fn RealtimeMidiSynth.load_patch(mut s: RealtimeMidiSynth, cache: view rs.cac
     }
 }
 
-pub fn RealtimeMidiSynth.preload_samples_for_patch(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, patch: view game.audio.music.patch.MusicPatch, patch_id: i32) -> Result<(), rs.cache.CacheError> needs { host.Cache, host.Audio, host.Log } {
+/// Sends every not-yet-loaded sample for this patch to the synth: decoded
+/// ones immediately, the rest as worker decode jobs (their LoadSample
+/// goes out on the retry once the decoder completes them, exactly as the
+/// TS preload awaits its decode worker before playback starts).
+pub fn RealtimeMidiSynth.preload_samples_for_patch(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, patch: view game.audio.music.patch.MusicPatch, patch_id: i32) -> Result<PreloadOutcome, rs.cache.CacheError> needs { host.Cache, host.Audio, host.Jobs, host.Log } {
     let _ = patch_id
+    let any_pending: bool = false
     let key: i32 = 0
     while key < 128 {
         if key.to_u64() >= patch.sample_ids.len() { break }
@@ -336,18 +357,12 @@ pub fn RealtimeMidiSynth.preload_samples_for_patch(mut s: RealtimeMidiSynth, cac
             continue
         }
         let is_music = (decremented & 1) == 1
-        let raw_opt: Option<game.audio.music.patch.RawSoundData> = if is_music {
-            match try s.sound_cache.method883(cache, sid) {
-                .Ok(r) => r,
-                .Err(e) => return .Err(e)
-            }
+        let decoded_opt: Option<game.audio.music.patch.RawSoundData> = if is_music {
+            s.sound_cache.decoded_music_sample(sid)
         } else {
-            match try s.sound_cache.method881(cache, sid) {
-                .Ok(r) => r,
-                .Err(e) => return .Err(e)
-            }
+            s.sound_cache.decoded_effect_sample(sid)
         }
-        match raw_opt {
+        match decoded_opt {
             .Some(raw) => {
                 let floats: Vec<f32> = []
                 for v in raw.samples.view_of() {
@@ -362,21 +377,56 @@ pub fn RealtimeMidiSynth.preload_samples_for_patch(mut s: RealtimeMidiSynth, cac
                     loop_end: raw.end
                 })
                 s.loaded_samples.insert(sid)
-            } ,
+                key += 1
+                continue
+            }
             .None => {}
+        }
+        if s.sound_cache.decode_pending(sid, is_music) {
+            any_pending = true
+            key += 1
+            continue
+        }
+        if s.sound_cache.decode_failed(sid, is_music) {
+            key += 1
+            continue
+        }
+        if is_music {
+            match try s.sound_cache.method883_bytes(cache, sid) {
+                .Ok(.Some((setup, data))) => {
+                    s.sound_cache.post_music_decode(setup, data, sid)
+                    any_pending = true
+                }
+                .Ok(.None) => {}
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            match try s.sound_cache.method881_bytes(cache, sid) {
+                .Ok(.Some(bytes)) => {
+                    s.sound_cache.post_effect_decode(bytes, sid)
+                    any_pending = true
+                }
+                .Ok(.None) => {}
+                .Err(e) => return .Err(e)
+            }
         }
         key += 1
     }
-    .Ok(())
+    if any_pending {
+        .Ok(.Pending)
+    } else {
+        .Ok(.Done)
+    }
 }
 
-pub fn RealtimeMidiSynth.load_patch_for_channel_now(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, channel: i32, program: i32) -> LoadOutcome needs { host.Cache, host.Audio, host.Log } {
+pub fn RealtimeMidiSynth.load_patch_for_channel_now(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, channel: i32, program: i32) -> LoadOutcome needs { host.Cache, host.Audio, host.Jobs, host.Log } {
     match s.load_patch(cache, program) {
         .Ok(patch_opt) => match patch_opt {
             .Some(patch) => {
                 s.channel_patches[channel.to_u64()] = .Some(patch.clone())
                 match s.preload_samples_for_patch(cache, patch, program) {
-                    .Ok(()) => .Done(true),
+                    .Ok(.Done) => .Done(true),
+                    .Ok(.Pending) => .DecodePending,
                     .Err(e) => outcome_of(e)
                 }
             } ,
@@ -386,7 +436,7 @@ pub fn RealtimeMidiSynth.load_patch_for_channel_now(mut s: RealtimeMidiSynth, ca
     }
 }
 
-pub fn RealtimeMidiSynth.attempt_load(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, is_jingle: bool, track_id: i32) -> LoadOutcome needs { host.Cache, host.Audio, host.Log } {
+pub fn RealtimeMidiSynth.attempt_load(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, is_jingle: bool, track_id: i32) -> LoadOutcome needs { host.Cache, host.Audio, host.Jobs, host.Log } {
     s.stop()
     let index_id: i32 = if is_jingle { rs.cache.IDX_DAT2_MUSIC_JINGLES } else { rs.cache.IDX_DAT2_MUSIC_TRACKS }
     let bytes_opt: Option<Vec<u8>> = match read_group_file(cache, index_id, track_id) {
@@ -456,7 +506,8 @@ pub fn RealtimeMidiSynth.attempt_load(mut s: RealtimeMidiSynth, cache: view rs.c
         match entry_patch {
             .Some(patch) => {
                 match s.preload_samples_for_patch(cache, patch, entry.0) {
-                    .Ok(()) => {}
+                    .Ok(.Done) => {}
+                    .Ok(.Pending) => return .DecodePending,
                     .Err(e) => return outcome_of(e)
                 }
             } ,
@@ -469,7 +520,7 @@ pub fn RealtimeMidiSynth.attempt_load(mut s: RealtimeMidiSynth, cache: view rs.c
 /// Loads a music track and prepares it for playback. Returns false only on
 /// definitive failure; a still-downloading group parks the load (retried by
 /// `on_cache_ready`) and returns true.
-pub fn RealtimeMidiSynth.load_track(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, track_id: i32) -> bool needs { host.Cache, host.Audio, host.Log } {
+pub fn RealtimeMidiSynth.load_track(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, track_id: i32) -> bool needs { host.Cache, host.Audio, host.Jobs, host.Log } {
     if !s.worklet_ready {
         if !s.initialize() { return false }
     }
@@ -479,11 +530,15 @@ pub fn RealtimeMidiSynth.load_track(mut s: RealtimeMidiSynth, cache: view rs.cac
             s.register_pending(.Track(track_id), index, archive)
             true
         }
+        .DecodePending => {
+            s.register_pending(.Track(track_id), -1, -1)
+            true
+        }
     }
 }
 
 /// Loads a jingle (musicJingles index) like `load_track`.
-pub fn RealtimeMidiSynth.load_jingle(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, jingle_id: i32) -> bool needs { host.Cache, host.Audio, host.Log } {
+pub fn RealtimeMidiSynth.load_jingle(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, jingle_id: i32) -> bool needs { host.Cache, host.Audio, host.Jobs, host.Log } {
     if !s.worklet_ready {
         if !s.initialize() { return false }
     }
@@ -493,17 +548,28 @@ pub fn RealtimeMidiSynth.load_jingle(mut s: RealtimeMidiSynth, cache: view rs.ca
             s.register_pending(.Jingle(jingle_id), index, archive)
             true
         }
+        .DecodePending => {
+            s.register_pending(.Jingle(jingle_id), -1, -1)
+            true
+        }
     }
 }
 
 /// A cache group arrived: retry a parked load or patch preload.
-pub fn RealtimeMidiSynth.on_cache_ready(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, index: i32, archive: i32) needs { host.Cache, host.Audio, host.Log } {
+pub fn RealtimeMidiSynth.on_cache_ready(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, index: i32, archive: i32) needs { host.Cache, host.Audio, host.Jobs, host.Log } {
     // Only the group this load is waiting for counts as a retry (see
     // `register_pending`); during the initial download hundreds of other
     // groups arrive and must not exhaust the attempt cap.
     if s.pending_group_index >= 0 && (index != s.pending_group_index || archive != s.pending_group_archive) {
         return
     }
+    s.retry_pending_load(cache)
+}
+
+/// Retries one parked load whose blocker (cache group or worker decode)
+/// has cleared. Called from `on_cache_ready` and from `tick` once this
+/// synth's decode jobs have all completed.
+pub fn RealtimeMidiSynth.retry_pending_load(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem) needs { host.Cache, host.Audio, host.Jobs, host.Log } {
     let pending: PendingLoad = match s.pending_load.clone() {
         .Some(p) => p,
         .None => return
@@ -515,7 +581,12 @@ pub fn RealtimeMidiSynth.on_cache_ready(mut s: RealtimeMidiSynth, cache: view rs
         host.Log.line("[RealtimeMidiSynth] cache load gave up after $MAX_LOAD_ATTEMPTS attempts")
         return
     }
-    s.pending_attempts += 1
+    // Only cache-blocked retries count against the cap: a decode-blocked
+    // load re-enters on every cache arrival and tick until its worker
+    // jobs land, which must not exhaust the budget.
+    if s.pending_group_index >= 0 {
+        s.pending_attempts += 1
+    }
     match pending {
         .Track(id) => match s.attempt_load(cache, false, id) {
             .Done(ok) => {
@@ -530,6 +601,10 @@ pub fn RealtimeMidiSynth.on_cache_ready(mut s: RealtimeMidiSynth, cache: view rs
                 s.pending_group_index = ri
                 s.pending_group_archive = ra
                 host.Cache.request(ri, ra)
+            }
+            .DecodePending => {
+                s.pending_group_index = -1
+                s.pending_group_archive = -1
             }
         } ,
         .Jingle(id) => match s.attempt_load(cache, true, id) {
@@ -546,6 +621,10 @@ pub fn RealtimeMidiSynth.on_cache_ready(mut s: RealtimeMidiSynth, cache: view rs
                 s.pending_group_archive = ra
                 host.Cache.request(ri, ra)
             }
+            .DecodePending => {
+                s.pending_group_index = -1
+                s.pending_group_archive = -1
+            }
         } ,
         .Patch { channel, program } => match s.load_patch_for_channel_now(cache, channel, program) {
             .Done(_) => {
@@ -556,6 +635,10 @@ pub fn RealtimeMidiSynth.on_cache_ready(mut s: RealtimeMidiSynth, cache: view rs
                 s.pending_group_index = ri
                 s.pending_group_archive = ra
                 host.Cache.request(ri, ra)
+            }
+            .DecodePending => {
+                s.pending_group_index = -1
+                s.pending_group_archive = -1
             }
         }
     }
@@ -628,8 +711,9 @@ pub fn RealtimeMidiSynth.stop(mut s: RealtimeMidiSynth) needs { host.Audio } {
 }
 
 /// Stops and drops loaded samples/patches (the shared page graph stays up).
-pub fn RealtimeMidiSynth.dispose(mut s: RealtimeMidiSynth) needs { host.Audio } {
+pub fn RealtimeMidiSynth.dispose(mut s: RealtimeMidiSynth) needs { host.Audio, host.Jobs } {
     s.stop()
+    s.sound_cache.cancel_decodes()
     s.worklet_ready = false
     s.loaded_samples.clear()
     s.patch_cache.clear()
@@ -702,13 +786,19 @@ pub fn RealtimeMidiSynth.duration(s: RealtimeMidiSynth) -> f64 {
 }
 
 /// The client-tick scheduler: posts every event due within the lookahead.
-pub fn RealtimeMidiSynth.tick(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem) needs { host.Cache, host.Audio, host.Log } {
+pub fn RealtimeMidiSynth.tick(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem) needs { host.Cache, host.Audio, host.Jobs, host.Log } {
+    // Poll only a decode-blocked load (group index -1) once its decode
+    // jobs have all landed; a cache-blocked load is retried by
+    // `on_cache_ready` alone, so tick polling must not burn its attempts.
+    if s.pending_load.is_some() && s.pending_group_index < 0 && s.sound_cache.pending_decode_count() == 0u64 {
+        s.retry_pending_load(cache)
+    }
     if !s.is_playing || s.is_paused || !s.worklet_ready { return }
     s.schedule_events(cache)
 }
 
 /// Tab became visible again: reschedule at once to catch up after throttling.
-pub fn RealtimeMidiSynth.on_visibility_shown(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem) needs { host.Cache, host.Audio, host.Log } {
+pub fn RealtimeMidiSynth.on_visibility_shown(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem) needs { host.Cache, host.Audio, host.Jobs, host.Log } {
     if !s.is_playing || s.is_paused || !s.worklet_ready { return }
     s.schedule_events(cache)
 }
@@ -781,7 +871,7 @@ pub fn RealtimeMidiSynth.get_current_tick(s: RealtimeMidiSynth) -> i32 needs { h
     if t < 0 { 0 } else { t }
 }
 
-pub fn RealtimeMidiSynth.schedule_events(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem) needs { host.Cache, host.Audio, host.Log } {
+pub fn RealtimeMidiSynth.schedule_events(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem) needs { host.Cache, host.Audio, host.Jobs, host.Log } {
     if !s.is_playing || s.is_paused { return }
     let now = host.Audio.time()
     let until_ms = (now + LOOKAHEAD_SEC - s.start_time) * 1000.0
@@ -824,7 +914,7 @@ pub fn RealtimeMidiSynth.schedule_events(mut s: RealtimeMidiSynth, cache: view r
     }
 }
 
-pub fn RealtimeMidiSynth.process_event(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, ev: MidiEvent, abs_time: f64) needs { host.Cache, host.Audio, host.Log } {
+pub fn RealtimeMidiSynth.process_event(mut s: RealtimeMidiSynth, cache: view rs.cache.CacheSystem, ev: MidiEvent, abs_time: f64) needs { host.Cache, host.Audio, host.Jobs, host.Log } {
     match ev.kind {
         .NoteOn { channel, key, velocity } => s.handle_note_on(channel, key, velocity, abs_time),
         .NoteOff { channel, key, velocity: _ } => {
@@ -854,6 +944,9 @@ pub fn RealtimeMidiSynth.process_event(mut s: RealtimeMidiSynth, cache: view rs.
                     .Done(_) => {}
                     .Retry { index, archive } => {
                         s.register_pending(.Patch { channel, program: full_id }, index, archive)
+                    }
+                    .DecodePending => {
+                        s.register_pending(.Patch { channel, program: full_id }, -1, -1)
                     }
                 }
             }

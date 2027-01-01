@@ -14,8 +14,187 @@ pub enum AudioDecodeReplyRaw {
     Music(rs.audio.vorbis.RawSoundData)
 }
 
-/// Runs one decode job synchronously on this thread (the original's worker
-/// fallback path; the worker offload is dropped in the Blood port).
+/// Wire heads for the worker decode job (`game.worker.JOB_AUDIO_DECODE`):
+/// the request carries the job's cache bytes (and the music setup when
+/// present); the reply head carries the decoded sound's scalar fields and
+/// its i8 samples ride in the reply sections.
+@derive(bind.Pack, Eq, Show)
+pub struct AudioDecodeRequestHead {
+    pub kind: i32,
+    pub source_kind: i32,
+    pub trim_onset: bool,
+    pub has_setup: bool,
+    pub data: Vec<u8>,
+    pub setup: Vec<u8>
+}
+
+@derive(bind.Pack, Eq, Show)
+pub struct AudioDecodeReplyHead {
+    pub sample_rate: i32,
+    pub start: f64,
+    pub end: f64,
+    pub delay_cycles: f64,
+    pub has_delay: bool,
+    pub looped: bool
+}
+
+fn samples_to_bytes(samples: [i8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in samples {
+        out.push((s.to_i32() & 255).to_u8())
+    }
+    out
+}
+
+fn samples_from_bytes(bytes: [u8]) -> Vec<i8> {
+    let out: Vec<i8> = []
+    for b in bytes {
+        out.push(b.to_i8())
+    }
+    out
+}
+
+/// Packs one decode job for `host.Jobs.post`.
+pub fn pack_audio_decode_request(move job: AudioDecodeJob) -> Vec<u8> {
+    let head: AudioDecodeRequestHead = match move job {
+        .Effect { source, trim_onset } => {
+            let kind_code: i32 = match source.kind {
+                .Synth => 0,
+                .Sampled => 1
+            }
+            AudioDecodeRequestHead {
+                kind: 0,
+                source_kind: kind_code,
+                trim_onset,
+                has_setup: false,
+                data: source.data,
+                setup: []
+            }
+        }
+        .Music { data, setup } => AudioDecodeRequestHead {
+            kind: 1,
+            source_kind: 0,
+            trim_onset: false,
+            has_setup: setup.is_some(),
+            data,
+            setup: match setup {
+                .Some(s) => s,
+                .None => []
+            }
+        }
+    }
+    let out: Vec<u8> = []
+    bind.Pack.pack(head, mut out.items)
+    out
+}
+
+fn unpack_request_head(bytes: [u8]) -> Option<AudioDecodeRequestHead> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try AudioDecodeRequestHead.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Unpacks one decode job posted to the worker.
+pub fn unpack_audio_decode_request(bytes: [u8]) -> Option<AudioDecodeJob> {
+    let head = match unpack_request_head(bytes) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    if head.kind == 0 {
+        return .Some(.Effect {
+            source: rs.audio.SoundEffectSource {
+                kind: if head.source_kind == 1 { .Sampled } else { .Synth },
+                data: head.data
+            },
+            trim_onset: head.trim_onset
+        })
+    }
+    if head.kind == 1 {
+        return .Some(.Music {
+            data: head.data,
+            setup: if head.has_setup { .Some(head.setup) } else { .None }
+        })
+    }
+    .None
+}
+
+/// Packs one decode reply: (header for `worker_reply`, i8 sample bytes for sections).
+pub fn pack_audio_decode_reply(head: AudioDecodeReplyHead, samples: [i8]) -> (Vec<u8>, Vec<u8>) {
+    let header: Vec<u8> = []
+    bind.Pack.pack(head, mut header.items)
+    (header, samples_to_bytes(samples))
+}
+
+fn unpack_reply_head(bytes: [u8]) -> Option<AudioDecodeReplyHead> {
+    match try bind.reader(bytes) {
+        .Ok(reader) => {
+            let reader = reader
+            match try AudioDecodeReplyHead.unpack(bytes, mut reader) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Unpacks one decode reply (head bytes plus section bytes).
+pub fn unpack_audio_decode_reply(header: [u8], sections: [u8]) -> Option<(AudioDecodeReplyHead, Vec<i8>)> {
+    match unpack_reply_head(header) {
+        .Some(head) => .Some((head, samples_from_bytes(sections))),
+        .None => .None,
+    }
+}
+
+/// Worker side: unpacks one posted request, decodes it on the worker's
+/// decoder, and packs the reply. `None` on any failure (the caller replies
+/// not-ok and the main thread falls back to decoding locally, as the TS
+/// `AudioDecoder.fallBack` does).
+pub fn decode_audio_job_payload(payload: [u8], mut decoder: AudioDecoder) -> Option<(Vec<u8>, Vec<u8>)> {
+    let job = match unpack_audio_decode_request(payload) {
+        .Some(j) => j,
+        .None => return .None,
+    }
+    match try run_audio_decode_job(move job, mut decoder) {
+        .Ok(.Effect(raw)) => {
+            let head = AudioDecodeReplyHead {
+                sample_rate: raw.sample_rate,
+                start: raw.start,
+                end: raw.end,
+                delay_cycles: match raw.delay_cycles {
+                    .Some(d) => d,
+                    .None => 0.0
+                },
+                has_delay: raw.delay_cycles.is_some(),
+                looped: false
+            }
+            .Some(pack_audio_decode_reply(head, raw.samples.view_of()))
+        }
+        .Ok(.Music(raw)) => {
+            let head = AudioDecodeReplyHead {
+                sample_rate: raw.sample_rate,
+                start: raw.start.to_f64(),
+                end: raw.end.to_f64(),
+                delay_cycles: 0.0,
+                has_delay: false,
+                looped: raw.looped
+            }
+            .Some(pack_audio_decode_reply(head, raw.samples.view_of()))
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Runs one decode job synchronously on this thread: the worker side of
+/// `decode_audio_job_payload`, and the main thread's fallback when a
+/// worker job fails (the TS `AudioDecoder.fallBack`).
 pub fn run_audio_decode_job(move job: AudioDecodeJob, mut decoder: AudioDecoder) -> AudioDecodeReplyRaw fails { rs.io.DataError } {
     match move job {
         .Effect { source, trim_onset } => .Effect(decoder.decode_effect(source, trim_onset)?),

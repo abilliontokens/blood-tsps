@@ -1,18 +1,52 @@
 namespace game.audio
 
-// `AudioDecoder.ts` without the decode worker: the original decodes music
-// samples and sound effects on a Web Worker and falls back to this thread
-// when the worker cannot run. The Blood port decodes synchronously (the
-// fallback path), so `available` is always true and there is no pending-job
-// queue; `Jobs`-based offload can return later without changing callers.
-// The music Vorbis setup the original kept in module globals is held here.
+// `AudioDecoder.ts`: decodes music samples and sound effects on a worker
+// (one sample or synth can take longer than a frame) and falls back to
+// this thread when a worker job fails. Callers that need a decode post a
+// job (`post_effect`/`post_music`), keep polling their retry/pending
+// paths, and read the result back with `take_music`/`take_effect` once
+// `complete` has stored it. The music Vorbis setup the original kept in
+// module globals is held here (and in each worker's own decoder).
 
-/// Synchronous sound-effect and music-sample decoder.
+/// First job id of the audio-decode range. The render pool owns ids from
+/// 100; audio claims `[BASE, BASE + 4<<20)` (one 1<<20 block per consumer
+/// slot: three music synths, then the sound-effect loader) and
+/// `drain_jobs` claims these completions before the pool can release
+/// their blobs.
+pub const AUDIO_DECODE_JOB_BASE: i32 = 1073741824
+pub const AUDIO_DECODE_JOB_STRIDE: i32 = 1048576
+/// `game.worker.JOB_AUDIO_DECODE`.
+pub const AUDIO_DECODE_JOB_KIND: i32 = 17
+/// Foreground priority (the pool's square-build level): a track load
+/// waits on these, and a one-shot's late window is 200 ms.
+pub const AUDIO_DECODE_PRIORITY: i32 = 10
+
+/// Who a posted decode belongs to: a music sample by synth sample id, or
+/// a sound effect by the loader's "$id|$trim" key.
+pub enum AudioDecodeTag {
+    Music(i32),
+    Effect(str)
+}
+
+priv struct PendingDecode {
+    tag: AudioDecodeTag,
+    job: AudioDecodeJob
+}
+
+/// Sound-effect and music-sample decoder: synchronous decode (worker side
+/// and fallback) plus the main thread's posted-job state.
 pub struct AudioDecoder {
     priv tables: rs.audio.legacy.InstrumentTables,
     priv music_setup: Option<rs.audio.vorbis.VorbisSetup>,
     priv own_setups: rs.audio.vorbis.OwnSetupCache,
-    priv broken: bool
+    priv broken: bool,
+    priv job_base: i32 = AUDIO_DECODE_JOB_BASE,
+    priv next_job: i32 = 0,
+    priv pending: std.Map<i32, PendingDecode> = std.Map.new(),
+    priv decoded_music: std.Map<i32, rs.audio.vorbis.RawSoundData> = std.Map.new(),
+    priv decoded_effects: std.Map<str, rs.audio.legacy.RawSoundData> = std.Map.new(),
+    priv failed_music: std.Set<i32> = std.Set.new(),
+    priv failed_effects: std.Set<str> = std.Set.new()
 }
 
 pub fn AudioDecoder.new() -> AudioDecoder {
@@ -20,8 +54,214 @@ pub fn AudioDecoder.new() -> AudioDecoder {
         tables: rs.audio.legacy.InstrumentTables.new(),
         music_setup: .None,
         own_setups: rs.audio.vorbis.OwnSetupCache.new(),
-        broken: false
+        broken: false,
+        job_base: AUDIO_DECODE_JOB_BASE,
+        next_job: 0,
+        pending: std.Map.new(),
+        decoded_music: std.Map.new(),
+        decoded_effects: std.Map.new(),
+        failed_music: std.Set.new(),
+        failed_effects: std.Set.new()
     }
+}
+
+/// Claims this decoder's job-id block: `BASE + slot * STRIDE`.
+pub fn AudioDecoder.set_job_slot(mut d: AudioDecoder, slot: i32) {
+    d.job_base = AUDIO_DECODE_JOB_BASE + slot * AUDIO_DECODE_JOB_STRIDE
+}
+
+pub fn AudioDecoder.new_with_slot(slot: i32) -> AudioDecoder {
+    let d = AudioDecoder.new()
+    d.job_base = AUDIO_DECODE_JOB_BASE + slot * AUDIO_DECODE_JOB_STRIDE
+    d
+}
+
+fn alloc_audio_job(mut d: AudioDecoder) -> i32 {
+    let id = d.job_base + d.next_job
+    d.next_job += 1
+    id
+}
+
+/// Posts one effect decode to the worker pool; the result lands in
+/// `decoded_effects[key]` via `complete` (or the synchronous fallback).
+pub fn AudioDecoder.post_effect(mut d: AudioDecoder, source: rs.audio.SoundEffectSource, trim_onset: bool, key: str) -> i32 needs { host.Jobs } {
+    let id = alloc_audio_job(mut d)
+    let job = AudioDecodeJob.Effect { source: source.clone(), trim_onset }
+    d.pending.insert(id, PendingDecode { tag: .Effect(key.clone()), job: job.clone() })
+    host.Jobs.post(id, AUDIO_DECODE_JOB_KIND, AUDIO_DECODE_PRIORITY, pack_audio_decode_request(job).view_of())
+    id
+}
+
+/// Posts one music-sample decode; `setup` rides along when present.
+pub fn AudioDecoder.post_music(mut d: AudioDecoder, data: Vec<u8>, setup: Option<Vec<u8>>, sid: i32) -> i32 needs { host.Jobs } {
+    let id = alloc_audio_job(mut d)
+    let job = AudioDecodeJob.Music { data: data.clone(), setup: setup.clone() }
+    d.pending.insert(id, PendingDecode { tag: .Music(sid), job: job.clone() })
+    host.Jobs.post(id, AUDIO_DECODE_JOB_KIND, AUDIO_DECODE_PRIORITY, pack_audio_decode_request(job).view_of())
+    id
+}
+
+pub fn AudioDecoder.pending_count(d: AudioDecoder) -> u64 {
+    d.pending.len()
+}
+
+pub fn AudioDecoder.is_pending_music(d: AudioDecoder, sid: i32) -> bool {
+    let found: bool = false
+    for p in d.pending.values().view_of() {
+        match p.tag {
+            .Music(s) => {
+                if s == sid {
+                    found = true
+                }
+            }
+            .Effect(_) => {}
+        }
+    }
+    found
+}
+
+pub fn AudioDecoder.is_pending_effect(d: AudioDecoder, key: str) -> bool {
+    let found: bool = false
+    for p in d.pending.values().view_of() {
+        match p.tag.clone() {
+            .Effect(k) => {
+                if k == key {
+                    found = true
+                }
+            }
+            .Music(_) => {}
+        }
+    }
+    found
+}
+
+pub fn AudioDecoder.decoded_music(d: AudioDecoder, sid: i32) -> Option<rs.audio.vorbis.RawSoundData> {
+    d.decoded_music.get_cloned(sid)
+}
+
+pub fn AudioDecoder.decoded_effect(d: AudioDecoder, key: str) -> Option<rs.audio.legacy.RawSoundData> {
+    d.decoded_effects.get_cloned(key)
+}
+
+pub fn AudioDecoder.failed_music(d: AudioDecoder, sid: i32) -> bool {
+    d.failed_music.contains(sid)
+}
+
+pub fn AudioDecoder.failed_effect(d: AudioDecoder, key: str) -> bool {
+    d.failed_effects.contains(key)
+}
+
+fn store_decoded(mut d: AudioDecoder, move tag: AudioDecodeTag, move raw: AudioDecodeReplyRaw) {
+    match move raw {
+        .Music(m) => {
+            match move tag {
+                .Music(sid) => {
+                    d.decoded_music.insert(sid, m)
+                }
+                .Effect(k) => {
+                    d.decoded_effects.insert(k, rs.audio.legacy.RawSoundData {
+                        sample_rate: m.sample_rate,
+                        samples: m.samples,
+                        start: m.start.to_f64(),
+                        end: m.end.to_f64(),
+                        delay_cycles: .Some(0.0)
+                    })
+                }
+            }
+        }
+        .Effect(e) => {
+            match move tag {
+                .Effect(k) => {
+                    d.decoded_effects.insert(k, e)
+                }
+                .Music(sid) => {
+                    d.decoded_music.insert(sid, rs.audio.vorbis.RawSoundData {
+                        sample_rate: e.sample_rate,
+                        samples: e.samples,
+                        start: e.start.to_i32(),
+                        end: e.end.to_i32(),
+                        looped: false
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn mark_failed(mut d: AudioDecoder, move tag: AudioDecodeTag) {
+    match move tag {
+        .Music(sid) => {
+            let _ = d.failed_music.insert(sid)
+        }
+        .Effect(k) => {
+            let _ = d.failed_effects.insert(k)
+        }
+    }
+}
+
+/// One posted job finished (or failed) at the page: reads and releases
+/// its blob, stores the decoded sound, and on failure decodes the same
+/// bytes here (the TS `fallBack`). Unknown ids just release the blob.
+pub fn AudioDecoder.complete(mut d: AudioDecoder, job: i32, ok: bool, blob_id: i32, header: [u8]) needs { host.Jobs } {
+    let pending: Option<PendingDecode> = d.pending.remove(job)
+    let pending = match pending {
+        .Some(p) => p,
+        .None => {
+            host.Jobs.release_blob(blob_id)
+            return
+        }
+    }
+    let stored: bool = false
+    if ok {
+        let size = host.Jobs.blob_size(blob_id)
+        if size >= 0 {
+            let sections: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+            host.Jobs.read_blob(blob_id, 0, mut sections.view_of_mut())
+            match unpack_audio_decode_reply(header, sections.view_of()) {
+                .Some((head, samples)) => {
+                    let raw: AudioDecodeReplyRaw = match pending.tag {
+                        .Music(_) => .Music(rs.audio.vorbis.RawSoundData {
+                            sample_rate: head.sample_rate,
+                            samples,
+                            start: head.start.to_i32(),
+                            end: head.end.to_i32(),
+                            looped: head.looped
+                        }),
+                        .Effect(_) => .Effect(rs.audio.legacy.RawSoundData {
+                            sample_rate: head.sample_rate,
+                            samples,
+                            start: head.start,
+                            end: head.end,
+                            delay_cycles: if head.has_delay { .Some(head.delay_cycles) } else { .None }
+                        })
+                    }
+                    store_decoded(mut d, pending.tag.clone(), raw)
+                    stored = true
+                }
+                .None => {}
+            }
+        }
+    }
+    host.Jobs.release_blob(blob_id)
+    if stored {
+        return
+    }
+    match try run_audio_decode_job(move pending.job, mut d) {
+        .Ok(raw) => store_decoded(mut d, pending.tag.clone(), raw),
+        .Err(_) => mark_failed(mut d, pending.tag.clone()),
+    }
+}
+
+/// Cancels every outstanding decode (a synth being disposed).
+pub fn AudioDecoder.cancel_pending(mut d: AudioDecoder) needs { host.Jobs } {
+    let ids: Vec<i32> = []
+    for e in d.pending.entries().view_of() {
+        ids.push(e.0)
+    }
+    for id in ids.view_of() {
+        host.Jobs.cancel(id)
+    }
+    d.pending.clear()
 }
 
 /// Always true without a worker to break (the original turns false when its

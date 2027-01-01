@@ -23,9 +23,10 @@ pub fn SoundCache.new() -> SoundCache {
     SoundCache { decoder: game.audio.AudioDecoder.new() }
 }
 
-/// Loads a music sample (Vorbis) by group/file. Group 0 file 0 is the shared
-/// setup, not a sample, and returns `None`.
-pub fn SoundCache.load_music_sample(mut s: SoundCache, cache: view rs.cache.CacheSystem, group_id: i32, file_id: i32) -> Option<RawSoundData> needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
+/// Reads a music sample's cache bytes (shared setup, sample) by group/file
+/// for a worker decode job; decoding itself happens off this thread.
+/// Group 0 file 0 is the shared setup, not a sample, and returns `None`.
+pub fn SoundCache.read_music_sample_bytes(s: SoundCache, cache: view rs.cache.CacheSystem, group_id: i32, file_id: i32) -> Option<(Vec<u8>, Vec<u8>)> needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
     if group_id == 0 && file_id == 0 {
         return .None
     }
@@ -45,17 +46,12 @@ pub fn SoundCache.load_music_sample(mut s: SoundCache, cache: view rs.cache.Cach
         .Some(f) => f,
         .None => return .None,
     }
-    match try s.decoder.decode_music(file.data.view_of(), .Some(move setup_bytes)) {
-        .Ok(raw) => .Some(RawSoundData { sample_rate: raw.sample_rate, samples: raw.samples.clone(), start: raw.start, end: raw.end, looped: raw.looped }),
-        .Err(_) => {
-            host.Log.line("[VorbisWasm] Failed to decode OSRS sample $group_id:$file_id")
-            .None
-        }
-    }
+    .Some((setup_bytes, file.data.clone()))
 }
 
-/// Loads a legacy sound effect (Instrument-based) by group/file.
-pub fn SoundCache.load_sound_effect(mut s: SoundCache, cache: view rs.cache.CacheSystem, group_id: i32, file_id: i32) -> Option<RawSoundData> needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
+/// Reads a legacy sound effect's cache bytes by group/file for a worker
+/// decode job (the synth source the decoder consumes).
+pub fn SoundCache.read_sound_effect_bytes(s: SoundCache, cache: view rs.cache.CacheSystem, group_id: i32, file_id: i32) -> Option<Vec<u8>> needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
     let index = match cache.get_index(rs.cache.IDX_DAT2_SOUND_EFFECTS) {
         .Some(ci) => ci,
         .None => return .None,
@@ -64,18 +60,11 @@ pub fn SoundCache.load_sound_effect(mut s: SoundCache, cache: view rs.cache.Cach
         .Some(f) => f,
         .None => return .None,
     }
-    let source = rs.audio.SoundEffectSource { kind: .Synth, data: file.data.clone() }
-    match try s.decoder.decode_effect(source, false) {
-        .Ok(raw) => .Some(RawSoundData { sample_rate: raw.sample_rate, samples: raw.samples.clone(), start: raw.start.to_i32(), end: raw.end.to_i32(), looped: false }),
-        .Err(_) => {
-            host.Log.line("[SoundCache] failed to decode sound effect $group_id $file_id")
-            .None
-        }
-    }
+    .Some(file.data.clone())
 }
 
 /// RuneLite naming: chooses group/file automatically if single-file groups.
-pub fn SoundCache.method883(mut s: SoundCache, cache: view rs.cache.CacheSystem, id: i32) -> Option<RawSoundData> needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
+pub fn SoundCache.method883_bytes(s: SoundCache, cache: view rs.cache.CacheSystem, id: i32) -> Option<(Vec<u8>, Vec<u8>)> needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
     let index = match cache.get_index(rs.cache.IDX_DAT2_MUSIC_SAMPLES) {
         .Some(ci) => ci,
         .None => {
@@ -85,37 +74,107 @@ pub fn SoundCache.method883(mut s: SoundCache, cache: view rs.cache.CacheSystem,
     }
     let archive_count = index.get_archive_count()
     if archive_count == 1 {
-        let result = s.load_music_sample(cache, 0, id)?
+        let result = s.read_music_sample_bytes(cache, 0, id)?
         if result.is_some() {
             return result
         }
     }
     if index.get_file_count(id) == 1 {
-        let result = s.load_music_sample(cache, id, 0)?
+        let result = s.read_music_sample_bytes(cache, id, 0)?
         if result.is_some() {
             return result
         }
     }
     let file = index.get_file_smart(id, [])?
     match file {
-        .Some(_) => s.load_music_sample(cache, id, 0)?,
+        .Some(_) => s.read_music_sample_bytes(cache, id, 0)?,
         .None => .None,
     }
 }
 
 /// RuneLite naming: fetches a sound effect by id.
-pub fn SoundCache.method881(mut s: SoundCache, cache: view rs.cache.CacheSystem, id: i32) -> Option<RawSoundData> needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
+pub fn SoundCache.method881_bytes(s: SoundCache, cache: view rs.cache.CacheSystem, id: i32) -> Option<Vec<u8>> needs { host.Cache, host.Log } fails { rs.cache.CacheError } {
     let index = match cache.get_index(rs.cache.IDX_DAT2_SOUND_EFFECTS) {
         .Some(ci) => ci,
         .None => return .None,
     }
     if index.get_archive_count() == 1 {
-        let result = s.load_sound_effect(cache, 0, id)?
+        let result = s.read_sound_effect_bytes(cache, 0, id)?
         return result
     }
     if index.get_file_count(id) == 1 {
-        let result = s.load_sound_effect(cache, id, 0)?
+        let result = s.read_sound_effect_bytes(cache, id, 0)?
         return result
     }
     .None
+}
+
+/// The legacy-synth samples this cache decodes ride the effect job kind
+/// under a music-namespaced key (one decoder per synth, so no collision
+/// with the sound-effect loader's keys).
+fn effect_key(sid: i32) -> str {
+    "m$sid"
+}
+
+/// Claims this cache decoder's job-id block for its synth slot.
+pub fn SoundCache.set_decoder_slot(mut s: SoundCache, slot: i32) {
+    s.decoder.set_job_slot(slot)
+}
+
+/// A decoded music sample, converted to the patch sample shape.
+pub fn SoundCache.decoded_music_sample(s: SoundCache, sid: i32) -> Option<RawSoundData> {
+    match s.decoder.decoded_music(sid) {
+        .Some(raw) => .Some(RawSoundData { sample_rate: raw.sample_rate, samples: raw.samples, start: raw.start, end: raw.end, looped: raw.looped }),
+        .None => .None,
+    }
+}
+
+/// A decoded legacy-synth sample, converted as the synchronous loader did.
+pub fn SoundCache.decoded_effect_sample(s: SoundCache, sid: i32) -> Option<RawSoundData> {
+    match s.decoder.decoded_effect(effect_key(sid)) {
+        .Some(raw) => .Some(RawSoundData { sample_rate: raw.sample_rate, samples: raw.samples, start: raw.start.to_i32(), end: raw.end.to_i32(), looped: false }),
+        .None => .None,
+    }
+}
+
+pub fn SoundCache.decode_pending(s: SoundCache, sid: i32, is_music: bool) -> bool {
+    if is_music {
+        s.decoder.is_pending_music(sid)
+    } else {
+        s.decoder.is_pending_effect(effect_key(sid))
+    }
+}
+
+pub fn SoundCache.decode_failed(s: SoundCache, sid: i32, is_music: bool) -> bool {
+    if is_music {
+        s.decoder.failed_music(sid)
+    } else {
+        s.decoder.failed_effect(effect_key(sid))
+    }
+}
+
+pub fn SoundCache.pending_decode_count(s: SoundCache) -> u64 {
+    s.decoder.pending_count()
+}
+
+/// Posts a music-sample decode job (setup bytes ride along; the worker
+/// re-inits its setup from them).
+pub fn SoundCache.post_music_decode(mut s: SoundCache, move setup: Vec<u8>, move data: Vec<u8>, sid: i32) needs { host.Jobs } {
+    let _ = s.decoder.post_music(data, .Some(setup), sid)
+}
+
+/// Posts a legacy-synth decode job for one music-patch sample.
+pub fn SoundCache.post_effect_decode(mut s: SoundCache, move bytes: Vec<u8>, sid: i32) needs { host.Jobs } {
+    let source = rs.audio.SoundEffectSource { kind: .Synth, data: bytes }
+    let _ = s.decoder.post_effect(source, false, effect_key(sid))
+}
+
+/// Routes one audio-decode job completion into this cache's decoder.
+pub fn SoundCache.decoder_complete(mut s: SoundCache, job: i32, ok: bool, blob_id: i32, header: [u8]) needs { host.Jobs } {
+    s.decoder.complete(job, ok, blob_id, header)
+}
+
+/// Cancels outstanding decodes (synth disposal).
+pub fn SoundCache.cancel_decodes(mut s: SoundCache) needs { host.Jobs } {
+    s.decoder.cancel_pending()
 }

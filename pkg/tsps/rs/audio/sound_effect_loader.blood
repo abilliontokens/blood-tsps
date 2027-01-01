@@ -73,7 +73,8 @@ pub struct SoundEffectLoader {
     priv index: Option<rs.cache.CacheIndex>,
     priv off_thread: bool = false,
     pub tables: rs.audio.legacy.InstrumentTables,
-    priv own_setups: rs.audio.vorbis.OwnSetupCache = rs.audio.vorbis.OwnSetupCache.new()
+    priv own_setups: rs.audio.vorbis.OwnSetupCache = rs.audio.vorbis.OwnSetupCache.new(),
+    priv decoder: game.audio.AudioDecoder = game.audio.AudioDecoder.new_with_slot(3)
 }
 
 /// The loader for a cache (synth decoding on this thread).
@@ -108,7 +109,7 @@ pub fn SoundEffectLoader.with_off_thread(info: rs.cache.CacheInfo, system: rs.ca
         },
         .None => .None,
     }
-    SoundEffectLoader { index, off_thread: decodes_off_thread, tables: rs.audio.legacy.InstrumentTables.new(), own_setups: rs.audio.vorbis.OwnSetupCache.new() }
+    SoundEffectLoader { index, off_thread: decodes_off_thread, tables: rs.audio.legacy.InstrumentTables.new(), own_setups: rs.audio.vorbis.OwnSetupCache.new(), decoder: game.audio.AudioDecoder.new_with_slot(3) }
 }
 
 /// Whether a sound-effects index is available.
@@ -151,11 +152,39 @@ priv fn SoundEffectLoader.read_source(loader: SoundEffectLoader, id: i32) -> Opt
     }
 }
 
-/// Loads and decodes a sound effect on this thread. `None` when the effect
-/// holds no sound or is absent; `GroupMissing` while its group has not
-/// landed (the caller queues a retry for when the page reports arrival).
-pub fn SoundEffectLoader.load(mut loader: SoundEffectLoader, id: i32, trim_onset: bool) -> Option<rs.audio.legacy.RawSoundData> needs { host.Cache } fails { rs.cache.CacheError } {
+fn effect_load_key(id: i32, trim_onset: bool) -> str {
+    if trim_onset {
+        "$id@trimmed"
+    } else {
+        "$id@full"
+    }
+}
+
+/// Loads and decodes a sound effect. Off-thread (`with_off_thread`): a
+/// decoded sound comes from the decoder's completed cache; a first ask
+/// posts a worker decode job and returns `None` (the caller retries, as
+/// the TS `loadWithRetry` does) — the decode itself never runs here. On
+/// this thread (tests, fallback): decodes synchronously as before.
+/// `None` when the effect holds no sound or is absent; `GroupMissing`
+/// while its group has not landed (the caller queues a retry).
+pub fn SoundEffectLoader.load(mut loader: SoundEffectLoader, id: i32, trim_onset: bool) -> Option<rs.audio.legacy.RawSoundData> needs { host.Cache, host.Jobs } fails { rs.cache.CacheError } {
     if loader.index.is_none() { return .None }
+    if loader.off_thread {
+        let key = effect_load_key(id, trim_onset)
+        match loader.decoder.decoded_effect(key.clone()) {
+            .Some(raw) => return playable(raw),
+            .None => {}
+        }
+        if loader.decoder.is_pending_effect(key.clone()) || loader.decoder.failed_effect(key.clone()) {
+            return .None
+        }
+        let source = match loader.read_source(id)? {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        loader.decoder.post_effect(source, trim_onset, key)
+        return .None
+    }
     let source = match loader.read_source(id)? {
         .Some(s) => s,
         .None => return .None,
@@ -167,11 +196,21 @@ pub fn SoundEffectLoader.load(mut loader: SoundEffectLoader, id: i32, trim_onset
     playable(move raw)
 }
 
+/// Whether a worker decode for this sound is already in flight.
+pub fn SoundEffectLoader.decode_pending(loader: SoundEffectLoader, id: i32, trim_onset: bool) -> bool {
+    loader.decoder.is_pending_effect(effect_load_key(id, trim_onset))
+}
+
+/// Routes one audio-decode job completion into the loader's decoder.
+pub fn SoundEffectLoader.complete_audio_decode(mut loader: SoundEffectLoader, job: i32, ok: bool, blob_id: i32, header: [u8]) needs { host.Jobs } {
+    loader.decoder.complete(job, ok, blob_id, header)
+}
+
 /// Like `load`, but this is the entry point to call again once a missing
 /// group has landed (the TS `loadWithRetry` waits and optionally decodes
 /// off-thread; in Blood the group request is already issued by the cache
 /// read, arrival is reported by the page, and worker decoding is the
 /// caller's job routing, so one attempt is the whole retry step).
-pub fn SoundEffectLoader.load_with_retry(mut loader: SoundEffectLoader, id: i32, trim_onset: bool) -> Option<rs.audio.legacy.RawSoundData> needs { host.Cache } fails { rs.cache.CacheError } {
+pub fn SoundEffectLoader.load_with_retry(mut loader: SoundEffectLoader, id: i32, trim_onset: bool) -> Option<rs.audio.legacy.RawSoundData> needs { host.Cache, host.Jobs } fails { rs.cache.CacheError } {
     loader.load(id, trim_onset)?
 }
