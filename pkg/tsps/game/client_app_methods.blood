@@ -417,7 +417,46 @@ pub fn App.schedule_world_entity_loc_rebuild(mut app: game.App, entity_index: i3
 pub fn App.renderer_instance_active(mut app: game.App) -> bool {
     match app.renderer {
         .Some(renderer) => renderer.instance_active,
-        .None => false,
+        .None => app.mirror_instance_active,
+    }
+}
+
+/// Copy the mid-frame-readable renderer state onto the App mirrors.
+/// The renderer is out of the App for the whole frame draw, so
+/// interactions, widget drawing and content code read the mirrors
+/// then; outside the frame the live renderer answers. Called at
+/// frame start, at the interact phase, before the widget draw, and
+/// after the world-entity motion step (which sets the deck matrices).
+/// The copied maps hold one entry per boat, so this is not a
+/// per-frame copy of anything large.
+pub fn App.sync_renderer_mirrors(mut app: game.App, renderer: render.WebGLOsrsRenderer) {
+    app.mirror_ui_hidden = renderer.ui_hidden
+    app.mirror_instance_active = renderer.instance_active
+    app.mirror_player_x = renderer.player_pos_uni.v[0].to_f64()
+    app.mirror_player_y = renderer.player_pos_uni.v[1].to_f64()
+    match renderer.world_entity_animator {
+        .Some(animator) => {
+            app.deck_movements = std.Map.new()
+            for (entity_index, movement) in animator.movement_snapshot().view_of() {
+                app.deck_movements.insert(entity_index, movement.clone())
+            }
+            app.world_entity_transforms = std.Map.new()
+            for (entity_index, transform) in animator.transforms_snapshot().view_of() {
+                app.world_entity_transforms.insert(entity_index, transform.clone())
+            }
+        },
+        .None => {
+            app.deck_movements.clear()
+            app.world_entity_transforms.clear()
+        },
+    }
+    app.mirror_instance_map = if renderer.instance_active {
+        match renderer.map_manager.get_map_for_world_tile(app.mirror_player_x.to_i32(), app.mirror_player_y.to_i32()) {
+            .Some(square) => .Some(widgets.gl.MinimapMapInfo { map_x: square.map_x, map_y: square.map_y, base_x: square.get_render_base_tile_x(), base_y: square.get_render_base_tile_y(), size: square.get_local_tile_span() }),
+            .None => .None,
+        }
+    } else {
+        .None
     }
 }
 
@@ -1044,7 +1083,10 @@ pub fn App.player_world_view_id(app: game.App, idx: i32) -> i32 {
 }
 
 /// Where a deck position (fineX/fineY) lands in the world, rounded to
-/// whole fine units: the renderer's projectDeckToWorld, if it is up.
+/// whole fine units: the renderer's projectDeckToWorld while it is in
+/// the App, else the deck_movements mirror (App.frame holds the
+/// renderer out for the whole frame, and helm steering, hover picking
+/// and the minimap all project decks then).
 pub fn App.project_deck_to_world(mut app: game.App, world_view_id: i32, fine_x: i32, fine_y: i32) -> Option<(i32, i32)> {
     match move app.renderer {
         .Some(renderer) => {
@@ -1055,8 +1097,79 @@ pub fn App.project_deck_to_world(mut app: game.App, world_view_id: i32, fine_x: 
                 .None => .None,
             }
         }
-        .None => { app.renderer = .None; .None },
+        .None => {
+            app.renderer = .None
+            match app.deck_movements.get_view(world_view_id) {
+                .Some(movement) => {
+                    let p = render.deck_point_projected(movement, fine_x.to_f64(), fine_y.to_f64())
+                    .Some((js.to_int32(p.x.round()), js.to_int32(p.y.round())))
+                },
+                .None => .None,
+            }
+        },
     }
+}
+
+/// An NPC type's default height in fine units (200 when no model
+/// loads), computed from the App's loaders alone. The renderer's
+/// get_npc_default_height caches this; the raycaster's hover pick
+/// computes it through here while the renderer is out of the App.
+pub fn App.compute_npc_default_height(mut app: game.App, npc_type_id: i32) -> i32 needs { host.Cache, host.Log, host.Clock } {
+    // Default fallback (same as the Actor constructor: defaultHeight = 200).
+    let default_height: i32 = 200
+    let npc_type: Option<rs.config.npctype.NpcType> = match try app.npc_type_loader.load_cloned(npc_type_id) {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None
+    }
+    match npc_type {
+        .Some(t) => {
+            match t.model_ids.clone() {
+                .Some(model_ids) => {
+                    let models: Vec<Option<rs.model.ModelData>> = []
+                    for model_id in model_ids.view_of() {
+                        if model_id < 0 {
+                            continue
+                        }
+                        match try app.model_loader.get_model(model_id) {
+                            .Ok(.Some(md)) => models.push(.Some(md)),
+                            _ => {}
+                        }
+                    }
+                    if !models.is_empty() {
+                        let count: i32 = models.len().to_i32()
+                        let merged: rs.model.ModelData = rs.model.ModelData.merge(models.view_of(), count, [])
+                        match (t.recolor_from.clone(), t.recolor_to.clone()) {
+                            (.Some(froms), .Some(tos)) => {
+                                let i: u64 = 0
+                                while i < froms.len() && i < tos.len() {
+                                    merged.recolor(froms[i], tos[i])
+                                    i += 1
+                                }
+                            }
+                            _ => {}
+                        }
+                        match try merged.light(app.texture_loader, t.ambient + 64, js.imul(t.contrast, 5) + 850, -30, -50, -30) {
+                            .Ok(model) => {
+                                let width_scale: i32 = t.width_scale
+                                let height_scale: i32 = t.height_scale
+                                if width_scale != 128 || height_scale != 128 {
+                                    model.scale(width_scale, height_scale, width_scale)
+                                }
+                                model.calculate_bounds_cylinder()
+                                default_height = model.height
+                            }
+                            .Err(_) => {
+                                host.Log.line("[renderer] Failed to compute NPC height for ${npc_type_id}: light failed")
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    default_height
 }
 
 /// Whether widget models can render right now (the TS gate was the

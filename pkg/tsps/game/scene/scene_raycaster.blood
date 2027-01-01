@@ -170,12 +170,11 @@ pub fn SceneRaycaster.clear_cache(mut rc: SceneRaycaster) {
 
 // --- Providers (TS closure fields, wired to renderer calls) ---
 
-fn deck_to_world(app: game.App, entity_index: i32, fine_x: i32, fine_y: i32) -> Option<game.CameraPosition> {
-    match app.renderer {
-        .Some(renderer) => match renderer.project_deck_to_world(entity_index, fine_x.to_f64(), fine_y.to_f64()) {
-            .Some(p) => .Some(game.CameraPosition { x: p.x.to_i32(), y: p.y.to_i32(), level: 0 }),
-            .None => .None,
-        },
+fn deck_to_world(mut app: game.App, entity_index: i32, fine_x: i32, fine_y: i32) -> Option<game.CameraPosition> {
+    // App.project_deck_to_world falls back to the deck_movements
+    // mirror while the renderer is out of the App (every frame).
+    match app.project_deck_to_world(entity_index, fine_x, fine_y) {
+        .Some((x, y)) => .Some(game.CameraPosition { x, y, level: 0 }),
         .None => .None,
     }
 }
@@ -183,32 +182,34 @@ fn deck_to_world(app: game.App, entity_index: i32, fine_x: i32, fine_y: i32) -> 
 fn npc_default_height(mut app: game.App, npc_type_id: i32) -> i32 needs { host.Log, host.Cache, host.Clock } {
     let cached: Option<i32> = match app.renderer {
         .Some(renderer) => renderer.npc_default_height_cache.get_cloned(npc_type_id),
-        .None => .None,
+        .None => app.npc_default_heights.get_cloned(npc_type_id),
     }
     match cached {
         .Some(height) => return height,
         .None => {}
     }
+    // The compute needs only the App's loaders, so it runs mid-frame
+    // too; the result lands in both caches.
+    let height: i32 = app.compute_npc_default_height(npc_type_id)
+    app.npc_default_heights.insert(npc_type_id, height)
     match move app.renderer {
         .Some(renderer) => {
             app.renderer = .None
-            let height: i32 = renderer.get_npc_default_height(mut app, npc_type_id)
-            match move app.renderer {
-                .Some(placeholder) => {
-                    app.renderer = .Some(move placeholder)
-                    render.WebGLOsrsRenderer.release(move renderer)
-                }
-                .None => {
-                    app.renderer = .Some(move renderer)
-                }
+            let renderer = renderer
+            renderer.npc_default_height_cache.insert(npc_type_id, height)
+            app.renderer = match move app.renderer {
+                .Some(existing) => {
+                    render.WebGLOsrsRenderer.release(move existing)
+                    .Some(move renderer)
+                },
+                .None => .Some(move renderer),
             }
-            height
         }
         .None => {
             app.renderer = .None
-            200
         },
     }
+    height
 }
 
 fn fog_shape(app: game.App) -> Option<FogShape> {
@@ -225,7 +226,9 @@ fn fog_shape(app: game.App) -> Option<FogShape> {
 fn active_map_area(app: game.App) -> Option<i32> {
     match app.renderer {
         .Some(renderer) => renderer.visible_map_area(),
-        .None => .None,
+        // Mid-frame the renderer is out; the App mirrors carry the
+        // instance flag and player tile it would read.
+        .None => render.visible_map_area(app.map_areas.clone(), app.mirror_instance_active, app.mirror_player_x, app.mirror_player_y),
     }
 }
 
@@ -435,7 +438,21 @@ fn get_world_entity_adjusted_ray(maps: game.MapManager, app: game.App, ray: game
     if !maps.world_entity_map_ids.contains(map.id) { return .None }
     let transform: Option<js.Mat4> = match app.renderer {
         .Some(renderer) => mat4_from_slice(renderer.get_world_entity_transform_for_map(map)),
-        .None => .None,
+        // Mid-frame: the composed-transform mirror, keyed by the
+        // entity whose overlay square (200+id, 200+id) this map is
+        // (the renderer's getWorldEntityIndexForMapId loop).
+        .None => {
+            let found: Option<js.Mat4> = .None
+            for entity_index in app.active_world_entity_ids.view_of() {
+                if rs.map.get_map_square_id(200 + entity_index, 200 + entity_index) == map.id {
+                    match app.world_entity_transforms.get_view(entity_index) {
+                        .Some(m) => found = .Some(m.clone()),
+                        .None => {}
+                    }
+                }
+            }
+            found
+        },
     }
     let we_transform = match transform {
         .Some(m) => m,
@@ -504,7 +521,7 @@ fn raycast_all(mut rc: SceneRaycaster, mut app: game.App, maps: game.MapManager,
                 scenery_center = .Some((js.sar(fine_x, 7), js.sar(fine_y, 7)))
             }
             let projected: Option<game.CameraPosition> = if world_view_id >= 0 {
-                deck_to_world(app, world_view_id, fine_x, fine_y)
+                deck_to_world(mut app, world_view_id, fine_x, fine_y)
             } else {
                 .None
             }
@@ -622,17 +639,10 @@ fn raycast_all(mut rc: SceneRaycaster, mut app: game.App, maps: game.MapManager,
                 if maps.world_entity_map_ids.contains(map.id) {
                     1
                 } else {
-                    let areas = match move app.renderer {
-                        .Some(renderer) => {
-                            let areas = renderer.map_areas.clone()
-                            app.renderer = .Some(renderer)
-                            areas
-                        }
-                        .None => {
-                            app.renderer = .None
-                            render.MapAreas.new()
-                        }
-                    }
+                    // The App's copy is the same registry the renderer
+                    // was seeded with (never mutated afterwards), and
+                    // it is readable while the renderer is out.
+                    let areas = app.map_areas.clone()
                     render.map_square_in_area(areas, a, map.get_render_base_tile_x(), map.get_render_base_tile_y())
                 }
             }
@@ -653,17 +663,7 @@ fn raycast_all(mut rc: SceneRaycaster, mut app: game.App, maps: game.MapManager,
         }
         if square_in_area == 0 {
             let a = area ?? 0
-            let areas = match move app.renderer {
-                .Some(renderer) => {
-                    let areas = renderer.map_areas.clone()
-                    app.renderer = .Some(renderer)
-                    areas
-                }
-                .None => {
-                    app.renderer = .None
-                    render.MapAreas.new()
-                }
-            }
+            let areas = app.map_areas.clone()
             let write = first_hit
             let j = first_hit
             while j < hits.len() {
@@ -727,7 +727,7 @@ fn raycast_all(mut rc: SceneRaycaster, mut app: game.App, maps: game.MapManager,
                             .Some(view) => {
                                 on_other_deck = !view.is_top_level()
                                 let drawn: Option<game.CameraPosition> = if on_other_deck {
-                                    deck_to_world(app, view.id, js.to_int32(cx * 128.0), js.to_int32(cz * 128.0))
+                                    deck_to_world(mut app, view.id, js.to_int32(cx * 128.0), js.to_int32(cz * 128.0))
                                 } else {
                                     .None
                                 }
