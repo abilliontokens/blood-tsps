@@ -75,10 +75,10 @@ function sendBytes(ex: MainExports, data: Uint8Array, call: (ptr: number, len: n
     }
 }
 
-/** Main wasm heap grown once at start: login allocates about 450 MB, and the
- * Blood allocator otherwise grows a few pages at a time, where every grow
- * makes V8 re-account the memory and collect garbage (seconds in total). */
-const MAIN_HEAP_BYTES = 448 * 1024 * 1024;
+/** Reserve the login heap in one grow, sized to the measured welcome-screen
+ * peak (329 MiB total including the initial pages); later on-demand growth
+ * (spawn squares, cached interfaces) still applies. */
+const MAIN_HEAP_BYTES = 300 * 1024 * 1024;
 
 function reserveHeap(memory: WebAssembly.Memory, bytes: number): void {
     const pages = Math.ceil(bytes / 65536) - memory.buffer.byteLength / 65536;
@@ -226,9 +226,7 @@ async function boot(): Promise<void> {
 
     const env = { memory: () => ex.memory.buffer };
     const blobs = new BlobStore();
-    // Overlap the long poles: workers download/instantiate worker.wasm while
-    // the cache loads, and main.wasm/assets.pak download alongside both,
-    // instead of each waiting for the previous step.
+    // Download main.wasm and the boot assets alongside the cache.
     const wasmPromise = fetch(versionedUrl("main.wasm")).then((r) => r.arrayBuffer());
     const assetsPromise = fetch(versionedUrl("assets.pak"))
         .then((r) => (r.ok ? r.arrayBuffer() : new ArrayBuffer(0)))
@@ -242,14 +240,12 @@ async function boot(): Promise<void> {
         onCacheRequest: (_worker, index, archive) => cacheHost?.requestGroup(index, archive),
         cacheSnapshot: () => cacheHost?.snapshot(),
     });
-    pool.start();
     cacheHost = await createCacheHost(env, (index, archive) => {
         bridge.cacheReady(index, archive);
         const delta = cacheHost?.takeDelta();
         if (delta) pool.pushCacheDeltaAll(delta, index, archive);
     });
-    const initialSnapshot = cacheHost.snapshot();
-    if (initialSnapshot) pool.pushCacheAll(initialSnapshot);
+    pool.start();
     const audioHost = new AudioHost(bridge);
     const wakeHost = new WakeLockHost(bridge);
     const manifestHost = new ManifestHost();

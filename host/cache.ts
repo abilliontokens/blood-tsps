@@ -116,7 +116,12 @@ export async function createCacheHost(
         store = MemoryStore.fromFiles(loaded.files);
     }
 
+    // The initial snapshot carries these already. The first delta should
+    // not post a second copy of the initial chunks in non-shared mode.
     const sentChunks = new Set<number>();
+    loaded.sparse?.dat2.chunks.forEach((chunk, index) => {
+        if (chunk) sentChunks.add(index);
+    });
     const requestGroup = (index: number, archive: number) => {
         if (!rangeClient) return;
         void rangeClient.requestGroup(index, archive).then(

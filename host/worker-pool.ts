@@ -101,14 +101,13 @@ export class WorkerPool {
     constructor(private readonly opts: WorkerPoolOptions) {}
 
     start(): void {
-        // Without SharedArrayBuffer every worker needs its own copy of the
-        // fetched cache chunks, so the original caps the pool at one worker
-        // (`RenderDataWorkerPool.create`); with it, chunks are shared.
-        const shared = typeof SharedArrayBuffer !== "undefined" && globalThis.crossOriginIsolated === true;
+        // Isolation by itself does not share cache chunks. Only the shared
+        // dat2 store can feed multiple workers without one cache per worker.
+        const snapshot = this.opts.cacheSnapshot?.();
         const count =
             this.opts.count ??
-            (shared ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency ?? 4) - 1)) : 1);
-        for (let i = 0; i < count; i++) this.spawn();
+            (snapshot?.dat2Shared ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency ?? 4) - 1)) : 1);
+        for (let i = 0; i < count; i++) this.spawn(1, snapshot);
     }
 
     imports(env: WasmEnv) {
@@ -227,7 +226,7 @@ export class WorkerPool {
      * A successful spawn replays the retained broadcast chain before the
      * worker takes single jobs.
      */
-    private spawn(attempt = 1): void {
+    private spawn(attempt = 1, snapshot = this.opts.cacheSnapshot?.()): void {
         const worker = new Worker(this.opts.url, { type: "module" });
         const rec: WorkerRec = { worker, ready: false, busy: false, cursor: 0, seenInit: false, current: null };
         this.recs.add(rec);
@@ -259,18 +258,7 @@ export class WorkerPool {
             if (!settled) fail(event.message || "its script did not load");
             else this.onWorkerTrap(rec, undefined);
         });
-        const snapshot = this.opts.cacheSnapshot?.();
         if (snapshot) worker.postMessage({ type: "cache", snapshot });
-    }
-
-    /** Sends a fresh cache snapshot to one worker (after a range fetch). */
-    pushCache(worker: Worker, snapshot: CacheSnapshot, readyIndex?: number, readyArchive?: number): void {
-        worker.postMessage({ type: "cache", snapshot, readyIndex, readyArchive });
-    }
-
-    /** Sends a fresh cache snapshot to every live worker, naming the group that just landed. */
-    pushCacheAll(snapshot: CacheSnapshot, readyIndex?: number, readyArchive?: number): void {
-        for (const rec of this.recs) this.pushCache(rec.worker, snapshot, readyIndex, readyArchive);
     }
 
     /** Sends only the chunks that landed since the last push to every live

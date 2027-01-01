@@ -155,8 +155,6 @@ scope.onmessage = (event: MessageEvent) => {
         type?: string;
         snapshot?: CacheSnapshot;
         delta?: CacheDelta;
-        readyIndex?: number;
-        readyArchive?: number;
         ready?: [number, number][];
         job?: number;
         kind?: number;
@@ -165,9 +163,6 @@ scope.onmessage = (event: MessageEvent) => {
     if (!data || typeof data !== "object") return;
     if (data.type === "cache" && data.snapshot) {
         store = storeFromSnapshot(data.snapshot);
-        if (typeof data.readyIndex === "number" && typeof data.readyArchive === "number") {
-            groupArrived(data.readyIndex, data.readyArchive);
-        }
         return;
     }
     if (data.type === "cache-delta" && data.delta) {
@@ -179,7 +174,7 @@ scope.onmessage = (event: MessageEvent) => {
                 store.dat2.addChunk(index, buffer as ArrayBuffer);
             }
             const bits = store.presence.bits;
-            if (!(bits.buffer instanceof SharedArrayBuffer)) {
+            if (typeof SharedArrayBuffer === "undefined" || !(bits.buffer instanceof SharedArrayBuffer)) {
                 const incoming = new Uint8Array(data.delta.presenceBits);
                 if (incoming.byteLength === bits.byteLength) bits.set(incoming);
             }
