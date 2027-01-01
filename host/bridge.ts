@@ -39,8 +39,10 @@ export function bytes(env: WasmEnv, ptr: number, len: number): Uint8Array<ArrayB
     return new Uint8Array(env.memory(), ptr >>> 0, len >>> 0);
 }
 
+const decoder = new TextDecoder();
+
 export function text(env: WasmEnv, ptr: number, len: number): string {
-    return new TextDecoder().decode(bytes(env, ptr, len));
+    return decoder.decode(bytes(env, ptr, len));
 }
 
 /** Copy of a wasm slice, safe to keep after the call returns. */
@@ -67,7 +69,7 @@ export function empty(): Uint8Array<ArrayBuffer> {
  * the page fetches by URL carries `?v=HOST_ASSET_VERSION`. Bump this (and
  * the `main.js` query in `index.html`) whenever host behaviour changes.
  */
-export const HOST_ASSET_VERSION = 7;
+export const HOST_ASSET_VERSION = 8;
 
 /** URL of a dist file next to the current bundle, cache-busted. */
 export function versionedUrl(file: string): string {
