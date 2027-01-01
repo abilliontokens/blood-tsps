@@ -59,13 +59,16 @@ bun tools/session/session.ts self-test  # pure logic, no browser/server needed
 
 Upstream server (sibling `../tsps/`, per `README.md`): `git checkout 3bfa0cde6a`, `npm run setup`, `npm exec --yes --package @yarnpkg/cli-dist@4.12.0 -- yarn --cwd server ensure-cache`, then `… yarn --cwd server dev`. The session/shots tools start **no** servers — you run the game server, original page server (`:3000`), and `bun run serve` (`:3100`) yourself, all serving the same cache.
 
-**Skipping Tutorial Island.** New accounts start on the island unless the server's `../tsps/server/data/definitions/world.local.json` (a git-ignored local override, read at server start) turns its plugin off; restart the server after changing it:
+**Skipping Tutorial Island and the first-login screens.** For testing, new accounts should land straight in the world. Two git-ignored local files in the server tree do that; restart the server after changing them:
+
+1. Copy `tools/server/SkipOnboarding.plugin.js` to `../tsps/server/plugins/imported/`.
+2. In `../tsps/server/data/definitions/world.local.json`:
 
 ```json
-{ "plugins": { "TutorialIsland": false } }
+{ "plugins": { "TutorialIsland": false }, "pluginConfig": { "SkipOnboarding:enabled": true } }
 ```
 
-With it off, new accounts spawn in Lumbridge without the tutorial's starter kit (the display-name screen still appears). This workstation has the file set. Never change upstream server source for this.
+New accounts then spawn in Lumbridge with no tutorial, display-name screen, character creator or Ironman choice (and no tutorial starter kit). This workstation has both set. Never change tracked upstream server source for this.
 
 ## Code Conventions & Common Patterns
 

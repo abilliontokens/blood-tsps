@@ -46,14 +46,16 @@ npm exec --yes --package @yarnpkg/cli-dist@4.12.0 -- yarn --cwd server ensure-ca
 npm exec --yes --package @yarnpkg/cli-dist@4.12.0 -- yarn --cwd server dev
 ```
 
-To have new accounts skip Tutorial Island and start in Lumbridge, create
-`server/data/definitions/world.local.json` before starting the server:
+For testing, new accounts can skip Tutorial Island, the display-name screen, the character creator
+and the Ironman choice. Before starting the server, copy `tools/server/SkipOnboarding.plugin.js`
+from this repository to `server/plugins/imported/`, and create
+`server/data/definitions/world.local.json`:
 
 ```json
-{ "plugins": { "TutorialIsland": false } }
+{ "plugins": { "TutorialIsland": false }, "pluginConfig": { "SkipOnboarding:enabled": true } }
 ```
 
-New accounts then start without the tutorial's starter kit.
+New accounts then start in Lumbridge without the tutorial's starter kit.
 
 Tell the client where that tree is. The default is `D:/blood-tsps/tsps`:
 
