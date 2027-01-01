@@ -3,7 +3,7 @@
 // (mirroring `game/InputManager.ts`'s listener set) into the `tsps_*` exports.
 import { glImports } from "./gl";
 import { canvasImports } from "./canvas2d";
-import { createCacheHost } from "./cache";
+import { createCacheHost, type CacheHost } from "./cache";
 import { netImports } from "./net";
 import { httpImports } from "./http";
 import { BlobStore } from "./jobs";
@@ -211,21 +211,30 @@ async function boot(): Promise<void> {
 
     const env = { memory: () => ex.memory.buffer };
     const blobs = new BlobStore();
-    const poolRef: { pool: WorkerPool | null } = { pool: null };
-    const cacheHost = await createCacheHost(env, (index, archive) => {
-        bridge.cacheReady(index, archive);
-        const snapshot = cacheHost.snapshot();
-        if (snapshot) poolRef.pool?.pushCacheAll(snapshot, index, archive);
-    });
+    // Overlap the long poles: workers download/instantiate worker.wasm while
+    // the cache loads, and main.wasm/assets.pak download alongside both,
+    // instead of each waiting for the previous step.
+    const wasmPromise = fetch(versionedUrl("main.wasm")).then((r) => r.arrayBuffer());
+    const assetsPromise = fetch(versionedUrl("assets.pak"))
+        .then((r) => (r.ok ? r.arrayBuffer() : new ArrayBuffer(0)))
+        .catch(() => new ArrayBuffer(0));
+    let cacheHost: CacheHost | undefined;
     const pool = new WorkerPool({
         url: versionedUrl("worker.js"),
         blobs,
         onDone: (job, ok, blobId, header) =>
             guarded(() => sendBytes(ex, header, (ptr, len) => ex.tsps_job_done(handle, job, ok ? 1 : 0, blobId, ptr, len))),
-        onCacheRequest: (_worker, index, archive) => cacheHost.requestGroup(index, archive),
-        cacheSnapshot: () => cacheHost.snapshot(),
+        onCacheRequest: (_worker, index, archive) => cacheHost?.requestGroup(index, archive),
+        cacheSnapshot: () => cacheHost?.snapshot(),
     });
-    poolRef.pool = pool;
+    pool.start();
+    cacheHost = await createCacheHost(env, (index, archive) => {
+        bridge.cacheReady(index, archive);
+        const delta = cacheHost?.takeDelta();
+        if (delta) pool.pushCacheDeltaAll(delta, index, archive);
+    });
+    const initialSnapshot = cacheHost.snapshot();
+    if (initialSnapshot) pool.pushCacheAll(initialSnapshot);
     const audioHost = new AudioHost(bridge);
     const wakeHost = new WakeLockHost(bridge);
     const manifestHost = new ManifestHost();
@@ -268,17 +277,13 @@ async function boot(): Promise<void> {
         ...miscImports(env),
     };
 
-    const wasmBytes = await (await fetch(versionedUrl("main.wasm"))).arrayBuffer();
+    const wasmBytes = await wasmPromise;
     const { instance } = await WebAssembly.instantiate(wasmBytes, { env: importMap });
     ex = instance.exports as unknown as MainExports;
     ex.__wasm_call_ctors?.();
 
-    const assets = await fetch(versionedUrl("assets.pak"))
-        .then((r) => (r.ok ? r.arrayBuffer() : new ArrayBuffer(0)))
-        .catch(() => new ArrayBuffer(0));
+    const assets = await assetsPromise;
     const config = encoder.encode(buildConfigJson(cacheHost.info));
-
-    pool.start();
     {
         const configSize = Math.max(1, config.length);
         const configPtr = ex.blood_alloc(configSize, 16) >>> 0;

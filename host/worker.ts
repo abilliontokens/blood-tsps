@@ -1,7 +1,7 @@
 // Worker entry: hosts `worker.wasm`, rebuilds the cache store from snapshots
 // the page sends, and runs jobs one at a time. A Blood trap posts a `trap`
 // message and closes the worker; the pool restarts it and reruns the job.
-import { groupPayloadSize, storeFromSnapshot, type CacheSnapshot } from "./cache";
+import { groupPayloadSize, storeFromSnapshot, type CacheDelta, type CacheSnapshot } from "./cache";
 import { miscImports } from "./misc";
 import { formatTrap } from "./trap";
 import { bytes, versionedUrl } from "./bridge";
@@ -154,6 +154,7 @@ scope.onmessage = (event: MessageEvent) => {
     const data = event.data as {
         type?: string;
         snapshot?: CacheSnapshot;
+        delta?: CacheDelta;
         readyIndex?: number;
         readyArchive?: number;
         job?: number;
@@ -165,6 +166,25 @@ scope.onmessage = (event: MessageEvent) => {
         store = storeFromSnapshot(data.snapshot);
         if (typeof data.readyIndex === "number" && typeof data.readyArchive === "number") {
             groupArrived(data.readyIndex, data.readyArchive);
+        }
+        return;
+    }
+    if (data.type === "cache-delta" && data.delta) {
+        // Incremental update: new chunks join the existing store in place
+        // (no rebuild, no index-file re-clone). Shared presence bits arrive
+        // by reference; a plain copy is refreshed in place.
+        if (store) {
+            for (const { index, buffer } of data.delta.chunks) {
+                store.dat2.addChunk(index, buffer as ArrayBuffer);
+            }
+            const bits = store.presence.bits;
+            if (!(bits.buffer instanceof SharedArrayBuffer)) {
+                const incoming = new Uint8Array(data.delta.presenceBits);
+                if (incoming.byteLength === bits.byteLength) bits.set(incoming);
+            }
+            if (typeof data.readyIndex === "number" && typeof data.readyArchive === "number") {
+                groupArrived(data.readyIndex, data.readyArchive);
+            }
         }
         return;
     }

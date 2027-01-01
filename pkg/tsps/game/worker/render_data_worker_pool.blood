@@ -471,6 +471,12 @@ pub fn RenderDataWorkerPool.cancel_load(mut pool: RenderDataWorkerPool, job_id: 
         .None => {}
     }
     remove_queued(mut pool, job_id)
+    match pool.completed.remove(job_id) {
+        .Some(cancelled) => {
+            if cancelled.blob_id >= 0 { host.Jobs.release_blob(cancelled.blob_id) }
+        }
+        .None => {}
+    }
     if request_id != 0 {
         enqueue(mut pool, .CancelLoad, JOB_PRIORITY_BACKGROUND, pack_payload(CancelLoadPayload { request_id }), -1, 0)
     }
@@ -541,7 +547,12 @@ pub fn RenderDataWorkerPool.cancel_npc_pose(mut pool: RenderDataWorkerPool, job_
         }
         .None => {}
     }
-    let _cancelled: Option<CompletedJob> = pool.completed.remove(job_id)
+    match pool.completed.remove(job_id) {
+        .Some(cancelled) => {
+            if cancelled.blob_id >= 0 { host.Jobs.release_blob(cancelled.blob_id) }
+        }
+        .None => {}
+    }
 }
 
 /// Routes one `tsps_job_done` into the pool. Returns nothing: results
@@ -570,17 +581,35 @@ pub fn RenderDataWorkerPool.job_done(mut pool: RenderDataWorkerPool, job: i32, o
                     pool.npc_pose_models_revision = "-1"
                 }
             }
-            pool.completed.insert(job, CompletedJob {
-                kind: p.kind.clone(),
-                ok,
-                blob_id,
-                header: owned_header,
-            })
+            let keep_result: bool = match p.kind.clone() {
+                .Square => true,
+                .Minimap => true,
+                .NpcGeometry => true,
+                .Texture => true,
+                .PreloadTextures => true,
+                .NpcPose => true,
+                .WorldMapTile => true,
+                _ => false,
+            }
+            if keep_result {
+                pool.completed.insert(job, CompletedJob {
+                    kind: p.kind.clone(),
+                    ok,
+                    blob_id,
+                    header: owned_header,
+                })
+            } else if blob_id >= 0 {
+                // Broadcast/fire-and-forget ack: nobody takes its sections,
+                // so storing it leaked one host blob per broadcast.
+                host.Jobs.release_blob(blob_id)
+            }
             if p.kind == .InitCache {
                 host.Log.line("[worker-pool] worker init done job=$job ok=$ok")
             }
         }
-        .None => {}
+        .None => {
+            if blob_id >= 0 { host.Jobs.release_blob(blob_id) }
+        }
     }
     pump(mut pool)
 }
@@ -605,12 +634,17 @@ priv fn failure_message(header: [u8]) -> str {
 pub fn RenderDataWorkerPool.take_square(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<render.loader.PackedSdMapData, str>> needs { host.Jobs } {
     match take_completed(mut pool, job_id) {
         .Some(done) => {
-            if !done.ok { return .Some(.Err(failure_message(done.header.view_of()))) }
-            let sections: Vec<u8> = read_blob_bytes(done.blob_id, 0u64, host.Jobs.blob_size(done.blob_id))
-            match try render.loader.PackedSdMapData.decode(done.header.view_of(), sections) {
-                .Ok(packed) => .Some(.Ok(packed)),
-                .Err(_) => .Some(.Err("square result decode failed")),
+            if !done.ok {
+                if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                return .Some(.Err(failure_message(done.header.view_of())))
             }
+            let sections: Vec<u8> = read_blob_bytes(done.blob_id, 0u64, host.Jobs.blob_size(done.blob_id))
+            let decoded: Result<render.loader.PackedSdMapData, str> = match try render.loader.PackedSdMapData.decode(done.header.view_of(), sections) {
+                .Ok(packed) => .Ok(packed),
+                .Err(_) => .Err("square result decode failed"),
+            }
+            if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+            .Some(decoded)
         }
         .None => .None,
     }
@@ -618,13 +652,19 @@ pub fn RenderDataWorkerPool.take_square(mut pool: RenderDataWorkerPool, job_id: 
 
 /// Header-only square take for the streaming continuations: the sections
 /// stay in the blob the decoded header points at, so no copy is made.
-pub fn RenderDataWorkerPool.take_square_data(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<render.loader.SdMapData, str>> {
+pub fn RenderDataWorkerPool.take_square_data(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<render.loader.SdMapData, str>> needs { host.Jobs } {
     match take_completed(mut pool, job_id) {
         .Some(done) => {
-            if !done.ok { return .Some(.Err(failure_message(done.header.view_of()))) }
+            if !done.ok {
+                if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                return .Some(.Err(failure_message(done.header.view_of())))
+            }
             match try render.loader.SdMapData.decode(done.header.view_of(), done.blob_id) {
                 .Ok(data) => .Some(.Ok(data)),
-                .Err(_) => .Some(.Err("square result decode failed")),
+                .Err(_) => {
+                    if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                    .Some(.Err("square result decode failed"))
+                }
             }
         }
         .None => .None,
@@ -632,7 +672,9 @@ pub fn RenderDataWorkerPool.take_square_data(mut pool: RenderDataWorkerPool, job
 }
 
 /// Drops a stored completion nobody takes by value (an ack, or a result
-/// its owner decoded straight from the job-done header).
+/// its owner decoded straight from the job-done header). Does NOT release
+/// the blob: the caller that decoded from the job-done header owns it
+/// (the early-scene path) and releases it when its consumers are done.
 pub fn RenderDataWorkerPool.discard_completed(mut pool: RenderDataWorkerPool, job_id: i32) {
     let _ = pool.completed.remove(job_id)
 }
@@ -640,12 +682,17 @@ pub fn RenderDataWorkerPool.discard_completed(mut pool: RenderDataWorkerPool, jo
 pub fn RenderDataWorkerPool.take_minimap(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<MinimapData, str>> needs { host.Jobs } {
     match take_completed(mut pool, job_id) {
         .Some(done) => {
-            if !done.ok { return .Some(.Err(failure_message(done.header.view_of()))) }
+            if !done.ok {
+                if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                return .Some(.Err(failure_message(done.header.view_of())))
+            }
             let sections: Vec<u8> = read_blob_bytes(done.blob_id, 0u64, host.Jobs.blob_size(done.blob_id))
-            match unpack_minimap_data(done.header.view_of(), sections.view_of()) {
+            let taken: Option<Result<MinimapData, str>> = match unpack_minimap_data(done.header.view_of(), sections.view_of()) {
                 .Some(data) => .Some(.Ok(data)),
                 .None => .Some(.Err("minimap result decode failed")),
             }
+            if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+            taken
         }
         .None => .None,
     }
@@ -654,10 +701,16 @@ pub fn RenderDataWorkerPool.take_minimap(mut pool: RenderDataWorkerPool, job_id:
 pub fn RenderDataWorkerPool.take_npc_geometry(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<render.loader.NpcGeometryData, str>> needs { host.Jobs } {
     match take_completed(mut pool, job_id) {
         .Some(done) => {
-            if !done.ok { return .Some(.Err(failure_message(done.header.view_of()))) }
+            if !done.ok {
+                if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                return .Some(.Err(failure_message(done.header.view_of())))
+            }
             match try render.loader.NpcGeometryData.decode(done.header.view_of(), done.blob_id) {
                 .Ok(data) => .Some(.Ok(data)),
-                .Err(_) => .Some(.Err("npc geometry result decode failed")),
+                .Err(_) => {
+                    if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                    .Some(.Err("npc geometry result decode failed"))
+                }
             }
         }
         .None => .None,
@@ -667,13 +720,21 @@ pub fn RenderDataWorkerPool.take_npc_geometry(mut pool: RenderDataWorkerPool, jo
 pub fn RenderDataWorkerPool.take_texture(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Result<Vec<i32>, str>> needs { host.Jobs } {
     match take_completed(mut pool, job_id) {
         .Some(done) => {
-            if !done.ok { return .Some(.Err(failure_message(done.header.view_of()))) }
+            if !done.ok {
+                if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                return .Some(.Err(failure_message(done.header.view_of())))
+            }
             match unpack_texture_head(done.header.view_of()) {
                 .Some(head) => {
                     let sections: Vec<u8> = read_blob_bytes(done.blob_id, 0u64, host.Jobs.blob_size(done.blob_id))
-                    .Some(.Ok(section_i32s(sections.view_of(), head.pixels)))
+                    let pixels: Vec<i32> = section_i32s(sections.view_of(), head.pixels)
+                    if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                    .Some(.Ok(pixels))
                 }
-                .None => .Some(.Err("texture result decode failed")),
+                .None => {
+                    if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                    .Some(.Err("texture result decode failed"))
+                }
             }
         }
         .None => .None,
@@ -683,7 +744,10 @@ pub fn RenderDataWorkerPool.take_texture(mut pool: RenderDataWorkerPool, job_id:
 pub fn RenderDataWorkerPool.take_preloaded_textures(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<Vec<(i32, Vec<i32>)>> needs { host.Jobs } {
     match take_completed(mut pool, job_id) {
         .Some(done) => {
-            if !done.ok { return .Some([]) }
+            if !done.ok {
+                if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                return .Some([])
+            }
             match unpack_preload_head(done.header.view_of()) {
                 .Some(head) => {
                     let sections: Vec<u8> = read_blob_bytes(done.blob_id, 0u64, host.Jobs.blob_size(done.blob_id))
@@ -691,9 +755,13 @@ pub fn RenderDataWorkerPool.take_preloaded_textures(mut pool: RenderDataWorkerPo
                     for entry in head.entries.view_of() {
                         out.push((entry.id, section_i32s(sections.view_of(), entry.pixels)))
                     }
+                    if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
                     .Some(out)
                 }
-                .None => .Some([]),
+                .None => {
+                    if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                    .Some([])
+                }
             }
         }
         .None => .None,
@@ -738,14 +806,18 @@ priv fn unpack_preload_head(header: [u8]) -> Option<PreloadTexturesHead> {
 pub fn RenderDataWorkerPool.take_npc_pose_result(mut pool: RenderDataWorkerPool, job_id: i32) -> Option<NpcPoseOutcome> needs { host.Jobs } {
     match take_completed(mut pool, job_id) {
         .Some(done) => {
-            if !done.ok { return .Some(.Absent) }
+            if !done.ok {
+                if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                return .Some(.Absent)
+            }
             match unpack_npc_pose_head(done.header.view_of()) {
                 .Some(head) => {
                     if head.status == 1 {
+                        if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
                         .Some(.Busy)
                     } else if head.status == 2 {
                         let sections: Vec<u8> = read_blob_bytes(done.blob_id, 0u64, host.Jobs.blob_size(done.blob_id))
-                        .Some(.Geometry(render.npc.DynamicNpcFrameGeometry {
+                        let geometry: render.npc.DynamicNpcFrameGeometry = render.npc.DynamicNpcFrameGeometry {
                             key: head.key.clone(),
                             npc_type_id: head.npc_type_id,
                             seq_id: head.seq_id,
@@ -759,12 +831,18 @@ pub fn RenderDataWorkerPool.take_npc_pose_result(mut pool: RenderDataWorkerPool,
                             approx_bytes: head.approx_bytes,
                             bounds: head.bounds.clone(),
                             snow_contact: head.snow_contact,
-                        }))
+                        }
+                        if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                        .Some(.Geometry(geometry))
                     } else {
+                        if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
                         .Some(.Absent)
                     }
                 }
-                .None => .Some(.Absent),
+                .None => {
+                    if done.blob_id >= 0 { host.Jobs.release_blob(done.blob_id) }
+                    .Some(.Absent)
+                }
             }
         }
         .None => .None,
@@ -793,6 +871,10 @@ pub fn RenderDataWorkerPool.terminate(mut pool: RenderDataWorkerPool) needs { ho
     for job in pool.queue.view_of() {
         host.Jobs.cancel(job.job_id)
     }
+    for entry in pool.completed.entries().view_of() {
+        if entry.1.blob_id >= 0 { host.Jobs.release_blob(entry.1.blob_id) }
+    }
+    pool.completed.clear()
     pool.queue.clear()
     pool.active.clear()
     pool.square_active.clear()

@@ -24,6 +24,13 @@ export interface CacheSnapshot {
     metaFile?: ArrayBuffer;
 }
 
+/** Incremental cache update for live workers: only chunks not yet pushed, so
+ * a group fetch costs one chunk per worker instead of a full snapshot clone. */
+export interface CacheDelta {
+    chunks: { index: number; buffer: ArrayBufferLike }[];
+    presenceBits: ArrayBufferLike;
+}
+
 /** Group payload size from the 6-byte idx entry, -1 when there is no entry. */
 export function groupPayloadSize(store: MemoryStore, index: number, archive: number): number {
     const file = store.getIndexFile(index);
@@ -80,6 +87,8 @@ export interface CacheHost {
     /** The downloaded cache's info (OsrsClientApp's LoadedCache.info), handed to Blood in the start config. */
     info: CacheInfo;
     snapshot: () => CacheSnapshot | undefined;
+    /** Chunks landed since the last delta (marked seen), or undefined when not sparse. */
+    takeDelta: () => CacheDelta | undefined;
     requestGroup: (index: number, archive: number) => void;
 }
 
@@ -107,6 +116,7 @@ export async function createCacheHost(
         store = MemoryStore.fromFiles(loaded.files);
     }
 
+    const sentChunks = new Set<number>();
     const requestGroup = (index: number, archive: number) => {
         if (!rangeClient) return;
         void rangeClient.requestGroup(index, archive).then(
@@ -131,6 +141,19 @@ export async function createCacheHost(
                 indexFiles: [...store.indexFiles],
                 metaFile: store.metaFile,
             };
+        },
+        takeDelta: () => {
+            if (!sparse || !loaded.sparse) return undefined;
+            const chunks: CacheDelta["chunks"] = [];
+            const all = loaded.sparse.dat2.chunks;
+            for (let i = 0; i < all.length; i++) {
+                const buffer = all[i];
+                if (buffer && !sentChunks.has(i)) {
+                    sentChunks.add(i);
+                    chunks.push({ index: i, buffer });
+                }
+            }
+            return { chunks, presenceBits: loaded.sparse.presenceBits.buffer };
         },
     };
 }

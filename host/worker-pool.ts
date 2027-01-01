@@ -17,7 +17,7 @@
 // which answers them without state.
 import { copyBytes, empty, type WasmEnv } from "./bridge";
 import type { BlobStore } from "./jobs";
-import type { CacheSnapshot } from "./cache";
+import type { CacheDelta, CacheSnapshot } from "./cache";
 
 export type JobDoneCallback = (job: number, ok: boolean, blobId: number, header: Uint8Array) => void;
 
@@ -99,7 +99,13 @@ export class WorkerPool {
     constructor(private readonly opts: WorkerPoolOptions) {}
 
     start(): void {
-        const count = this.opts.count ?? Math.min(4, Math.max(1, (navigator.hardwareConcurrency ?? 4) - 1));
+        // Without SharedArrayBuffer every worker needs its own copy of the
+        // fetched cache chunks, so the original caps the pool at one worker
+        // (`RenderDataWorkerPool.create`); with it, chunks are shared.
+        const shared = typeof SharedArrayBuffer !== "undefined" && globalThis.crossOriginIsolated === true;
+        const count =
+            this.opts.count ??
+            (shared ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency ?? 4) - 1)) : 1);
         for (let i = 0; i < count; i++) this.spawn();
     }
 
@@ -265,6 +271,13 @@ export class WorkerPool {
         for (const rec of this.recs) this.pushCache(rec.worker, snapshot, readyIndex, readyArchive);
     }
 
+    /** Sends only the chunks that landed since the last push to every live worker. */
+    pushCacheDeltaAll(delta: CacheDelta, readyIndex?: number, readyArchive?: number): void {
+        for (const rec of this.recs) {
+            rec.worker.postMessage({ type: "cache-delta", delta, readyIndex, readyArchive });
+        }
+    }
+
     /** A worker that will never ack (died or failed to start) stops owing every group. */
     private releaseRec(rec: WorkerRec): void {
         for (const group of this.groups.values()) {
@@ -302,7 +315,20 @@ export class WorkerPool {
                 // wait for the chain rather than failing uninitialized).
                 if (this.hasInit && !rec.seenInit) continue;
                 if (this.queue.length === 0) continue;
-                const job = this.queue.shift()!;
+                // Highest priority first (squares ahead of background work),
+                // FIFO within a priority: the queue can build up while a
+                // worker replays its broadcast chain, and the player's
+                // square must not wait behind distant scenery.
+                let pick = 0;
+                let pickPriority = -Infinity;
+                for (let i = 0; i < this.queue.length; i++) {
+                    const priority = this.pending.get(this.queue[i]!)?.priority ?? -Infinity;
+                    if (priority > pickPriority) {
+                        pickPriority = priority;
+                        pick = i;
+                    }
+                }
+                const job = this.queue.splice(pick, 1)[0]!;
                 const pending = this.pending.get(job);
                 if (!pending) {
                     progressed = true;
@@ -350,6 +376,9 @@ export class WorkerPool {
             const group = current.entry.group;
             if (group.pending.delete(rec)) {
                 // An acking copy: keep its blob/header for the completion.
+                // Superseded ack blobs are dropped: retaining them leaked
+                // one blob per broadcast copy.
+                if (group.blobId >= 0) this.opts.blobs.release(group.blobId);
                 const sections = new Uint8Array((msg.sections as ArrayBuffer) ?? new ArrayBuffer(0));
                 group.blobId = this.opts.blobs.put(sections);
                 group.header = new Uint8Array((msg.header as ArrayBuffer) ?? new ArrayBuffer(0));
