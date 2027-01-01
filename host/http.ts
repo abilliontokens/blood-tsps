@@ -8,8 +8,18 @@ async function request(
     run: (signal: AbortSignal) => Promise<Response>,
     timeoutMs: number,
 ): Promise<void> {
+    // Dispatch on a fresh macrotask: a request started inside a long
+    // synchronous wasm call (boot takes seconds here) otherwise sits in
+    // the renderer queue behind the blocked main thread while its
+    // timeout burns, and the overdue abort kills it as it dispatches.
+    const deferred = Promise.withResolvers<void>();
+    setTimeout(deferred.resolve, 0);
+    await deferred.promise;
     const controller = new AbortController();
-    const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+    let timer: number | undefined;
+    if (timeoutMs > 0) {
+        timer = setTimeout(() => controller.abort(), timeoutMs);
+    }
     try {
         const response = await run(controller.signal);
         bridge.httpDone(req, response.status, new Uint8Array(await response.arrayBuffer()));

@@ -33,6 +33,7 @@ interface MainExports {
     tsps_pointer: (handle: Handle, kind: number, id: number, type: number, x: number, y: number, button: number, buttons: number, mods: number) => void;
     tsps_wheel: (handle: Handle, x: number, y: number, dx: number, dy: number, deltaMode: number, wheelDeltaY: number, mods: number) => void;
     tsps_snapshot: (handle: Handle, out: number, outLen: number) => number;
+    tsps_game_state: (handle: Handle) => number;
     tsps_key: (handle: Handle, kind: number, codePtr: number, codeLen: number, textPtr: number, textLen: number, mods: number, repeat: number) => void;
     tsps_text_input: (handle: Handle, ptr: number, len: number) => void;
     tsps_focus: (handle: Handle, on: number) => void;
@@ -89,6 +90,75 @@ document.addEventListener(
     },
     true,
 );
+
+// The iOS "Add to Home Screen" hint (OsrsClientApp.tsx): shown on the
+// login screen only, leaves by itself after 15 s there, and is gone once
+// past it. Only its close button keeps it away for good (the
+// iosInstallHintDismissed client preference).
+const IOS_INSTALL_HINT_MS = 15000;
+const IOS_INSTALL_HINT_POLL_MS = 500;
+const GAME_STATE_DOWNLOADING = -1;
+const GAME_STATE_LOADING = 0;
+const GAME_STATE_LOGIN_SCREEN = 10;
+const GAME_STATE_LOADING_GAME = 25;
+
+function readClientPreferences(): Record<string, unknown> {
+    try {
+        const raw = localStorage.getItem("osrs:clientPreferences");
+        const parsed: unknown = raw ? JSON.parse(raw) : null;
+        return parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+    } catch {
+        return {};
+    }
+}
+
+function startIosInstallHint(ex: MainExports, handle: Handle): void {
+    const hint = document.getElementById("ios-hint");
+    if (!hint) return;
+    const nav = navigator as Navigator & { standalone?: boolean };
+    const ua = nav.userAgent ?? "";
+    const isIos = /iPad|iPhone|iPod/.test(ua) || (ua.includes("Macintosh") && nav.maxTouchPoints >= 1);
+    const isTouch = nav.maxTouchPoints > 0 || "ontouchstart" in window;
+    if (!(isTouch || isIos) || !isIos) return;
+    const standalone =
+        window.matchMedia?.("(display-mode: standalone)").matches === true || nav.standalone === true;
+    if (standalone || readClientPreferences().iosInstallHintDismissed === true) return;
+
+    const close = hint.querySelector("button");
+    let shownFor = 0;
+    const timer = setInterval(() => {
+        const trap = document.getElementById("trap");
+        if (trap && !trap.hidden) {
+            hint.hidden = true;
+            return;
+        }
+        let state: number;
+        try {
+            state = ex.tsps_game_state(handle);
+        } catch {
+            return;
+        }
+        if (state === GAME_STATE_LOGIN_SCREEN) {
+            shownFor += IOS_INSTALL_HINT_POLL_MS;
+            hint.hidden = shownFor > IOS_INSTALL_HINT_MS;
+        } else if (state !== GAME_STATE_DOWNLOADING && state !== GAME_STATE_LOADING) {
+            hint.hidden = true;
+        }
+        if (shownFor > IOS_INSTALL_HINT_MS || state >= GAME_STATE_LOADING_GAME) {
+            clearInterval(timer);
+            hint.hidden = true;
+        }
+    }, IOS_INSTALL_HINT_POLL_MS);
+    close?.addEventListener("click", () => {
+        hint.hidden = true;
+        clearInterval(timer);
+        try {
+            const prefs = readClientPreferences();
+            prefs.iosInstallHintDismissed = true;
+            localStorage.setItem("osrs:clientPreferences", JSON.stringify(prefs));
+        } catch {}
+    });
+}
 
 async function boot(): Promise<void> {
     const scene = document.getElementById("scene") as HTMLCanvasElement;
@@ -228,6 +298,7 @@ async function boot(): Promise<void> {
     }
     if (loading) loading.hidden = true;
     console.log(`[tsps] started handle=${handle}`);
+    startIosInstallHint(ex, handle);
 
     // Session replay hook (tools/session): the tool's injected reader
     // calls window.__tspsSessionSnapshot() and JSON-parses the result.
