@@ -25,9 +25,15 @@ pub const TIMER_PHASED_LOADING: i32 = 3201
 pub struct PhasedLoading {
     /// The cache being loaded, until the last phase ran.
     pub info: Option<rs.cache.CacheInfo> = .None,
-    /// The queued step (1..=11) and the timer that runs it (0 = none).
+    /// The queued step (1..=15) and the timer that runs it (0 = none).
     pub step: i32 = 0,
     pub timer: i32 = 0,
+    /// Varbit priming carries across its slices: the loader, the next id
+    /// and the definitions collected so far.
+    pub varbit_loader: Option<rs.cache.loader.FactoryVarBitTypeLoader> = .None,
+    pub varbit_next: i32 = 0,
+    pub varbit_count: i32 = 0,
+    pub varbit_defs: Vec<rs.config.vartype.bit.VarBitType> = [],
     pub graphics_defaults: Option<rs.config.defaults.GraphicsDefaults> = .None,
     pub heading_defaults_pending: bool = false,
     pub heading_cache_info: Option<rs.cache.CacheInfo> = .None,
@@ -146,6 +152,11 @@ pub fn App.run_phased_loading(mut app: game.App, move info: rs.cache.CacheInfo) 
     if app.phased_loading.timer != 0 {
         host.Timer.clear_timeout(app.phased_loading.timer)
     }
+    match std.mem.take(mut app.phased_loading.varbit_loader) {
+        .Some(loader) => loader.release(),
+        .None => {},
+    }
+    app.phased_loading.varbit_defs.clear()
     app.phased_loading.info = .Some(move info)
     app.queue_loading_phase(1, 5, "Loading title...")
 }
@@ -186,39 +197,67 @@ pub fn App.run_loading_phase(mut app: game.App, id: i32) needs { host.Audio, hos
         }
         app.queue_loading_phase(5, 45, "Loading config...")
     } else if step == 5 {
-        // Phase 5: config (type loaders). A factory failure aborts to the
-        // same login-screen tail as any other phased-loading failure.
-        if !app.load_phase_config(info) {
+        // Phase 5 in four tasks (one per loader group): the archive syncs
+        // behind the getters are the longest blocks of the load. A factory
+        // failure aborts to the same login-screen tail as any other
+        // phased-loading failure.
+        if !app.load_phase_config_a(info) {
             app.fail_phased_loading()
             return
         }
-        app.queue_loading_phase(6, 55, "Loading sounds...")
+        app.queue_loading_phase(6, 45, "Loading config...")
     } else if step == 6 {
-        app.load_phase_sounds(info)
-        app.queue_loading_phase(7, 65, "Loading variables...")
-    } else if step == 7 {
-        // Phase 7 runs in two tasks: the ~15k varbit definitions alone take
-        // as long as any other phase.
-        if !app.load_phase_varbits() {
+        if !app.load_phase_config_b() {
             app.fail_phased_loading()
             return
         }
-        app.queue_loading_phase(8, 65, "Loading variables...")
+        app.queue_loading_phase(7, 45, "Loading config...")
+    } else if step == 7 {
+        if !app.load_phase_config_c(info) {
+            app.fail_phased_loading()
+            return
+        }
+        app.queue_loading_phase(8, 45, "Loading config...")
     } else if step == 8 {
+        if !app.load_phase_config_d() {
+            app.fail_phased_loading()
+            return
+        }
+        app.queue_loading_phase(9, 55, "Loading sounds...")
+    } else if step == 9 {
+        app.load_phase_sounds(info)
+        app.queue_loading_phase(10, 65, "Loading variables...")
+    } else if step == 10 {
+        // Phase 7, first half in slices: the ~15k varbit definitions alone
+        // take as long as any other phase.
+        let slice = app.load_phase_varbits_slice()
+        if slice < 0 {
+            app.fail_phased_loading()
+            return
+        }
+        if slice == 0 {
+            app.queue_loading_phase(10, 65, "Loading variables...")
+        } else {
+            app.queue_loading_phase(11, 65, "Loading variables...")
+        }
+    } else if step == 11 {
         if !app.load_phase_vars(info) {
             app.fail_phased_loading()
             return
         }
-        app.queue_loading_phase(9, 75, "Loading maps...")
-    } else if step == 9 {
+        app.queue_loading_phase(12, 75, "Loading maps...")
+    } else if step == 12 {
         if !app.load_phase_maps(info) {
             app.fail_phased_loading()
             return
         }
-        app.queue_loading_phase(10, 90, "Preparing interface...")
-    } else if step == 10 {
-        app.load_phase_interface(info)
-        app.queue_loading_phase(11, 95, "Loading overlays...")
+        app.queue_loading_phase(13, 90, "Preparing interface...")
+    } else if step == 13 {
+        app.load_phase_interface_a(info)
+        app.queue_loading_phase(14, 90, "Preparing interface...")
+    } else if step == 14 {
+        app.load_phase_interface_b()
+        app.queue_loading_phase(15, 95, "Loading overlays...")
     } else {
         app.load_phase_overlays()
         app.phased_loading.info = .None
@@ -296,7 +335,7 @@ priv fn App.load_phase_maps(mut app: game.App, info: rs.cache.CacheInfo) -> bool
 }
 
 /// Phase 9: interface.
-priv fn App.load_phase_interface(mut app: game.App, info: rs.cache.CacheInfo) needs { host.Audio, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Http, host.Images, host.Jobs, host.Log, host.Net, host.Random, host.Storage, gl.Gl, host.Timer } {
+priv fn App.load_phase_interface_a(mut app: game.App, info: rs.cache.CacheInfo) needs { host.Audio, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Http, host.Images, host.Jobs, host.Log, host.Net, host.Random, host.Storage, gl.Gl, host.Timer } {
     let graphics_defaults = app.phased_loading.graphics_defaults.clone()
     app.widget_manager = widgets.WidgetManager.with_loader(widgets.WidgetLoader.new_with_cache(app.cache_system))
     app.widget_manager.hooks = widgets.WidgetScriptHooks {
@@ -323,6 +362,10 @@ priv fn App.load_phase_interface(mut app: game.App, info: rs.cache.CacheInfo) ne
         .Some(defaults) => app.apply_heading_defaults(defaults),
         .None => app.retry_heading_indicator(),
     }
+}
+
+/// Phase 9, second half: start the tick loop and the renderer's cache init.
+priv fn App.load_phase_interface_b(mut app: game.App) needs { host.Audio, host.Cache, host.Canvas2d, host.Clock, host.Dom, host.Http, host.Images, host.Jobs, host.Log, host.Net, host.Random, host.Storage, gl.Gl, host.Timer } {
     app.start_client_tick_loop()
     match move app.renderer {
         .Some(renderer) => {
@@ -368,6 +411,11 @@ pub fn App.finish_phased_loading(mut app: game.App) needs { host.Audio, host.Cac
 }
 
 pub fn App.fail_phased_loading(mut app: game.App) needs { host.Audio, host.Cache, host.Clock, host.Dom, host.Log, host.Net, host.Storage, host.Http, host.Jobs, host.Timer, gl.Gl, host.Random } {
+    match std.mem.take(mut app.phased_loading.varbit_loader) {
+        .Some(loader) => loader.release(),
+        .None => {},
+    }
+    app.phased_loading.varbit_defs.clear()
     app.phased_loading.info = .None
     app.login_state.loading_percent = 100
     app.login_state.loading_text = ""
@@ -422,7 +470,7 @@ pub fn App.retry_heading_indicator(mut app: game.App) needs { host.Cache, host.L
 /// seated-actions and client spot-anim wrappers take the standard loader
 /// types, while the factory returns the custom-wrapped loaders the game.App
 /// fields now hold, so both wraps are applied at integration, not here.
-pub fn App.load_phase_config(mut app: game.App, info: rs.cache.CacheInfo) -> bool needs { host.Cache, host.Clock, host.Log } {
+priv fn App.load_phase_config_a(mut app: game.App, info: rs.cache.CacheInfo) -> bool needs { host.Cache, host.Clock, host.Log } {
     app.drop_player_base_deps()
     app.phased_loading.player_huffman.init(.Some(app.cache_system.clone()))
     match try rs.cache.loader.get_cache_loader_factory(info.clone(), app.cache_system.clone()) {
@@ -469,6 +517,11 @@ pub fn App.load_phase_config(mut app: game.App, info: rs.cache.CacheInfo) -> boo
         },
         .Err(_) => return false,
     }
+    true
+}
+
+/// Phase 5, second group: sequence, world-entity, spot-anim and loc loaders.
+priv fn App.load_phase_config_b(mut app: game.App) -> bool needs { host.Cache, host.Clock, host.Log } {
     match try app.loader_factory.get_model_loader() {
         .Ok(loader) => {
             let old_model_loader = move app.model_loader
@@ -534,6 +587,11 @@ pub fn App.load_phase_config(mut app: game.App, info: rs.cache.CacheInfo) -> boo
         },
         .Err(_) => return false,
     }
+    true
+}
+
+/// Phase 5, third group: obj, map-element and npc/idk loaders.
+priv fn App.load_phase_config_c(mut app: game.App, info: rs.cache.CacheInfo) -> bool needs { host.Cache, host.Clock, host.Log } {
     match try app.loader_factory.get_obj_type_loader() {
         .Ok(loader) => {
             let old_obj_type_loader = move app.obj_type_loader
@@ -589,6 +647,11 @@ pub fn App.load_phase_config(mut app: game.App, info: rs.cache.CacheInfo) -> boo
         },
         .Err(_) => return false,
     }
+    true
+}
+
+/// Phase 5, last group: the CS2 VM's inv/param/struct/enum loaders.
+priv fn App.load_phase_config_d(mut app: game.App) -> bool needs { host.Cache, host.Clock, host.Log } {
     // The CS2 VM's inv/param/enum/struct loaders (OsrsClient's Cs2Vm context:
     // `invTypeLoader: this.loaderFactory.getInvTypeLoader()`, and the param
     // and struct siblings immediately after it). Without them the VM's
@@ -722,35 +785,58 @@ pub fn App.drop_player_base_deps(mut app: game.App) {
     }
 }
 
-/// Phase 7, first half: reset the variable state and prime the varbit
-/// definitions. Returns false when the varbit loader fails.
-priv fn App.load_phase_varbits(mut app: game.App) -> bool needs { host.Cache, host.Clock, host.Log, host.Storage } {
-    app.inventory.clear()
-    app.inventory_seeded_from_server = false
-    app.apply_npc_name_overrides()
-    app.write_varcs()
-    app.varc_persistence.reset_write_tracking()
-    let old_vm = move app.var_manager
-    rs.config.vartype.VarManager.release(move old_vm)
-    app.var_manager = rs.config.vartype.VarManager.new()
-    match try app.loader_factory.get_var_bit_type_loader() {
-        .Ok(loader) => {
-            let defs: Vec<rs.config.vartype.bit.VarBitType> = []
-            let count = loader.get_count()
-            let def_id: i32 = 0
-            while def_id < count {
-                match try loader.load_cloned(def_id) {
-                    .Ok(def) => defs.push(def),
-                    .Err(_) => {},
+/// Phase 7, first half: reset the variable state, then prime the varbit
+/// definitions in slices of 3000 per task (the step machine requeues until
+/// done). Returns -1 when the varbit loader fails, 0 while slices remain,
+/// 1 when primed.
+priv fn App.load_phase_varbits_slice(mut app: game.App) -> i32 needs { host.Cache, host.Clock, host.Log, host.Storage } {
+    if app.phased_loading.varbit_loader is .None {
+        app.inventory.clear()
+        app.inventory_seeded_from_server = false
+        app.apply_npc_name_overrides()
+        app.write_varcs()
+        app.varc_persistence.reset_write_tracking()
+        let old_vm = move app.var_manager
+        rs.config.vartype.VarManager.release(move old_vm)
+        app.var_manager = rs.config.vartype.VarManager.new()
+        match try app.loader_factory.get_var_bit_type_loader() {
+            .Ok(loader) => {
+                app.phased_loading.varbit_count = loader.get_count()
+                app.phased_loading.varbit_next = 0
+                app.phased_loading.varbit_defs = []
+                match std.mem.replace(mut app.phased_loading.varbit_loader, .Some(move loader)) {
+                    .Some(old) => old.release(),
+                    .None => {},
                 }
-                def_id += 1
-            }
-            app.var_manager.prime_varbit_defs(defs)
-            loader.release()
-        },
-        .Err(_) => return false,
+            },
+            .Err(_) => return -1,
+        }
     }
-    true
+    let loader = match std.mem.take(mut app.phased_loading.varbit_loader) {
+        .Some(l) => l,
+        .None => return -1,
+    }
+    let end = std.num.min(app.phased_loading.varbit_count, app.phased_loading.varbit_next + 3000)
+    while app.phased_loading.varbit_next < end {
+        let def_id: i32 = app.phased_loading.varbit_next
+        match try loader.load_cloned(def_id) {
+            .Ok(def) => app.phased_loading.varbit_defs.push(def),
+            .Err(_) => {},
+        }
+        app.phased_loading.varbit_next += 1
+    }
+    if app.phased_loading.varbit_next >= app.phased_loading.varbit_count {
+        let defs = std.mem.take(mut app.phased_loading.varbit_defs)
+        app.var_manager.prime_varbit_defs(defs)
+        loader.release()
+        1
+    } else {
+        match std.mem.replace(mut app.phased_loading.varbit_loader, .Some(move loader)) {
+            .Some(old) => old.release(),
+            .None => {},
+        }
+        0
+    }
 }
 
 /// Phase 7, second half: varc metadata, persisted values and the defaults

@@ -13,36 +13,45 @@ pub struct Bzip2 {}
 const BLOCK_SIZE: u64 = 100000
 const MAX_OUT_GUARD: u64 = 2147483648u64
 
+/// Buffered bit reader: the next `nbits` stream bits sit in the low bits of
+/// `acc`, oldest on top, so reads and peeks are a shift and a mask instead of
+/// a per-bit loop (the original bit-by-bit reader dominated decode time).
 priv struct Bits {
     data: Vec<u8>,
-    bit: u64,
+    acc: u64,
+    nbits: u64,
     byte: u64
 }
 
-fn bit_mask(n: u64) -> u32 {
-    (1u32 << n.to_u32()) - 1u32
+fn Bits.fill(mut r: Bits, need: u64) fails { rs.io.DataError } {
+    while r.nbits < need {
+        if r.byte >= r.data.len() { fail .Truncated }
+        r.acc = (r.acc << 8u64) | r.data[r.byte].to_u64()
+        r.byte += 1
+        r.nbits += 8
+    }
 }
 
 fn Bits.read(mut r: Bits, n: u64) -> u32 fails { rs.io.DataError } {
-    let result: u32 = 0
-    let remaining: u64 = n
-    while remaining > 0 {
-        let left = 8 - r.bit
-        if remaining >= left {
-            if r.byte >= r.data.len() { fail .Truncated }
-            result = (result << left.to_u32()) | (r.data[r.byte].to_u32() & bit_mask(left))
-            r.byte += 1
-            r.bit = 0
-            remaining -= left
-        } else {
-            if r.byte >= r.data.len() { fail .Truncated }
-            let shift = 8 - remaining - r.bit
-            result = (result << remaining.to_u32()) | ((r.data[r.byte].to_u32() >> shift.to_u32()) & bit_mask(remaining))
-            r.bit += remaining
-            remaining = 0
-        }
-    }
-    result
+    r.fill(n)?
+    r.nbits -= n
+    ((r.acc >> r.nbits.to_u32()) & ((1u64 << n.to_u32()) - 1u64)).to_u32()
+}
+
+fn Bits.peek(mut r: Bits, n: u64) -> u32 fails { rs.io.DataError } {
+    r.fill(n)?
+    ((r.acc >> (r.nbits - n).to_u32()) & ((1u64 << n.to_u32()) - 1u64)).to_u32()
+}
+
+/// The stream bit at 0-based position `k` from the front (the next
+/// `k + 1` bits are made available first).
+fn Bits.bit_at(mut r: Bits, k: u64) -> i32 fails { rs.io.DataError } {
+    r.fill(k + 1u64)?
+    ((r.acc >> (r.nbits - 1u64 - k).to_u32()) & 1u64).to_i32()
+}
+
+fn Bits.drop(mut r: Bits, n: u64) {
+    r.nbits -= n
 }
 
 priv struct HuffGroup {
@@ -55,12 +64,10 @@ priv struct HuffGroup {
 
 fn mtf_front(mut v: Vec<i32>, idx: u64) -> i32 {
     let val = v[idx]
-    let i: u64 = idx
-    while i > 0 {
-        v[i] = v[i - 1u64]
-        i -= 1
+    if idx > 0 {
+        v.copy_within(1, 0, idx)
+        v[0u64] = val
     }
-    v[0u64] = val
     val
 }
 
@@ -192,6 +199,14 @@ fn decode_block(mut bits: Bits, mut out: Vec<u8>, mut buf: [u32], cap: i64) -> (
     let run_len: i64 = 0
     let sym_left: i64 = 0
     let selector: i64 = 0
+    // The current selector group's tables as slices, refreshed only when the
+    // selector changes (every 50 symbols) instead of a map lookup per symbol.
+    let cur_gi: i32 = -1
+    let g_min: i32 = 0
+    let g_max: i32 = 0
+    let g_permute: [i32] = []
+    let g_limit: [i32] = []
+    let g_base: [i32] = []
     loop () {
         if sym_left == 0 {
             sym_left = 49
@@ -201,18 +216,28 @@ fn decode_block(mut bits: Bits, mut out: Vec<u8>, mut buf: [u32], cap: i64) -> (
             sym_left -= 1
         }
         let group_idx = selectors[(selector - 1).to_u64()]
-        let .Some(group) = groups.get_view(group_idx.to_u64()) else { fail .BadFormat }
-        let code_len: i32 = group.min_len
-        let code: i32 = bits.read(code_len.to_u64())?.to_i32()
-        loop () {
-            if code_len > group.max_len { fail .BadFormat }
-            if code <= group.limit[code_len.to_u64()] { break }
-            code_len += 1
-            code = (code << 1) | bits.read(1)?.to_i32()
+        if group_idx != cur_gi {
+            let .Some(group) = groups.get_view(group_idx.to_u64()) else { fail .BadFormat }
+            cur_gi = group_idx
+            g_min = group.min_len
+            g_max = group.max_len
+            g_permute = group.permute.view_of()
+            g_limit = group.limit.view_of()
+            g_base = group.base.view_of()
         }
-        let sym_index = code - group.base[code_len.to_u64()]
+        let code_len: i32 = g_min
+        let code: i32 = bits.peek(code_len.to_u64())?.to_i32()
+        loop () {
+            if code_len > g_max { fail .BadFormat }
+            if code <= g_limit[code_len.to_u64()] { break }
+            let bit = bits.bit_at(code_len.to_u64())?
+            code_len += 1
+            code = (code << 1) | bit
+        }
+        bits.drop(code_len.to_u64())
+        let sym_index = code - g_base[code_len.to_u64()]
         if sym_index < 0 || sym_index >= 258 { fail .BadFormat }
-        let next_sym = group.permute[sym_index.to_u64()]
+        let next_sym = g_permute[sym_index.to_u64()]
         if next_sym == 0 || next_sym == 1 {
             if run_pos == 0 {
                 run_pos = 1
@@ -307,12 +332,16 @@ fn decode_block(mut bits: Bits, mut out: Vec<u8>, mut buf: [u32], cap: i64) -> (
 pub fn Bzip2.decompress(data: [u8], actual_size: i32) -> Vec<u8> fails { rs.io.DataError } {
     let bytes: Vec<u8> = [66u8, 90u8, 104u8, 49u8]
     bytes.push_bytes(data)
-    let bits = Bits { data: bytes, bit: 0, byte: 0 }
+    let bits = Bits { data: bytes, acc: 0, nbits: 0, byte: 0 }
     if bits.read(24)? != 4348520u32 { fail .BadFormat }
     let digit = bits.read(8)?.to_i32() - 48
     if digit < 1 || digit > 9 { fail .BadFormat }
     let cap: i64 = if actual_size >= 0 { actual_size.to_i64() } else { -1 }
-    let out: Vec<u8> = []
+    // The advertised size comes from cache bytes. Reserve no more than one
+    // block up front so a malformed header cannot force a multi-gigabyte
+    // allocation before any data has been decoded.
+    let initial_capacity: u64 = if actual_size >= 0 { std.num.min(actual_size.to_u64(), BLOCK_SIZE) } else { 0u64 }
+    let out: Vec<u8> = Vec.with_capacity(initial_capacity)
     // The decode pass overwrites each word in the block before following
     // the BWT links. Reuse the scratch for all blocks in this stream.
     let scratch: Vec<u32> = Vec.filled(BLOCK_SIZE, 0u32)
