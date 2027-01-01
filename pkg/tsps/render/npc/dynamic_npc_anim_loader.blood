@@ -78,12 +78,20 @@ pub struct GpuPoseSource {
 }
 
 priv struct ResolvedFrame {
-    resolved_npc_type: rs.config.npctype.NpcType,
+    resolved_npc_type_id: i32,
     normalized_frame: i32,
     normalized_overlay_frame: i32,
     interpolation: Option<rs.model.seq.ActorInterpolation>,
     remove_vertex_snapping: bool,
     key: str,
+}
+
+/// A resolved NPC type id plus the varp reads that produced it, so the
+/// cache entry stays valid exactly while those varps keep those values.
+/// `id` -1 means the walk resolved to no visible type.
+priv struct ResolvedTypeEntry {
+    id: i32,
+    reads: Vec<(i32, i32)>,
 }
 
 /// The authored HD face profile for "npc" (HD dropped: always -1, as the
@@ -159,6 +167,8 @@ pub struct DynamicNpcAnimLoader {
     priv sampled_animations: custom.animations.SampledAnimationRegistry,
     priv texture_id_index_map: Option<std.Map<i32, i32>>,
     priv seq_meta_cache: std.Map<str, DynamicNpcSequenceMeta>,
+    priv frame_counts: std.Map<i32, i32>,
+    priv resolved_types: std.Map<i32, ResolvedTypeEntry>,
     priv geom_cache: std.OrderedMap<str, DynamicNpcFrameGeometry>,
     priv geom_cache_bytes: i32 = 0,
     priv geometry_types: std.Map<str, i32>,
@@ -192,6 +202,8 @@ pub fn DynamicNpcAnimLoader.new(move npc_type_loader: custom.npcs.CustomNpcTypeL
         sampled_animations: sampled_animations.share(),
         texture_id_index_map: .None,
         seq_meta_cache: std.Map.new(),
+        frame_counts: std.Map.new(),
+        resolved_types: std.Map.new(),
         geom_cache: std.OrderedMap.new(),
         geometry_types: std.Map.new(),
         geometry_type_cache: std.Map.new(),
@@ -306,12 +318,9 @@ pub fn DynamicNpcAnimLoader.get_async_pose_request(mut l: DynamicNpcAnimLoader, 
     l.get_context_key()
     if !l.is_ready() { return .None }
     let resolved: Option<ResolvedFrame> = resolve_frame_request(mut l, request.clone(), vars)?
-    let npc_type: rs.config.npctype.NpcType = match resolved.clone() {
-        .Some(r) => r.resolved_npc_type.clone(),
-        .None => match l.get_resolved_npc_type(request.npc_type_id, vars)? {
-            .Some(t) => t,
-            .None => return .None,
-        },
+    let npc_type: rs.config.npctype.NpcType = match l.get_resolved_npc_type(request.npc_type_id, vars)? {
+        .Some(t) => t,
+        .None => return .None,
     }
     let sequence: Option<rs.config.seqtype.SeqType> = match resolved.clone() {
         .Some(_) => .Some(l.seq_type_loader.load_cloned(l.custom_anims, l.sampled_animations, request.seq_id)?),
@@ -400,11 +409,11 @@ pub fn DynamicNpcAnimLoader.get_frame_geometry(mut l: DynamicNpcAnimLoader, requ
     match l.geom_cache.get_cloned(resolved.key.clone()) {
         .Some(cached) => {
             promote_geometry_entry(mut l, resolved.key.clone())
-            if cached.npc_type_id == resolved.resolved_npc_type.id {
+            if cached.npc_type_id == resolved.resolved_npc_type_id {
                 return .Some(cached)
             }
             let copy: DynamicNpcFrameGeometry = cached
-            copy.npc_type_id = resolved.resolved_npc_type.id
+            copy.npc_type_id = resolved.resolved_npc_type_id
             return .Some(copy)
         }
         .None => {}
@@ -413,7 +422,11 @@ pub fn DynamicNpcAnimLoader.get_frame_geometry(mut l: DynamicNpcAnimLoader, requ
         || (request.overlay_seq_id >= 0 && !l.is_sequence_frame_ready(request.overlay_seq_id, resolved.normalized_overlay_frame)?) {
         return .None
     }
-    let model_opt: Option<rs.model.Model> = l.npc_model_loader.get_model(resolved.resolved_npc_type.clone(), request.seq_id, resolved.normalized_frame, request.overlay_seq_id, resolved.normalized_overlay_frame, resolved.interpolation, resolved.remove_vertex_snapping, vars) catch {
+    let resolved_npc_type: rs.config.npctype.NpcType = match l.get_resolved_npc_type(request.npc_type_id, vars)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let model_opt: Option<rs.model.Model> = l.npc_model_loader.get_model(resolved_npc_type, request.seq_id, resolved.normalized_frame, request.overlay_seq_id, resolved.normalized_overlay_frame, resolved.interpolation, resolved.remove_vertex_snapping, vars) catch {
         rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
         rs.cache.CacheError.ArchiveNotFound { index: _, archive: _ } => return .None,
         rs.cache.CacheError.IndexNotFound { index: _ } => return .None,
@@ -430,7 +443,7 @@ pub fn DynamicNpcAnimLoader.get_frame_geometry(mut l: DynamicNpcAnimLoader, requ
     }
     .Some(l.cache_model_geometry(
         resolved.key.clone(),
-        resolved.resolved_npc_type.id,
+        resolved.resolved_npc_type_id,
         request.seq_id,
         resolved.normalized_frame,
         model,
@@ -471,7 +484,10 @@ pub fn DynamicNpcAnimLoader.get_gpu_pose_source(mut l: DynamicNpcAnimLoader, req
         || (request.overlay_seq_id >= 0 && !l.is_sequence_frame_ready(request.overlay_seq_id, resolved.normalized_overlay_frame)?) {
         return .None
     }
-    let npc_type: rs.config.npctype.NpcType = resolved.resolved_npc_type.clone()
+    let npc_type: rs.config.npctype.NpcType = match l.get_resolved_npc_type(request.npc_type_id, vars)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
     if l.npc_model_loader.cached_model(npc_type.id).is_none() {
         let built: Option<rs.model.Model> = l.npc_model_loader.get_model(npc_type.clone(), -1, -1, -1, -1, .None, false, vars) catch {
             rs.cache.CacheError.GroupMissing { index, archive } => fail .GroupMissing { index, archive },
@@ -506,14 +522,90 @@ pub fn DynamicNpcAnimLoader.get_gpu_pose_source(mut l: DynamicNpcAnimLoader, req
     })
 }
 
+/// The resolved type id for `npc_type_id` under the current varps, walking
+/// the transform chain at most once per distinct set of values read along
+/// it (definitions are immutable for the loader's lifetime; `clear`
+/// drops the cache). Steady-state frames pay integer map lookups instead
+/// of two definition clones per NPC.
+priv fn DynamicNpcAnimLoader.resolve_npc_type_id(mut l: DynamicNpcAnimLoader, npc_type_id: i32, vars: rs.config.vartype.VarManager) -> Option<i32> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match l.resolved_types.get_cloned(npc_type_id) {
+        .Some(entry) => {
+            let reads_ok: bool = true
+            for pair in entry.reads.view_of() {
+                if vars.get_varp(pair.0) != pair.1 {
+                    reads_ok = false
+                }
+            }
+            if reads_ok {
+                return if entry.id < 0 { .None } else { .Some(entry.id) }
+            }
+        }
+        .None => {}
+    }
+    let reads: Vec<(i32, i32)> = []
+    let cur: rs.config.npctype.NpcType = l.npc_type_loader.load_cloned(npc_type_id)?
+    let remaining: i32 = 32
+    while cur.transforms.is_some() && remaining > 0 {
+        if cur.transform_varp != -1 {
+            reads.push((cur.transform_varp, vars.get_varp(cur.transform_varp)))
+        }
+        match cur.transform_id(vars) {
+            .Some(variant_id) => {
+                cur = l.npc_type_loader.load_cloned(variant_id)?
+            }
+            .None => {
+                l.resolved_types.insert(npc_type_id, ResolvedTypeEntry { id: -1, reads })
+                return .None
+            }
+        }
+        remaining -= 1
+    }
+    if cur.transforms.is_some() { return .None }
+    let resolved_id: i32 = cur.id
+    l.resolved_types.insert(npc_type_id, ResolvedTypeEntry { id: resolved_id, reads })
+    .Some(resolved_id)
+}
+
+/// The geometry type key for an already-resolved type id. The id -> geometry
+/// mapping is cached by `get_geometry_type_id`, so steady-state frames skip
+/// the appearance-key rebuild (and the definition clone) entirely; a miss
+/// loads the resolved type once and takes the full path.
+priv fn DynamicNpcAnimLoader.geometry_key_for_type_id(mut l: DynamicNpcAnimLoader, resolved_id: i32, face_profile: Option<i32>) -> str needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
+    match l.geometry_type_cache.get_cloned(resolved_id) {
+        .Some(id) => {
+            match face_profile {
+                .Some(profile) => {
+                    if profile == HD_AUTHORED_FACE_PROFILE_NONE {
+                        "${id}"
+                    } else {
+                        "${id}@${profile}"
+                    }
+                }
+                .None => "${id}",
+            }
+        }
+        .None => {
+            let npc_type: rs.config.npctype.NpcType = l.npc_type_loader.load_cloned(resolved_id)?
+            l.geometry_type_key(npc_type, face_profile)
+        }
+    }
+}
+
 priv fn resolve_frame_request(mut l: DynamicNpcAnimLoader, request: NpcFrameRequest, vars: rs.config.vartype.VarManager) -> Option<ResolvedFrame> needs { host.Cache, host.Log, host.Clock } fails { rs.cache.CacheError } {
     l.get_context_key()
     if !l.is_ready() || request.seq_id < 0 { return .None }
-    let sequence: rs.config.seqtype.SeqType = l.seq_type_loader.load_cloned(l.custom_anims, l.sampled_animations, request.seq_id)?
-    let frame_count: i32 = l.get_frame_count(sequence)
+    let frame_count: i32 = match l.frame_counts.get_cloned(request.seq_id) {
+        .Some(cached) => cached,
+        .None => {
+            let sequence: rs.config.seqtype.SeqType = l.seq_type_loader.load_cloned(l.custom_anims, l.sampled_animations, request.seq_id)?
+            let counted: i32 = l.get_frame_count(sequence)
+            l.frame_counts.insert(request.seq_id, counted)
+            counted
+        }
+    }
     if frame_count <= 0 { return .None }
-    let resolved_npc_type: rs.config.npctype.NpcType = match l.get_resolved_npc_type(request.npc_type_id, vars)? {
-        .Some(t) => t,
+    let resolved_npc_type_id: i32 = match l.resolve_npc_type_id(request.npc_type_id, vars)? {
+        .Some(id) => id,
         .None => return .None,
     }
     let normalized_frame: i32 = std.num.max(request.frame_id, 0) % frame_count
@@ -533,9 +625,10 @@ priv fn resolve_frame_request(mut l: DynamicNpcAnimLoader, request: NpcFrameRequ
     }
     let remove_vertex_snapping: bool = l.remove_vertex_snapping
     let precision_key: str = if remove_vertex_snapping { ":precise" } else { "" }
-    let key: str = "${l.geometry_type_key(resolved_npc_type.clone(), request.face_profile)}:${request.seq_id}:${normalized_frame}${rs.model.seq.interpolation_key(interpolation)}${overlay_key}${precision_key}${geometry_options_key(l.preserve_vanilla_normals, l.collect_snow_contact)}"
+    let geometry_key: str = l.geometry_key_for_type_id(resolved_npc_type_id, request.face_profile)?
+    let key: str = "${geometry_key}:${request.seq_id}:${normalized_frame}${rs.model.seq.interpolation_key(interpolation)}${overlay_key}${precision_key}${geometry_options_key(l.preserve_vanilla_normals, l.collect_snow_contact)}"
     .Some(ResolvedFrame {
-        resolved_npc_type,
+        resolved_npc_type_id,
         normalized_frame,
         normalized_overlay_frame,
         interpolation,
@@ -707,6 +800,8 @@ pub fn DynamicNpcAnimLoader.clear(mut l: DynamicNpcAnimLoader) {
     l.npc_model_loader.clear_cache()
     l.model_appearances.clear()
     l.seq_meta_cache.clear()
+    l.frame_counts.clear()
+    l.resolved_types.clear()
     l.geom_cache.clear()
     l.geom_cache_bytes = 0
     l.geometry_types.clear()

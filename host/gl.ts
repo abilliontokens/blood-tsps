@@ -22,6 +22,32 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
     const contexts = new Map<number, WebGL2RenderingContext>([[0, sceneGl]]);
     let ctx = 0;
     let gl: WebGL2RenderingContext = sceneGl;
+    // Capability state per context, so redundant enable/disable calls (the
+    // port toggles caps around every pass) never reach GL. Every cap change
+    // funnels through these imports, so the sets stay truthful; a fresh
+    // context starts with every capability disabled, as GL specifies.
+    const enabledCaps = new Map<number, Set<number>>([[0, new Set<number>()]]);
+    const capsFor = (id: number): Set<number> => {
+        let s = enabledCaps.get(id);
+        if (!s) {
+            s = new Set<number>();
+            enabledCaps.set(id, s);
+        }
+        return s;
+    };
+    // Currently bound buffer (Blood id) per context and bind target, so a
+    // rebind of what is already bound never reaches GL. The ARRAY_BUFFER
+    // binding is context-global; the ELEMENT_ARRAY_BUFFER binding is
+    // per-vertex-array state, so a VAO switch invalidates that entry.
+    const boundBuffers = new Map<number, Map<number, number>>();
+    const buffersFor = (id: number): Map<number, number> => {
+        let m = boundBuffers.get(id);
+        if (!m) {
+            m = new Map<number, number>();
+            boundBuffers.set(id, m);
+        }
+        return m;
+    };
 
     // Views over wasm memory are created per call: memory can grow between calls.
     const u8v = (ptr: number, len: number) => new Uint8Array(env.memory(), ptr, len);
@@ -170,10 +196,18 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
             gl.scissor(x, y, width, height);
         },
         gl_enable: (cap) => {
-            gl.enable(cap >>> 0);
+            const c = cap >>> 0;
+            const s = capsFor(ctx);
+            if (s.has(c)) return;
+            s.add(c);
+            gl.enable(c);
         },
         gl_disable: (cap) => {
-            gl.disable(cap >>> 0);
+            const c = cap >>> 0;
+            const s = capsFor(ctx);
+            if (!s.has(c)) return;
+            s.delete(c);
+            gl.disable(c);
         },
         gl_is_enabled: (cap) => {
             return gl.isEnabled(cap >>> 0) ? 1 : 0;
@@ -330,9 +364,15 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
             buffers.delete(buffer);
         },
         gl_bind_buffer: (target, buffer) => {
-            gl.bindBuffer(target >>> 0, buffers.get(buffer)!);
+            const t = target >>> 0;
+            const m = buffersFor(ctx);
+            if (m.get(t) === buffer) return;
+            m.set(t, buffer);
+            gl.bindBuffer(t, buffers.get(buffer)!);
         },
         gl_bind_buffer_base: (target, index, buffer) => {
+            // Also rebinds the target's generic binding point.
+            buffersFor(ctx).set(target >>> 0, buffer);
             gl.bindBufferBase(target >>> 0, index >>> 0, buffers.get(buffer)!);
         },
         gl_buffer_data_size: (target, byte_length, usage) => {
@@ -387,8 +427,11 @@ export function glImports(env: GlEnv): Record<string, (...args: number[]) => num
             const obj = vertexArrays.get(vertex_array);
             if (obj) gl.deleteVertexArray(obj);
             vertexArrays.delete(vertex_array);
+            // Deleting the bound array switches to the default one.
+            buffersFor(ctx).delete(gl.ELEMENT_ARRAY_BUFFER);
         },
         gl_bind_vertex_array: (vertex_array) => {
+            buffersFor(ctx).delete(gl.ELEMENT_ARRAY_BUFFER);
             gl.bindVertexArray(vertexArrays.get(vertex_array)!);
         },
         gl_vertex_attrib_pointer: (index, size, type_, normalized, stride, offset) => {
