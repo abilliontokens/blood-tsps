@@ -982,21 +982,23 @@ fn apply_screen_transform_to_widget(mut w: widgets.WidgetNode, t: RootRenderTran
 }
 
 fn apply_screen_transform_to_uid(mut m: widgets.WidgetManager, uid: i32, t: RootRenderTransform) {
-    let .Some(w) = m.widget_mut(uid) else { return }
+    // Move out / mutate / put back instead of cloning the whole node per
+    // hit; the generation bump matches `replace_widget`'s.
+    if !m.has_widget(uid) { return }
+    let .Some(w) = m.swap_out_widget(uid) else { return }
     apply_screen_transform_to_widget(mut w, t)
-    let _ = m.replace_widget(move w)
+    w.generation += 1
+    let _ = m.widgets.replace(uid, move w)
 }
 
 fn write_abs(mut m: widgets.WidgetManager, writes: Vec<(i32, i32, i32)>) {
     for (uid, x, y) in writes.view_of() {
-        match m.widget_mut(uid) {
-            .Some(w) => {
-                w.abs_x = .Some(x)
-                w.abs_y = .Some(y)
-                m.replace_widget(move w)
-            },
-            .None => {},
-        }
+        if !m.has_widget(uid) { continue }
+        let .Some(w) = m.swap_out_widget(uid) else { continue }
+        w.abs_x = .Some(x)
+        w.abs_y = .Some(y)
+        w.generation += 1
+        let _ = m.widgets.replace(uid, move w)
     }
 }
 
@@ -1034,7 +1036,6 @@ struct NodeSnapshot {
     no_scroll_through: bool,
     is_if3: Option<bool>,
     render_separately: bool,
-    children: Vec<i32>,
 }
 
 /// Snapshot the fields traversal needs; the manager view must not outlive
@@ -1070,7 +1071,6 @@ fn snapshot_node(
         no_scroll_through: w.no_scroll_through,
         is_if3: w.is_if3,
         render_separately: w.render_separately,
-        children: w.children.clone(),
     })
 }
 
@@ -1082,10 +1082,35 @@ fn in_clip(px: i32, py: i32, clip: HitClip) -> bool {
     px >= clip.x0 && px < clip.x1 && py >= clip.y0 && py < clip.y1
 }
 
-fn mounted_roots(mounts: view std.Map<i32, Vec<i32>>, container_uid: i32) -> Vec<i32> {
-    match mounts.get_cloned(container_uid) {
-        .Some(roots) => roots,
-        .None => [],
+/// The `index`-th dynamic child of `uid`, fetched by index so a traversal
+/// never clones the child list per node.
+fn dynamic_child_at(mut m: widgets.WidgetManager, uid: i32, index: u64) -> Option<i32> {
+    match m.widget_by_uid(uid) {
+        .Some(w) => if index < w.children.len() { .Some(w.children[index]) } else { .None },
+        .None => .None,
+    }
+}
+
+fn dynamic_child_count(mut m: widgets.WidgetManager, uid: i32) -> u64 {
+    match m.widget_by_uid(uid) {
+        .Some(w) => w.children.len(),
+        .None => 0,
+    }
+}
+
+/// The `index`-th mounted root of `container_uid`, fetched by index like
+/// `dynamic_child_at` (the list is stable while a traversal runs).
+fn mounted_root_at(mounts: view std.Map<i32, Vec<i32>>, container_uid: i32, index: u64) -> Option<i32> {
+    match mounts.get_view(container_uid) {
+        .Some(roots) => if index < roots.len() { .Some(roots[index]) } else { .None },
+        .None => .None,
+    }
+}
+
+fn mounted_root_count(mounts: view std.Map<i32, Vec<i32>>, container_uid: i32) -> u64 {
+    match mounts.get_view(container_uid) {
+        .Some(roots) => roots.len(),
+        .None => 0,
     }
 }
 
@@ -1152,19 +1177,37 @@ fn visit_collect(
     }
     let cx = x - snap.scroll_x
     let cy = y - snap.scroll_y
-    for child_uid in m.get_static_children_by_parent_uid(uid) {
-        visit_collect(mut m, child_uid, cx, cy, child_clip, px, py, visible, mounts, mut hits, mut writes)
-    }
-    for child_uid in snap.children.clone() {
-        if child_uid >= 0 {
-            visit_collect(mut m, child_uid, cx, cy, child_clip, px, py, visible, mounts, mut hits, mut writes)
+    let static_count = m.static_child_count(uid)
+    let si: u64 = 0
+    while si < static_count {
+        match m.static_child_at(uid, si) {
+            .Some(child_uid) => visit_collect(mut m, child_uid, cx, cy, child_clip, px, py, visible, mounts, mut hits, mut writes),
+            .None => {},
         }
+        si += 1
+    }
+    let dynamic_count = dynamic_child_count(mut m, uid)
+    let di: u64 = 0
+    while di < dynamic_count {
+        match dynamic_child_at(mut m, uid, di) {
+            .Some(child_uid) => if child_uid >= 0 {
+                visit_collect(mut m, child_uid, cx, cy, child_clip, px, py, visible, mounts, mut hits, mut writes)
+            },
+            .None => {},
+        }
+        di += 1
     }
     if snap.widget_type == 0 {
-        for mount_uid in mounted_roots(mounts, uid) {
-            if !is_render_separately(mut m, mount_uid) {
-                visit_collect(mut m, mount_uid, x, y, child_clip, px, py, visible, mounts, mut hits, mut writes)
+        let mount_count = mounted_root_count(mounts, uid)
+        let mi: u64 = 0
+        while mi < mount_count {
+            match mounted_root_at(mounts, uid, mi) {
+                .Some(mount_uid) => if !is_render_separately(mut m, mount_uid) {
+                    visit_collect(mut m, mount_uid, x, y, child_clip, px, py, visible, mounts, mut hits, mut writes)
+                },
+                .None => {},
             }
+            mi += 1
         }
     }
 }
@@ -1303,34 +1346,52 @@ fn visit_drop(
     if gate {
         let cx = x - snap.scroll_x
         let cy = y - snap.scroll_y
-        for child_uid in m.get_static_children_by_parent_uid(uid) {
-            match visit_drop(mut m, child_uid, cx, cy, child_clip, px, py, visible, exclude_uid, mounts, mut cand) {
-                .Some(found) => {
-                    result = .Some(found)
-                },
-                .None => {},
-            }
-        }
-        for child_uid in snap.children.clone() {
-            if child_uid >= 0 {
-                match visit_drop(mut m, child_uid, cx, cy, child_clip, px, py, visible, exclude_uid, mounts, mut cand) {
+        let static_count = m.static_child_count(uid)
+        let si: u64 = 0
+        while si < static_count {
+            match m.static_child_at(uid, si) {
+                .Some(child_uid) => match visit_drop(mut m, child_uid, cx, cy, child_clip, px, py, visible, exclude_uid, mounts, mut cand) {
                     .Some(found) => {
                         result = .Some(found)
                     },
                     .None => {},
-                }
+                },
+                .None => {},
             }
+            si += 1
         }
-        if snap.widget_type == 0 {
-            for mount_uid in mounted_roots(mounts, uid) {
-                if !is_render_separately(mut m, mount_uid) {
-                    match visit_drop(mut m, mount_uid, x, y, child_clip, px, py, visible, exclude_uid, mounts, mut cand) {
+        let dynamic_count = dynamic_child_count(mut m, uid)
+        let di: u64 = 0
+        while di < dynamic_count {
+            match dynamic_child_at(mut m, uid, di) {
+                .Some(child_uid) => if child_uid >= 0 {
+                    match visit_drop(mut m, child_uid, cx, cy, child_clip, px, py, visible, exclude_uid, mounts, mut cand) {
                         .Some(found) => {
                             result = .Some(found)
                         },
                         .None => {},
                     }
+                },
+                .None => {},
+            }
+            di += 1
+        }
+        if snap.widget_type == 0 {
+            let mount_count = mounted_root_count(mounts, uid)
+            let mi: u64 = 0
+            while mi < mount_count {
+                match mounted_root_at(mounts, uid, mi) {
+                    .Some(mount_uid) => if !is_render_separately(mut m, mount_uid) {
+                        match visit_drop(mut m, mount_uid, x, y, child_clip, px, py, visible, exclude_uid, mounts, mut cand) {
+                            .Some(found) => {
+                                result = .Some(found)
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
                 }
+                mi += 1
             }
         }
     }
@@ -1411,15 +1472,27 @@ fn visit_block_scroll(
     if gate {
         let cx = x - snap.scroll_x
         let cy = y - snap.scroll_y
-        for child_uid in m.get_static_children_by_parent_uid(uid) {
-            if visit_block_scroll(mut m, child_uid, cx, cy, child_clip, px, py, visible) {
-                return true
+        let static_count = m.static_child_count(uid)
+        let si: u64 = 0
+        while si < static_count {
+            match m.static_child_at(uid, si) {
+                .Some(child_uid) => if visit_block_scroll(mut m, child_uid, cx, cy, child_clip, px, py, visible) {
+                    return true
+                },
+                .None => {},
             }
+            si += 1
         }
-        for child_uid in snap.children.clone() {
-            if child_uid >= 0 && visit_block_scroll(mut m, child_uid, cx, cy, child_clip, px, py, visible) {
-                return true
+        let dynamic_count = dynamic_child_count(mut m, uid)
+        let di: u64 = 0
+        while di < dynamic_count {
+            match dynamic_child_at(mut m, uid, di) {
+                .Some(child_uid) => if child_uid >= 0 && visit_block_scroll(mut m, child_uid, cx, cy, child_clip, px, py, visible) {
+                    return true
+                },
+                .None => {},
             }
+            di += 1
         }
     }
     in_rect(px, py, x, y, width, height) && in_clip(px, py, clip) && snap.no_scroll_through && snap.is_if3 != .Some(false)
@@ -1466,13 +1539,25 @@ fn visit_key_handlers(
     }
     let cx = x - snap.scroll_x
     let cy = y - snap.scroll_y
-    for child_uid in m.get_static_children_by_parent_uid(uid) {
-        visit_key_handlers(mut m, child_uid, cx, cy, visible, handler, mut hits, mut writes)
-    }
-    for child_uid in snap.children.clone() {
-        if child_uid >= 0 {
-            visit_key_handlers(mut m, child_uid, cx, cy, visible, handler, mut hits, mut writes)
+    let static_count = m.static_child_count(uid)
+    let si: u64 = 0
+    while si < static_count {
+        match m.static_child_at(uid, si) {
+            .Some(child_uid) => visit_key_handlers(mut m, child_uid, cx, cy, visible, handler, mut hits, mut writes),
+            .None => {},
         }
+        si += 1
+    }
+    let dynamic_count = dynamic_child_count(mut m, uid)
+    let di: u64 = 0
+    while di < dynamic_count {
+        match dynamic_child_at(mut m, uid, di) {
+            .Some(child_uid) => if child_uid >= 0 {
+                visit_key_handlers(mut m, child_uid, cx, cy, visible, handler, mut hits, mut writes)
+            },
+            .None => {},
+        }
+        di += 1
     }
 }
 
