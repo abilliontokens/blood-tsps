@@ -305,13 +305,118 @@ pub fn render.WebGLOsrsRenderer.upload_dynamic_npc_geometry(mut r: render.WebGLO
         std.mem.replace(mut geometry.opaque_indices, [])
     }
     let key: str = geometry.key.clone()
-    r.upload_dynamic_geometry_slices(key, transparent, vertices.view_of(), indices.view_of())
+    upload_dynamic_geometry_dedicated(mut r, key, transparent, vertices.view_of(), indices.view_of())
 }
 
-/// Uploads one pose half from borrowed slices (the loader cache view):
-/// the buffers are recreated only when the pose outgrows them, and the
-/// GPU copy happens only when this pose is not the one already uploaded,
-/// so a cache hit costs no buffer copy at all. Returns the index count.
+/// Create the shared dynamic-NPC draw call for a freshly built vertex
+/// array, bound to the scene uniforms and texture arrays. No-op without
+/// a program or scene uniform buffer (the caller then has no draw call,
+/// as before).
+fn create_dynamic_npc_draw_call(mut r: render.WebGLOsrsRenderer, vertex_array: picogl.VertexArray) needs { gl.Gl } {
+    let npc_program = match r.npc_program.clone() {
+        .Some(program) => program,
+        .None => return,
+    }
+    match r.scene_uniform_buffer.clone() {
+        .Some(scene_uniforms) => {
+            let draw_call = r.app.create_draw_call(npc_program.clone(), vertex_array, true)
+            draw_call.uniform_block(npc_program.clone(), "SceneUniforms", scene_uniforms)
+            draw_call.draw_ranges([dynamic_npc_picogl_range(r.dynamic_npc_single_draw_range)])
+            r.configure_draw_call(mut draw_call, npc_program)
+            match r.texture_array.clone() {
+                .Some(texture) => draw_call.texture(npc_program.clone(), "u_textures", texture),
+                .None => {}
+            }
+            match r.texture_materials.clone() {
+                .Some(texture) => draw_call.texture(npc_program.clone(), "u_textureMaterials", texture),
+                .None => {}
+            }
+            match r.water_textures.clone() {
+                .Some(texture) => draw_call.texture(npc_program.clone(), "u_waterTextures", texture),
+                .None => {}
+            }
+            r.dynamic_npc_draw_call = .Some(draw_call)
+        }
+        .None => {}
+    }
+}
+
+/// Uploads one priority-pass pose half into the renderer's dedicated
+/// buffer set: created or grown only when the pose outgrows it, and the
+/// GPU copy happens on every call. Priority geometry is re-sorted for
+/// the current view, so it must never be served from the keyed cache
+/// (a moving camera changes the key every frame). Adopts the set into
+/// the single-buffer fields for the draw that follows. Returns the
+/// index count.
+fn upload_dynamic_geometry_dedicated(mut r: render.WebGLOsrsRenderer, key: str, transparent: bool, vertices: [u8], indices: [i32]) -> i32 needs { gl.Gl } {
+    if r.npc_program.is_none() { return 0 }
+    if vertices.is_empty() || indices.is_empty() {
+        return 0
+    }
+    let suffix: str = if transparent { "alpha" } else { "opaque" }
+    let upload_key: str = "${key}:$suffix"
+    let vertex_bytes: i32 = vertices.len().to_i32()
+    let index_count: i32 = indices.len().to_i32()
+    let set = std.mem.replace(mut r.dynamic_npc_priority_set, render.DynamicNpcBufferSet {})
+    let needs_recreate: bool = set.interleaved.is_none() || vertex_bytes > set.vertex_size || index_count > set.index_size
+    if needs_recreate {
+        match set.vertex_array.clone() {
+            .Some(va) => va.delete(mut r.app.state),
+            .None => {}
+        }
+        match set.interleaved.clone() {
+            .Some(vb) => vb.delete(),
+            .None => {}
+        }
+        match set.index_buffer.clone() {
+            .Some(vb) => vb.delete(),
+            .None => {}
+        }
+        let vertex_capacity = grow_dynamic_npc_buffer_size(set.vertex_size, vertex_bytes, render.buffer.ACTOR_VERTEX_STRIDE)
+        let index_capacity = grow_dynamic_npc_buffer_size(set.index_size, index_count, 3)
+        let interleaved = r.app.create_interleaved_buffer(render.buffer.ACTOR_VERTEX_STRIDE, .Count(vertex_capacity), gl.DYNAMIC_DRAW)
+        let index_buffer = r.app.create_index_buffer(gl.UNSIGNED_INT, .Count(index_capacity), gl.DYNAMIC_DRAW)
+        let vertex_array = dynamic_npc_vertex_array(mut r.app, interleaved.clone(), index_buffer.clone())
+        set = render.DynamicNpcBufferSet {
+            interleaved: .Some(interleaved),
+            index_buffer: .Some(index_buffer),
+            vertex_array: .Some(vertex_array.clone()),
+            vertex_size: vertex_capacity,
+            index_size: index_capacity,
+        }
+        r.dynamic_npc_draw_call = .None
+        create_dynamic_npc_draw_call(mut r, vertex_array.clone())
+    }
+    r.dynamic_npc_interleaved_buffer = set.interleaved.clone()
+    r.dynamic_npc_index_buffer = set.index_buffer.clone()
+    r.dynamic_npc_vertex_array = set.vertex_array.clone()
+    r.dynamic_npc_buffer_vertex_size = set.vertex_size
+    r.dynamic_npc_buffer_index_size = set.index_size
+    r.dynamic_npc_priority_set = set
+    match move r.dynamic_npc_interleaved_buffer.clone() {
+        .Some(buffer) => {
+            let buffer = buffer
+            buffer.data_u8_view(mut r.app.state, 0, vertices)
+        },
+        .None => {}
+    }
+    match move r.dynamic_npc_index_buffer.clone() {
+        .Some(buffer) => {
+            let buffer = buffer
+            buffer.data_i32_view(mut r.app.state, 0, indices)
+        },
+        .None => {}
+    }
+    r.dynamic_npc_uploaded_geometry_key = .Some(upload_key)
+    index_count
+}
+
+/// Uploads one pose half from borrowed slices (the loader cache view).
+/// Each pose gets its own resident buffer set in the renderer's bounded
+/// geometry cache: a hit adopts those buffers with no copy at all, so
+/// alternating NPC poses stop re-uploading into one shared buffer every
+/// frame. The single-buffer fields mirror the most recently adopted set.
+/// Returns the index count.
 pub fn render.WebGLOsrsRenderer.upload_dynamic_geometry_slices(mut r: render.WebGLOsrsRenderer, key: str, transparent: bool, vertices: [u8], indices: [i32]) -> i32 needs { gl.Gl } {
     if r.npc_program.is_none() { return 0 }
     if vertices.is_empty() || indices.is_empty() {
@@ -321,32 +426,33 @@ pub fn render.WebGLOsrsRenderer.upload_dynamic_geometry_slices(mut r: render.Web
     let upload_key: str = "${key}:$suffix"
     let vertex_bytes: i32 = vertices.len().to_i32()
     let index_count: i32 = indices.len().to_i32()
-    let needs_recreate: bool = r.dynamic_npc_interleaved_buffer.is_none() || vertex_bytes > r.dynamic_npc_buffer_vertex_size || index_count > r.dynamic_npc_buffer_index_size
+    // Resident cache hit: adopt that pose's buffers and skip the copy.
+    // No recency touch: with the generous bound, insertion-order eviction
+    // is enough and a hit stays a lookup plus three handle copies.
+    match r.dynamic_npc_geometry_cache.get_view(upload_key) {
+        .Some(cached) => {
+            let set = cached.to_owned()
+            r.dynamic_npc_interleaved_buffer = set.interleaved.clone()
+            r.dynamic_npc_index_buffer = set.index_buffer.clone()
+            r.dynamic_npc_vertex_array = set.vertex_array.clone()
+            r.dynamic_npc_buffer_vertex_size = set.vertex_size
+            r.dynamic_npc_buffer_index_size = set.index_size
+            r.dynamic_npc_uploaded_geometry_key = .Some(upload_key)
+            return index_count
+        }
+        .None => {}
+    }
+    // Cache miss: this pose needs its own buffers (the current ones belong
+    // to another pose's cache entry and must not be overwritten).
+    let needs_recreate: bool = true
     if needs_recreate {
-        match move r.dynamic_npc_interleaved_buffer.clone() {
-            .Some(old_buffer) => {
-                let old_buffer = old_buffer
-                old_buffer.delete()
-            },
-            .None => {}
-        }
-        match move r.dynamic_npc_index_buffer.clone() {
-            .Some(old_index) => {
-                let old_index = old_index
-                old_index.delete()
-            },
-            .None => {}
-        }
-        match move r.dynamic_npc_vertex_array.clone() {
-            .Some(old_va) => {
-                let old_va = old_va
-                old_va.delete(mut r.app.state)
-            },
-            .None => {}
-        }
         r.dynamic_npc_draw_call = .None
-        let vertex_capacity = grow_dynamic_npc_buffer_size(r.dynamic_npc_buffer_vertex_size, vertex_bytes, render.buffer.ACTOR_VERTEX_STRIDE)
-        let index_capacity = grow_dynamic_npc_buffer_size(r.dynamic_npc_buffer_index_size, index_count, 3)
+        // Size from this pose's own requirement (the grow base is only the
+        // alignment rounding at zero): inheriting the previously adopted
+        // pose's capacity would stripe every resident set at the largest
+        // pose seen so far.
+        let vertex_capacity = grow_dynamic_npc_buffer_size(0, vertex_bytes, render.buffer.ACTOR_VERTEX_STRIDE)
+        let index_capacity = grow_dynamic_npc_buffer_size(0, index_count, 3)
         let interleaved = r.app.create_interleaved_buffer(render.buffer.ACTOR_VERTEX_STRIDE, .Count(vertex_capacity), gl.DYNAMIC_DRAW)
         let index_buffer = r.app.create_index_buffer(gl.UNSIGNED_INT, .Count(index_capacity), gl.DYNAMIC_DRAW)
         r.dynamic_npc_buffer_vertex_size = vertex_capacity
@@ -356,32 +462,7 @@ pub fn render.WebGLOsrsRenderer.upload_dynamic_geometry_slices(mut r: render.Web
         r.dynamic_npc_interleaved_buffer = .Some(interleaved)
         r.dynamic_npc_index_buffer = .Some(index_buffer)
         r.dynamic_npc_vertex_array = .Some(vertex_array.clone())
-        let npc_program = match r.npc_program.clone() {
-            .Some(program) => program,
-            .None => return 0
-        }
-        match r.scene_uniform_buffer.clone() {
-            .Some(scene_uniforms) => {
-                let draw_call = r.app.create_draw_call(npc_program.clone(), vertex_array.clone(), true)
-                draw_call.uniform_block(npc_program.clone(), "SceneUniforms", scene_uniforms)
-                draw_call.draw_ranges([dynamic_npc_picogl_range(r.dynamic_npc_single_draw_range)])
-                r.configure_draw_call(mut draw_call, npc_program)
-                match r.texture_array.clone() {
-                    .Some(texture) => draw_call.texture(npc_program.clone(), "u_textures", texture),
-                    .None => {}
-                }
-                match r.texture_materials.clone() {
-                    .Some(texture) => draw_call.texture(npc_program.clone(), "u_textureMaterials", texture),
-                    .None => {}
-                }
-                match r.water_textures.clone() {
-                    .Some(texture) => draw_call.texture(npc_program.clone(), "u_waterTextures", texture),
-                    .None => {}
-                }
-                r.dynamic_npc_draw_call = .Some(draw_call)
-            }
-            .None => {}
-        }
+        create_dynamic_npc_draw_call(mut r, vertex_array.clone())
     }
     let already_uploaded: bool = match r.dynamic_npc_uploaded_geometry_key.clone() {
         .Some(key) => key == upload_key,
@@ -402,7 +483,40 @@ pub fn render.WebGLOsrsRenderer.upload_dynamic_geometry_slices(mut r: render.Web
             },
             .None => {}
         }
-        r.dynamic_npc_uploaded_geometry_key = .Some(upload_key)
+        r.dynamic_npc_uploaded_geometry_key = .Some(upload_key.clone())
+        // Resident from now on, until LRU eviction at the bound.
+        let set = render.DynamicNpcBufferSet {
+            interleaved: r.dynamic_npc_interleaved_buffer.clone(),
+            index_buffer: r.dynamic_npc_index_buffer.clone(),
+            vertex_array: r.dynamic_npc_vertex_array.clone(),
+            vertex_size: r.dynamic_npc_buffer_vertex_size,
+            index_size: r.dynamic_npc_buffer_index_size,
+        }
+        r.dynamic_npc_geometry_cache.insert(upload_key, set)
+        while r.dynamic_npc_geometry_cache.len().to_i32() > 128 {
+            match try r.dynamic_npc_geometry_cache.key_at(0u64) {
+                .Ok(old_key) => {
+                    match r.dynamic_npc_geometry_cache.remove(old_key) {
+                        .Some(old) => {
+                            match old.vertex_array.clone() {
+                                .Some(va) => va.delete(mut r.app.state),
+                                .None => {}
+                            }
+                            match old.interleaved.clone() {
+                                .Some(vb) => vb.delete(),
+                                .None => {}
+                            }
+                            match old.index_buffer.clone() {
+                                .Some(vb) => vb.delete(),
+                                .None => {}
+                            }
+                        }
+                        .None => break,
+                    }
+                }
+                .Err(_) => break,
+            }
+        }
     }
     index_count
 }
