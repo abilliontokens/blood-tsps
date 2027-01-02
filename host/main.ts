@@ -77,10 +77,13 @@ function sendBytes(ex: MainExports, data: Uint8Array, call: (ptr: number, len: n
     }
 }
 
-/** Reserve the login heap in one grow, sized to the measured welcome-screen
- * peak (329 MiB total including the initial pages); later on-demand growth
- * (spawn squares, cached interfaces) still applies. */
-const MAIN_HEAP_BYTES = 300 * 1024 * 1024;
+/** Pre-grow the login heap in one grow. This is only a starting size, not a
+ * cap: measured with a 32 MiB reservation, the allocator grows the main
+ * instance to about 236 MiB through login and idle play, and private bytes
+ * track that grown size — so reserving the old 300 MiB simply committed
+ * ~64 MiB the game never touched. 128 MiB keeps most growth off the first
+ * frames without committing the rest up front. */
+const MAIN_HEAP_BYTES = 128 * 1024 * 1024;
 
 function reserveHeap(memory: WebAssembly.Memory, bytes: number): void {
     const pages = Math.ceil(bytes / 65536) - memory.buffer.byteLength / 65536;
