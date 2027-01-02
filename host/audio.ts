@@ -68,7 +68,16 @@ export class AudioHost {
             const ctx = this.ctx;
             if (!ctx || this.suspendedFlag) return;
             const state = this.stateCode(ctx);
-            if (state === 0 || state === 2) this.resumeCtx(ctx);
+            if (state === 0 || state === 2) {
+                // Call resume() directly here, bypassing the pendingResumes
+                // guard in resumeCtx: a resume() issued before any user
+                // activation stays pending in Chrome and is NOT completed by
+                // a later gesture, so the guarded path would never re-ask
+                // and the context would stay suspended (silent) forever.
+                // Mirrors addAudioContextResumeListeners in the TS original,
+                // which also resumes synchronously inside the gesture.
+                void ctx.resume().catch(() => {});
+            }
         };
         for (const type of ["click", "keydown", "mousedown", "pointerup", "touchend", "touchstart"]) {
             document.addEventListener(type, gesture, true);
@@ -90,7 +99,11 @@ export class AudioHost {
         const resume = Array.from(this.autoSuspended);
         this.autoSuspended.clear();
         for (const ctx of resume) {
-            if (ctx === this.ctx) this.resumeCtx(ctx);
+            // Direct resume(), as in the TS original's
+            // resumeAutoSuspendedAudioContexts: bypasses the pendingResumes
+            // guard (see the gesture handler for why that guard must not
+            // swallow a post-suspension resume).
+            if (ctx === this.ctx) void ctx.resume().catch(() => {});
         }
     }
 
