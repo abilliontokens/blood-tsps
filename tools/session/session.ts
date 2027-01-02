@@ -71,6 +71,11 @@
 //   until outbound count + client cycle are stable before moving on.
 //   Delivering in <=step-ms jumps keeps the original client's tick
 //   accumulator exact (its caps are 50 ticks/slice, 2000 ms backlog).
+//   Events at one t are replayed in recorded seq order: a snapshot
+//   stamped at the same t as a following inbound frame was taken
+//   before that frame in record mode (the snapshot poll races packet
+//   delivery within the 20 ms quantum), so the checkpoint is compared
+//   before later-seq frames at that t are delivered.
 // * Outbound comparison is by socket creation index, in order, exact
 //   bytes — except JSON ping frames, whose `time` field is compared
 //   after zeroing (the drift values are reported). Real iterative
@@ -677,7 +682,12 @@ async function replay(opts: Options): Promise<number> {
         );
     }
     const url = buildUrl(baseUrl ?? DEFAULT_URLS[kind], kind, username, password);
-    const width = opts.width ?? recording.width;
+    // The original's page carries a 26px sidebar, so its recorded window
+    // width is 26px wider than the scene the recorded mouse coordinates
+    // were picked in. Blood has no sidebar (scene = window), so shrink
+    // its window by the same 26px or every pick ray's NDC x shifts and
+    // boundary picks land one tile off.
+    const width = opts.width ?? (kind === "blood" ? recording.width - 26 : recording.width);
     const height = opts.height ?? recording.height;
     const tickOrigin = tickOriginOf(recording);
 
@@ -754,7 +764,34 @@ async function replay(opts: Options): Promise<number> {
                 curT = nextT;
                 await evaluate(launched.cdp, sessionId, `window.__sessionSetT(${curT})`);
             }
+            // Let a frame render at the new virtual t before dispatching
+            // inputs due at it: clients pick the world tile (and lay out
+            // widgets) from the last rendered frame, and in record mode
+            // the click was processed on the frame after the input
+            // arrived, picking with that frame's camera. Without this,
+            // replay processes the click in the first settle frame,
+            // picking with the previous frame's camera — one tile off
+            // when the pick sits on a tile boundary. The clock stays
+            // frozen during the wait, so packet timestamps are unchanged.
+            if (actions.slice(actionIdx).some((a) => a.t <= curT && a.dir === "input")) {
+                await evaluate(
+                    launched.cdp,
+                    sessionId,
+                    "new Promise((r) => { let done = false; const f = () => { if (!done) { done = true; r(1); } }; requestAnimationFrame(f); setTimeout(f, 800); })",
+                ).catch(() => {});
+            }
             while (actionIdx < actions.length && actions[actionIdx]!.t <= curT) {
+                // Recorded snapshots are sequenced with the frames/inputs
+                // around them: a snapshot stamped with the same t as a
+                // following inbound frame was taken BEFORE that frame was
+                // applied (record-mode snapshot polls race packet delivery
+                // within one 20 ms quantum). Delivering the later-seq
+                // frame first would compare post-packet state (NPC
+                // removals, script-driven varc steps) against the
+                // pre-packet snapshot. Hold actions whose seq passes the
+                // next due checkpoint until after its snapshot.
+                const dueCp = checkpointIdx < checkpoints.length ? checkpoints[checkpointIdx]! : undefined;
+                if (dueCp && dueCp.t <= curT && actions[actionIdx]!.seq > dueCp.seq) break;
                 const ev = actions[actionIdx++]!;
                 if (ev.dir === "in") {
                     await evaluate(
