@@ -17,6 +17,7 @@ import { ManifestHost } from "./manifest";
 import { miscImports } from "./misc";
 import { buildConfigJson } from "./config";
 import { formatTrap, showTrapScreen } from "./trap";
+import { CrashCapture, type CrashCaptureStats } from "./crash-capture";
 import { empty, versionedUrl, type Handle, type HostBridge } from "./bridge";
 
 interface MainExports {
@@ -184,6 +185,17 @@ async function boot(): Promise<void> {
     let ex: MainExports;
     let handle: bigint = 0n;
     let stopped = false;
+    // Always-on crash capture (host/crash-capture.ts): records the recent
+    // session into a bounded ring and downloads it on a trap. `?capture=0`
+    // turns it off (perf A/B); it also stands down under the session tool.
+    const capture = new CrashCapture(new URLSearchParams(globalThis.location.search).get("capture") !== "0");
+    let readSnapshotString: (() => string) | null = null;
+    const snapshotNow = (): void => {
+        if (!readSnapshotString) return;
+        try {
+            capture.pushSnapshot(readSnapshotString());
+        } catch {}
+    };
     const guarded = (run: () => void): void => {
         if (stopped) return;
         try {
@@ -192,7 +204,10 @@ async function boot(): Promise<void> {
             stopped = true;
             const trap = formatTrap(ex, error);
             console.error(`[tsps] ${trap.message}`);
-            showTrapScreen(`[tsps] Blood trap — the client stopped.\n${trap.message}`);
+            snapshotNow();
+            const recording = capture.save(trap.message);
+            const saved = recording ? `\nCrash recording saved: ${recording} — please send that file to the maintainers so the crash can be replayed.` : "";
+            showTrapScreen(`[tsps] Blood trap — the client stopped.\n${trap.message}${saved}`);
         }
     };
 
@@ -276,7 +291,7 @@ async function boot(): Promise<void> {
             },
         }),
         ...cacheHost.imports,
-        ...netImports(env, bridge),
+        ...netImports(env, bridge, capture),
         ...httpImports(env, bridge),
         ...blobs.imports(env),
         ...pool.imports(env),
@@ -324,7 +339,7 @@ async function boot(): Promise<void> {
     // returns the needed byte length without writing when too small.
     // Named const: the session tool reads this well-known window hook by name.
     const snapshotHost: { __tspsSessionSnapshot?: () => string } = globalThis as unknown as { __tspsSessionSnapshot?: () => string };
-    snapshotHost.__tspsSessionSnapshot = () => {
+    readSnapshotString = () => {
         let cap = 1024 * 1024;
         for (;;) {
             const ptr = ex.blood_alloc(cap, 16) >>> 0;
@@ -341,6 +356,8 @@ async function boot(): Promise<void> {
             }
         }
     };
+    snapshotHost.__tspsSessionSnapshot = readSnapshotString;
+    capture.startSnapshots(readSnapshotString);
 
     // Debug port (`window.__tsps`): a readable JSON dump of the live
     // client for the page and CDP, plus cheap host-side counters.
@@ -449,6 +466,8 @@ async function boot(): Promise<void> {
             pendingJobs: number;
         };
         reset: () => void;
+        saveRecording: () => string;
+        captureStats: () => CrashCaptureStats;
     }
     // Chrome's performance.memory is missing from the DOM lib types.
     const perfMemory = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
@@ -497,6 +516,11 @@ async function boot(): Promise<void> {
             statPointer.length = 0;
             statLongTasks.length = 0;
         },
+        saveRecording: () => {
+            snapshotNow();
+            return capture.save();
+        },
+        captureStats: () => capture.stats(),
     };
 
     const fit = (): { w: number; h: number; dpr: number } => {
@@ -566,6 +590,15 @@ async function boot(): Promise<void> {
         return { x: (clientX - rect.left) * sx, y: (clientY - rect.top) * sy };
     };
     const mouse = (event: MouseEvent, type: number) => {
+        // Recorded in client coordinates (the session replay format); only
+        // down/move/up have a replay form. Captured before the wasm call so
+        // a trap caused by this event already has it in the recording.
+        if (type === 0 || type === 1 || type === 2) {
+            // Blood pointer types are down/move/up (0/1/2); the recording
+            // format is down/up/move (0/1/2).
+            const recordedType = type === 0 ? 0 : type === 2 ? 1 : 2;
+            capture.inputMouse(recordedType, event.clientX, event.clientY, event.button, event.buttons, modifierBits(event));
+        }
         const p = bufferPoint(event.clientX, event.clientY);
         sendPointer(0, 0, type, p.x, p.y, event.button, event.buttons, modifierBits(event));
     };
@@ -617,6 +650,7 @@ async function boot(): Promise<void> {
         "wheel",
         (event) => {
             event.preventDefault();
+            capture.inputWheel(event.clientX, event.clientY, event.deltaX, event.deltaY, modifierBits(event));
             const p = bufferPoint(event.clientX, event.clientY);
             guarded(() => ex.tsps_wheel(handle, p.x, p.y, event.deltaX, event.deltaY, event.deltaMode, (event as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY ?? 0, modifierBits(event)));
         },
@@ -626,6 +660,9 @@ async function boot(): Promise<void> {
     const touch = (event: TouchEvent, type: number) => {
         event.preventDefault();
         for (const changed of Array.from(event.changedTouches)) {
+            // Touch has no replay input kind; recorded as the matching
+            // mouse down/move/up so a replay at least follows the gestures.
+            capture.inputMouse(type === 0 ? 0 : type === 1 ? 2 : 1, changed.clientX, changed.clientY, 0, type === 0 ? 1 : 0, 0);
             const { x, y } = bufferPoint(changed.clientX, changed.clientY);
             sendPointer(1, changed.identifier, type, x, y, type === 0 ? 0 : -1, type === 0 ? 1 : 0, 0);
         }
@@ -644,6 +681,7 @@ async function boot(): Promise<void> {
         ArrowRight: true,
     };
     const sendKey = (event: KeyboardEvent, kind: number) => {
+        capture.inputKey(kind, event.code, event.key, modifierBits(event), event.repeat);
         const code = encoder.encode(event.code);
         const textBytes = event.key.length === 1 ? encoder.encode(event.key) : empty();
         guarded(() =>

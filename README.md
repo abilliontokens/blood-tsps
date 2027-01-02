@@ -101,6 +101,34 @@ __tsps.stats()   // tick and frame rates, pointer events, long tasks
 __tsps.memory()  // WebAssembly memory per instance
 ```
 
+### Sending a crash recording
+
+The page always-on captures the recent session (network frames, pointer /
+wheel / key input, and a state snapshot every 2 seconds) in a bounded ring
+buffer (~11 MiB, preallocated; see `host/crash-capture.ts`). When the client
+hits a fatal trap it automatically downloads a recording file named like
+`tsps-crash-<time>-<seed>.json` and shows that name on the reload screen.
+To save one by hand at any time, run this in the browser console:
+
+```js
+__tsps.saveRecording()   // downloads the recording, returns its file name
+__tsps.captureStats()    // events retained, dropped frames, capture cost
+```
+
+Send that file with your crash report. A maintainer replays it with:
+
+```powershell
+bun tools/session/session.ts replay --recording tsps-crash-....json --kind blood --password <password>
+```
+
+(passwords are never stored in a recording; supply the account password
+again if the recorded session logged in). The recording contains the
+session's network frames, so treat it like a session dump and only share
+it with the maintainers. Replays are exact for outbound bytes and interval
+state within the tolerances in `tools/session/session.ts`; worker clocks
+and real randomness outside the main thread's seeded `Math.random` are not
+reproduced. `?capture=0` in the page URL turns capture off.
+
 ## License
 
 BSD 2-Clause, the same as the code it is ported from. Copyright (c) 2022-2026, dennisdev and xrsps;

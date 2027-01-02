@@ -7,6 +7,7 @@
 import { getPublicWebRtcRelayConfig, getWebRtcRelayConfig, preferWebRtcRelay } from "./config/clientEnv";
 import { WebRtcGameSocket } from "./network/serverConnection/connection/WebRtcGameSocket";
 import { copyBytes, empty, text, type HostBridge, type WasmEnv } from "./bridge";
+import type { CrashCapture } from "./crash-capture";
 
 type Socket = WebSocket | WebRtcGameSocket;
 
@@ -16,18 +17,24 @@ function messageBytes(data: unknown): Uint8Array {
     return empty();
 }
 
-function wire(conn: number, socket: Socket, bridge: HostBridge): void {
+function wire(conn: number, socket: Socket, bridge: HostBridge, capture?: CrashCapture): void {
     socket.addEventListener("open", () => bridge.netOpen(conn));
     socket.addEventListener("message", (event: Event) => {
-        bridge.netMessage(conn, messageBytes((event as MessageEvent).data));
+        // Capture before the wasm call: the frame that causes a trap must
+        // already be in the recording when the trap screen saves it.
+        const data = (event as MessageEvent).data;
+        if (typeof data === "string") capture?.pushInText(conn, data);
+        else capture?.pushIn(conn, messageBytes(data));
+        bridge.netMessage(conn, messageBytes(data));
     });
     socket.addEventListener("close", (event: Event) => {
+        capture?.pushClose(conn, (event as CloseEvent).code ?? 1000);
         bridge.netClosed(conn, (event as CloseEvent).code ?? 1000);
     });
     socket.addEventListener("error", () => {});
 }
 
-export function netImports(env: WasmEnv, bridge: HostBridge) {
+export function netImports(env: WasmEnv, bridge: HostBridge, capture?: CrashCapture) {
     const sockets = new Map<number, Socket>();
     return {
         net_open: (conn: number, urlPtr: number, urlLen: number, signalPtr: number, signalLen: number, icePtr: number, iceLen: number, transport: number) => {
@@ -49,13 +56,16 @@ export function netImports(env: WasmEnv, bridge: HostBridge) {
                 socket = ws;
             }
             sockets.set(conn, socket);
-            wire(conn, socket, bridge);
+            capture?.pushOpen(conn, url, transport);
+            wire(conn, socket, bridge, capture);
         },
         net_send: (conn: number, ptr: number, len: number) => {
             const socket = sockets.get(conn);
             if (!socket) return;
+            const bytes = copyBytes(env, ptr, len);
+            capture?.pushOut(conn, bytes);
             try {
-                socket.send(copyBytes(env, ptr, len));
+                socket.send(bytes);
             } catch (error) {
                 console.warn(`[tsps] net send on conn ${conn} failed`, error);
             }
