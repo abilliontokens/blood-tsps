@@ -18,6 +18,10 @@ Known gaps against the TypeScript client (2027-01-01):
 - Frame time in game is about 1.2 to 1.25 times the TypeScript release build, both on average and
   for the worst 1% of frames. Tab memory is slightly below the TypeScript build.
 - Missing map squares at the edge of the loaded area have been reported but not reproduced.
+- `cc_sethttpsprite` (1129) still drops the URL. Java stores it on the widget and draws the
+  fetched image ahead of the sprite id (`Interpreter.java:4545`, `ui/Widget.java:965`, `:1337`,
+  `:3276`; `crm/UrlSprite.java:18-55`); porting it needs a per-widget URL sprite path beside the
+  existing sprite-override image loader.
 
 Divergences from the TypeScript client, following the Java client (rev 243) instead:
 
@@ -58,6 +62,25 @@ Divergences from the TypeScript client, following the Java client (rev 243) inst
   NPCs each cycle (`Actor.updateActorOrientation`, `ClanSettingsSetOwnerOp.java:47`, called
   from `Client.java:3618`). TS ran it from the frame loop (`tick3`) only for NPCs of
   visible map squares, so off-view NPCs never turned and rotation lagged the client cycle.
+- The remember-username script ops (3143/3144) now store and read the login flag instead of
+  discarding the set and always answering 1 (`rs/cs2/handlers/ClientOps.ts:857-861`). Turning
+  it off also forgets the remembered login for the current server, as Java clears
+  `Preferences.rememberedUsername` (`Interpreter.java:2844-2860`).
+- Gradient bottom transparency round-trips through the widget: `cc_setblendtrans` (1124) /
+  `if_setblendtrans` (2124) write `transparencyBottom` and `cc_getblendtrans` (1610) /
+  `if_getblendtrans` (2610) read it back, instead of TS's neutral -1 and dropped sets
+  (`UnsupportedOps.ts:21`, `:28`; Java `Interpreter.java:4514`, `:6788`, `:9285`, the if_
+  setter riding the `opcode -= 1000` normalization at `:4285`). Rev 243 has no top-transparency
+  field — the gradient's top alpha is `opacity` — and mode-2 fills already shade from
+  `255 - opacity` to `255 - transparencyBottom`, as Java's `fillRectangleGradientAlpha` does
+  (`dash3d/WidgetRenderer.java:644-654`).
+- Text widgets can be ellipsis-clipped to their box: `cc_settexttruncate` (1153) /
+  `if_settexttruncate` (2153) set the flag (text widgets only, as Java guards on type 4) and
+  the text renderer trims over-wide lines and drops lines past the box height with "...",
+  as Java's `FontTypeFace.drawLines`/`callTrim_Ba` does (`Interpreter.java:4785-4791`,
+  `FontTypeFace.java:778-813`, `:532-637`); `cc_gettexttruncated` (1154) /
+  `if_gettexttruncated` (2154) report whether the text would clip
+  (`Interpreter.java:4792-4811`). TS popped and dropped both (`UnsupportedOps.ts:18`, `:30`).
 
 ## Requirements
 
