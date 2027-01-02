@@ -164,14 +164,22 @@ gateway build, and desktop JDK 21 selected by `JAVA_HOME` for R3.
 ```powershell
 # Once, from this repository, with TSPS_DIR set as above:
 & "$env:TSPS_DIR/runelite-gateway/gradlew.bat" -p "$env:TSPS_DIR/runelite-gateway" installDist
-# With the local TSPS server running:
-uv run --no-project python -B tools/server/runelite.py
+# With the local TSPS server running, enter the world on a fresh test character:
+uv run --no-project python -B tools/server/runelite.py --login
 ```
 
 The launcher starts TSPS's gateway on loopback port 40001, leaving 43594 for Blood
 and 43595 for R3 configuration. It verifies the bundle and uses a disposable profile;
-closing RuneLite stops the gateway. Add `--smoke` to stop at the title screen without
-logging in. The gateway translates packets, so compare gameplay, not raw wire bytes.
+closing RuneLite stops the gateway. The client starts muted, including title music.
+For `--login` and `--benchmark` only, the local test world requests no terms prompt
+and the launcher chooses Continue at the migration notice. Neither mode records
+acceptance. Each run generates a new local character; the launcher does not save
+or print its password.
+
+Use `--benchmark` instead of `--login` to warm up for 15 seconds in world, report
+30 seconds of RuneLite draw intervals, and exit. Omit both flags for manual login.
+`--smoke` stops at the title screen without logging in.
+The gateway translates packets, so compare gameplay, not raw wire bytes.
 See TSPS's `runelite-gateway/COVERAGE.md` for unsupported features.
 
 ### Inspecting a running client

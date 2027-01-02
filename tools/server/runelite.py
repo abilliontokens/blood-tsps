@@ -1,6 +1,6 @@
 """Run the private named R3 client against the same local TSPS world as Blood.
 
-From client/: uv run --no-project python -B tools/server/runelite.py [--smoke]
+From client/: uv run --no-project python -B tools/server/runelite.py [--smoke | --login | --benchmark]
 Requires the sibling runelite/ R3-03 bundle, desktop JDK 21, and TSPS running.
 Build tsps/runelite-gateway with gradlew installDist (JDK 17) first. TSPS_DIR
 and R3_DIR override the sibling paths. Only use disposable local characters.
@@ -101,11 +101,16 @@ def gateway(java, folder):
         yield public
 
 
-def run_client(r3, base, java, folder, public, smoke):
+def run_client(r3, base, java, folder, public, args):
     config = r3.config(R3 / 'r3/named.json', 'named')
     jars, entry = r3.select(config)
     jars[36], _ = r3.prepare(jars[36], r3.sha(jars[36].read_bytes()), 'named', folder, public)
     env = base.isolated(folder, java)
+    # Preferences.java:85-134, v7 ends after the three volume bytes. Use the
+    # normal brightness/window defaults, disable title music and mute all channels.
+    prefs = Path(env['HOME']) / '.runelite/jagexcache/oldschool/LIVE/preferences.dat'
+    prefs.parent.mkdir(parents=True, exist_ok=True)
+    prefs.write_bytes(bytes([7, 0, 1, 1, 0, 0, 0, 80, 0, 0, 0]))
     # Rebuild only the observer in the disposable profile. Keep the same single
     # allowed loopback game destination and run all of its route self-checks.
     source = (R3 / 'r3/R3Main.java').read_text(encoding='utf-8')
@@ -113,10 +118,17 @@ def run_client(r3, base, java, folder, public, smoke):
     observer = folder / 'R3Main.java'
     observer.write_text(source.replace('43594', str(GAME_PORT)), encoding='utf-8')
     cp = os.pathsep.join(map(str, jars))
+    auto = args.login or args.benchmark
+    sources = [observer, Path(__file__).resolve().with_name('TspsLogin.java')]
     subprocess.run([java.with_name('javac' + java.suffix), '-proc:none', '-encoding', 'UTF-8',
-                    '-cp', cp, observer], cwd=folder, env=env, check=True)
+                    '-cp', cp, '-d', folder, *sources], cwd=folder, env=env, check=True)
     base.require(config['world'] == 1 and base.PARAMS[15] == '0', 'Unexpected R3 world contract')
-    base.PARAMTEXT = ''.join(f'{k}={v}\n' for k, v in (base.PARAMS | {15: '1'}).items())
+    params = base.PARAMS | {15: '1'}
+    if auto:
+        # Local disposable test world only: no terms version requested (Client.java:1316,1596).
+        # Keep the 16-parameter R3 contract without writing acceptance into preferences.
+        params[21] = '-1'
+    base.PARAMTEXT = ''.join(f'{k}={v}\n' for k, v in params.items())
     (folder / 'params.properties').write_text(base.PARAMTEXT, encoding='ascii')
     r3.save(folder / 'rt.json', dict(props={'runelite.discord.enable': False}, sysProps={}))
     props = {'r3.entry': entry, 'r3.archive': jars[36].name, 'user.home': env['HOME'],
@@ -126,8 +138,12 @@ def run_client(r3, base, java, folder, public, smoke):
              'runelite.http-service.url': base.BASE + 'api/', 'runelite.ws.url': base.BASE + 'disabled/ws',
              'runelite.session.url': base.BASE + 'disabled/session', 'runelite.static.url': base.BASE + 'disabled/static',
              'https.proxyHost': HOST, 'https.proxyPort': '43595', 'http.nonProxyHosts': HOST}
+    if auto:
+        props['tsps.login'] = 'true'
+    if args.benchmark:
+        props['tsps.benchmark'] = 'true'
     cmd = [java, '-Xmx768m', *(f'-D{k}={v}' for k, v in props.items()),
-           '-cp', cp + os.pathsep + str(folder), 'R3Main', 'launch']
+           '-cp', cp + os.pathsep + str(folder), 'TspsLogin', 'launch']
     server = r3.serve(config, True)
     try:
         base.verify_http(config)
@@ -135,25 +151,36 @@ def run_client(r3, base, java, folder, public, smoke):
         with child(cmd, folder, env) as (process, lines):
             markers = {}
             deadline = time.monotonic() + 150
+            stage = 'RuneLite title screen'
             while True:
-                line = receive(lines, deadline, 'RuneLite title screen')
+                line = receive(lines, deadline, stage)
                 if line is None:
                     break
                 if line.startswith('R3|'):
                     _, key, value = line.split('|', 2)
                     markers[key] = value
                     print(line, flush=True)
+                    if key == 'enteredWorld' and value == 'true':
+                        print('Logged into local TSPS world 1.', flush=True)
+                        stage = 'in-world frame sample'
+                        deadline = time.monotonic() + 120 if args.benchmark else None
+                    elif key == 'frames' and args.benchmark and markers.get('enteredWorld') == 'true':
+                        base.require(markers.get('muted') == 'true', 'Could not verify muted in-world audio')
+                        return
                 elif line.startswith('error_game_') or 'ERROR injected-client - Client error' in line:
                     raise SystemExit('RuneLite engine failed: ' + line.split(' ', 1)[0])
-                if deadline and markers.get('loginScreenState') == 'true' and markers.get('ready') == 'launch':
+                if stage == 'RuneLite title screen' and markers.get('loginScreenState') == 'true' and markers.get('ready') == 'launch':
                     base.require(markers.get('guardChecks') == '7' and markers.get('gameRoute') == 'loopback-requested',
                                  'Missing R3 guard or route evidence')
-                    print('TSPS title screen reached. Review the first-run terms in RuneLite.', flush=True)
-                    if smoke:
+                    print('TSPS title screen reached.', flush=True)
+                    if args.smoke:
                         return
-                    deadline = None
+                    stage = 'TSPS world entry'
+                    deadline = time.monotonic() + 90 if auto else None
             if process.wait() or markers.get('enteredWorld') != 'true':
                 raise SystemExit('RuneLite closed without confirmed world entry')
+            if args.benchmark:
+                raise SystemExit('RuneLite closed before completing the in-world sample')
     finally:
         server.shutdown()
         server.server_close()
@@ -161,7 +188,10 @@ def run_client(r3, base, java, folder, public, smoke):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--smoke', action='store_true')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--smoke', action='store_true', help='exit at the title screen')
+    modes.add_argument('--login', action='store_true', help='enter the world on a fresh disposable local character')
+    modes.add_argument('--benchmark', action='store_true', help='log in, warm up for 15s, measure 30s of frames and exit')
     args = parser.parse_args()
     subprocess.run([sys.executable, '-B', 'tools/verify.py', '--checksums-only'], cwd=R3, check=True)
     sys.path.insert(0, str(R3))
@@ -171,7 +201,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='tsps-r3-') as tmp:
         folder = Path(tmp)
         with gateway(java, folder) as public:
-            run_client(r3, base, java, folder, public, args.smoke)
+            run_client(r3, base, java, folder, public, args)
 
 
 if __name__ == '__main__':
