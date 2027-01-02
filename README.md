@@ -19,6 +19,46 @@ Known gaps against the TypeScript client (2027-01-01):
   for the worst 1% of frames. Tab memory is slightly below the TypeScript build.
 - Missing map squares at the edge of the loaded area have been reported but not reproduced.
 
+Divergences from the TypeScript client, following the Java client (rev 243) instead:
+
+- Instanced (REBUILD_REGION) scenes no longer invent terrain for empty chunks: they keep flat
+  zero heights with no invented edge smoothing or occlusion, as Java builds only from loaded
+  region data (`MapLoaderStateSnapshot.java:65-68`, `Client.java:18111`). The TypeScript
+  client's `fillMissingTerrain` (`SceneBuilder.ts:2269`) smoothed the edges of instanced
+  areas over with copied neighbour heights. Normal map loading is unchanged.
+- An unknown opcode in a batched server message still stalls the batch, as in the TypeScript
+  client. Java frames every packet by its table length and keeps dispatching
+  (`Client.java:4790-4791`), but that table is Java's wire; on this server the client's
+  length table is identical to the server's (`common/packets/ServerPacketId.ts` and the
+  server's `ServerPackets.ts`: 108 opcodes, 107 lengths), so an opcode outside it cannot
+  come from the server and cannot be framed by any length this client could trust.
+- The renderer now starts at the stored screen brightness: `create_renderer` seeds the gamma
+  from the saved setting, as the TS field initializer does (`GameRenderer.ts:805`; Java keeps
+  the same value as `Preferences.brightnessDouble`, applied as `pow(rgb, brightness)` in
+  `Rasterizer3D.java:111`). The seed call existed but was never invoked, so the scene gamma
+  stayed at 1.0 while the palette and slider followed the stored value.
+- Player colour override now applies: the update-mask `0x200` tint is packed while the client
+  cycle is inside its `[startCycle, endCycle)` window, as Java gates it on `Client.gameCycle`
+  (`Actor.isColorOverrideActive`, `Actor.java:890`; applied to the whole composed model in
+  `Player.getModelRaw`, `Player.java:708`). (TS differs: `PlayerRenderer.ts:2228` reads
+  `(osrsClient as any).clientCycle`, a field `OsrsClient` never defines, so its cycle is always
+  0 and the tint never shows.)
+- Reference-table CRC and revision fields are read sequentially from the decode cursor, as
+  Java's `Buffer.readInt` does (`IndexDataBase.decodeIndex`, `IndexDataBase.java:1039` and
+  `:1057`, with the size pairs between them at `:1048`). (TS differs: `ReferenceTable.ts:108`
+  and `:115` open `DataView`s on `buffer.data.buffer` at `buffer.offset`, ignoring the typed
+  array's own `byteOffset`, so a table arriving as a subarray of a larger buffer — an
+  uncompressed container's `readBytes` — gets CRC/revision windows shifted by that offset.)
+- The packet writer now flushes at the end of every 20 ms client tick, as Java flushes inside
+  `doCycleLoggedIn` (`packetWriter.flush()`, `Client.java:3992`), instead of once after a
+  whole batch of due ticks (TS `runClientTicks` calls `flushPackets()` after its loop,
+  `OsrsClient.ts:7495`). Queued packets (game clicks, widget actions) no longer wait out a
+  catch-up batch of up to 50 ticks after a suspend.
+- NPC facing/rotation now runs on the client tick for every linked NPC, as Java orients all
+  NPCs each cycle (`Actor.updateActorOrientation`, `ClanSettingsSetOwnerOp.java:47`, called
+  from `Client.java:3618`). TS ran it from the frame loop (`tick3`) only for NPCs of
+  visible map squares, so off-view NPCs never turned and rotation lagged the client cycle.
+
 ## Requirements
 
 Developed and tested on Windows 11 x64 with Chrome. Safari and mobile browsers are untested.
