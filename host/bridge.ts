@@ -69,7 +69,7 @@ export function empty(): Uint8Array<ArrayBuffer> {
  * the page fetches by URL carries `?v=HOST_ASSET_VERSION`. Bump this (and
  * the `main.js` query in `index.html`) whenever host behaviour changes.
  */
-export const HOST_ASSET_VERSION = 10;
+export const HOST_ASSET_VERSION = 11;
 
 /** URL of a dist file next to the current bundle, cache-busted. */
 export function versionedUrl(file: string): string {

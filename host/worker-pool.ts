@@ -47,6 +47,11 @@ const SUPERSEDING_KINDS = new Set([10, 11, 13, 16]); // set-vars, set-npc-instan
  */
 const RECYCLE_MIN_BYTES = 128 * 1024 * 1024;
 
+// Keep a pair warm for poses and loading. A worker that only sees broadcasts
+// still holds a full wasm heap; let spare automatic workers go between bursts.
+const WARM_WORKERS = 2;
+const SPARE_IDLE_MS = 15_000;
+
 interface PendingJob {
     kind: number;
     payload: Uint8Array;
@@ -116,6 +121,9 @@ export class WorkerPool {
     private nextInternalJob = -1;
     /** An INIT_CACHE broadcast has been posted at least once. */
     private hasInit = false;
+    private parked = 0;
+    private lastBurst = 0;
+    private trimScheduled = false;
     /** Cache chunks and group arrivals not yet posted to the workers. */
     private unsent: { delta: CacheDelta; ready: [number, number][] } | undefined;
 
@@ -129,6 +137,36 @@ export class WorkerPool {
             this.opts.count ??
             (snapshot?.dat2Shared ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency ?? 4) - 1)) : 1);
         for (let i = 0; i < count; i++) this.spawn(1, snapshot);
+        if (this.opts.count === undefined && count > WARM_WORKERS) this.noteBurst();
+    }
+
+    private noteBurst(): void {
+        this.lastBurst = performance.now();
+        if (!this.trimScheduled) {
+            this.trimScheduled = true;
+            setTimeout(() => this.trimSpares(), SPARE_IDLE_MS);
+        }
+    }
+
+    private trimSpares(): void {
+        const remaining = SPARE_IDLE_MS - (performance.now() - this.lastBurst);
+        if (remaining > 0) {
+            setTimeout(() => this.trimSpares(), remaining);
+            return;
+        }
+        this.trimScheduled = false;
+        // A running job or broadcast owns its worker through the final ack.
+        if (this.groups.size === 0 && this.queue.length === 0) {
+            // The pump prefers the first workers; keep their warm caches.
+            for (const rec of [...this.recs].reverse()) {
+                if (this.recs.size <= WARM_WORKERS) break;
+                if (!rec.ready || rec.busy || rec.current !== null || rec.cursor < this.nextSeq) continue;
+                this.recs.delete(rec);
+                rec.worker.terminate();
+                this.parked++;
+            }
+        }
+        if (this.recs.size > WARM_WORKERS) this.noteBurst();
     }
 
     /** Live workers (debug port `__tsps.stats()`). */
@@ -171,6 +209,14 @@ export class WorkerPool {
     post(job: number, kind: number, priority: number, payload: Uint8Array): void {
         this.pending.set(job, { kind, payload, priority, rerun: false, cancelled: false, rec: null });
         this.queue.push(job);
+        if (this.opts.count === undefined && this.pending.size > WARM_WORKERS) {
+            // Only replace workers retired above, never a slot awaiting a retry.
+            while (this.parked > 0 && this.recs.size < this.pending.size) {
+                this.parked--;
+                this.spawn();
+            }
+            if (this.recs.size > WARM_WORKERS) this.noteBurst();
+        }
         this.pump();
     }
 
