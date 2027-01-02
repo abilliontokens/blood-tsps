@@ -7,6 +7,7 @@ This repo (`blood-tsps-client`, at `D:/blood-tsps/client` in this workspace) is 
 | (this repo) | **Deliverable**: TSPS browser client ported TypeScript → Blood → WebAssembly (1,492 tracked `.blood` files, ~347k lines) | `README.md` |
 | `../tsps/` | Upstream reference at pinned commit `3bfa0cde6a`: unchanged game server, cache, shaders, public assets | `../tsps/AGENTS.md`, `../tsps/server/AGENTS.md` — follow inside that subtree |
 | `../blood/` | Blood language/toolchain repo (installed separately; see Tooling) | `../blood/AGENTS.md` → `../blood/skills/blood/SKILL.md`, `../blood/docs/style.md`, `../blood/docs/invariants.md` |
+| `../java-client/` | **Ground truth for what the real client does**: deobfuscated RuneScape client, revision 243 (same rev as the cache). Readable sources in `src/` (CS2 interpreter: `src/com/jagex/oldscape/client/Interpreter.java`), name evidence in `mapping/*.tsv`, r241→r243 diffs in `changes.tsv`. The TS client has stubs: where `../tsps/` is ambiguous, stubbed or plainly wrong, the Java client decides. Match packets by name, not opcode (Java `resumeStringDialog` = 11, TSPS 194) | `../java-client/README.md`, `../tools/d2/README.md` |
 
 Nested rules win in their subtree; this file only adds the umbrella map and cross-repo traps. Check `git -C <repo> status` before editing — trees may carry the user's in-flight work.
 
