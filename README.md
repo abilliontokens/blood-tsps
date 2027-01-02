@@ -154,6 +154,26 @@ bun run golden   # regenerate reference output from the TypeScript client
 | `tools/` | Build, web server, golden and session replay scripts |
 | `porting/` | Scope list and per-file status |
 
+### Comparing with the Java client
+
+With the private R3-03 bundle extracted to `../runelite` (or `$env:R3_DIR`), run the named
+revision-243 RuneLite client on the same local TSPS world as Blood. Use a disposable TSPS
+character, never a real account. You need Python 3.10+ (here via `uv`), JDK 17 for the
+gateway build, and desktop JDK 21 selected by `JAVA_HOME` for R3.
+
+```powershell
+# Once, from this repository, with TSPS_DIR set as above:
+& "$env:TSPS_DIR/runelite-gateway/gradlew.bat" -p "$env:TSPS_DIR/runelite-gateway" installDist
+# With the local TSPS server running:
+uv run --no-project python -B tools/server/runelite.py
+```
+
+The launcher starts TSPS's gateway on loopback port 40001, leaving 43594 for Blood
+and 43595 for R3 configuration. It verifies the bundle and uses a disposable profile;
+closing RuneLite stops the gateway. Add `--smoke` to stop at the title screen without
+logging in. The gateway translates packets, so compare gameplay, not raw wire bytes.
+See TSPS's `runelite-gateway/COVERAGE.md` for unsupported features.
+
 ### Inspecting a running client
 
 The page exposes the live client state as JSON in the browser console:
