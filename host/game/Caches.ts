@@ -269,13 +269,20 @@ function getDeferredIndexIds(info: CacheInfo): number[] {
  * on that fetch. Streaming them at bulk throughput instead removes those round
  * trips entirely, and Js5Persistence keeps them.
  *
- * The order is the download order: animations, then models, then sounds.
- * Sound effects sit between animations and models in the dat2, so sorting by
- * file position would start the model download only after the sound region.
+ * Models (the other deferred bulk index) are not prefetched: measured, the
+ * full prefetch held ~157MiB of dat2 chunks resident in the main renderer
+ * versus ~93MiB on-demand only, and in-world time without it was only ~1s
+ * slower at the idle scene. Animation and sound groups are the
+ * latency-sensitive scattered ones; models stream in at spawn.
  */
 export function getPrefetchIndexIds(info: CacheInfo): number[] {
+    // Models are deliberately excluded: their region is the bulk of the
+    // ~157 MiB of resident dat2 chunks the full prefetch held in the main
+    // renderer (measured; animations+soundEffects alone are far smaller),
+    // while model groups still stream in on demand at spawn. The other
+    // two are small and scattered, so bulk throughput wins there.
     return info.game === "oldschool"
-        ? [IndexType.DAT2.animations, IndexType.DAT2.models, IndexType.DAT2.soundEffects]
+        ? [IndexType.DAT2.animations, IndexType.DAT2.soundEffects]
         : [];
 }
 

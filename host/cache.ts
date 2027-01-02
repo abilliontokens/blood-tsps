@@ -89,6 +89,10 @@ export interface CacheHost {
     snapshot: () => CacheSnapshot | undefined;
     /** Chunks landed since the last delta (marked seen), or undefined when not sparse. */
     takeDelta: () => CacheDelta | undefined;
+    /** Bytes of sparse dat2 chunks resident in this context (0 when not sparse). */
+    dat2AllocatedBytes: () => number;
+    /** Whether those chunks are SharedArrayBuffers shared with workers. */
+    dat2Shared: boolean;
     requestGroup: (index: number, archive: number) => void;
 }
 
@@ -147,6 +151,8 @@ export async function createCacheHost(
                 metaFile: store.metaFile,
             };
         },
+        dat2AllocatedBytes: () => loaded.sparse?.dat2.allocatedBytes ?? 0,
+        dat2Shared: loaded.sparse?.dat2.shared ?? false,
         takeDelta: () => {
             if (!sparse || !loaded.sparse) return undefined;
             const chunks: CacheDelta["chunks"] = [];

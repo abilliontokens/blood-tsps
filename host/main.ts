@@ -453,7 +453,7 @@ async function boot(): Promise<void> {
     interface TspsDebugPort {
         state: () => Record<string, unknown>;
         snapshot: () => string;
-        memory: () => { mainBytes: number; workers: number[]; heapUsedMB: number };
+        memory: () => { mainBytes: number; workers: number[]; heapUsedMB: number; dat2AllocatedMB: number; dat2Shared: boolean };
         stats: () => {
             ticks: number;
             frames: number;
@@ -482,6 +482,8 @@ async function boot(): Promise<void> {
             mainBytes: ex.memory.buffer.byteLength,
             workers: pool.memoryBytes(),
             heapUsedMB: (perfMemory?.usedJSHeapSize ?? 0) / (1024 * 1024),
+            dat2AllocatedMB: cacheHost.dat2AllocatedBytes() / (1024 * 1024),
+            dat2Shared: cacheHost.dat2Shared,
         }),
         stats: () => {
             ensureLongTaskObserver();
