@@ -1,0 +1,516 @@
+// Deterministic fuzz harness for server bytes and their consumers.
+// Server bytes are untrusted input (plan rule 7): every mutated/random
+// packet must decode to a value or a `fails` error, never trap or hang;
+// the same holds for widget-text sanitising, CS2 script parse/run and
+// widget hit-testing over crafted layout trees. Seeds are fixed by
+// default (fast, a few seconds in the normal suite); FUZZ_ITERATIONS
+// and FUZZ_SEED scale a run up when wanted.
+namespace network.packet.tests
+
+priv fn env_i64(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return fallback }
+    let parsed: Option<i64> = try std.text.parse_i64(raw)
+    match parsed {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+fn fuzz_iterations() -> i64 needs { std.sys.Env } {
+    let v = env_i64("FUZZ_ITERATIONS", 300i64)
+    if v < 1 { 300i64 } else { v }
+}
+
+fn fuzz_seed() -> i64 needs { std.sys.Env } {
+    env_i64("FUZZ_SEED", 424242i64)
+}
+
+fn rnd_byte(mut rng: js.JavaRandom) -> u8 {
+    (rng.next_int() & 255).to_u8()
+}
+
+fn rnd_range(mut rng: js.JavaRandom, bound: i32) -> i32 {
+    rng.next_int_bound(bound)
+}
+
+fn random_bytes(mut rng: js.JavaRandom, len: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: i32 = 0
+    while i < len {
+        out.push(rnd_byte(mut rng))
+        i += 1
+    }
+    out
+}
+
+// One decoder call: Ok/Err/None are all acceptable outcomes; reaching
+// here at all is the assertion (a trap aborts the test binary).
+fn decode_quiet(data: [u8]) -> i32 {
+    let batch = network.packet.decode_batched_server_packets(data.to_vec())
+    let _ = batch.messages.len()
+    match try network.packet.decode_server_packet(data) {
+        .Ok(.Some(_)) => 1,
+        .Ok(.None) => 0,
+        .Err(_) => -1,
+    }
+}
+
+fn mutate_bytes(mut rng: js.JavaRandom, base: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in base { out.push(b) }
+    // Truncate.
+    if rnd_range(mut rng, 4) == 0 && out.len() > 1 {
+        let keep = rnd_range(mut rng, out.len().to_i32())
+        out.truncate(keep.to_u64())
+        return out
+    }
+    // Single-byte flip (value, or set to 0x00 / 0xFF).
+    if out.len() > 0 {
+        let pos = rnd_range(mut rng, out.len().to_i32()).to_u64()
+        let mode = rnd_range(mut rng, 4)
+        out[pos] = if mode == 0 {
+            0u8
+        } else if mode == 1 {
+            255u8
+        } else {
+            (out[pos].to_i32() ^ (1 << rnd_range(mut rng, 8))).to_u8()
+        }
+    }
+    // Append random tail (length-field corruption often lands here).
+    let tail = rnd_range(mut rng, 12)
+    let i: i32 = 0
+    while i < tail {
+        out.push(rnd_byte(mut rng))
+        i += 1
+    }
+    out
+}
+
+fn fixture_corpus() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    out.push(fx_tick())
+    out.push(fx_welcome())
+    out.push(fx_handshake_full())
+    out.push(fx_login_response_token())
+    out.push(fx_batch_three())
+    out.push(fx_system_update())
+    out.push(fx_url_open())
+    out.push(fx_gamemode_data_raw())
+    out.push(fx_gamemode_data_bad_json())
+    out.push(fx_notification_unknown_kind())
+    out
+}
+
+test "fuzz random bytes through packet decoder" {
+    provide { std.sys.SystemEnv } {
+    let rng = js.JavaRandom.new(fuzz_seed())
+    let total = fuzz_iterations()
+    let it: i64 = 0
+    while it < total {
+        let len = rnd_range(mut rng, 96)
+        let data = random_bytes(mut rng, len)
+        let _ = decode_quiet(data.view_of())
+        // Batched framing takes the same bytes as a concatenated stream.
+        let _ = network.packet.decode_batched_server_packets(data.clone())
+        it += 1
+    }
+    }
+}
+
+test "fuzz mutated fixtures through packet decoder" {
+    provide { std.sys.SystemEnv } {
+    let rng = js.JavaRandom.new(fuzz_seed() + 1)
+    let corpus = fixture_corpus()
+    let total = fuzz_iterations()
+    let it: i64 = 0
+    while it < total {
+        let pick = rnd_range(mut rng, corpus.len().to_i32()).to_u64()
+        let mutated = mutate_bytes(mut rng, corpus[pick].view_of())
+        let _ = decode_quiet(mutated.view_of())
+        let _ = network.packet.decode_batched_server_packets(mutated.clone())
+        it += 1
+    }
+    }
+}
+
+test "fuzz every opcode with adversarial payloads" {
+    provide { std.sys.SystemEnv } {
+    let rng = js.JavaRandom.new(fuzz_seed() + 2)
+    let total = fuzz_iterations()
+    let it: i64 = 0
+    while it < total {
+        // Known-opcode sweep with a zero length prefix: fixed-size bodies
+        // read the random tail; variable bodies see a corrupt length.
+        let opcode = rnd_range(mut rng, 256).to_u8()
+        let data: Vec<u8> = [opcode, 0u8, 0u8]
+        let tail = random_bytes(mut rng, rnd_range(mut rng, 64))
+        for b in tail.view_of() { data.push(b) }
+        let _ = decode_quiet(data.view_of())
+        // Length-field corruption: 0xFF fill (huge counts / negative sizes).
+        let ff: Vec<u8> = [opcode, 255u8, 255u8]
+        let n: i32 = 0
+        let lim = rnd_range(mut rng, 64)
+        while n < lim {
+            ff.push(255u8)
+            n += 1
+        }
+        let _ = decode_quiet(ff.view_of())
+        // Unterminated runs: no zero byte anywhere (string over-reads).
+        let unterm: Vec<u8> = [opcode, 1u8]
+        let m: i32 = 0
+        let lim2 = rnd_range(mut rng, 48)
+        while m < lim2 {
+            unterm.push((65 + rnd_range(mut rng, 26)).to_u8())
+            m += 1
+        }
+        let _ = decode_quiet(unterm.view_of())
+        it += 1
+    }
+    }
+}
+
+test "fuzz reader primitives never trap" {
+    provide { std.sys.SystemEnv } {
+    let rng = js.JavaRandom.new(fuzz_seed() + 3)
+    let total = fuzz_iterations()
+    let it: i64 = 0
+    while it < total {
+        let data = random_bytes(mut rng, rnd_range(mut rng, 40))
+        let r = network.packet.ServerPacketReader.new(data.view_of())
+        let _ = try r.read_string()
+        let r2 = network.packet.ServerPacketReader.new(data.view_of())
+        let _ = try r2.read_bits(rnd_range(mut rng, 40) - 4)
+        let r3 = network.packet.ServerPacketReader.new(data.view_of())
+        let _ = try r3.read_bytes(rnd_range(mut rng, 60000) - 1000)
+        let r4 = network.packet.ServerPacketReader.new(data.view_of())
+        let _ = try network.packet.read_script_arg(mut r4)
+        it += 1
+    }
+    }
+}
+
+// ---- Consumer (a): widget/button text markup cleaning -------------------
+
+fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len() {
+        out.push(bs[i])
+        i += 1
+    }
+}
+
+fn sanitize_input(mut rng: js.JavaRandom) -> str {
+    let pieces: Vec<str> = ["<col=ff0000>", "</col>", "<", ">", "<>", "<<", ">>", "<str", "<int", "@x@", "héllo", "a", " ", "*", "null", "\u{0}", "<br>", "</str>"]
+    let out: Vec<u8> = []
+    let n = rnd_range(mut rng, 24)
+    let i: i32 = 0
+    while i < n {
+        let p = pieces[rnd_range(mut rng, pieces.len().to_i32()).to_u64()].clone()
+        push_str_bytes(mut out, p.clone())
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "fuzz widget text sanitising never traps" {
+    provide { std.sys.SystemEnv } {
+    let rng = js.JavaRandom.new(fuzz_seed() + 4)
+    let templates = rs.font.TextTemplateState.new()
+    let total = fuzz_iterations()
+    let it: i64 = 0
+    while it < total {
+        let text = sanitize_input(mut rng)
+        let _ = widgets.menu.sanitize_text(.Some(text.clone()), mut templates)
+        let w = widgets.WidgetNode.new((465 << 16) | 3)
+        w.widget_type = .Some(0)
+        w.actions = [.Some(text.clone())]
+        w.text = .Some(text.clone())
+        w.data_text = .Some(text)
+        w.flags = 2
+        let _ = widgets.menu.derive_raw_menu_entries_for_widget(w, false, 2, 0, mut templates)
+        it += 1
+    }
+    }
+}
+
+test "sanitise long unterminated markup stays linear" {
+    // Regression: a long run of '<' with no '>' used to rescan to the end
+    // of the string for every '<' (quadratic). The kept text is unchanged.
+    let templates = rs.font.TextTemplateState.new()
+    let bytes: Vec<u8> = []
+    let i: i32 = 0
+    while i < 20000 {
+        bytes.push(60u8)
+        i += 1
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let cleaned = widgets.menu.sanitize_text(.Some(text), mut templates)
+    match cleaned {
+        .Some(t) => assert t.len() == 20000u64,
+        .None => assert false,
+    }
+}
+
+// ---- Consumer (b): CS2 script payloads ----------------------------------
+
+fn profile_plain() -> rs.cache.CacheDecodeProfile {
+    rs.cache.CacheDecodeProfile { client_script_long_counts: false, if3_model_id_bytes: 2 }
+}
+
+fn profile_long() -> rs.cache.CacheDecodeProfile {
+    rs.cache.CacheDecodeProfile { client_script_long_counts: true, if3_model_id_bytes: 4 }
+}
+
+fn push_u16(mut bytes: Vec<u8>, v: i32) {
+    bytes.push(js.sar(v, 8).to_u8())
+    bytes.push((v & 255).to_u8())
+}
+
+fn push_u32(mut bytes: Vec<u8>, v: i32) {
+    push_u16(mut bytes, js.sar(v, 16))
+    push_u16(mut bytes, v)
+}
+
+// A minimal valid script: name "s", iconst 7, sconst "hi", return.
+fn valid_script_bytes(long_counts: bool) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    push_str_bytes(mut bytes, "s")
+    bytes.push(0u8)
+    push_u16(mut bytes, 0)
+    push_u32(mut bytes, 7)
+    push_u16(mut bytes, 3)
+    push_str_bytes(mut bytes, "hi")
+    bytes.push(0u8)
+    push_u16(mut bytes, 21)
+    bytes.push(0u8)
+    push_u32(mut bytes, 3)
+    push_u16(mut bytes, 2)
+    push_u16(mut bytes, 1)
+    if long_counts { push_u16(mut bytes, 1) }
+    push_u16(mut bytes, 1)
+    push_u16(mut bytes, 1)
+    if long_counts { push_u16(mut bytes, 1) }
+    bytes.push(0u8)
+    push_u16(mut bytes, 0)
+    bytes
+}
+
+test "fuzz CS2 script parse never traps" {
+    provide { std.sys.SystemEnv } {
+    let rng = js.JavaRandom.new(fuzz_seed() + 5)
+    let total = fuzz_iterations()
+    let it: i64 = 0
+    while it < total {
+        let profile = if rnd_range(mut rng, 2) == 0 { profile_plain() } else { profile_long() }
+        match rnd_range(mut rng, 3) {
+            0 => {
+                let data = random_bytes(mut rng, rnd_range(mut rng, 80))
+                let _ = try rs.cs2.parse_script_from_bytes(7, data.view_of(), profile)
+            },
+            1 => {
+                let base = valid_script_bytes(profile.client_script_long_counts)
+                let mutated = mutate_bytes(mut rng, base.view_of())
+                let _ = try rs.cs2.parse_script_from_bytes(7, mutated.view_of(), profile)
+            },
+            _ => {
+                // Deep/cyclic switch tables and huge declared counts.
+                let base = valid_script_bytes(profile.client_script_long_counts)
+                let n = base.len()
+                if n > 4 {
+                    let pos = rnd_range(mut rng, n.to_i32()).to_u64()
+                    base[pos] = 255u8
+                }
+                let _ = try rs.cs2.parse_script_from_bytes(7, base.view_of(), profile)
+            },
+        }
+        it += 1
+    }
+    }
+}
+
+fn fuzz_script(mut rng: js.JavaRandom) -> rs.cs2.Script {
+    // Opcode pool weighted to stack ops, jumps and returns so executions
+    // actually move; a Script value must never trap the VM loop.
+    let pool: Vec<i32> = [0, 0, 3, 6, 7, 8, 21, 33, 34, 35, 36, 38, 39, 40, 60, 61, 62, 63, 66, 67, 68, 999]
+    let count = 1 + rnd_range(mut rng, 24)
+    let script = rs.cs2.Script { id: 99 }
+    script.local_int_count = rnd_range(mut rng, 6)
+    script.local_obj_count = rnd_range(mut rng, 6)
+    script.local_long_count = rnd_range(mut rng, 6)
+    let i: i32 = 0
+    while i < count {
+        script.instructions.push(pool[rnd_range(mut rng, pool.len().to_i32()).to_u64()])
+        script.int_operands.push(rnd_range(mut rng, 200) - 100)
+        script.string_operands.push(.Some("x"))
+        script.long_operands.push(0i64)
+        i += 1
+    }
+    script
+}
+
+test "fuzz CS2 VM execution never traps" {
+    provide { std.sys.SystemEnv } {
+    provide { host.Net.Record, host.Storage.Record, host.Log.Record, host.Http.Record, host.Jobs.Record, host.Cache.Record, host.Audio.Record, host.Dom.Record, host.Random.Record, host.Clock.Record, gl.Gl.Record, host.Timer.Record } {
+    let app: game.App = game.App.new()
+    defer game.App.release(move app)
+    let rng = js.JavaRandom.new(fuzz_seed() + 6)
+    let no_ints: Vec<i32> = []
+    let no_objs: Vec<rs.cs2.Cs2Value> = []
+    let no_longs: Vec<i64> = []
+    let total = fuzz_iterations()
+    let capped = if total > 60 { 60i64 } else { total }
+    let it: i64 = 0
+    while it < capped {
+        let script = fuzz_script(mut rng)
+        let _ = rs.cs2.run_cs2(mut app, move script, no_ints.view_of(), no_objs.view_of(), no_longs.view_of())
+        it += 1
+    }
+    }
+    }
+}
+
+test "CS2 VM jump operands at the i32 limit do not trap" {
+    provide { host.Net.Record, host.Storage.Record, host.Log.Record, host.Http.Record, host.Jobs.Record, host.Cache.Record, host.Audio.Record, host.Dom.Record, host.Random.Record, host.Clock.Record, gl.Gl.Record, host.Timer.Record } {
+    let app: game.App = game.App.new()
+    defer game.App.release(move app)
+    let no_ints: Vec<i32> = []
+    let no_objs: Vec<rs.cs2.Cs2Value> = []
+    let no_longs: Vec<i64> = []
+    // IF_ICMPEQ (8) with the largest operand, after pushing two ints.
+    let script = rs.cs2.Script { id: 98 }
+    script.local_int_count = 2
+    script.instructions = [0, 0, 8, 21]
+    script.int_operands = [5, 5, 2147483647, 0]
+    script.string_operands = [.None, .None, .None, .None]
+    script.long_operands = [0i64, 0i64, 0i64, 0i64]
+    let _ = rs.cs2.run_cs2(mut app, move script, no_ints.view_of(), no_objs.view_of(), no_longs.view_of())
+    }
+}
+
+// ---- Consumer (c): interface layout inputs ------------------------------
+test "CS2 VM mismatched operand arrays do not trap" {
+    provide { host.Net.Record, host.Storage.Record, host.Log.Record, host.Http.Record, host.Jobs.Record, host.Cache.Record, host.Audio.Record, host.Dom.Record, host.Random.Record, host.Clock.Record, gl.Gl.Record, host.Timer.Record } {
+    let app: game.App = game.App.new()
+    defer game.App.release(move app)
+    let no_ints: Vec<i32> = []
+    let no_objs: Vec<rs.cs2.Cs2Value> = []
+    let no_longs: Vec<i64> = []
+    // Operand arrays shorter than instructions: the loop must abort
+    // with a script error, not index past the end.
+    let script = rs.cs2.Script { id: 97 }
+    script.local_int_count = 2
+    script.instructions = [0, 0, 21]
+    script.int_operands = [5]
+    script.string_operands = []
+    script.long_operands = []
+    let _ = rs.cs2.run_cs2(mut app, move script, no_ints.view_of(), no_objs.view_of(), no_longs.view_of())
+    }
+}
+
+fn crafted_layout(mut rng: js.JavaRandom) -> (widgets.WidgetManager, i32) needs { host.Log } {
+    let m = widgets.WidgetManager.new()
+    let group: i32 = 9
+    let root_uid: i32 = (group << 16) | 0
+    let widgets_data: std.OrderedMap<i32, widgets.WidgetNode> = std.OrderedMap.new()
+    let root = widgets.WidgetNode.new(root_uid)
+    root.widget_type = .Some(0)
+    root.is_if3 = .Some(true)
+    root.width = rnd_range(mut rng, 400) - 200
+    root.height = rnd_range(mut rng, 400) - 200
+    widgets_data.insert(root_uid, move root)
+    let kids = rnd_range(mut rng, 12)
+    let k: i32 = 1
+    while k <= kids {
+        let uid: i32 = (group << 16) | k
+        let child = widgets.WidgetNode.new(uid)
+        child.parent_uid = if rnd_range(mut rng, 5) == 0 { 777777 } else { root_uid }
+        child.widget_type = .Some(3 + rnd_range(mut rng, 3))
+        child.is_if3 = .Some(true)
+        child.x = rnd_range(mut rng, 2000) - 1000
+        child.y = rnd_range(mut rng, 2000) - 1000
+        child.width = rnd_range(mut rng, 2000) - 1000
+        child.height = rnd_range(mut rng, 2000) - 1000
+        child.actions = [.Some("Take")]
+        child.flags = 2
+        widgets_data.insert(uid, move child)
+        k += 1
+    }
+    let _ = m.set_group_root(group, widgets.WidgetGroupData { root_uid: root_uid, widgets: widgets_data })
+    (m, root_uid)
+}
+
+test "fuzz widget layout hit-testing never traps" {
+    provide { std.sys.SystemEnv } {
+    provide { host.Log.Record } {
+    let rng = js.JavaRandom.new(fuzz_seed() + 7)
+    let visible: std.Map<i32, bool> = std.Map.new()
+    let mounts: std.Map<i32, Vec<i32>> = std.Map.new()
+    let total = fuzz_iterations()
+    let it: i64 = 0
+    while it < total {
+        let (m, root_uid) = crafted_layout(mut rng)
+        let px = rnd_range(mut rng, 2000) - 1000
+        let py = rnd_range(mut rng, 2000) - 1000
+        let _ = widgets.menu.collect_widgets_at_point(mut m, root_uid, px, py, visible, mounts)
+        let _ = widgets.menu.collect_widgets_at_point_across_roots(mut m, [root_uid, root_uid, -1, 2147483647], px, py, visible, mounts, [])
+        it += 1
+    }
+    }
+    }
+}
+
+test "widget layout parent cycle does not trap" {
+    provide { host.Log.Record } {
+    let m = widgets.WidgetManager.new()
+    let a_uid: i32 = 9 << 16
+    let b_uid: i32 = (9 << 16) | 1
+    let widgets_data: std.OrderedMap<i32, widgets.WidgetNode> = std.OrderedMap.new()
+    let a = widgets.WidgetNode.new(a_uid)
+    a.widget_type = .Some(0)
+    a.is_if3 = .Some(true)
+    a.parent_uid = b_uid
+    a.width = 100
+    a.height = 100
+    widgets_data.insert(a_uid, move a)
+    let b = widgets.WidgetNode.new(b_uid)
+    b.widget_type = .Some(0)
+    b.is_if3 = .Some(true)
+    b.parent_uid = a_uid
+    b.width = 100
+    b.height = 100
+    widgets_data.insert(b_uid, move b)
+    let _ = m.set_group_root(9, widgets.WidgetGroupData { root_uid: a_uid, widgets: widgets_data })
+    let visible: std.Map<i32, bool> = std.Map.new()
+    let mounts: std.Map<i32, Vec<i32>> = std.Map.new()
+    let _ = widgets.menu.collect_widgets_at_point(mut m, a_uid, 10, 10, visible, mounts)
+    }
+}
+
+test "widget layout at coordinate extremes does not trap" {
+    provide { host.Log.Record } {
+    let m = widgets.WidgetManager.new()
+    let root_uid: i32 = 9 << 16
+    let child_uid: i32 = (9 << 16) | 1
+    let widgets_data: std.OrderedMap<i32, widgets.WidgetNode> = std.OrderedMap.new()
+    let root = widgets.WidgetNode.new(root_uid)
+    root.widget_type = .Some(0)
+    root.is_if3 = .Some(true)
+    root.width = 2147483647
+    root.height = 2147483647
+    widgets_data.insert(root_uid, move root)
+    let child = widgets.WidgetNode.new(child_uid)
+    child.parent_uid = root_uid
+    child.widget_type = .Some(4)
+    child.is_if3 = .Some(true)
+    child.x = 2147483647
+    child.y = 2147483647
+    child.width = 2147483647
+    child.height = 2147483647
+    widgets_data.insert(child_uid, move child)
+    let _ = m.set_group_root(9, widgets.WidgetGroupData { root_uid: root_uid, widgets: widgets_data })
+    let visible: std.Map<i32, bool> = std.Map.new()
+    let mounts: std.Map<i32, Vec<i32>> = std.Map.new()
+    let _ = widgets.menu.collect_widgets_at_point(mut m, root_uid, 2147483647, 2147483647, visible, mounts)
+    }
+}
